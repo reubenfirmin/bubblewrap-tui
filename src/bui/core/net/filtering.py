@@ -69,6 +69,7 @@ def create_wrapper_script(
     tmp_path: Path | None = None,
     seccomp_filter_path: str | None = None,
     dns_forwarding: "DNSForwarding | None" = None,
+    control_socket_path: Path | None = None,
 ) -> Path:
     """Create the wrapper script that runs iptables/DNS setup then execs bwrap.
 
@@ -79,6 +80,8 @@ def create_wrapper_script(
         pasta -- wrapper.sh
                     |-> iptables rules (needs CAP_NET_ADMIN)
                     |-> DNS proxy start (needs port 53 binding)
+                    |-> live net control server (if control_socket_path set;
+                    |   outside bwrap mount ns so sandbox cannot access socket)
                     |-> exec bwrap --unshare-user --disable-userns ... -- user_cmd
 
     Args:
@@ -89,11 +92,15 @@ def create_wrapper_script(
         is_multicall: Whether iptables is a multicall binary
         tmp_path: Optional temp directory to use. If None, creates a new one.
         seccomp_filter_path: Optional path to seccomp BPF filter file
+        dns_forwarding: Optional host DNS forwarding plan
+        control_socket_path: Optional host Unix socket path for live firewall/DNS control
 
     Returns:
         Path to the created wrapper script
     """
+    import json
     import shlex
+    import sys as _sys
     import tempfile
 
     from bui.core.net.iptables import generate_init_script
@@ -109,20 +116,92 @@ def create_wrapper_script(
         nf, iptables_path, ip6tables_path, is_multicall, dns_forwarding,
     )
 
-    # Check if DNS proxy is needed for hostname filtering
+    # Start DNS proxy whenever hostname filtering is configured OR live control
+    # is active with DNS forwarding (enabling live DNS logging and live allow/block).
+    enable_dns_proxy = needs_dns_proxy(nf.hostname_filter) or (
+        control_socket_path is not None and dns_forwarding is not None
+    )
+
+    dns_rules_path: Path | None = None
+    dns_pid_path: Path | None = None
+    dns_log_path: Path | None = None
     dns_proxy_setup = ""
-    if needs_dns_proxy(nf.hostname_filter):
+
+    if enable_dns_proxy:
         dns_proxy_script_path = tmp_path / "dns_proxy.py"
         upstream = dns_forwarding.servers[0][0] if dns_forwarding else None
-        dns_proxy_script = generate_dns_proxy_script(nf.hostname_filter, upstream_dns=upstream)
+        if control_socket_path is not None:
+            dns_rules_path = tmp_path / "dns_rules.json"
+            dns_pid_path = tmp_path / "dns_proxy.pid"
+            dns_log_path = tmp_path / "dns_log.jsonl"
+            write_file_atomic(
+                dns_rules_path,
+                json.dumps({
+                    "mode": nf.hostname_filter.mode.value,
+                    "hosts": list(nf.hostname_filter.hosts),
+                }),
+                0o600,
+            )
+            write_file_atomic(dns_log_path, "", 0o600)
+
+        dns_proxy_script = generate_dns_proxy_script(
+            nf.hostname_filter,
+            upstream_dns=upstream,
+            rules_file=str(dns_rules_path) if dns_rules_path else "",
+            log_file=str(dns_log_path) if dns_log_path else "",
+        )
         write_file_atomic(dns_proxy_script_path, dns_proxy_script, 0o755)
-        dns_proxy_setup = get_dns_proxy_init_commands(str(dns_proxy_script_path))
+        dns_proxy_setup = get_dns_proxy_init_commands(
+            str(dns_proxy_script_path),
+            pid_file=shlex.quote(str(dns_pid_path)) if dns_pid_path else None,
+        )
 
     if dns_forwarding:
-        resolv_conf = dns_forwarding.resolv_conf(proxy=needs_dns_proxy(nf.hostname_filter))
+        resolv_conf = dns_forwarding.resolv_conf(proxy=enable_dns_proxy)
         write_file_atomic(tmp_path / "resolv.conf", resolv_conf, 0o444)
-    elif needs_dns_proxy(nf.hostname_filter):
+    elif enable_dns_proxy:
         write_file_atomic(tmp_path / "resolv.conf", "nameserver 127.0.0.1\n", 0o444)
+
+    # Start live network controller daemon in pasta's user+net namespace (outside bwrap)
+    control_setup = ""
+    if control_socket_path is not None:
+        state_path = tmp_path / "net_state.json"
+        write_file_atomic(
+            state_path,
+            json.dumps({
+                "cut": False,
+                "ip_mode": nf.ip_filter.mode.value,
+                "ip_cidrs": list(nf.ip_filter.cidrs),
+                "dns_mode": nf.hostname_filter.mode.value,
+                "dns_hosts": list(nf.hostname_filter.hosts),
+                "dns_aliases": [addr for addr, _ in dns_forwarding.servers] if dns_forwarding else [],
+            }),
+            0o600,
+        )
+        server_script = Path(__file__).parent / "control_server.py"
+        ctrl_parts = [
+            shlex.quote(_sys.executable),
+            shlex.quote(str(server_script)),
+            "--socket",
+            shlex.quote(str(control_socket_path)),
+            "--watch-pid",
+            "$$",
+            "--iptables",
+            shlex.quote(iptables_path),
+            "--init-state",
+            shlex.quote(str(state_path)),
+        ]
+        if ip6tables_path:
+            ctrl_parts.extend(["--ip6tables", shlex.quote(ip6tables_path)])
+        if is_multicall:
+            ctrl_parts.append("--multicall")
+        if dns_rules_path:
+            ctrl_parts.extend(["--rules-file", shlex.quote(str(dns_rules_path))])
+        if dns_pid_path:
+            ctrl_parts.extend(["--dns-pid-file", shlex.quote(str(dns_pid_path))])
+        if dns_log_path:
+            ctrl_parts.extend(["--dns-log", shlex.quote(str(dns_log_path))])
+        control_setup = f"\n# Start live network control server (outside bwrap mount namespace)\n{' '.join(ctrl_parts)} &\n"
 
     # The resolver file must exist before prepare_bwrap_command checks for it.
     bwrap_cmd = prepare_bwrap_command(bwrap_cmd, str(tmp_path))
@@ -143,7 +222,7 @@ set -e
 
 # Set up iptables rules (requires CAP_NET_ADMIN from pasta)
 {iptables_script}
-{dns_proxy_setup}
+{dns_proxy_setup}{control_setup}
 {seccomp_setup}
 # Execute bwrap with full namespace isolation
 # --unshare-user creates nested user namespace

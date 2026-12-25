@@ -101,6 +101,9 @@ def generate_dns_proxy_script(
     hostname_filter: "HostnameFilter",
     upstream_dns: str | None = None,
     upstream_port: int = 53,
+    *,
+    rules_file: str = "",
+    log_file: str = "",
 ) -> str:
     """Generate a DNS proxy script configured for the given hostname filter.
 
@@ -108,6 +111,8 @@ def generate_dns_proxy_script(
         hostname_filter: HostnameFilter configuration with mode and hosts
         upstream_dns: Upstream DNS server IP (default: read from host's resolv.conf)
         upstream_port: Upstream DNS port (default: 53)
+        rules_file: Optional host JSON file path for SIGHUP live rule reloading
+        log_file: Optional host JSONL file path for live DNS query logging
 
     Returns:
         Complete Python script as a string, ready to be written to a file
@@ -117,7 +122,12 @@ def generate_dns_proxy_script(
     """
     from bui.core.model.network_filter import FilterMode
 
-    mode = "whitelist" if hostname_filter.mode == FilterMode.WHITELIST else "blacklist"
+    if hostname_filter.mode == FilterMode.WHITELIST:
+        mode = "whitelist"
+    elif hostname_filter.mode == FilterMode.BLACKLIST:
+        mode = "blacklist"
+    else:
+        mode = "off"
     hosts = hostname_filter.hosts
 
     # Use host's DNS if not specified
@@ -138,32 +148,41 @@ def generate_dns_proxy_script(
         upstream_port=upstream_port,
         mode=mode,
         hosts=repr(hosts),
+        rules_file=rules_file.replace("\\", "\\\\").replace('"', '\\"'),
+        log_file=log_file.replace("\\", "\\\\").replace('"', '\\"'),
     )
 
 
-def get_dns_proxy_init_commands(proxy_script_path: str) -> str:
+def get_dns_proxy_init_commands(
+    proxy_script_path: str,
+    *,
+    pid_file: str | None = None,
+) -> str:
     """Generate shell commands to start the DNS proxy in the init script.
 
     This sets up the DNS proxy before dropping CAP_NET_ADMIN:
     1. Start the proxy in background
-    2. Wait for proxy to be ready
+    2. Optionally record its PID for SIGHUP rule reloads
+    3. Wait for proxy to be ready
 
     Note: resolv.conf is ro-bind mounted by bwrap, not created here.
     This is more secure as the sandboxed process cannot modify it.
 
     Args:
         proxy_script_path: Path where the proxy script will be written (e.g., /tmp/dns_proxy.py)
+        pid_file: Optional file path where the proxy PID will be written
 
     Returns:
         Shell commands as a string to embed in init.sh
     """
+    pid_record = f'\necho "$DNS_PROXY_PID" > {pid_file}' if pid_file else ""
     return f'''
 # DNS Proxy Setup
 # Note: /etc/resolv.conf is ro-bind mounted by bwrap pointing to 127.0.0.1
 
 # Start DNS proxy in background
 python3 {proxy_script_path} &
-DNS_PROXY_PID=$!
+DNS_PROXY_PID=$!{pid_record}
 
 # Give proxy time to bind (port 53 binding is fast)
 sleep 0.1

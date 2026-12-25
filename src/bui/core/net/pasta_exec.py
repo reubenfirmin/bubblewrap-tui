@@ -62,6 +62,7 @@ def execute_with_pasta(
     extra_pass_fds: tuple[int, ...] = (),
     scope_unit: str | None = None,
     on_spawn: Callable[[int], None] | None = None,
+    net_control_socket: Path | None = None,
 ) -> int:
     """Execute bwrap with network filtering via pasta spawn mode.
 
@@ -118,10 +119,15 @@ def execute_with_pasta(
 
     # Create wrapper script that does iptables setup then execs bwrap
     try:
+        wrapper_kwargs: dict[str, object] = {
+            "seccomp_filter_path": seccomp_filter_path,
+            "dns_forwarding": dns_forwarding,
+        }
+        if net_control_socket is not None:
+            wrapper_kwargs["control_socket_path"] = net_control_socket
         wrapper_script_path = create_wrapper_script(
             nf, bwrap_cmd, iptables_path, ip6tables_path, is_multicall, tmp_path,
-            seccomp_filter_path=seccomp_filter_path,
-            dns_forwarding=dns_forwarding,
+            **wrapper_kwargs,
         )
     except HostnameResolutionError as e:
         print("=" * 60, file=sys.stderr)
@@ -189,6 +195,7 @@ def execute_with_audit(
     extra_pass_fds: tuple[int, ...] = (),
     scope_unit: str | None = None,
     on_spawn: Callable[[int], None] | None = None,
+    net_control_socket: Path | None = None,
 ) -> int:
     """Execute bwrap with network auditing via pasta.
 

@@ -38,6 +38,12 @@ from bui.core.net.utils import (
     validate_port,
 )
 from bui.core.net.filtering import uses_dns_proxy
+from bui.core.net.control import (
+    NetControlClient,
+    NetControlError,
+    connect_instance_net_control,
+    get_net_control_socket_path,
+)
 from bui.core.net.dns_proxy import (
     generate_dns_proxy_script,
     get_dns_proxy_init_commands,
@@ -67,6 +73,11 @@ __all__ = [
     "find_iptables",
     "generate_init_script",
     "generate_iptables_rules",
+    # live control
+    "NetControlClient",
+    "NetControlError",
+    "connect_instance_net_control",
+    "get_net_control_socket_path",
     # dns proxy
     "generate_dns_proxy_script",
     "get_dns_proxy_init_commands",

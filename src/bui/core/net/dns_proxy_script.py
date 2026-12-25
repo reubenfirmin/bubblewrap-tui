@@ -12,16 +12,21 @@ the sandbox temp directory at runtime.
 The placeholders (upstream_dns, upstream_port, mode, hosts) are replaced at runtime.
 """
 
+import json
+import signal
 import socket
 import struct
 import sys
 import os
+import time
 
 # Configuration injected at generation time
 UPSTREAM_DNS = "{upstream_dns}"
 UPSTREAM_PORT = {upstream_port}
-MODE = "{mode}"  # "whitelist" or "blacklist"
+MODE = "{mode}"  # "off", "whitelist", or "blacklist"
 HOSTS = {hosts}
+RULES_FILE = "{rules_file}"
+LOG_FILE = "{log_file}"
 
 
 MAX_COMPRESSION_DEPTH = 10  # Limit recursion to prevent DoS from pointer loops
@@ -153,6 +158,9 @@ def should_block(hostname: str) -> bool:
     """
     hostname = hostname.lower().rstrip(".")
 
+    if MODE == "off":
+        return False
+
     for pattern in HOSTS:
         pattern = pattern.lower().rstrip(".")
 
@@ -175,8 +183,49 @@ def should_block(hostname: str) -> bool:
     return MODE == "whitelist"
 
 
+def reload_rules(*_args) -> None:
+    """Reload MODE and HOSTS atomically from RULES_FILE (triggered by SIGHUP)."""
+    global MODE, HOSTS
+    if not RULES_FILE:
+        return
+    try:
+        with open(RULES_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        new_mode = data.get("mode")
+        new_hosts = data.get("hosts")
+        if new_mode in ("off", "whitelist", "blacklist") and isinstance(new_hosts, list):
+            MODE = new_mode
+            HOSTS = [str(h) for h in new_hosts]
+    except Exception:
+        pass
+
+
+def log_query(hostname: str, blocked: bool) -> None:
+    """Append a structured DNS query event to LOG_FILE for live host inspection."""
+    if not LOG_FILE:
+        return
+    try:
+        entry = json.dumps({{
+            "ts": round(time.time(), 3),
+            "hostname": hostname,
+            "action": "block" if blocked else "allow",
+            "mode": MODE,
+        }})
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(entry + "\n")
+    except Exception:
+        pass
+
+
 def main():
     """Main proxy loop."""
+    if RULES_FILE:
+        reload_rules()
+        try:
+            signal.signal(signal.SIGHUP, reload_rules)
+        except Exception:
+            pass
+
     # Bind to localhost:53
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -205,8 +254,10 @@ def main():
 
             # Parse question name
             qname, _ = parse_qname(data, 12)
+            blocked = should_block(qname)
+            log_query(qname, blocked)
 
-            if should_block(qname):
+            if blocked:
                 response = make_nxdomain(data)
             else:
                 response = forward(data)

@@ -514,6 +514,11 @@ def execute_sandbox(
     scope_unit = make_scope_unit_name(sandbox_name, instance_id) if use_scope else None
     registered_instance: RunningInstance | None = None
 
+    net_control_socket_path: Path | None = None
+    if network_filter.is_filter_mode() and network_filter.requires_pasta():
+        from bui.core.net.control import get_net_control_socket_path
+        net_control_socket_path = get_net_control_socket_path(instance_id)
+
     def _on_spawn(pid: int) -> None:
         nonlocal registered_instance
         cgroup_path = find_scope_cgroup_path(scope_unit, pid=pid) if scope_unit else None
@@ -531,6 +536,7 @@ def execute_sandbox(
             ],
             network_mode=effective_net_mode,
             dbus_proxy_socket=str(dbus_session.socket_path) if dbus_session else None,
+            net_control_socket=str(net_control_socket_path) if net_control_socket_path else None,
         )
         registered_instance = inst
         try:
@@ -592,13 +598,16 @@ def execute_sandbox(
                 **audit_kwargs,
             )
         elif network_filter.is_filter_mode() and network_filter.requires_pasta():
+            pasta_kwargs = dict(extra_kwargs)
+            if net_control_socket_path is not None:
+                pasta_kwargs["net_control_socket"] = net_control_socket_path
             exit_code = execute_with_network_filter(
                 config,
                 runtime_file_map,
                 build_command_fn,
                 sandbox_name if overlay_dirs else None,
                 overlay_dirs,
-                **extra_kwargs,
+                **pasta_kwargs,
             )
         else:
             direct_kwargs = dict(extra_kwargs)

@@ -136,8 +136,9 @@ def unregister_running_instance(
     """Remove a running instance record if present."""
     if "/" in instance_id or "\\" in instance_id or not instance_id:
         return
-    target = get_running_dir(running_dir) / f"{instance_id}.json"
-    target.unlink(missing_ok=True)
+    rdir = get_running_dir(running_dir)
+    (rdir / f"{instance_id}.json").unlink(missing_ok=True)
+    (rdir / f"{instance_id}.net.sock").unlink(missing_ok=True)
 
 
 def _is_pid_alive(pid: int, proc_root: Path = Path("/proc")) -> bool:
