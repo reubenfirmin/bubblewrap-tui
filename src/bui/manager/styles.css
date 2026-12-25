@@ -45,7 +45,7 @@ Screen {
 
 #action-bar Button {
     margin-right: 1;
-    min-width: 10;
+    min-width: 8;
 }
 
 #status-bar {
@@ -144,15 +144,32 @@ ModalScreen {
     margin: 1 2 0 2;
 }
 
-#proc-table, #launchers-table, #mounts-table {
+#proc-table, #dns-log-table, #launchers-table, #mounts-table {
     height: 1fr;
     border: solid $primary-darken-2;
 }
 
-#proc-empty, #launchers-empty {
+#proc-empty, #dns-log-empty, #launchers-empty {
     height: 1fr;
     content-align: center middle;
     color: $text-muted;
+}
+
+#net-summary {
+    height: auto;
+    padding: 0 2;
+    margin-bottom: 1;
+    background: $boost;
+    border: solid $primary-darken-2;
+}
+
+#net-summary.net-cut-active {
+    background: $error-darken-3;
+    border: solid $error;
+}
+
+#net-actions Checkbox {
+    margin-right: 1;
 }
 
 #home-usage {

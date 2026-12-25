@@ -1,10 +1,11 @@
-"""Compartment Inspector screen and modals for bui-manager (T11).
+"""Compartment Inspector screen and modals for bui-manager (T11, T13).
 
-Provides four tabs for a selected compartment:
+Provides five tabs for a selected compartment:
 1. Processes — live host + inner NSpid process tree with per-PID kill
-2. Apps & Launchers — managed .desktop entries & CLI shims + searchable host app picker
-3. Storage & Mounts — persistent $HOME disk usage, RO/RW mount editor, reset home
-4. Policy — compartment policy/override editor + embedded bui.tui profile editor
+2. Network — live DNS query stream, one-click allow/block domain, kill switch
+3. Apps & Launchers — managed .desktop entries & CLI shims + searchable host app picker
+4. Storage & Mounts — persistent $HOME disk usage, RO/RW mount editor, reset home
+5. Policy — compartment policy/override editor + embedded bui.tui profile editor
    with "Restart required" detection for running compartments
 """
 
@@ -12,6 +13,7 @@ from __future__ import annotations
 
 import os
 import signal
+from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -57,6 +59,7 @@ from bui.core.desktop import (
     remove_shim,
 )
 from bui.core.model.bound_directory import BoundDirectory
+from bui.core.net import NetControlError, connect_instance_net_control
 from bui.core.profiles import Profile, ProfileError, ProfileValidationError
 from bui.core.runtime import (
     InstanceSnapshot,
@@ -337,6 +340,9 @@ class CompartmentInspectorScreen(Screen):
     BINDINGS = [
         Binding("escape", "back", "Back", show=True),
         Binding("b", "back", "Back", show=False),
+        Binding("a", "net_allow_selected", "Allow Domain", show=True),
+        Binding("x", "net_block_selected", "Block Domain", show=True),
+        Binding("w", "net_toggle_cut", "Cut/Restore Net", show=True),
         Binding("r", "refresh_inspector", "Refresh", show=True),
     ]
 
@@ -346,6 +352,9 @@ class CompartmentInspectorScreen(Screen):
         self._compartment: Compartment | None = None
         self._snapshots: list[InstanceSnapshot] = []
         self._proc_rows: list[tuple[InstanceSnapshot, ProcessInfo]] = []
+        self._dns_log_rows: list[tuple[InstanceSnapshot, dict[str, Any]]] = []
+        self._net_statuses: list[tuple[InstanceSnapshot, dict[str, Any]]] = []
+        self._net_cut: bool = False
         self._launcher_rows: list[tuple[str, str]] = []  # (kind: "desktop"|"shim", id)
         self._restart_required: bool = False
 
@@ -370,6 +379,21 @@ class CompartmentInspectorScreen(Screen):
                 with Horizontal(classes="inspector-actions"):
                     yield Button("Kill Selected PID", id="btn-kill-pid", variant="error")
                     yield Button("Refresh", id="btn-proc-refresh", variant="default")
+
+            with TabPane("Network", id="tab-network"):
+                yield Static("", id="net-summary")
+                yield DataTable(id="dns-log-table", cursor_type="row", zebra_stripes=True)
+                yield Static(
+                    "No DNS queries recorded yet.",
+                    id="dns-log-empty",
+                    classes="hidden",
+                )
+                with Horizontal(classes="inspector-actions", id="net-actions"):
+                    yield Button("Cut Network", id="btn-net-toggle-cut", variant="error")
+                    yield Button("Allow Domain", id="btn-net-allow", variant="success")
+                    yield Button("Block Domain", id="btn-net-block", variant="error")
+                    yield Checkbox("Persist to compartment", value=False, id="net-persist-checkbox")
+                    yield Button("Refresh", id="btn-net-refresh", variant="default")
 
             with TabPane("Apps & Launchers", id="tab-apps"):
                 yield DataTable(id="launchers-table", cursor_type="row", zebra_stripes=True)
@@ -409,6 +433,9 @@ class CompartmentInspectorScreen(Screen):
         proc_table = self.query_one("#proc-table", DataTable)
         proc_table.add_columns("Host PID (Tree)", "Inner PID", "State", "RSS", "Instance", "Command")
 
+        dns_table = self.query_one("#dns-log-table", DataTable)
+        dns_table.add_columns("Time", "Hostname", "Status", "Mode", "Instance")
+
         launchers_table = self.query_one("#launchers-table", DataTable)
         launchers_table.add_columns("Type", "ID / Name", "Target / Label")
 
@@ -441,6 +468,7 @@ class CompartmentInspectorScreen(Screen):
         self._reload_snapshots()
         self._render_header()
         self._render_processes()
+        self._render_network()
         self._update_restart_banner()
 
     def refresh_all(self, *, reload_form: bool = False) -> None:
@@ -457,6 +485,7 @@ class CompartmentInspectorScreen(Screen):
         self._reload_snapshots()
         self._render_header()
         self._render_processes()
+        self._render_network()
         self._render_launchers()
         self._render_storage()
         if reload_form:
@@ -523,6 +552,121 @@ class CompartmentInspectorScreen(Screen):
         else:
             table.add_class("hidden")
             empty.remove_class("hidden")
+
+    def _controllable_snapshots(self) -> list[InstanceSnapshot]:
+        return [s for s in self._snapshots if s.instance.net_control_socket]
+
+    def _render_network(self) -> None:
+        summary_widget = self.query_one("#net-summary", Static)
+        table = self.query_one("#dns-log-table", DataTable)
+        empty = self.query_one("#dns-log-empty", Static)
+        cut_btn = self.query_one("#btn-net-toggle-cut", Button)
+
+        prev_row = table.cursor_row if table.row_count else 0
+
+        self._net_statuses = []
+        self._dns_log_rows = []
+        controllable = self._controllable_snapshots()
+
+        for snap in controllable:
+            try:
+                client = connect_instance_net_control(snap.instance)
+                client.timeout = 0.75
+                st = client.status()
+                self._net_statuses.append((snap, st))
+                entries = client.get_dns_log(limit=200)
+                for entry in entries:
+                    self._dns_log_rows.append((snap, entry))
+            except NetControlError:
+                continue
+
+        # Sort newest DNS queries first so live activity is immediately visible at top
+        self._dns_log_rows.sort(key=lambda item: float(item[1].get("ts", 0.0)), reverse=True)
+
+        if self._net_statuses:
+            self._net_cut = any(bool(st.get("cut")) for _, st in self._net_statuses)
+            first_st = self._net_statuses[0][1]
+            fw = first_st.get("firewall", {})
+            dns = first_st.get("dns", {})
+            ip_mode = fw.get("ip_mode", "off")
+            ip_cidrs = fw.get("ip_cidrs", [])
+            dns_mode = dns.get("mode", "off")
+            dns_hosts = dns.get("hosts", [])
+
+            ip_desc = f"{ip_mode} ({', '.join(ip_cidrs[:4])}{'...' if len(ip_cidrs) > 4 else ''})" if ip_cidrs else ip_mode
+            dns_desc = f"{dns_mode} ({', '.join(dns_hosts[:4])}{'...' if len(dns_hosts) > 4 else ''})" if dns_hosts else dns_mode
+
+            text = Text()
+            if self._net_cut:
+                text.append("⛔ NETWORK CUT", style="bold #EF4444")
+                summary_widget.add_class("net-cut-active")
+                cut_btn.label = "Restore Network"
+                cut_btn.variant = "success"
+            else:
+                text.append("● NETWORK ACTIVE", style="bold #22C55E")
+                summary_widget.remove_class("net-cut-active")
+                cut_btn.label = "Cut Network"
+                cut_btn.variant = "error"
+            text.append(f"   |   DNS Filter: {dns_desc}   |   IP/CIDR Filter: {ip_desc}")
+            summary_widget.update(text)
+        else:
+            self._net_cut = False
+            summary_widget.remove_class("net-cut-active")
+            cut_btn.label = "Cut Network"
+            cut_btn.variant = "error"
+            comp = self._compartment
+            if comp is not None:
+                net = comp.network
+                mode_str = (
+                    "offline"
+                    if net.share_net is False
+                    else (net.network_mode or "policy default")
+                )
+                dns_str = (
+                    f"{net.hostname_mode or 'policy'} ({', '.join(net.extra_hosts)})"
+                    if net.extra_hosts
+                    else (net.hostname_mode or "policy")
+                )
+                ip_str = (
+                    f"{net.ip_mode or 'policy'} ({', '.join(net.extra_cidrs)})"
+                    if net.extra_cidrs
+                    else (net.ip_mode or "policy")
+                )
+                summary_widget.update(
+                    f"○ Live network controller inactive (requires running pasta filter)   |   "
+                    f"Configured: mode={mode_str}, DNS={dns_str}, IP={ip_str}"
+                )
+            else:
+                summary_widget.update("○ Live network controller inactive.")
+
+        table.clear(columns=False)
+        for snap, entry in self._dns_log_rows:
+            ts_val = float(entry.get("ts", 0.0))
+            ts_str = datetime.fromtimestamp(ts_val).strftime("%H:%M:%S") if ts_val > 0 else "-"
+            hostname = str(entry.get("hostname", ""))
+            action = str(entry.get("action", "allow"))
+            status_cell = (
+                Text("✗ blocked", style="bold #EF4444")
+                if action == "block"
+                else Text("✓ allowed", style="bold #22C55E")
+            )
+            mode = str(entry.get("mode", "off"))
+            table.add_row(ts_str, hostname, status_cell, mode, snap.instance.instance_id)
+
+        if self._dns_log_rows:
+            empty.add_class("hidden")
+            table.remove_class("hidden")
+            if prev_row is not None and 0 <= prev_row < len(self._dns_log_rows):
+                table.move_cursor(row=prev_row)
+        else:
+            table.add_class("hidden")
+            empty.remove_class("hidden")
+            if not self._net_statuses:
+                empty.update(
+                    "No live DNS stream available. Launch this compartment with pasta network filtering to inspect and steer DNS live."
+                )
+            else:
+                empty.update("No DNS queries recorded yet. Waiting for sandbox network activity...")
 
     def _render_launchers(self) -> None:
         table = self.query_one("#launchers-table", DataTable)
@@ -607,6 +751,117 @@ class CompartmentInspectorScreen(Screen):
     @on(Button.Pressed, "#btn-proc-refresh")
     def _on_proc_refresh(self) -> None:
         self.action_refresh_inspector()
+
+    @on(Button.Pressed, "#btn-net-refresh")
+    def _on_net_refresh(self) -> None:
+        self._poll_live_views()
+        self._set_status("Refreshed live network status")
+
+    def _selected_dns_hostname(self) -> str | None:
+        if not self._dns_log_rows:
+            return None
+        table = self.query_one("#dns-log-table", DataTable)
+        idx = table.cursor_row
+        if idx is None or idx < 0 or idx >= len(self._dns_log_rows):
+            idx = 0
+        hostname = str(self._dns_log_rows[idx][1].get("hostname", "")).strip()
+        return hostname or None
+
+    def _persist_dns_state(self, dns_state: dict[str, Any]) -> None:
+        if self._compartment is None:
+            return
+        mode = str(dns_state.get("mode", "off"))
+        hosts = [str(h) for h in dns_state.get("hosts", [])]
+        self._compartment.network.hostname_mode = mode
+        self._compartment.network.extra_hosts = hosts
+        save_compartment(self._compartment, base_dir=self.manager_app.base_dir)
+
+    def _apply_live_dns_action(self, action: str) -> None:
+        controllable = self._controllable_snapshots()
+        if not controllable:
+            self._set_status("No active live network controller for this compartment")
+            return
+        hostname = self._selected_dns_hostname()
+        if not hostname:
+            self._set_status("No DNS query selected")
+            return
+
+        last_status: dict[str, Any] | None = None
+        errors: list[str] = []
+        for snap in controllable:
+            try:
+                client = connect_instance_net_control(snap.instance)
+                if action == "allow":
+                    last_status = client.allow_host(hostname)
+                else:
+                    last_status = client.block_host(hostname)
+            except NetControlError as e:
+                errors.append(str(e))
+
+        if last_status is None:
+            self._set_status(f"Error: {errors[0] if errors else 'Network control failed'}")
+            return
+
+        persisted = False
+        if self.query_one("#net-persist-checkbox", Checkbox).value:
+            try:
+                self._persist_dns_state(last_status.get("dns", {}))
+                persisted = True
+            except CompartmentError as e:
+                self._set_status(f"Live rule applied, but failed to persist: {e}")
+                self._render_network()
+                return
+
+        verb = "Allowed" if action == "allow" else "Blocked"
+        suffix = " (persisted)" if persisted else " (live)"
+        self._render_network()
+        self._set_status(f"{verb} '{hostname}'{suffix}")
+
+    def action_net_allow_selected(self) -> None:
+        self._apply_live_dns_action("allow")
+
+    def action_net_block_selected(self) -> None:
+        self._apply_live_dns_action("block")
+
+    def action_net_toggle_cut(self) -> None:
+        controllable = self._controllable_snapshots()
+        if not controllable:
+            self._set_status("No active live network controller for this compartment")
+            return
+
+        target_cut = not self._net_cut
+        applied = 0
+        last_err = ""
+        for snap in controllable:
+            try:
+                client = connect_instance_net_control(snap.instance)
+                if target_cut:
+                    client.cut_network()
+                else:
+                    client.restore_network()
+                applied += 1
+            except NetControlError as e:
+                last_err = str(e)
+
+        self._render_network()
+        if applied == 0:
+            self._set_status(f"Error: {last_err or 'Failed to toggle network'}")
+        elif target_cut:
+            self._set_status(f"Cut network egress for '{self.compartment_name}'")
+        else:
+            self._set_status(f"Restored network egress for '{self.compartment_name}'")
+
+    @on(Button.Pressed, "#btn-net-toggle-cut")
+    def _on_btn_net_toggle_cut(self) -> None:
+        self.action_net_toggle_cut()
+
+    @on(Button.Pressed, "#btn-net-allow")
+    def _on_btn_net_allow(self) -> None:
+        self.action_net_allow_selected()
+
+    @on(Button.Pressed, "#btn-net-block")
+    def _on_btn_net_block(self) -> None:
+        self.action_net_block_selected()
 
     @on(Button.Pressed, "#btn-kill-pid")
     def _on_kill_pid(self) -> None:

@@ -30,6 +30,7 @@ from bui.core.compartments import (
 )
 from bui.core.desktop import BUI_APPLICATIONS_DIR, COLOR_HEX
 from bui.core.model.bound_directory import BoundDirectory
+from bui.core.net import NetControlError, connect_instance_net_control
 from bui.core.profiles import BUI_PROFILES_DIR, Profile
 from bui.core.runtime import (
     InstanceSnapshot,
@@ -58,6 +59,8 @@ class CompartmentRowData:
 
     compartment: Compartment
     snapshots: list[InstanceSnapshot] = field(default_factory=list)
+    net_cut: bool = False
+    has_net_control: bool = False
 
     @property
     def status(self) -> str:
@@ -142,6 +145,7 @@ class CompartmentManagerApp(App):
         Binding("l", "launch_app", "Launch", show=True),
         Binding("s", "open_shell", "Shell", show=True),
         Binding("p", "toggle_pause", "Pause/Resume", show=True),
+        Binding("w", "toggle_network_cut", "Cut/Restore Net", show=True),
         Binding("k", "kill_compartment", "Kill", show=True),
         Binding("c", "clone_compartment", "Clone", show=True),
         Binding("x", "reset_compartment", "Reset", show=True),
@@ -193,6 +197,7 @@ class CompartmentManagerApp(App):
             yield Button("Launch", id="btn-launch", variant="primary")
             yield Button("Shell", id="btn-shell", variant="default")
             yield Button("Pause/Resume", id="btn-pause", variant="warning")
+            yield Button("Net Cut", id="btn-net-cut", variant="error")
             yield Button("Kill", id="btn-kill", variant="error")
             yield Button("Clone", id="btn-clone", variant="default")
             yield Button("Reset", id="btn-reset", variant="warning")
@@ -250,10 +255,28 @@ class CompartmentManagerApp(App):
             if key:
                 by_comp.setdefault(key, []).append(snap)
 
-        self._rows = {
-            c.name: CompartmentRowData(compartment=c, snapshots=by_comp.get(c.name, []))
-            for c in compartments
-        }
+        self._rows = {}
+        for c in compartments:
+            snaps = by_comp.get(c.name, [])
+            net_cut = False
+            has_net_ctrl = False
+            for snap in snaps:
+                if snap.instance.net_control_socket:
+                    try:
+                        client = connect_instance_net_control(snap.instance)
+                        client.timeout = 0.35
+                        st = client.status()
+                        has_net_ctrl = True
+                        if st.get("cut"):
+                            net_cut = True
+                    except NetControlError:
+                        pass
+            self._rows[c.name] = CompartmentRowData(
+                compartment=c,
+                snapshots=snaps,
+                net_cut=net_cut,
+                has_net_control=has_net_ctrl,
+            )
         self._row_order = [c.name for c in compartments]
 
         table = self.query_one("#compartments-table", DataTable)
@@ -273,6 +296,9 @@ class CompartmentManagerApp(App):
                 mem = format_bytes(row.memory_bytes) if row.snapshots else "-"
                 cpu = format_cpu_usec(row.cpu_usage_usec) if row.snapshots else "-"
                 procs = str(row.process_count) if row.snapshots else "-"
+                net_cell: str | Text = (
+                    Text("⛔ CUT", style="bold #EF4444") if row.net_cut else row.network_mode
+                )
                 table.add_row(
                     _color_badge(comp.color),
                     comp.name,
@@ -281,7 +307,7 @@ class CompartmentManagerApp(App):
                     procs,
                     mem,
                     cpu,
-                    row.network_mode,
+                    net_cell,
                     mode,
                     key=comp.name,
                 )
@@ -357,6 +383,10 @@ class CompartmentManagerApp(App):
     @on(Button.Pressed, "#btn-pause")
     def _on_btn_pause(self) -> None:
         self.action_toggle_pause()
+
+    @on(Button.Pressed, "#btn-net-cut")
+    def _on_btn_net_cut(self) -> None:
+        self.action_toggle_network_cut()
 
     @on(Button.Pressed, "#btn-kill")
     def _on_btn_kill(self) -> None:
@@ -460,6 +490,41 @@ class CompartmentManagerApp(App):
         except RuntimeControlError as e:
             self._set_status(f"Error: {e}")
         self.refresh_compartments()
+
+    def action_toggle_network_cut(self) -> None:
+        row = self._get_selected_row()
+        if row is None:
+            self._set_status("No compartment selected")
+            return
+        controllable = [s for s in row.snapshots if s.instance.net_control_socket]
+        if not controllable:
+            self._set_status(
+                f"No live network controller for '{row.compartment.name}' (requires running pasta filter)"
+            )
+            return
+
+        name = row.compartment.name
+        target_cut = not row.net_cut
+        applied = 0
+        last_err = ""
+        for snap in controllable:
+            try:
+                client = connect_instance_net_control(snap.instance)
+                if target_cut:
+                    client.cut_network()
+                else:
+                    client.restore_network()
+                applied += 1
+            except NetControlError as e:
+                last_err = str(e)
+
+        self.refresh_compartments()
+        if applied == 0:
+            self._set_status(f"Error: {last_err or 'Failed to toggle network'}")
+        elif target_cut:
+            self._set_status(f"Cut network for '{name}'")
+        else:
+            self._set_status(f"Restored network for '{name}'")
 
     def action_kill_compartment(self) -> None:
         row = self._get_selected_row()
