@@ -91,6 +91,7 @@ class ParsedArgs:
     detach: bool = False
     use_pty: bool = True
     quiet: bool = False
+    open_manager: bool = False
 
 
 def print_error_box(title: str, *lines: str) -> None:
@@ -172,6 +173,7 @@ class BuiHelpFormatter(argparse.RawDescriptionHelpFormatter):
             f"Version: {BUI_VERSION}",
             "",
             "Core:",
+            "  bui                                   Open Qubes-style Compartment Manager TUI",
             "  bui -- <command> [args...]            Configure and run a sandboxed command",
             "",
             "Bui Install/Update:",
@@ -762,6 +764,17 @@ def parse_args() -> ParsedArgs:
     # Handle -- separator: argparse treats it specially, but we want to capture
     # everything after -- as the command, including things that look like flags
     argv = sys.argv[1:]
+    if not argv:
+        return ParsedArgs(
+            command=[],
+            profile_path=None,
+            sandbox_name=None,
+            bind_cwd=False,
+            bind_paths=[],
+            bind_env=[],
+            open_manager=True,
+        )
+
     if "--" in argv:
         sep_idx = argv.index("--")
         bui_args = argv[:sep_idx]
@@ -988,6 +1001,15 @@ def main() -> None:
 
     # Check for updates in background (non-blocking, cached for 1 day)
     _update_available = check_for_updates(BUI_VERSION)
+
+    # Bare `bui` with no arguments opens the Compartment Manager TUI
+    if args.open_manager:
+        from bui.manager.app import CompartmentManagerApp
+
+        CompartmentManagerApp().run()
+        if _update_available:
+            show_update_notice(BUI_VERSION, _update_available)
+        sys.exit(0)
 
     # If compartment specified, run directly inside compartment without TUI
     if args.compartment_name:

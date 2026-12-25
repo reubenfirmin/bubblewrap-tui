@@ -215,11 +215,12 @@ class TestParseArgs:
             with pytest.raises(SystemExit):
                 parse_args()
 
-    def test_no_args_shows_help(self):
-        """No arguments shows help."""
+    def test_no_args_opens_manager(self):
+        """No arguments routes to Compartment Manager TUI."""
         with patch.object(sys, "argv", ["bui"]):
-            with pytest.raises(SystemExit):
-                parse_args()
+            args = parse_args()
+            assert args.open_manager is True
+            assert args.command == []
 
     def test_empty_command_after_separator_exits(self):
         """Empty command after -- exits with error."""
