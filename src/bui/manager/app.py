@@ -41,6 +41,7 @@ from bui.core.runtime import (
     pause_instance,
     resume_instance,
 )
+from bui.manager.inspector import CompartmentInspectorScreen
 from bui.manager.modals import (
     CloneCompartmentModal,
     ConfirmActionModal,
@@ -136,6 +137,7 @@ class CompartmentManagerApp(App):
     ENABLE_COMMAND_PALETTE = False
 
     BINDINGS = [
+        Binding("i", "inspect_compartment", "Inspect", show=True),
         Binding("n", "new_compartment", "New", show=True),
         Binding("l", "launch_app", "Launch", show=True),
         Binding("s", "open_shell", "Shell", show=True),
@@ -158,6 +160,7 @@ class CompartmentManagerApp(App):
         applications_dir: Path | None = None,
         bin_dir: Path | None = None,
         icons_dir: Path | None = None,
+        host_desktop_dirs: list[Path] | tuple[Path, ...] | None = None,
         refresh_interval: float = 2.0,
     ) -> None:
         super().__init__()
@@ -168,6 +171,7 @@ class CompartmentManagerApp(App):
         self.applications_dir = applications_dir
         self.bin_dir = bin_dir
         self.icons_dir = icons_dir
+        self.host_desktop_dirs = host_desktop_dirs
         self.refresh_interval = refresh_interval
 
         self._rows: dict[str, CompartmentRowData] = {}
@@ -184,6 +188,7 @@ class CompartmentManagerApp(App):
         )
         yield Static("", id="selected-details")
         with Horizontal(id="action-bar"):
+            yield Button("Inspect", id="btn-inspect", variant="primary")
             yield Button("New", id="btn-new", variant="success")
             yield Button("Launch", id="btn-launch", variant="primary")
             yield Button("Shell", id="btn-shell", variant="default")
@@ -326,9 +331,17 @@ class CompartmentManagerApp(App):
     def on_row_highlighted(self, _event: DataTable.RowHighlighted) -> None:
         self._update_selected_details()
 
+    @on(DataTable.RowSelected, "#compartments-table")
+    def on_row_selected(self, _event: DataTable.RowSelected) -> None:
+        self.action_inspect_compartment()
+
     # ------------------------------------------------------------------
     # Button handlers
     # ------------------------------------------------------------------
+    @on(Button.Pressed, "#btn-inspect")
+    def _on_btn_inspect(self) -> None:
+        self.action_inspect_compartment()
+
     @on(Button.Pressed, "#btn-new")
     def _on_btn_new(self) -> None:
         self.action_new_compartment()
@@ -364,6 +377,13 @@ class CompartmentManagerApp(App):
     # ------------------------------------------------------------------
     # Actions
     # ------------------------------------------------------------------
+    def action_inspect_compartment(self) -> None:
+        row = self._get_selected_row()
+        if row is None:
+            self._set_status("No compartment selected")
+            return
+        self.push_screen(CompartmentInspectorScreen(row.compartment.name))
+
     def action_refresh(self) -> None:
         self.refresh_compartments()
         self._set_status("Refreshed")

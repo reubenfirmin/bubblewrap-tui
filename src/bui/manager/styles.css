@@ -109,3 +109,94 @@ ModalScreen {
 .hidden {
     display: none;
 }
+
+/* Compartment Inspector Screen (T11) */
+#inspector-header {
+    height: 3;
+    padding: 1 2;
+    background: $boost;
+    border-bottom: solid $primary-darken-2;
+}
+
+#restart-banner {
+    height: 3;
+    padding: 0 2;
+    margin: 1 2 0 2;
+    background: $warning-darken-3;
+    border: solid $warning;
+    align: left middle;
+}
+
+#restart-banner Button {
+    height: 1;
+    min-height: 1;
+    border: none;
+}
+
+#restart-banner-text {
+    width: 1fr;
+    color: $warning-lighten-2;
+    text-style: bold;
+}
+
+#inspector-tabs {
+    height: 1fr;
+    margin: 1 2 0 2;
+}
+
+#proc-table, #launchers-table, #mounts-table {
+    height: 1fr;
+    border: solid $primary-darken-2;
+}
+
+#proc-empty, #launchers-empty {
+    height: 1fr;
+    content-align: center middle;
+    color: $text-muted;
+}
+
+#home-usage {
+    height: auto;
+    padding: 0 1 1 1;
+    color: $text;
+}
+
+#policy-form-scroll {
+    height: 1fr;
+    padding: 0 1;
+}
+
+.inspector-actions {
+    height: auto;
+    margin-top: 1;
+    align: left middle;
+}
+
+.inspector-actions Button {
+    margin-right: 1;
+}
+
+#inspector-status {
+    height: 1;
+    margin: 0 2 1 2;
+    color: $accent;
+}
+
+.picker-modal {
+    width: 80;
+    height: 24;
+}
+
+#host-apps-table {
+    height: 1fr;
+    margin-top: 1;
+}
+
+.policy-editor-modal {
+    width: 90%;
+    height: 90%;
+}
+
+#policy-editor-scroll {
+    height: 1fr;
+}
