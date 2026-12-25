@@ -502,11 +502,13 @@ def destroy_compartment(
     base_dir: Path | None = None,
     bin_dir: Path | None = None,
     applications_dir: Path | None = None,
+    icons_dir: Path | None = None,
 ) -> dict[str, list[str]]:
     """Destroy a compartment, removing its tracked launchers and state directory.
 
     Returns:
-        Dict with ``removed_shims``, ``removed_desktop_entries``, and ``removed_dir``.
+        Dict with ``removed_shims``, ``removed_desktop_entries``, ``removed_icons``,
+        and ``removed_dir``.
     """
     compartment = load_compartment(name, base_dir=base_dir)
     bin_root = bin_dir if bin_dir is not None else (Path.home() / ".local" / "bin")
@@ -514,6 +516,11 @@ def destroy_compartment(
         applications_dir
         if applications_dir is not None
         else (Path.home() / ".local" / "share" / "applications")
+    )
+    icons_root = (
+        icons_dir
+        if icons_dir is not None
+        else (Path.home() / ".local" / "share" / "icons" / "bui")
     )
 
     removed_shims: list[str] = []
@@ -527,14 +534,20 @@ def destroy_compartment(
             removed_shims.append(str(shim_path))
 
     removed_desktop: list[str] = []
+    removed_icons: list[str] = []
     for desktop_id in compartment.launchers.desktop_entries:
         if "/" in desktop_id or "\\" in desktop_id or desktop_id in ("", ".", ".."):
             continue
         filename = desktop_id if desktop_id.endswith(".desktop") else f"{desktop_id}.desktop"
+        stem = filename[:-8]
         desktop_path = apps_root / filename
         if desktop_path.exists() or desktop_path.is_symlink():
             desktop_path.unlink()
             removed_desktop.append(str(desktop_path))
+        icon_path = icons_root / f"{stem}.svg"
+        if icon_path.exists() or icon_path.is_symlink():
+            icon_path.unlink()
+            removed_icons.append(str(icon_path))
 
     comp_dir = compartment.get_dir(base_dir)
     _safe_rmtree(comp_dir)
@@ -542,6 +555,7 @@ def destroy_compartment(
     return {
         "removed_shims": removed_shims,
         "removed_desktop_entries": removed_desktop,
+        "removed_icons": removed_icons,
         "removed_dir": [str(comp_dir)],
     }
 

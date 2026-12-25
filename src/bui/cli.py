@@ -27,6 +27,13 @@ from bui.core.compartments import (
     load_compartment,
     reset_compartment,
 )
+from bui.core.desktop import (
+    DesktopEntryError,
+    add_desktop_entry,
+    discover_host_desktop_entries,
+    list_managed_desktop_entries,
+    remove_desktop_entry,
+)
 from bui.core.detection import bind_command_executable
 from bui.core.installer import check_for_updates, do_install, do_update, show_update_notice
 from bui.core.launch import run_compartment_command
@@ -186,6 +193,12 @@ class BuiHelpFormatter(argparse.RawDescriptionHelpFormatter):
             "  bui compartment clone <src> <dst>     Clone a compartment (--no-copy-home)",
             "  bui compartment reset <name>          Wipe compartment home directory",
             "  bui compartment destroy <name>        Remove compartment and tracked launchers",
+            "",
+            "Desktop Launchers (.desktop):",
+            "  bui desktop list-host [--search Q]    List installed host desktop applications",
+            "  bui desktop add <comp> <app>          Create sandboxed .desktop launcher for app",
+            "  bui desktop list [compartment]        List managed sandboxed .desktop launchers",
+            "  bui desktop remove <id>               Remove a managed .desktop launcher",
             "",
             "Runtime Inspection & Control:",
             "  bui ps [--tree] [--json]              List running sandboxes & process trees",
@@ -384,7 +397,12 @@ def handle_compartment_command(argv: list[str], base_dir: Path | None = None) ->
 
         elif args.action == "destroy":
             summary = destroy_compartment(args.name, base_dir=base_dir)
-            for item in summary["removed_shims"] + summary["removed_desktop_entries"] + summary["removed_dir"]:
+            for item in (
+                summary["removed_shims"]
+                + summary["removed_desktop_entries"]
+                + summary.get("removed_icons", [])
+                + summary["removed_dir"]
+            ):
                 print(f"Removed: {item}")
 
     except CompartmentError as e:
@@ -416,6 +434,106 @@ def _print_ps_table(snapshots, *, show_tree: bool = False) -> None:
         if show_tree and snap.process_tree:
             for line in render_process_tree(snap.process_tree, indent="  "):
                 print(line)
+
+
+def handle_desktop_command(
+    argv: list[str],
+    *,
+    base_dir: Path | None = None,
+    applications_dir: Path | None = None,
+    icons_dir: Path | None = None,
+    search_dirs: list[Path] | None = None,
+) -> None:
+    """Handle ``bui desktop list-host|add|list|remove ...``."""
+    parser = argparse.ArgumentParser(
+        prog="bui desktop",
+        description="Manage sandboxed .desktop application launchers.",
+    )
+    sub = parser.add_subparsers(dest="action", required=True)
+
+    p_host = sub.add_parser("list-host", help="List installed host .desktop applications")
+    p_host.add_argument("--search", "-s", default=None, help="Filter by name, ID, or comment")
+    p_host.add_argument("--all", action="store_true", dest="include_hidden", help="Include NoDisplay/Hidden entries")
+    p_host.add_argument("--json", action="store_true", dest="as_json", help="Output as JSON")
+
+    p_add = sub.add_parser("add", help="Create a sandboxed .desktop launcher in a compartment")
+    p_add.add_argument("compartment", help="Target compartment name")
+    p_add.add_argument("app", help="Host .desktop ID, display name, or path")
+    p_add.add_argument("--name", default=None, help="Custom launcher display name")
+    p_add.add_argument("--bind", action="append", default=[], metavar="PATH", help="Extra read-only host path")
+    p_add.add_argument("--no-badge", action="store_true", help="Do not generate a color-badged icon")
+
+    p_list = sub.add_parser("list", help="List bui-managed .desktop launchers")
+    p_list.add_argument("compartment", nargs="?", default=None, help="Optional compartment filter")
+    p_list.add_argument("--json", action="store_true", dest="as_json", help="Output as JSON")
+
+    p_rm = sub.add_parser("remove", help="Remove a managed .desktop launcher")
+    p_rm.add_argument("entry_id", help="Managed desktop entry ID (e.g. bui-work-chrome)")
+
+    args = parser.parse_args(argv)
+
+    try:
+        if args.action == "list-host":
+            entries = discover_host_desktop_entries(
+                search_dirs=search_dirs,
+                include_hidden=args.include_hidden,
+                query=args.search,
+            )
+            if args.as_json:
+                print(json.dumps([e.to_dict() for e in entries], indent=2))
+                return
+            if not entries:
+                print("No host desktop applications found")
+                return
+            for entry in entries:
+                print(f"  {entry.desktop_id:<36} {entry.name}")
+
+        elif args.action == "add":
+            extra_binds = [Path(p).expanduser().resolve() for p in args.bind]
+            created = add_desktop_entry(
+                args.compartment,
+                args.app,
+                custom_name=args.name,
+                extra_binds=extra_binds,
+                badge_icon=not args.no_badge,
+                base_dir=base_dir,
+                applications_dir=applications_dir,
+                icons_dir=icons_dir,
+                search_dirs=search_dirs,
+            )
+            print(f"Created launcher: {created.path}")
+            print(f"  Name: {created.name}")
+            print(f"  Exec: {created.exec_line}")
+            if created.icon_path:
+                print(f"  Icon: {created.icon_path}")
+
+        elif args.action == "list":
+            managed = list_managed_desktop_entries(
+                compartment=args.compartment,
+                applications_dir=applications_dir,
+            )
+            if args.as_json:
+                print(json.dumps([m.to_dict() for m in managed], indent=2))
+                return
+            if not managed:
+                print("No managed desktop launchers found")
+                return
+            for item in managed:
+                print(f"  {item.entry_id:<36} [{item.compartment}]  {item.name}")
+
+        elif args.action == "remove":
+            removed = remove_desktop_entry(
+                args.entry_id,
+                base_dir=base_dir,
+                applications_dir=applications_dir,
+                icons_dir=icons_dir,
+            )
+            for item in removed:
+                print(f"Removed: {item}")
+
+    except DesktopEntryError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
 
 
 def handle_ps_command(
@@ -579,6 +697,9 @@ def parse_args() -> ParsedArgs:
         subcmd = bui_args[0]
         if subcmd == "compartment":
             handle_compartment_command(bui_args[1:])
+            sys.exit(0)
+        if subcmd == "desktop":
+            handle_desktop_command(bui_args[1:])
             sys.exit(0)
         if subcmd == "ps":
             handle_ps_command(bui_args[1:])
