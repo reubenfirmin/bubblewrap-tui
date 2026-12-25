@@ -1,0 +1,111 @@
+/* Styles for bui Compartment Manager TUI */
+
+Screen {
+    background: $surface;
+}
+
+#summary-bar {
+    height: 3;
+    padding: 1 2;
+    background: $boost;
+    color: $text;
+    border-bottom: solid $primary-darken-2;
+}
+
+#compartments-table {
+    height: 1fr;
+    margin: 1 2 0 2;
+    border: solid $primary-darken-2;
+}
+
+#empty-state {
+    height: 1fr;
+    content-align: center middle;
+    color: $text-muted;
+    margin: 1 2 0 2;
+    border: dashed $primary-darken-2;
+}
+
+#selected-details {
+    height: auto;
+    min-height: 3;
+    max-height: 6;
+    margin: 1 2 0 2;
+    padding: 0 2;
+    background: $boost;
+    border: solid $surface-lighten-1;
+    color: $text-muted;
+}
+
+#action-bar {
+    height: auto;
+    margin: 1 2 0 2;
+    align: left middle;
+}
+
+#action-bar Button {
+    margin-right: 1;
+    min-width: 10;
+}
+
+#status-bar {
+    height: 1;
+    margin: 1 2 0 2;
+    color: $accent;
+}
+
+/* Modal dialogs */
+ModalScreen {
+    align: center middle;
+}
+
+.manager-modal {
+    width: 68;
+    max-width: 90%;
+    height: auto;
+    max-height: 90%;
+    padding: 1 2;
+    background: $surface;
+    border: thick $primary;
+}
+
+.modal-scroll {
+    height: 1fr;
+    max-height: 14;
+}
+
+.modal-title {
+    text-style: bold;
+    color: $text;
+    margin-bottom: 1;
+}
+
+.modal-label {
+    margin-top: 1;
+    color: $text-muted;
+}
+
+.modal-error {
+    color: $error;
+    height: auto;
+    margin-top: 1;
+}
+
+.modal-buttons {
+    height: auto;
+    margin-top: 1;
+    align: right middle;
+}
+
+.modal-buttons Button {
+    margin-left: 1;
+}
+
+.modal-row {
+    height: auto;
+    margin-top: 1;
+}
+
+.hidden {
+    display: none;
+}
