@@ -1,0 +1,534 @@
+"""Cgroup v2 + /proc process inspection and lifecycle control for running sandboxes."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import signal
+import subprocess
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from bui.core.runtime.registry import (
+    RunningInstance,
+    _is_pid_alive,
+    is_instance_alive,
+    list_running_instances,
+    unregister_running_instance,
+)
+
+
+class RuntimeControlError(Exception):
+    """Raised when inspecting or controlling a running sandbox fails."""
+
+
+@dataclass
+class ProcessInfo:
+    """Host and inner-namespace metadata for a single sandboxed process."""
+
+    pid: int
+    ppid: int
+    name: str
+    state: str
+    cmdline: str
+    ns_pid: int | None = None
+    rss_bytes: int = 0
+    cpu_ticks: int = 0
+    children: list[ProcessInfo] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "pid": self.pid,
+            "ppid": self.ppid,
+            "ns_pid": self.ns_pid,
+            "name": self.name,
+            "state": self.state,
+            "cmdline": self.cmdline,
+            "rss_bytes": self.rss_bytes,
+            "cpu_ticks": self.cpu_ticks,
+            "children": [c.to_dict() for c in self.children],
+        }
+
+
+@dataclass
+class InstanceSnapshot:
+    """Point-in-time inspection snapshot for a running sandbox instance."""
+
+    instance: RunningInstance
+    status: str  # "running" or "paused"
+    processes: list[ProcessInfo]
+    process_tree: list[ProcessInfo]
+    memory_bytes: int
+    cpu_usage_usec: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "instance": self.instance.to_dict(),
+            "status": self.status,
+            "process_count": len(self.processes),
+            "memory_bytes": self.memory_bytes,
+            "cpu_usage_usec": self.cpu_usage_usec,
+            "processes": [p.to_dict() for p in self.processes],
+            "process_tree": [p.to_dict() for p in self.process_tree],
+        }
+
+
+def read_process_info(pid: int, *, proc_root: Path = Path("/proc")) -> ProcessInfo | None:
+    """Read host PID, inner NSpid, PPid, RSS, state, cmdline, and CPU ticks from /proc."""
+    proc_dir = proc_root / str(pid)
+    status_path = proc_dir / "status"
+    try:
+        status_text = status_path.read_text()
+    except OSError:
+        return None
+
+    name = ""
+    state = "?"
+    ppid = 0
+    ns_pid: int | None = None
+    rss_bytes = 0
+
+    for line in status_text.splitlines():
+        if line.startswith("Name:"):
+            name = line.split(":", 1)[1].strip()
+        elif line.startswith("State:"):
+            parts = line.split(":", 1)[1].strip().split()
+            if parts:
+                state = parts[0]
+        elif line.startswith("PPid:"):
+            val = line.split(":", 1)[1].strip()
+            if val.isdigit():
+                ppid = int(val)
+        elif line.startswith("NSpid:"):
+            vals = [v for v in line.split(":", 1)[1].split() if v.isdigit()]
+            if len(vals) >= 2:
+                # Last entry is the PID in the innermost PID namespace
+                ns_pid = int(vals[-1])
+            elif len(vals) == 1:
+                ns_pid = int(vals[0])
+        elif line.startswith("VmRSS:"):
+            parts = line.split(":", 1)[1].strip().split()
+            if parts and parts[0].isdigit():
+                rss_bytes = int(parts[0]) * 1024
+
+    cmdline = ""
+    try:
+        raw_cmd = (proc_dir / "cmdline").read_bytes()
+        if raw_cmd:
+            cmdline = " ".join(
+                part.decode(errors="replace") for part in raw_cmd.split(b"\x00") if part
+            )
+    except OSError:
+        pass
+    if not cmdline:
+        cmdline = f"[{name}]" if name else f"[pid {pid}]"
+
+    cpu_ticks = 0
+    try:
+        stat_text = (proc_dir / "stat").read_text()
+        rparen = stat_text.rfind(")")
+        if rparen != -1:
+            fields = stat_text[rparen + 2 :].split()
+            # After comm: 0=state, 1=ppid, ..., 11=utime, 12=stime
+            if len(fields) > 12:
+                cpu_ticks = int(fields[11]) + int(fields[12])
+    except (OSError, ValueError):
+        pass
+
+    return ProcessInfo(
+        pid=pid,
+        ppid=ppid,
+        name=name,
+        state=state,
+        cmdline=cmdline,
+        ns_pid=ns_pid,
+        rss_bytes=rss_bytes,
+        cpu_ticks=cpu_ticks,
+    )
+
+
+def _collect_descendant_pids(seed_pids: list[int], *, proc_root: Path = Path("/proc")) -> list[int]:
+    """Collect seed PIDs and all descendants by walking /proc."""
+    seen: list[int] = []
+    queue = [p for p in seed_pids if p > 0]
+
+    # Build ppid -> children map as a fallback for kernels/threads without task/children
+    ppid_map: dict[int, list[int]] = {}
+    if proc_root.exists():
+        for entry in proc_root.iterdir():
+            if not entry.name.isdigit():
+                continue
+            p = int(entry.name)
+            try:
+                for line in (entry / "status").read_text().splitlines():
+                    if line.startswith("PPid:"):
+                        parent = int(line.split(":", 1)[1].strip())
+                        ppid_map.setdefault(parent, []).append(p)
+                        break
+            except (OSError, ValueError):
+                continue
+
+    while queue:
+        cur = queue.pop(0)
+        if cur in seen:
+            continue
+        if not (proc_root / str(cur)).exists():
+            continue
+        seen.append(cur)
+
+        # Direct task children files
+        task_dir = proc_root / str(cur) / "task"
+        if task_dir.exists():
+            try:
+                for t in task_dir.iterdir():
+                    cfile = t / "children"
+                    if cfile.exists():
+                        for tok in cfile.read_text().split():
+                            if tok.isdigit():
+                                cpid = int(tok)
+                                if cpid not in seen:
+                                    queue.append(cpid)
+            except OSError:
+                pass
+
+        for cpid in ppid_map.get(cur, []):
+            if cpid not in seen:
+                queue.append(cpid)
+
+    return seen
+
+
+def get_instance_pids(
+    instance: RunningInstance,
+    *,
+    proc_root: Path = Path("/proc"),
+) -> list[int]:
+    """Return exact host PIDs belonging to a running sandbox instance."""
+    if instance.cgroup_path:
+        procs_file = Path(instance.cgroup_path) / "cgroup.procs"
+        try:
+            if procs_file.exists():
+                pids = [int(p) for p in procs_file.read_text().split() if p.strip().isdigit()]
+                return sorted(set(pids))
+        except OSError:
+            pass
+
+    seeds = [instance.root_pid]
+    if instance.child_pid is not None and instance.child_pid not in seeds:
+        seeds.append(instance.child_pid)
+    return sorted(_collect_descendant_pids(seeds, proc_root=proc_root))
+
+
+def build_process_tree(processes: list[ProcessInfo]) -> list[ProcessInfo]:
+    """Build a parent->children tree from a flat list of ProcessInfo objects."""
+    by_pid: dict[int, ProcessInfo] = {}
+    for proc in processes:
+        # Clone node without stale children lists
+        by_pid[proc.pid] = ProcessInfo(
+            pid=proc.pid,
+            ppid=proc.ppid,
+            name=proc.name,
+            state=proc.state,
+            cmdline=proc.cmdline,
+            ns_pid=proc.ns_pid,
+            rss_bytes=proc.rss_bytes,
+            cpu_ticks=proc.cpu_ticks,
+        )
+
+    roots: list[ProcessInfo] = []
+    for pid in sorted(by_pid):
+        node = by_pid[pid]
+        parent = by_pid.get(node.ppid)
+        if parent is not None and parent.pid != node.pid:
+            parent.children.append(node)
+        else:
+            roots.append(node)
+
+    return roots
+
+
+def _read_cgroup_memory(cgroup_dir: Path) -> int | None:
+    try:
+        raw = (cgroup_dir / "memory.current").read_text().strip()
+        if raw.isdigit():
+            return int(raw)
+    except OSError:
+        pass
+    return None
+
+
+def _read_cgroup_cpu_usec(cgroup_dir: Path) -> int | None:
+    try:
+        for line in (cgroup_dir / "cpu.stat").read_text().splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[0] == "usage_usec" and parts[1].isdigit():
+                return int(parts[1])
+    except OSError:
+        pass
+    return None
+
+
+def _is_cgroup_frozen(cgroup_dir: Path) -> bool | None:
+    try:
+        val = (cgroup_dir / "cgroup.freeze").read_text().strip()
+        if val in ("0", "1"):
+            return val == "1"
+    except OSError:
+        pass
+    return None
+
+
+def inspect_instance(
+    instance: RunningInstance,
+    *,
+    proc_root: Path = Path("/proc"),
+) -> InstanceSnapshot:
+    """Gather a live process, memory, CPU, and freeze-status snapshot for an instance."""
+    pids = get_instance_pids(instance, proc_root=proc_root)
+    processes: list[ProcessInfo] = []
+    for pid in pids:
+        info = read_process_info(pid, proc_root=proc_root)
+        if info is not None:
+            processes.append(info)
+
+    tree = build_process_tree(processes)
+
+    memory_bytes: int | None = None
+    cpu_usage_usec: int | None = None
+    frozen: bool | None = None
+
+    if instance.cgroup_path:
+        cg_dir = Path(instance.cgroup_path)
+        if cg_dir.exists():
+            memory_bytes = _read_cgroup_memory(cg_dir)
+            cpu_usage_usec = _read_cgroup_cpu_usec(cg_dir)
+            frozen = _is_cgroup_frozen(cg_dir)
+
+    if memory_bytes is None:
+        memory_bytes = sum(p.rss_bytes for p in processes)
+
+    if frozen is True:
+        status = "paused"
+    elif frozen is False:
+        status = "running"
+    elif processes and all(p.state == "T" for p in processes):
+        status = "paused"
+    else:
+        status = "running"
+
+    return InstanceSnapshot(
+        instance=instance,
+        status=status,
+        processes=processes,
+        process_tree=tree,
+        memory_bytes=memory_bytes,
+        cpu_usage_usec=cpu_usage_usec,
+    )
+
+
+def inspect_all_running(
+    *,
+    prune_stale: bool = True,
+    running_dir: Path | None = None,
+    proc_root: Path = Path("/proc"),
+) -> list[InstanceSnapshot]:
+    """Return snapshots for all live running sandbox instances."""
+    instances = list_running_instances(
+        prune_stale=prune_stale,
+        running_dir=running_dir,
+        proc_root=proc_root,
+    )
+    return [inspect_instance(inst, proc_root=proc_root) for inst in instances]
+
+
+def pause_instance(
+    instance: RunningInstance,
+    *,
+    proc_root: Path = Path("/proc"),
+) -> str:
+    """Freeze all processes in an instance via ``cgroup.freeze`` (or ``SIGSTOP`` fallback)."""
+    if instance.cgroup_path:
+        freeze_file = Path(instance.cgroup_path) / "cgroup.freeze"
+        if freeze_file.exists():
+            try:
+                freeze_file.write_text("1\n")
+                return "cgroup.freeze"
+            except OSError:
+                pass
+
+    pids = get_instance_pids(instance, proc_root=proc_root)
+    if not pids:
+        raise RuntimeControlError(f"No live processes found for instance '{instance.instance_id}'")
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGSTOP)
+        except (ProcessLookupError, PermissionError):
+            pass
+    return "sigstop"
+
+
+def resume_instance(
+    instance: RunningInstance,
+    *,
+    proc_root: Path = Path("/proc"),
+) -> str:
+    """Unfreeze all processes in an instance via ``cgroup.freeze`` (or ``SIGCONT`` fallback)."""
+    if instance.cgroup_path:
+        freeze_file = Path(instance.cgroup_path) / "cgroup.freeze"
+        if freeze_file.exists():
+            try:
+                freeze_file.write_text("0\n")
+                return "cgroup.freeze"
+            except OSError:
+                pass
+
+    pids = get_instance_pids(instance, proc_root=proc_root)
+    if not pids:
+        raise RuntimeControlError(f"No live processes found for instance '{instance.instance_id}'")
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGCONT)
+        except (ProcessLookupError, PermissionError):
+            pass
+    return "sigcont"
+
+
+def kill_instance(
+    instance: RunningInstance,
+    *,
+    running_dir: Path | None = None,
+    proc_root: Path = Path("/proc"),
+    timeout: float = 2.0,
+) -> None:
+    """Terminate an entire sandbox process tree and remove its runtime record."""
+    # Unfreeze first if paused so SIGTERM can be delivered cleanly
+    if instance.cgroup_path:
+        freeze_file = Path(instance.cgroup_path) / "cgroup.freeze"
+        if freeze_file.exists():
+            try:
+                if freeze_file.read_text().strip() == "1":
+                    freeze_file.write_text("0\n")
+            except OSError:
+                pass
+
+    # Primary: ask systemd --user to stop the transient scope
+    if instance.systemd_unit:
+        systemctl = shutil.which("systemctl")
+        if systemctl:
+            try:
+                subprocess.run(
+                    [systemctl, "--user", "stop", instance.systemd_unit],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
+
+    # Verify / fallback: signal any remaining processes directly (track all
+    # discovered PIDs so orphaned children are still killed if root_pid exits first).
+    remaining = get_instance_pids(instance, proc_root=proc_root)
+    if remaining:
+        tracked_pids = set(remaining)
+        for pid in reversed(remaining):
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                pass
+
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            tracked_pids.update(get_instance_pids(instance, proc_root=proc_root))
+            still_alive = [
+                pid for pid in sorted(tracked_pids)
+                if _is_pid_alive(pid, proc_root=proc_root)
+            ]
+            if not still_alive:
+                break
+            time.sleep(0.05)
+
+        tracked_pids.update(get_instance_pids(instance, proc_root=proc_root))
+        survivors = [
+            pid for pid in sorted(tracked_pids)
+            if _is_pid_alive(pid, proc_root=proc_root)
+        ]
+        if survivors:
+            # Try cgroup.kill (Linux 5.14+) if available
+            if instance.cgroup_path:
+                cg_kill = Path(instance.cgroup_path) / "cgroup.kill"
+                if cg_kill.exists():
+                    try:
+                        cg_kill.write_text("1\n")
+                    except OSError:
+                        pass
+            for pid in reversed(survivors):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+
+    unregister_running_instance(instance.instance_id, running_dir=running_dir)
+
+
+def kill_pid_in_instance(
+    instance: RunningInstance,
+    target_pid: int,
+    *,
+    sig: int = signal.SIGTERM,
+    proc_root: Path = Path("/proc"),
+) -> None:
+    """Send a signal to a single host PID verified to belong to ``instance``."""
+    pids = get_instance_pids(instance, proc_root=proc_root)
+    if target_pid not in pids:
+        raise RuntimeControlError(
+            f"PID {target_pid} does not belong to instance '{instance.instance_id}'"
+        )
+    try:
+        os.kill(target_pid, sig)
+    except ProcessLookupError as e:
+        raise RuntimeControlError(f"PID {target_pid} already exited") from e
+    except PermissionError as e:
+        raise RuntimeControlError(f"Permission denied signaling PID {target_pid}") from e
+
+
+def format_bytes(num_bytes: int) -> str:
+    """Format a byte count into human-readable units."""
+    val = float(max(0, num_bytes))
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if val < 1024.0 or unit == "TiB":
+            return f"{val:.1f} {unit}" if unit != "B" else f"{int(val)} B"
+        val /= 1024.0
+    return f"{num_bytes} B"
+
+
+def format_cpu_usec(usec: int | None) -> str:
+    """Format cgroup cumulative CPU microseconds."""
+    if usec is None:
+        return "-"
+    secs = usec / 1_000_000.0
+    if secs < 60.0:
+        return f"{secs:.2f}s"
+    mins, rem = divmod(secs, 60.0)
+    return f"{int(mins)}m{rem:04.1f}s"
+
+
+def render_process_tree(roots: list[ProcessInfo], *, indent: str = "") -> list[str]:
+    """Render a process tree with Unicode box-drawing connectors."""
+    lines: list[str] = []
+
+    def _walk(nodes: list[ProcessInfo], prefix: str) -> None:
+        for idx, node in enumerate(nodes):
+            is_last = idx == len(nodes) - 1
+            branch = "└─ " if is_last else "├─ "
+            ns_tag = f" (ns:{node.ns_pid})" if node.ns_pid is not None and node.ns_pid != node.pid else ""
+            rss_tag = format_bytes(node.rss_bytes) if node.rss_bytes else "-"
+            lines.append(
+                f"{prefix}{branch}{node.pid}{ns_tag} [{node.state}] {rss_tag}  {node.cmdline}"
+            )
+            child_prefix = prefix + ("   " if is_last else "│  ")
+            _walk(node.children, child_prefix)
+
+    _walk(roots, indent)
+    return lines
