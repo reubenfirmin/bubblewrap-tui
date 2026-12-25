@@ -1,0 +1,99 @@
+"""Host-side client for live pasta network control sockets."""
+
+from __future__ import annotations
+
+import json
+import socket
+from pathlib import Path
+from typing import Any
+
+from bui.core.runtime.registry import RunningInstance, get_running_dir
+
+
+class NetControlError(Exception):
+    """Raised when communicating with a sandbox's live network controller fails."""
+
+
+def get_net_control_socket_path(
+    instance_id: str,
+    *,
+    running_dir: Path | None = None,
+) -> Path:
+    """Return the host Unix socket path for an instance's live network controller."""
+    return get_running_dir(running_dir) / f"{instance_id}.net.sock"
+
+
+class NetControlClient:
+    """JSON-line Unix socket client for a running sandbox's live network controller."""
+
+    def __init__(self, socket_path: Path | str, *, timeout: float = 3.0) -> None:
+        self.socket_path = Path(socket_path)
+        self.timeout = timeout
+
+    def request(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Send a JSON request and return the parsed JSON response."""
+        if not self.socket_path.exists():
+            raise NetControlError(f"Network control socket not found: {self.socket_path}")
+
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        try:
+            sock.connect(str(self.socket_path))
+            sock.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+            data = b""
+            while b"\n" not in data and len(data) < 262144:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+        except OSError as e:
+            raise NetControlError(f"Failed to communicate with {self.socket_path}: {e}") from e
+        finally:
+            sock.close()
+
+        line = data.split(b"\n", 1)[0].decode("utf-8", errors="replace").strip()
+        if not line:
+            raise NetControlError("Empty response from network control server")
+        try:
+            resp = json.loads(line)
+        except json.JSONDecodeError as e:
+            raise NetControlError(f"Invalid JSON response: {e}") from e
+
+        if not resp.get("ok"):
+            raise NetControlError(resp.get("error") or "Network control command failed")
+        return resp
+
+    def status(self) -> dict[str, Any]:
+        return self.request({"cmd": "status"})
+
+    def cut_network(self) -> dict[str, Any]:
+        return self.request({"cmd": "network.cut"})
+
+    def restore_network(self) -> dict[str, Any]:
+        return self.request({"cmd": "network.restore"})
+
+    def reload_firewall(self, ip_mode: str, ip_cidrs: list[str]) -> dict[str, Any]:
+        return self.request({"cmd": "firewall.reload", "ip_mode": ip_mode, "ip_cidrs": list(ip_cidrs)})
+
+    def reload_dns(self, mode: str, hosts: list[str]) -> dict[str, Any]:
+        return self.request({"cmd": "dns.reload", "mode": mode, "hosts": list(hosts)})
+
+    def allow_host(self, host: str) -> dict[str, Any]:
+        return self.request({"cmd": "dns.allow", "host": host})
+
+    def block_host(self, host: str) -> dict[str, Any]:
+        return self.request({"cmd": "dns.block", "host": host})
+
+    def get_dns_log(self, *, limit: int = 100, since_ts: float = 0.0) -> list[dict[str, Any]]:
+        resp = self.request({"cmd": "dns.log", "limit": limit, "since_ts": since_ts})
+        return list(resp.get("entries", []))
+
+
+def connect_instance_net_control(instance: RunningInstance) -> NetControlClient:
+    """Return a ``NetControlClient`` for ``instance`` or raise ``NetControlError``."""
+    if not instance.net_control_socket:
+        raise NetControlError(
+            f"Instance '{instance.instance_id}' does not have a live network control socket "
+            "(only available when pasta network filtering is active)."
+        )
+    return NetControlClient(instance.net_control_socket)
