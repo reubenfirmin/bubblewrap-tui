@@ -100,7 +100,7 @@ BUI_PROFILES_DIR = Path.home() / ".config" / "bui" / "profiles"
 
 # Fields to exclude from profile serialization
 # _system_paths_group is UI-only state - checkbox values are derived from bound_dirs
-EXCLUDE_FIELDS = {"command", "_system_paths_group"}
+EXCLUDE_FIELDS = {"command", "_system_paths_group", "runtime_bindings"}
 
 
 def _has_ui_fields(obj: Any) -> bool:

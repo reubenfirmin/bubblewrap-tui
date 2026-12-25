@@ -34,8 +34,20 @@ def _validate_cidr(cidr: str) -> str:
     return str(net)
 
 
+_LOOPBACK_V4 = ipaddress.ip_network("127.0.0.0/8")
+_LOOPBACK_V6 = ipaddress.ip_network("::1/128")
+
+
 def _is_ipv6(cidr: str) -> bool:
     return ":" in cidr
+
+
+def _overlaps_loopback(cidr: str, ipv6: bool) -> bool:
+    try:
+        net = ipaddress.ip_network(cidr.strip(), strict=False)
+        return net.overlaps(_LOOPBACK_V6 if ipv6 else _LOOPBACK_V4)
+    except ValueError:
+        return False
 
 
 def _validate_host(host: str) -> str:
@@ -70,6 +82,7 @@ class LiveNetController:
         self.dns_aliases = dns_aliases or []
         self.dry_run = dry_run
         self.applied_commands: list[list[str]] = []
+        self._log_count_cache: tuple[int, int, int] | None = None  # (mtime_ns, size, count)
 
         state = initial_state or {}
         self.cut: bool = bool(state.get("cut", False))
@@ -125,36 +138,60 @@ class LiveNetController:
                 pass
 
     def _apply_firewall(self) -> None:
-        """Flush OUTPUT and re-apply base + IP/CIDR rules (+ kill switch if cut)."""
+        """Flush OUTPUT and re-apply base + IP/CIDR rules (+ kill switch if cut).
+
+        Matches ``iptables.py`` rule ordering:
+        1. DNS forwarding aliases (port 53 ACCEPT, other ports DROP)
+        2. Local DNS proxy on loopback (port 53 ACCEPT before any loopback blacklist)
+        3. Blacklist DROP rules (including loopback if blacklisted)
+        4. Remaining loopback OUTPUT ACCEPT (only when loopback is not blacklisted)
+        5. Whitelist ACCEPT rules + final DROP
+        6. Kill switch (-I OUTPUT 1 -j DROP) if network is cut
+        """
         for ipv6 in (False, True):
             if ipv6 and not self.ip6tables_path:
                 continue
             self._run_ipt(ipv6, ["-F", "OUTPUT"])
             self._run_ipt(ipv6, ["-A", "OUTPUT", "-m", "state", "--state", "ESTABLISHED,RELATED", "-j", "ACCEPT"])
-            self._run_ipt(ipv6, ["-A", "OUTPUT", "-o", "lo", "-j", "ACCEPT"])
 
+            mark_args = ["-m", "mark", "--mark", "0x53"] if self.dns_rules_file is not None else []
             for addr in self.dns_aliases:
                 if _is_ipv6(addr) != ipv6:
                     continue
                 for proto in ("udp", "tcp"):
                     self._run_ipt(
                         ipv6,
-                        ["-A", "OUTPUT", "-d", addr, "-p", proto, "--dport", "53", "-j", "ACCEPT"],
+                        ["-A", "OUTPUT", "-d", addr, "-p", proto, "--dport", "53", *mark_args, "-j", "ACCEPT"],
                     )
                 self._run_ipt(ipv6, ["-A", "OUTPUT", "-d", addr, "-j", "DROP"])
 
             if self.dns_rules_file is not None:
                 for proto in ("udp", "tcp"):
                     self._run_ipt(ipv6, ["-A", "OUTPUT", "-o", "lo", "-p", proto, "--dport", "53", "-j", "ACCEPT"])
+                    self._run_ipt(
+                        ipv6,
+                        [
+                            "-A", "OUTPUT", "-o", "lo", "-p", proto, "--sport", "53",
+                            "-m", "conntrack", "--ctstate", "ESTABLISHED", "-j", "ACCEPT",
+                        ],
+                    )
 
             family_cidrs = [c for c in self.ip_cidrs if _is_ipv6(c) == ipv6]
+            blocks_loopback = self.ip_mode == "blacklist" and any(
+                _overlaps_loopback(c, ipv6) for c in family_cidrs
+            )
+
+            if self.ip_mode == "blacklist":
+                for cidr in family_cidrs:
+                    self._run_ipt(ipv6, ["-A", "OUTPUT", "-d", cidr, "-j", "DROP"])
+
+            if not blocks_loopback:
+                self._run_ipt(ipv6, ["-A", "OUTPUT", "-o", "lo", "-j", "ACCEPT"])
+
             if self.ip_mode == "whitelist":
                 for cidr in family_cidrs:
                     self._run_ipt(ipv6, ["-A", "OUTPUT", "-d", cidr, "-j", "ACCEPT"])
                 self._run_ipt(ipv6, ["-A", "OUTPUT", "-j", "DROP"])
-            elif self.ip_mode == "blacklist":
-                for cidr in family_cidrs:
-                    self._run_ipt(ipv6, ["-A", "OUTPUT", "-d", cidr, "-j", "DROP"])
 
             if self.cut:
                 self._run_ipt(ipv6, ["-I", "OUTPUT", "1", "-j", "DROP"])
@@ -179,8 +216,33 @@ class LiveNetController:
             return []
         return list(buf)
 
+    def _count_dns_log_lines(self) -> int:
+        """Fast cached line count of ``dns_log_file`` without JSON-parsing every entry."""
+        if self.dns_log_file is None:
+            return 0
+        try:
+            st = self.dns_log_file.stat()
+        except OSError:
+            self._log_count_cache = None
+            return 0
+        if self._log_count_cache is not None:
+            cached_mtime, cached_size, cached_count = self._log_count_cache
+            if cached_mtime == st.st_mtime_ns and cached_size == st.st_size:
+                return cached_count
+        try:
+            count = 0
+            with self.dns_log_file.open("rb") as f:
+                while True:
+                    chunk = f.read(65536)
+                    if not chunk:
+                        break
+                    count += chunk.count(b"\n")
+            self._log_count_cache = (st.st_mtime_ns, st.st_size, count)
+            return count
+        except OSError:
+            return 0
+
     def status_dict(self) -> dict[str, Any]:
-        log_entries = self._read_dns_log(limit=2000)
         return {
             "ok": True,
             "cut": self.cut,
@@ -193,14 +255,19 @@ class LiveNetController:
                 "hosts": list(self.dns_hosts),
                 "has_proxy": self.dns_rules_file is not None,
             },
-            "log_count": len(log_entries),
+            "log_count": self._count_dns_log_lines(),
         }
 
     def handle_request(self, req: dict[str, Any]) -> dict[str, Any]:
         cmd = req.get("cmd")
         try:
             if cmd == "status":
-                return self.status_dict()
+                resp = self.status_dict()
+                if req.get("include_log"):
+                    limit = int(req.get("limit", 100))
+                    since_ts = float(req.get("since_ts", 0.0))
+                    resp["entries"] = self._read_dns_log(limit=limit, since_ts=since_ts)
+                return resp
 
             if cmd == "network.cut":
                 if not self.cut:
@@ -294,6 +361,7 @@ def serve_control_socket(
     controller: LiveNetController,
     *,
     watch_pid: int = 0,
+    cleanup_dir: Path | None = None,
 ) -> None:
     """Bind ``socket_path`` (mode 0600) and serve JSON-line requests until ``watch_pid`` exits."""
     socket_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -363,6 +431,10 @@ def serve_control_socket(
                     os.kill(dpid, signal.SIGTERM)
             except (OSError, ValueError):
                 pass
+        if cleanup_dir is not None and cleanup_dir.exists():
+            import shutil
+
+            shutil.rmtree(cleanup_dir, ignore_errors=True)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -376,6 +448,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--dns-pid-file", default=None)
     parser.add_argument("--dns-log", default=None)
     parser.add_argument("--init-state", default=None)
+    parser.add_argument("--cleanup-dir", default=None, help="Temp directory to remove on daemon exit")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
 
@@ -401,7 +474,12 @@ def main(argv: list[str] | None = None) -> None:
         initial_state=init_state,
         dry_run=args.dry_run,
     )
-    serve_control_socket(Path(args.socket), controller, watch_pid=args.watch_pid)
+    serve_control_socket(
+        Path(args.socket),
+        controller,
+        watch_pid=args.watch_pid,
+        cleanup_dir=Path(args.cleanup_dir) if args.cleanup_dir else None,
+    )
 
 
 if __name__ == "__main__":

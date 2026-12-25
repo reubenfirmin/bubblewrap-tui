@@ -66,6 +66,22 @@ class NetControlClient:
     def status(self) -> dict[str, Any]:
         return self.request({"cmd": "status"})
 
+    def status_with_log(
+        self,
+        *,
+        limit: int = 200,
+        since_ts: float = 0.0,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        """Fetch live firewall/DNS status and recent DNS log entries in one round-trip."""
+        resp = self.request({
+            "cmd": "status",
+            "include_log": True,
+            "limit": limit,
+            "since_ts": since_ts,
+        })
+        entries = list(resp.pop("entries", []))
+        return resp, entries
+
     def cut_network(self) -> dict[str, Any]:
         return self.request({"cmd": "network.cut"})
 

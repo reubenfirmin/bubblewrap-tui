@@ -6,18 +6,16 @@ import json
 import os
 import shutil
 import tempfile
-import uuid
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from bui.core.detection import RuntimeDirError, get_runtime_dir
-from bui.core.fileutils import write_file_atomic
+from bui.core.fileutils import atomic_write_json, utc_now_iso
 
 
-def _now_iso() -> str:
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+_now_iso = utc_now_iso
+_atomic_write_json = atomic_write_json
 
 
 def get_running_dir(running_dir: Path | None = None) -> Path:
@@ -34,19 +32,6 @@ def get_running_dir(running_dir: Path | None = None) -> Path:
         fallback = Path(tempfile.gettempdir()) / f"bui-running-{os.getuid()}"
         fallback.mkdir(parents=True, exist_ok=True, mode=0o700)
         return fallback
-
-
-def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
-    """Atomically write runtime metadata JSON with ``0o600`` permissions."""
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    tmp_path = path.parent / f".{path.name}.{uuid.uuid4().hex[:8]}.tmp"
-    content = json.dumps(data, indent=2) + "\n"
-    try:
-        write_file_atomic(tmp_path, content, 0o600)
-        os.replace(tmp_path, path)
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
-        raise
 
 
 @dataclass

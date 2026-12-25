@@ -1,37 +1,33 @@
-"""Freedesktop ``.desktop`` entry discovery, rewriting, icon badging, and management."""
+"""Freedesktop ``.desktop`` entry discovery and managed launcher CRUD."""
 
 from __future__ import annotations
 
-import base64
-import re
-import shlex
 import shutil
 import subprocess
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from bui.core.compartments import (
-    CompartmentError,
-    load_compartment,
-    save_compartment,
+from bui.core.compartments import CompartmentError, load_compartment, save_compartment
+from bui.core.desktop.icons import (
+    BUI_ICONS_DIR,
+    COLOR_HEX,
+    MAX_ICON_BYTES,
+    generate_badged_icon as _generate_badged_icon,
+    resolve_icon_file as _resolve_icon_file,
+)
+from bui.core.desktop.parser import (
+    DesktopEntryError,
+    DesktopEntryInfo,
+    parse_desktop_file,
+    quote_desktop_exec_arg as _quote_desktop_exec_arg,
+    rewrite_desktop_exec,
+    section_to_dict as _section_to_dict,
+    slugify_desktop_id as _slugify,
 )
 
-# Default user locations per XDG Base Directory Specification
+# Default user location per XDG Base Directory Specification
 BUI_APPLICATIONS_DIR = Path.home() / ".local" / "share" / "applications"
-BUI_ICONS_DIR = Path.home() / ".local" / "share" / "icons" / "bui"
-
-# Qubes-inspired hex palette matching COMPARTMENT_COLORS
-COLOR_HEX: dict[str, str] = {
-    "blue": "#3B82F6",
-    "green": "#22C55E",
-    "yellow": "#EAB308",
-    "orange": "#F97316",
-    "red": "#EF4444",
-    "purple": "#A855F7",
-    "gray": "#6B7280",
-    "black": "#111827",
-}
 
 # Standard directories searched for host .desktop applications
 DEFAULT_HOST_DESKTOP_DIRS: tuple[Path, ...] = (
@@ -42,42 +38,23 @@ DEFAULT_HOST_DESKTOP_DIRS: tuple[Path, ...] = (
     Path("/usr/share/applications"),
 )
 
-# Freedesktop Exec field codes: file/URL codes kept at end, metadata codes stripped
-_FILE_URL_CODES = {"%f", "%F", "%u", "%U"}
-_STRIPPED_CODES = {"%i", "%c", "%k", "%d", "%D", "%n", "%N", "%v", "%m"}
-
-_SLUG_RE = re.compile(r"[^a-zA-Z0-9._-]+")
-
-
-class DesktopEntryError(Exception):
-    """Raised when reading, transforming, or managing a ``.desktop`` entry fails."""
-
-
-@dataclass
-class DesktopEntryInfo:
-    """Summary of a host ``.desktop`` file."""
-
-    desktop_id: str  # filename stem, e.g. "google-chrome"
-    path: Path
-    name: str
-    exec_line: str
-    icon: str = ""
-    comment: str = ""
-    categories: list[str] = field(default_factory=list)
-    terminal: bool = False
-    no_display: bool = False
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "desktop_id": self.desktop_id,
-            "path": str(self.path),
-            "name": self.name,
-            "exec": self.exec_line,
-            "icon": self.icon,
-            "comment": self.comment,
-            "categories": list(self.categories),
-            "terminal": self.terminal,
-        }
+__all__ = [
+    "BUI_APPLICATIONS_DIR",
+    "BUI_ICONS_DIR",
+    "COLOR_HEX",
+    "DEFAULT_HOST_DESKTOP_DIRS",
+    "DesktopEntryError",
+    "DesktopEntryInfo",
+    "MAX_ICON_BYTES",
+    "ManagedDesktopEntry",
+    "add_desktop_entry",
+    "discover_host_desktop_entries",
+    "find_host_desktop_entry",
+    "list_managed_desktop_entries",
+    "parse_desktop_file",
+    "remove_desktop_entry",
+    "rewrite_desktop_exec",
+]
 
 
 @dataclass
@@ -102,111 +79,6 @@ class ManagedDesktopEntry:
             "exec": self.exec_line,
             "icon_path": self.icon_path,
         }
-
-
-def parse_desktop_file(path: Path) -> list[tuple[str, list[tuple[str, str]]]]:
-    """Parse a ``.desktop`` file preserving section order and exact key casing.
-
-    Returns:
-        List of ``(section_name, [(key, value), ...])`` tuples.
-    """
-    try:
-        content = path.read_text(encoding="utf-8", errors="replace")
-    except OSError as e:
-        raise DesktopEntryError(f"Failed to read {path}: {e}") from e
-
-    sections: list[tuple[str, list[tuple[str, str]]]] = []
-    current_section: str | None = None
-    current_items: list[tuple[str, str]] = []
-
-    for raw_line in content.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        if line.startswith("[") and line.endswith("]"):
-            if current_section is not None:
-                sections.append((current_section, current_items))
-            current_section = line[1:-1].strip()
-            current_items = []
-        elif "=" in line and current_section is not None:
-            key, val = line.split("=", 1)
-            current_items.append((key.strip(), val.strip()))
-
-    if current_section is not None:
-        sections.append((current_section, current_items))
-
-    return sections
-
-
-def _section_to_dict(items: list[tuple[str, str]]) -> dict[str, str]:
-    result: dict[str, str] = {}
-    for k, v in items:
-        result[k] = v
-    return result
-
-
-def _quote_desktop_exec_arg(arg: str) -> str:
-    """Quote an argument according to the Freedesktop Desktop Entry Exec spec."""
-    # Field codes like %U must never be quoted
-    if arg in _FILE_URL_CODES:
-        return arg
-    needs_quote = any(c in arg for c in ' \t\n"\'\\><~|&;$*?#()`')
-    if not needs_quote and arg:
-        return arg
-    escaped = (
-        arg.replace("\\", "\\\\")
-        .replace('"', '\\"')
-        .replace("`", "\\`")
-        .replace("$", "\\$")
-    )
-    return f'"{escaped}"'
-
-
-def rewrite_desktop_exec(
-    original_exec: str,
-    compartment: str,
-    *,
-    extra_binds: list[Path] | None = None,
-    detach: bool = True,
-    launcher_bin: str = "bui-launch",
-) -> str:
-    """Rewrite a ``.desktop`` ``Exec=`` line to run via ``bui-launch``.
-
-    Strips metadata field codes (``%i``, ``%c``, ``%k``, etc.) and preserves
-    file/URL field codes (``%U``, ``%F``, ``%u``, ``%f``) at the end of the
-    rewritten command so desktop launchers still pass opened files/URLs cleanly.
-    """
-    try:
-        tokens = shlex.split(original_exec)
-    except ValueError as e:
-        raise DesktopEntryError(f"Cannot parse Exec line {original_exec!r}: {e}") from e
-
-    if not tokens:
-        raise DesktopEntryError("Empty Exec line in .desktop entry")
-
-    cmd_tokens: list[str] = []
-    trailing_codes: list[str] = []
-    for tok in tokens:
-        if tok in _FILE_URL_CODES:
-            trailing_codes.append(tok)
-        elif tok in _STRIPPED_CODES:
-            continue
-        else:
-            cmd_tokens.append(tok)
-
-    if not cmd_tokens:
-        raise DesktopEntryError(f"No executable found in Exec line: {original_exec!r}")
-
-    wrapped: list[str] = [launcher_bin, compartment]
-    if detach:
-        wrapped.append("--detach")
-    for bind_path in extra_binds or []:
-        wrapped.extend(["--bind", str(bind_path)])
-    wrapped.append("--")
-    wrapped.extend(cmd_tokens)
-    wrapped.extend(trailing_codes)
-
-    return " ".join(_quote_desktop_exec_arg(t) for t in wrapped)
 
 
 def discover_host_desktop_entries(
@@ -238,7 +110,6 @@ def discover_host_desktop_entries(
                 continue
             fields = _section_to_dict(main_items)
 
-            # Skip bui-generated entries so we don't list sandboxes as host apps
             if "X-Bui-Compartment" in fields:
                 continue
             if fields.get("Type") != "Application":
@@ -306,79 +177,15 @@ def find_host_desktop_entry(
     needle = spec[:-8] if spec.endswith(".desktop") else spec
     entries = discover_host_desktop_entries(search_dirs=search_dirs, include_hidden=True)
 
-    # 1. Exact desktop_id match
     for entry in entries:
         if entry.desktop_id == needle or entry.desktop_id.lower() == needle.lower():
             return entry
 
-    # 2. Exact display Name match (case-insensitive)
     for entry in entries:
         if entry.name.lower() == needle.lower():
             return entry
 
     raise DesktopEntryError(f"Host .desktop entry not found for {spec!r}")
-
-
-def _resolve_icon_file(icon_spec: str) -> Path | None:
-    """Attempt to resolve a ``.desktop`` ``Icon=`` value to a concrete SVG/PNG file."""
-    if not icon_spec:
-        return None
-    p = Path(icon_spec).expanduser()
-    if p.is_file() and p.suffix.lower() in (".svg", ".png"):
-        return p
-
-    search_roots = [
-        Path.home() / ".local" / "share" / "icons" / "hicolor",
-        Path("/usr/share/icons/hicolor"),
-        Path("/usr/share/pixmaps"),
-    ]
-    subdirs = ("scalable/apps", "256x256/apps", "128x128/apps", "64x64/apps", "48x48/apps", "")
-    for root in search_roots:
-        if not root.exists():
-            continue
-        for sub in subdirs:
-            base = root / sub if sub else root
-            if not base.exists():
-                continue
-            for ext in (".svg", ".png"):
-                candidate = base / f"{icon_spec}{ext}"
-                if candidate.is_file():
-                    return candidate
-    return None
-
-
-def _generate_badged_icon(
-    source_icon: str,
-    entry_id: str,
-    color: str,
-    icons_dir: Path,
-) -> Path | None:
-    """Create a pure-SVG Qubes-colored badged copy of the application icon."""
-    icon_file = _resolve_icon_file(source_icon)
-    if icon_file is None:
-        return None
-
-    try:
-        raw_bytes = icon_file.read_bytes()
-    except OSError:
-        return None
-
-    mime = "image/svg+xml" if icon_file.suffix.lower() == ".svg" else "image/png"
-    b64 = base64.b64encode(raw_bytes).decode("ascii")
-    hex_color = COLOR_HEX.get(color, COLOR_HEX["blue"])
-
-    svg = (
-        '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">\n'
-        f'  <rect x="2" y="2" width="60" height="60" rx="12" fill="none" stroke="{hex_color}" stroke-width="4"/>\n'
-        f'  <image x="8" y="8" width="48" height="48" href="data:{mime};base64,{b64}"/>\n'
-        f'  <circle cx="52" cy="52" r="9" fill="{hex_color}" stroke="#FFFFFF" stroke-width="2"/>\n'
-        "</svg>\n"
-    )
-
-    icons_dir.mkdir(parents=True, exist_ok=True, mode=0o755)
-    out_path = icons_dir / f"{entry_id}.svg"
-    out_path.write_text(svg, encoding="utf-8")
-    return out_path
 
 
 def _refresh_desktop_database(applications_dir: Path) -> None:
@@ -395,10 +202,6 @@ def _refresh_desktop_database(applications_dir: Path) -> None:
         )
     except (OSError, subprocess.SubprocessError):
         pass
-
-
-def _slugify(value: str) -> str:
-    return _SLUG_RE.sub("-", value).strip("-") or "app"
 
 
 def add_desktop_entry(
@@ -431,6 +234,10 @@ def add_desktop_entry(
     out_path = apps_dir / f"{entry_id}.desktop"
 
     display_name = custom_name or f"{host_entry.name} [{comp.name}]"
+    if any(ch in display_name for ch in ("\n", "\r", "\x00")):
+        raise DesktopEntryError(
+            f"Invalid desktop entry name {display_name!r}: control/newline characters not allowed"
+        )
     detach = not host_entry.terminal
 
     badged_icon_path: Path | None = None
@@ -444,10 +251,17 @@ def add_desktop_entry(
         out_lines.append(f"[{sec_name}]")
         if sec_name == "Desktop Entry":
             for key, val in items:
-                # Drop localized Name[...] so the compartment tag is always shown
                 if key == "Name" or key.startswith("Name["):
                     continue
-                if key in ("Exec", "TryExec", "DBusActivatable", "Icon", "X-Bui-Compartment", "X-Bui-Source", "X-Bui-Icon"):
+                if key in (
+                    "Exec",
+                    "TryExec",
+                    "DBusActivatable",
+                    "Icon",
+                    "X-Bui-Compartment",
+                    "X-Bui-Source",
+                    "X-Bui-Icon",
+                ):
                     continue
                 out_lines.append(f"{key}={val}")
 
@@ -469,7 +283,6 @@ def add_desktop_entry(
             out_lines.append(f"X-Bui-Compartment={comp.name}")
             out_lines.append(f"X-Bui-Source={host_entry.path}")
         else:
-            # Rewrite Exec= inside [Desktop Action ...] sections too
             for key, val in items:
                 if key == "Exec":
                     action_exec = rewrite_desktop_exec(
@@ -489,7 +302,6 @@ def add_desktop_entry(
     apps_dir.mkdir(parents=True, exist_ok=True, mode=0o755)
     out_path.write_text("\n".join(out_lines), encoding="utf-8")
 
-    # Track in compartment metadata
     filename = out_path.name
     if filename not in comp.launchers.desktop_entries:
         comp.launchers.desktop_entries.append(filename)
@@ -569,26 +381,22 @@ def remove_desktop_entry(
 
     comp_name: str | None = None
     icon_to_remove: Path | None = None
-    try:
-        sections = parse_desktop_file(desktop_path)
-        main_items = next((items for name, items in sections if name == "Desktop Entry"), None)
-        if main_items:
-            fields = _section_to_dict(main_items)
-            comp_name = fields.get("X-Bui-Compartment")
-            if not comp_name:
-                raise DesktopEntryError(
-                    f"Refusing to remove non-bui desktop entry: {desktop_path}"
-                )
-            if fields.get("X-Bui-Icon"):
-                icon_to_remove = Path(fields["X-Bui-Icon"])
-    except DesktopEntryError:
-        raise
+    sections = parse_desktop_file(desktop_path)
+    main_items = next((items for name, items in sections if name == "Desktop Entry"), None)
+    if main_items:
+        fields = _section_to_dict(main_items)
+        comp_name = fields.get("X-Bui-Compartment")
+        if not comp_name:
+            raise DesktopEntryError(
+                f"Refusing to remove non-bui desktop entry: {desktop_path}"
+            )
+        if fields.get("X-Bui-Icon"):
+            icon_to_remove = Path(fields["X-Bui-Icon"])
 
     removed: list[str] = []
     desktop_path.unlink()
     removed.append(str(desktop_path))
 
-    # Remove cached badged icon (only if inside icons_dir)
     cached_icon = ico_dir / f"{stem}.svg"
     for ico in {icon_to_remove, cached_icon}:
         if ico is not None and ico.exists():
@@ -599,7 +407,6 @@ def remove_desktop_entry(
             except ValueError:
                 pass
 
-    # Untrack from compartment metadata if compartment still exists
     if comp_name:
         try:
             comp = load_compartment(comp_name, base_dir=base_dir)

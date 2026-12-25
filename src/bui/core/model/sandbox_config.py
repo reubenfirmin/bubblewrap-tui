@@ -19,6 +19,7 @@ from bui.core.model.network_filter import (
     PortForwarding,
 )
 from bui.core.model.overlay_config import OverlayConfig
+from bui.core.runtime_bindings import RuntimeBindings
 
 
 class GroupProxy:
@@ -126,6 +127,7 @@ class SandboxConfig:
     bound_dirs: list[BoundDirectory] = field(default_factory=list)
     overlays: list[OverlayConfig] = field(default_factory=list)
     drop_caps: set[str] = field(default_factory=set)
+    runtime_bindings: RuntimeBindings | None = field(default=None, repr=False)
 
     # Internal group storage
     _vfs_group: ConfigGroup = field(default=None, repr=False)
@@ -276,18 +278,22 @@ class SandboxConfig:
             self._environment_group,
         ]
 
-    def build_command(self, file_map: dict[str, str] | None = None) -> list[str]:
+    def build_command(
+        self,
+        file_map: dict[str, str] | None = None,
+        runtime_bindings: RuntimeBindings | None = None,
+    ) -> list[str]:
         """Build the complete bwrap command.
 
         Args:
             file_map: Optional mapping of dest_path -> source_file_path for virtual user files
-
-        Note:
-            TODO: Consider dependency injection for testability.
-            Currently tightly coupled to BubblewrapSerializer for simplicity.
+            runtime_bindings: Optional typed runtime sockets/helper bindings
         """
         from bui.core.bwrap import BubblewrapSerializer
-        return BubblewrapSerializer(self).serialize(file_map)
+        return BubblewrapSerializer(self).serialize(
+            file_map,
+            runtime_bindings=runtime_bindings,
+        )
 
     def get_virtual_user_data(self) -> list[tuple[str, str]]:
         """Get virtual user file data for synthetic passwd/group.

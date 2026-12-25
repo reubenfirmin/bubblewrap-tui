@@ -81,6 +81,44 @@ class TestLiveNetController:
         # Kill switch re-inserted on top after flush
         assert ctrl.applied_commands[-1] == ["/sbin/ip6tables", "-I", "OUTPUT", "1", "-j", "DROP"]
 
+    def test_firewall_reload_respects_loopback_blacklist_while_allowing_dns_proxy(self, tmp_path):
+        ctrl = LiveNetController(
+            iptables_path="/sbin/iptables",
+            ip6tables_path="/sbin/ip6tables",
+            dns_rules_file=tmp_path / "dns_rules.json",
+            dns_aliases=["169.254.53.53"],
+            dry_run=True,
+        )
+        ok = ctrl.handle_request({
+            "cmd": "firewall.reload",
+            "ip_mode": "blacklist",
+            "ip_cidrs": ["127.0.0.0/8", "::1/128"],
+        })
+        assert ok["ok"] is True
+        # Loopback port-53 proxy rules must precede 127.0.0.0/8 DROP, and general -o lo ACCEPT must be omitted
+        v4_cmds = [c for c in ctrl.applied_commands if c[0] == "/sbin/iptables"]
+        # Direct DNS alias access must require SO_MARK 0x53 when DNS proxy is active
+        assert [
+            "/sbin/iptables", "-A", "OUTPUT", "-d", "169.254.53.53",
+            "-p", "udp", "--dport", "53", "-m", "mark", "--mark", "0x53", "-j", "ACCEPT",
+        ] in v4_cmds
+        dns_lo_idx = v4_cmds.index(["/sbin/iptables", "-A", "OUTPUT", "-o", "lo", "-p", "udp", "--dport", "53", "-j", "ACCEPT"])
+        drop_lo_idx = v4_cmds.index(["/sbin/iptables", "-A", "OUTPUT", "-d", "127.0.0.0/8", "-j", "DROP"])
+        assert dns_lo_idx < drop_lo_idx
+        assert ["/sbin/iptables", "-A", "OUTPUT", "-o", "lo", "-j", "ACCEPT"] not in v4_cmds
+
+        # Status returns cached line count without JSON-parsing every entry;
+        # status(include_log=True) fetches both in a single request
+        log_file = tmp_path / "fast.jsonl"
+        log_file.write_text('{"ts": 1.0, "hostname": "a.com", "action": "allow"}\n{"ts": 2.0, "hostname": "b.com", "action": "block"}\n')
+        ctrl2 = LiveNetController(dns_log_file=log_file, dry_run=True)
+        with patch.object(ctrl2, "_read_dns_log", side_effect=AssertionError("status must not JSON-parse log")):
+            st_only = ctrl2.handle_request({"cmd": "status"})
+            assert st_only["log_count"] == 2
+        st_full = ctrl2.handle_request({"cmd": "status", "include_log": True, "limit": 10})
+        assert st_full["log_count"] == 2
+        assert len(st_full["entries"]) == 2
+
     def test_dns_allow_block_and_sighup_signal(self, tmp_path):
         rules_file = tmp_path / "dns_rules.json"
         pid_file = tmp_path / "dns.pid"
@@ -153,6 +191,29 @@ class TestReloadableDnsProxyScript:
         assert lines[1]["hostname"] == "evil.example"
         assert lines[1]["action"] == "block"
 
+    def test_dns_proxy_safe_path_escaping_and_log_rotation(self, tmp_path):
+        log_file = tmp_path / "rotate.jsonl"
+        hf = HostnameFilter(mode=FilterMode.OFF, hosts=[])
+        # Newlines/quotes in paths must not break generated Python syntax
+        code = generate_dns_proxy_script(
+            hf,
+            upstream_dns="1.1.1.1",
+            rules_file='/tmp/bad\nname"test.json',
+            log_file=str(log_file),
+        )
+        ns: dict = {}
+        exec(compile(code, "<dns_proxy>", "exec"), ns)
+        assert ns["RULES_FILE"] == '/tmp/bad\nname"test.json'
+
+        # Lower MAX_LOG_BYTES to verify ring-buffer rotation caps disk usage
+        ns["MAX_LOG_BYTES"] = 400
+        for i in range(40):
+            ns["log_query"](f"host-{i}.example.com", False)
+        assert log_file.stat().st_size <= 500
+        entries = [json.loads(line) for line in log_file.read_text().splitlines() if line.strip()]
+        assert entries[-1]["hostname"] == "host-39.example.com"
+        assert len(entries) < 40
+
 
 class TestUnixControlSocketAndSecurity:
     """Verify real Unix socket server, 0600 permissions, bwrap isolation, and CLI."""
@@ -198,6 +259,11 @@ class TestUnixControlSocketAndSecurity:
             assert client.restore_network()["cut"] is False
             assert client.block_host("tracker.bad")["dns"]["hosts"] == ["tracker.bad"]
             assert client.allow_host("tracker.bad")["dns"]["hosts"] == []
+            st_combined, entries_combined = client.status_with_log(limit=10)
+            assert st_combined["ok"] is True
+            assert len(entries_combined) == 1
+            assert entries_combined[0]["hostname"] == "api.anthropic.com"
+
             entries = client.get_dns_log()
             assert len(entries) == 1
             assert entries[0]["hostname"] == "api.anthropic.com"
@@ -269,15 +335,25 @@ class TestUnixControlSocketAndSecurity:
         assert "--watch-pid $$" in content
         assert str(ctrl_sock) in content
 
-        # Extract the final `exec bwrap ...` line — sandbox MUST NOT mount control socket or rules dir!
+        # Regression test: even when hostname_filter is OFF, live DNS proxy needs loopback port 53
+        # accepted BEFORE 127.0.0.0/8 is dropped!
+        lo_dns_pos = content.index("-A OUTPUT -o lo -p udp --dport 53 -j ACCEPT")
+        lo_drop_pos = content.index("-A OUTPUT -d 127.0.0.0/8 -j DROP")
+        assert lo_dns_pos < lo_drop_pos
+
+        # Extract the final `exec bwrap ...` line — sandbox MUST NOT mount tmp_dir, control socket, or rules!
         exec_line = [line for line in content.splitlines() if line.startswith("exec bwrap")][0]
+        assert f"--bind {work_tmp}" not in exec_line
         assert str(ctrl_sock) not in exec_line
         assert str(ctrl_sock.parent) not in exec_line
         assert "dns_rules.json" not in exec_line
         assert "dns_log.jsonl" not in exec_line
+        assert "dns_proxy.pid" not in exec_line
         assert "net_state.json" not in exec_line
         # Only read-only resolv.conf is mounted inside bwrap
         assert f"--ro-bind {work_tmp / 'resolv.conf'} /etc/resolv.conf" in exec_line
+        # Direct DNS alias access restricted to SO_MARK 0x53 (unforgeable without CAP_NET_ADMIN)
+        assert "-d 169.254.53.53 -p udp --dport 53 -m mark --mark 0x53 -j ACCEPT" in content
 
     def test_double_dash_preserves_net_as_command(self):
         with patch.object(sys, "argv", ["bui", "--", "net"]):

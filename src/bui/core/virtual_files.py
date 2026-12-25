@@ -10,6 +10,7 @@ All virtual files are written to a temp directory and bound read-only.
 
 from __future__ import annotations
 
+import os
 import shutil
 import tempfile
 from dataclasses import dataclass, field
@@ -90,8 +91,11 @@ class VirtualFileManager:
         filename = Path(dest_path).name
         file_path = Path(self.tmp_dir) / filename
         try:
-            file_path.write_bytes(content)
-            file_path.chmod(0o444)  # Read-only
+            fd = os.open(str(file_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o444)
+            try:
+                os.write(fd, content)
+            finally:
+                os.close(fd)
         except OSError:
             shutil.rmtree(self.tmp_dir, ignore_errors=True)
             raise
@@ -118,6 +122,10 @@ class VirtualFileManager:
         for vf in self.files:
             args.extend(["--ro-bind", vf.source_path, vf.dest_path])
         return args
+
+    def cleanup(self) -> None:
+        """Remove the temporary virtual-files directory."""
+        shutil.rmtree(self.tmp_dir, ignore_errors=True)
 
 
 def create_virtual_files(config: "SandboxConfig") -> VirtualFileManager:

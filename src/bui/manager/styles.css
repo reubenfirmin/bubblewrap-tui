@@ -144,6 +144,10 @@ ModalScreen {
     margin: 1 2 0 2;
 }
 
+ProcessesTab, NetworkTab, AppsTab, StorageTab, PolicyTab {
+    height: 1fr;
+}
+
 #proc-table, #dns-log-table, #launchers-table, #mounts-table {
     height: 1fr;
     border: solid $primary-darken-2;

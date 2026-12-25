@@ -12,12 +12,14 @@ the sandbox temp directory at runtime.
 The placeholders (upstream_dns, upstream_port, mode, hosts) are replaced at runtime.
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import signal
 import socket
 import struct
 import sys
 import os
+import threading
 import time
 
 # Configuration injected at generation time
@@ -25,11 +27,16 @@ UPSTREAM_DNS = "{upstream_dns}"
 UPSTREAM_PORT = {upstream_port}
 MODE = "{mode}"  # "off", "whitelist", or "blacklist"
 HOSTS = {hosts}
-RULES_FILE = "{rules_file}"
-LOG_FILE = "{log_file}"
+RULES_FILE = {rules_file}
+LOG_FILE = {log_file}
 
 
 MAX_COMPRESSION_DEPTH = 10  # Limit recursion to prevent DoS from pointer loops
+MAX_LOG_BYTES = 1024 * 1024  # 1 MiB cap to prevent host /tmp disk exhaustion
+SO_MARK = 36  # Linux SOL_SOCKET SO_MARK (requires CAP_NET_ADMIN in netns)
+DNS_PROXY_MARK = 0x53  # Kernel-enforced mark distinguishing proxy from sandboxed apps
+_STATE_LOCK = threading.Lock()
+_LOG_LOCK = threading.Lock()
 
 
 def parse_qname(data: bytes, offset: int, depth: int = 0, visited: set | None = None) -> tuple[str, int]:
@@ -133,6 +140,12 @@ def forward(query: bytes) -> bytes:
     try:
         family = socket.AF_INET6 if ":" in UPSTREAM_DNS else socket.AF_INET
         sock = socket.socket(family, socket.SOCK_DGRAM)
+        try:
+            # Tag upstream DNS packets with SO_MARK so iptables can block direct
+            # queries to the pasta DNS alias from unprivileged sandboxed processes.
+            sock.setsockopt(socket.SOL_SOCKET, SO_MARK, DNS_PROXY_MARK)
+        except OSError:
+            pass
         sock.settimeout(5.0)
         sock.sendto(query, (UPSTREAM_DNS, UPSTREAM_PORT))
         response, _ = sock.recvfrom(4096)
@@ -158,29 +171,33 @@ def should_block(hostname: str) -> bool:
     """
     hostname = hostname.lower().rstrip(".")
 
-    if MODE == "off":
+    with _STATE_LOCK:
+        mode = MODE
+        hosts = list(HOSTS)
+
+    if mode == "off":
         return False
 
-    for pattern in HOSTS:
+    for pattern in hosts:
         pattern = pattern.lower().rstrip(".")
 
         # Wildcard pattern: *.example.com
         if pattern.startswith("*."):
             suffix = pattern[1:]  # ".example.com"
             if hostname.endswith(suffix) and hostname != suffix[1:]:
-                return MODE == "blacklist"
+                return mode == "blacklist"
             continue
 
         # Exact match
         if hostname == pattern:
-            return MODE == "blacklist"
+            return mode == "blacklist"
 
         # Subdomain match (e.g., "github.com" matches "api.github.com")
         if hostname.endswith("." + pattern):
-            return MODE == "blacklist"
+            return mode == "blacklist"
 
     # No match found
-    return MODE == "whitelist"
+    return mode == "whitelist"
 
 
 def reload_rules(*_args) -> None:
@@ -194,25 +211,61 @@ def reload_rules(*_args) -> None:
         new_mode = data.get("mode")
         new_hosts = data.get("hosts")
         if new_mode in ("off", "whitelist", "blacklist") and isinstance(new_hosts, list):
-            MODE = new_mode
-            HOSTS = [str(h) for h in new_hosts]
+            with _STATE_LOCK:
+                MODE = new_mode
+                HOSTS = [str(h) for h in new_hosts]
     except Exception:
         pass
 
 
 def log_query(hostname: str, blocked: bool) -> None:
-    """Append a structured DNS query event to LOG_FILE for live host inspection."""
+    """Append a structured DNS query event to LOG_FILE with bounded disk usage."""
     if not LOG_FILE:
         return
     try:
+        with _STATE_LOCK:
+            current_mode = MODE
         entry = json.dumps({{
             "ts": round(time.time(), 3),
             "hostname": hostname,
             "action": "block" if blocked else "allow",
-            "mode": MODE,
-        }})
-        with open(LOG_FILE, "a", encoding="utf-8") as f:
-            f.write(entry + "\n")
+            "mode": current_mode,
+        }}) + "\n"
+        with _LOG_LOCK:
+            # Trim oldest half when log exceeds MAX_LOG_BYTES to prevent /tmp DoS
+            try:
+                if os.path.exists(LOG_FILE) and os.path.getsize(LOG_FILE) >= MAX_LOG_BYTES:
+                    with open(LOG_FILE, "rb") as rf:
+                        rf.seek(max(0, os.path.getsize(LOG_FILE) - (MAX_LOG_BYTES // 2)))
+                        tail = rf.read()
+                    nl = tail.find(b"\n")
+                    kept = tail[nl + 1 :] if nl != -1 else b""
+                    with open(LOG_FILE, "wb") as wf:
+                        wf.write(kept)
+            except OSError:
+                pass
+            with open(LOG_FILE, "a", encoding="utf-8") as f:
+                f.write(entry)
+    except Exception:
+        pass
+
+
+def handle_packet(sock: socket.socket, data: bytes, addr: tuple) -> None:
+    """Process one DNS UDP datagram concurrently without stalling other queries."""
+    try:
+        if len(data) < 12:
+            return
+        qname, _ = parse_qname(data, 12)
+        blocked = should_block(qname)
+        log_query(qname, blocked)
+
+        if blocked:
+            response = make_nxdomain(data)
+        else:
+            response = forward(data)
+
+        if response:
+            sock.sendto(response, addr)
     except Exception:
         pass
 
@@ -246,26 +299,13 @@ def main():
     except OSError:
         pass  # fd 3 not available, continue anyway
 
-    while True:
-        try:
-            data, addr = sock.recvfrom(4096)
-            if len(data) < 12:
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        while True:
+            try:
+                data, addr = sock.recvfrom(4096)
+                pool.submit(handle_packet, sock, data, addr)
+            except Exception:
                 continue
-
-            # Parse question name
-            qname, _ = parse_qname(data, 12)
-            blocked = should_block(qname)
-            log_query(qname, blocked)
-
-            if blocked:
-                response = make_nxdomain(data)
-            else:
-                response = forward(data)
-
-            if response:
-                sock.sendto(response, addr)
-        except Exception:
-            continue
 
 
 if __name__ == "__main__":

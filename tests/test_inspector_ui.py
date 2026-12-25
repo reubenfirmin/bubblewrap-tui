@@ -254,3 +254,26 @@ class TestCompartmentInspectorUI:
                 await pilot.pause()
                 mock_spawn.assert_called_once_with("antigravity", ["/opt/app/bin"], detach=True)
             assert "hidden" in app.screen.query_one("#restart-banner").classes
+
+    @pytest.mark.asyncio
+    async def test_async_home_usage_worker_updates_storage_tab_without_blocking(self, tmp_path):
+        comp_root = tmp_path / "compartments"
+        comp = create_compartment("big-ai", policy="ai-cli", base_dir=comp_root)
+        (comp.get_home_dir(comp_root) / "a.txt").write_text("hello")
+        (comp.get_home_dir(comp_root) / "b.txt").write_text("world")
+
+        app = CompartmentManagerApp(
+            base_dir=comp_root,
+            running_dir=tmp_path / "running",
+            proc_root=tmp_path / "proc",
+            profiles_dir=tmp_path / "profiles",
+            refresh_interval=10.0,  # Enable async worker paths
+        )
+        async with app.run_test(size=(120, 35)) as pilot:
+            await pilot.pause()
+            await pilot.press("i")
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            usage_text = str(app.screen.query_one("#home-usage", Static).render())
+            assert "2 file(s)" in usage_text

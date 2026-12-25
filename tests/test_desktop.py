@@ -272,3 +272,39 @@ class TestDesktopCLI:
         with patch.object(sys, "argv", ["bui", "--", "desktop"]):
             parsed = cli.parse_args()
             assert parsed.command == ["desktop"]
+
+    def test_rejects_newline_injection_and_caps_oversized_icon(self, tmp_path):
+        comp_root = tmp_path / "compartments"
+        sys_apps = tmp_path / "sys_apps"
+        user_apps = tmp_path / "user_apps"
+        icons_dir = tmp_path / "icons"
+        sys_apps.mkdir()
+
+        big_icon = tmp_path / "huge.png"
+        big_icon.write_bytes(b"\x89PNG" + b"0" * (2 * 1024 * 1024 + 10))
+        (sys_apps / "demo.desktop").write_text(
+            f"[Desktop Entry]\nType=Application\nName=Demo\nExec=/usr/bin/true\nIcon={big_icon}\n"
+        )
+        create_compartment("work", base_dir=comp_root)
+
+        with pytest.raises(DesktopEntryError, match="control/newline"):
+            add_desktop_entry(
+                "work",
+                "demo",
+                custom_name="Safe\nExec=/bin/evil",
+                base_dir=comp_root,
+                applications_dir=user_apps,
+                icons_dir=icons_dir,
+                search_dirs=[sys_apps],
+            )
+
+        # Oversized icon (>2 MiB) is skipped safely without crashing or embedding huge SVG
+        created = add_desktop_entry(
+            "work",
+            "demo",
+            base_dir=comp_root,
+            applications_dir=user_apps,
+            icons_dir=icons_dir,
+            search_dirs=[sys_apps],
+        )
+        assert created.icon_path == ""

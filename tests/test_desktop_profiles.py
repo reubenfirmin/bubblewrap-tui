@@ -22,6 +22,7 @@ from bui.core.detection import (
 from bui.core.model import SandboxConfig
 from bui.core.model.network_filter import FilterMode, NetworkMode
 from bui.core.profiles import Profile, deserialize, serialize
+from bui.core.runtime_bindings import RuntimeBindings
 from bui.tui.app import BubblewrapTUI
 from bui.tui.ui import ids
 from bui.tui.ui.ids import css
@@ -213,10 +214,10 @@ class TestBuiltinProfiles:
              )), \
              patch("bui.core.detection.find_font_paths", return_value=["/usr/share/fonts", "/etc/fonts"]):
             cmd = gui_cfg.build_command(
-                file_map={
-                    "/dbus.sock": "/run/user/1000/bui/dbus-test/bus",
-                    "/dbus.sandbox_path": "/run/user/1000/bus",
-                }
+                runtime_bindings=RuntimeBindings(
+                    dbus_proxy_socket="/run/user/1000/bui/dbus-test/bus",
+                    dbus_sandbox_path="/run/user/1000/bus",
+                )
             )
 
         triples = list(zip(cmd, cmd[1:], cmd[2:]))

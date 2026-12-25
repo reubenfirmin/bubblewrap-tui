@@ -110,6 +110,7 @@ def execute_with_pasta(
     bwrap_cmd = build_command_fn(config, file_map)
 
     # Create wrapper script in temp directory
+    import shutil
     import tempfile
     tmp_dir = tempfile.mkdtemp(prefix="bui-net-")
     tmp_path = Path(tmp_dir)
@@ -130,6 +131,7 @@ def execute_with_pasta(
             **wrapper_kwargs,
         )
     except HostnameResolutionError as e:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
         print("=" * 60, file=sys.stderr)
         print("Error: Hostname resolution failed", file=sys.stderr)
         print("", file=sys.stderr)
@@ -142,7 +144,11 @@ def execute_with_pasta(
 
     # Pre-flight: check that forwarded ports are available on the host
     # pasta with --quiet silently fails if a port is already in use
-    _check_port_availability(nf)
+    try:
+        _check_port_availability(nf)
+    except BaseException:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
 
     # Print header (suppressed in quiet/detached mode)
     bwrap_cmd = prepare_bwrap_command(bwrap_cmd, tmp_dir)
@@ -176,11 +182,14 @@ def execute_with_pasta(
     sys.stderr.flush()
     if detach:
         return _run_detached(full_cmd, **run_kwargs)
-    if not use_pty:
-        return _run_without_pty(full_cmd, **run_kwargs)
-    # Use pty to run pasta - this prevents terminal corruption when bwrap
-    # --new-session receives SIGINT (a known bwrap issue #369)
-    return _run_with_pty(full_cmd, **run_kwargs)
+    try:
+        if not use_pty:
+            return _run_without_pty(full_cmd, **run_kwargs)
+        # Use pty to run pasta - this prevents terminal corruption when bwrap
+        # --new-session receives SIGINT (a known bwrap issue #369)
+        return _run_with_pty(full_cmd, **run_kwargs)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 def execute_with_audit(

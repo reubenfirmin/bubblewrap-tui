@@ -13,7 +13,7 @@ import shlex
 import sys
 import uuid
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
 
 from bui.core.command_execution import execute_sandbox
 from bui.core.compartments import (
@@ -180,6 +180,7 @@ def run_profile_command(
     use_pty: bool = True,
     quiet: bool = False,
     enable_join: bool = False,
+    execute_fn: Callable | None = None,
 ) -> None:
     """Load a profile, apply CLI overrides, and execute the sandboxed command."""
     config = load_profile(profile_path, command)
@@ -220,14 +221,17 @@ def run_profile_command(
     vfiles = setup_virtual_files(config)
     file_map = vfiles.get_file_map()
 
-    exec_kwargs: dict[str, bool] = {
-        "detach": detach,
-        "use_pty": use_pty,
-        "quiet": quiet,
-    }
+    exec_kwargs: dict[str, bool] = {}
+    if detach:
+        exec_kwargs["detach"] = True
+    if not use_pty:
+        exec_kwargs["use_pty"] = False
+    if quiet:
+        exec_kwargs["quiet"] = True
     if enable_join:
         exec_kwargs["enable_join"] = True
-    execute_sandbox(
+    runner = execute_fn if execute_fn is not None else execute_sandbox
+    runner(
         config,
         file_map if file_map else None,
         _build_bwrap_command,

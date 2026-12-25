@@ -112,14 +112,19 @@ def create_wrapper_script(
 
     wrapper_script_path = tmp_path / "wrapper.sh"
 
-    iptables_script = generate_init_script(
-        nf, iptables_path, ip6tables_path, is_multicall, dns_forwarding,
-    )
-
     # Start DNS proxy whenever hostname filtering is configured OR live control
     # is active with DNS forwarding (enabling live DNS logging and live allow/block).
     enable_dns_proxy = needs_dns_proxy(nf.hostname_filter) or (
         control_socket_path is not None and dns_forwarding is not None
+    )
+
+    iptables_script = generate_init_script(
+        nf,
+        iptables_path,
+        ip6tables_path,
+        is_multicall,
+        dns_forwarding,
+        force_dns_proxy=enable_dns_proxy,
     )
 
     dns_rules_path: Path | None = None
@@ -201,6 +206,7 @@ def create_wrapper_script(
             ctrl_parts.extend(["--dns-pid-file", shlex.quote(str(dns_pid_path))])
         if dns_log_path:
             ctrl_parts.extend(["--dns-log", shlex.quote(str(dns_log_path))])
+        ctrl_parts.extend(["--cleanup-dir", shlex.quote(str(tmp_path))])
         control_setup = f"\n# Start live network control server (outside bwrap mount namespace)\n{' '.join(ctrl_parts)} &\n"
 
     # The resolver file must exist before prepare_bwrap_command checks for it.

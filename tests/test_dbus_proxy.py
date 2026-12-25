@@ -17,7 +17,7 @@ from bui.core.compartments import (
     create_compartment,
     load_compartment,
 )
-from bui.core.dbus_proxy import (
+from bui.core.desktop.dbus_proxy import (
     DEFAULT_DBUS_TALK,
     DBusProxyError,
     DBusProxySession,
@@ -27,6 +27,7 @@ from bui.core.dbus_proxy import (
     validate_dbus_name,
 )
 from bui.core.model import SandboxConfig
+from bui.core.runtime_bindings import RuntimeBindings
 
 
 class TestDBusNameValidationAndArgs:
@@ -88,7 +89,7 @@ class TestDBusNameValidationAndArgs:
         assert not any("Terminal" in a for a in args)
 
     def test_missing_proxy_binary_raises_with_install_hint(self):
-        with patch("bui.core.dbus_proxy.find_dbus_proxy", return_value=None):
+        with patch("bui.core.desktop.dbus_proxy.find_dbus_proxy", return_value=None):
             with pytest.raises(DBusProxyError) as exc:
                 build_dbus_proxy_args("unix:path=/run/user/1000/bus", "/tmp/bus")
             assert "xdg-dbus-proxy" in str(exc.value)
@@ -127,11 +128,11 @@ class TestDBusSerializationSecurity:
         config = SandboxConfig(command=["app"])
         config.desktop.allow_dbus = True
 
-        file_map = {
-            "/dbus.sock": "/run/user/1000/bui/dbus-abc/bus",
-            "/dbus.sandbox_path": "/run/user/1000/bus",
-        }
-        args = BubblewrapSerializer(config).serialize(file_map=file_map)
+        bindings = RuntimeBindings(
+            dbus_proxy_socket="/run/user/1000/bui/dbus-abc/bus",
+            dbus_sandbox_path="/run/user/1000/bus",
+        )
+        args = BubblewrapSerializer(config).serialize(runtime_bindings=bindings)
         triples = list(zip(args, args[1:], args[2:]))
         assert ("--bind", "/run/user/1000/bui/dbus-abc/bus", "/run/user/1000/bus") in triples
         assert ("--bind", "/run/user/1000/bus", "/run/user/1000/bus") not in triples
@@ -174,9 +175,9 @@ class TestDBusProxySessionLifecycle:
         host_bus = tmp_path / "host-bus"
         host_bus.write_text("host")
 
-        with patch("bui.core.dbus_proxy.find_dbus_proxy", return_value=str(fake_proxy)), \
-             patch("bui.core.dbus_proxy.detect_dbus_session", return_value=[str(host_bus)]), \
-             patch("bui.core.dbus_proxy._create_proxy_dir", return_value=tmp_path / "proxy-run"):
+        with patch("bui.core.desktop.dbus_proxy.find_dbus_proxy", return_value=str(fake_proxy)), \
+             patch("bui.core.desktop.dbus_proxy.detect_dbus_session", return_value=[str(host_bus)]), \
+             patch("bui.core.desktop.dbus_proxy._create_proxy_dir", return_value=tmp_path / "proxy-run"):
             (tmp_path / "proxy-run").mkdir()
             session = DBusProxySession.start(talk=["org.example.Test"])
             assert session.socket_path.exists()
@@ -196,9 +197,9 @@ class TestDBusProxySessionLifecycle:
         proxy_dir = tmp_path / "proxy-fail"
         proxy_dir.mkdir()
 
-        with patch("bui.core.dbus_proxy.find_dbus_proxy", return_value=str(failing_proxy)), \
-             patch("bui.core.dbus_proxy.detect_dbus_session", return_value=[str(host_bus)]), \
-             patch("bui.core.dbus_proxy._create_proxy_dir", return_value=proxy_dir):
+        with patch("bui.core.desktop.dbus_proxy.find_dbus_proxy", return_value=str(failing_proxy)), \
+             patch("bui.core.desktop.dbus_proxy.detect_dbus_session", return_value=[str(host_bus)]), \
+             patch("bui.core.desktop.dbus_proxy._create_proxy_dir", return_value=proxy_dir):
             with pytest.raises(DBusProxyError) as exc:
                 DBusProxySession.start()
             assert "boom" in str(exc.value)
@@ -210,13 +211,13 @@ class TestDBusProxySessionLifecycle:
         mock_session.socket_path = tmp_path / "proxy-bus"
         mock_session.sandbox_socket_path = "/run/user/1000/bus"
 
-        captured_maps: list[dict[str, str] | None] = []
+        captured_sockets: list[str | None] = []
 
         def fake_direct(cfg, fmap, build_fn, *args, **kwargs):
-            captured_maps.append(fmap)
+            captured_sockets.append(cfg.runtime_bindings.dbus_proxy_socket if cfg.runtime_bindings else None)
             return 0
 
-        with patch("bui.core.dbus_proxy.DBusProxySession.start", return_value=mock_session) as mock_start, \
+        with patch("bui.core.desktop.dbus_proxy.DBusProxySession.start", return_value=mock_session) as mock_start, \
              patch("bui.core.command_execution._execute_direct", side_effect=fake_direct):
             with pytest.raises(SystemExit) as exc:
                 execute_sandbox(
@@ -231,7 +232,8 @@ class TestDBusProxySessionLifecycle:
         assert exc.value.code == 0
         mock_start.assert_called_once()
         mock_session.stop.assert_called_once()
-        assert captured_maps[0]["/dbus.sock"] == str(tmp_path / "proxy-bus")
+        assert captured_sockets[0] == str(tmp_path / "proxy-bus")
+        assert minimal_config.runtime_bindings is None
 
     def test_execute_sandbox_detached_hands_over_hold_fd(self, minimal_config, tmp_path):
         minimal_config.desktop.allow_dbus = True
@@ -246,7 +248,7 @@ class TestDBusProxySessionLifecycle:
             captured_kwargs.append(kwargs)
             return 0
 
-        with patch("bui.core.dbus_proxy.DBusProxySession.start", return_value=mock_session), \
+        with patch("bui.core.desktop.dbus_proxy.DBusProxySession.start", return_value=mock_session), \
              patch("bui.core.command_execution._execute_direct", side_effect=fake_direct):
             with pytest.raises(SystemExit) as exc:
                 execute_sandbox(

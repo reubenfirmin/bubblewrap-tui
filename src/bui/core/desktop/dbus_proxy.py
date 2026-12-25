@@ -23,7 +23,7 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from bui.core.detection import detect_dbus_session, get_runtime_dir
+from bui.core.detection import detect_dbus_session, format_package_install_hint, get_runtime_dir
 
 log = logging.getLogger(__name__)
 
@@ -56,26 +56,7 @@ def check_dbus_proxy() -> bool:
 
 def get_dbus_proxy_install_instructions() -> str:
     """Return distro-appropriate install instructions for ``xdg-dbus-proxy``."""
-    os_release = Path("/etc/os-release")
-    distro_id = ""
-    if os_release.exists():
-        try:
-            for line in os_release.read_text().splitlines():
-                if line.startswith("ID="):
-                    distro_id = line.split("=", 1)[1].strip().strip('"').lower()
-                    break
-        except OSError:
-            pass
-
-    if distro_id in ("ubuntu", "debian", "pop", "linuxmint"):
-        return "sudo apt install xdg-dbus-proxy"
-    if distro_id in ("fedora", "rhel", "centos", "rocky", "alma"):
-        return "sudo dnf install xdg-dbus-proxy"
-    if distro_id in ("arch", "manjaro", "endeavouros", "cachyos"):
-        return "sudo pacman -S xdg-dbus-proxy"
-    if distro_id in ("opensuse", "opensuse-tumbleweed", "opensuse-leap"):
-        return "sudo zypper install xdg-dbus-proxy"
-    return "Install the 'xdg-dbus-proxy' package using your distribution's package manager."
+    return format_package_install_hint("xdg-dbus-proxy")
 
 
 def validate_dbus_name(name: str) -> str:

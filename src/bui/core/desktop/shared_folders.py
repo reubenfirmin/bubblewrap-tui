@@ -19,6 +19,7 @@ from pathlib import Path
 
 from bui.core.compartments import get_compartment_dir
 from bui.core.detection import RuntimeDirError, get_runtime_dir
+from bui.core.fileutils import safe_rmtree
 
 SANDBOX_SHARED_DIR = "/home/sandbox/shared"
 
@@ -134,30 +135,7 @@ class SharedFolderBridge:
         target = self.host_dir / entry_name
         if not target.exists() and not target.is_symlink():
             return False
-        if target.is_symlink() or target.is_file():
-            try:
-                os.chmod(target, 0o600)
-            except OSError:
-                pass
-            target.unlink()
-            return True
-
-        # Make directories owner-writable before removing
-        for root, dirs, files in os.walk(target, topdown=True, followlinks=False):
-            rp = Path(root)
-            try:
-                os.chmod(rp, 0o700)
-            except OSError:
-                pass
-            for f in files:
-                fp = rp / f
-                if not fp.is_symlink():
-                    try:
-                        os.chmod(fp, 0o600)
-                    except OSError:
-                        pass
-            dirs[:] = [d for d in dirs if not (rp / d).is_symlink()]
-        shutil.rmtree(target)
+        safe_rmtree(target)
         return True
 
     def list_shared(self) -> list[str]:

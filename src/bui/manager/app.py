@@ -2,17 +2,12 @@
 
 from __future__ import annotations
 
-import argparse
 import shlex
-import shutil
-import subprocess
-import sys
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from rich.text import Text
-from textual import on
+from textual import on, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal
@@ -20,7 +15,6 @@ from textual.widgets import Button, DataTable, Footer, Header, Static
 
 from bui import BUI_VERSION
 from bui.core.compartments import (
-    Compartment,
     CompartmentError,
     clone_compartment,
     create_compartment,
@@ -28,7 +22,6 @@ from bui.core.compartments import (
     list_compartments,
     reset_compartment,
 )
-from bui.core.desktop import BUI_APPLICATIONS_DIR, COLOR_HEX
 from bui.core.model.bound_directory import BoundDirectory
 from bui.core.net import NetControlError, connect_instance_net_control
 from bui.core.profiles import BUI_PROFILES_DIR, Profile
@@ -42,6 +35,7 @@ from bui.core.runtime import (
     pause_instance,
     resume_instance,
 )
+from bui.manager.cli import create_parser, install_manager_desktop_entry, main
 from bui.manager.inspector import CompartmentInspectorScreen
 from bui.manager.modals import (
     CloneCompartmentModal,
@@ -49,87 +43,22 @@ from bui.manager.modals import (
     LaunchCommandModal,
     NewCompartmentModal,
 )
+from bui.manager.models import (
+    CompartmentRowData,
+    color_badge as _color_badge,
+    spawn_compartment_launcher,
+    status_badge as _status_badge,
+)
 
 MANAGER_CSS = (Path(__file__).parent / "styles.css").read_text(encoding="utf-8")
 
-
-@dataclass
-class CompartmentRowData:
-    """Aggregated view-model combining a Compartment with its live snapshots."""
-
-    compartment: Compartment
-    snapshots: list[InstanceSnapshot] = field(default_factory=list)
-    net_cut: bool = False
-    has_net_control: bool = False
-
-    @property
-    def status(self) -> str:
-        if not self.snapshots:
-            return "stopped"
-        if all(s.status == "paused" for s in self.snapshots):
-            return "paused"
-        return "running"
-
-    @property
-    def process_count(self) -> int:
-        return sum(len(s.processes) for s in self.snapshots)
-
-    @property
-    def memory_bytes(self) -> int:
-        return sum(s.memory_bytes for s in self.snapshots)
-
-    @property
-    def cpu_usage_usec(self) -> int | None:
-        vals = [s.cpu_usage_usec for s in self.snapshots if s.cpu_usage_usec is not None]
-        return sum(vals) if vals else None
-
-    @property
-    def network_mode(self) -> str:
-        if self.snapshots:
-            return self.snapshots[0].instance.network_mode
-        net = self.compartment.network
-        if net.share_net is False:
-            return "offline"
-        if net.network_mode:
-            return net.network_mode
-        return "policy"
-
-
-def _status_badge(status: str) -> Text:
-    if status == "running":
-        return Text("● Running", style="bold #22C55E")
-    if status == "paused":
-        return Text("⏸ Paused", style="bold #EAB308")
-    return Text("○ Stopped", style="dim")
-
-
-def _color_badge(color: str) -> Text:
-    hex_col = COLOR_HEX.get(color, "#3B82F6")
-    return Text(f"● {color}", style=f"bold {hex_col}")
-
-
-def install_manager_desktop_entry(
-    *,
-    applications_dir: Path | None = None,
-    exec_cmd: str = "bui-manager",
-) -> Path:
-    """Create a `.desktop` launcher so the Host Admin TUI can be launched from desktop menus."""
-    apps_dir = applications_dir if applications_dir is not None else BUI_APPLICATIONS_DIR
-    apps_dir.mkdir(parents=True, exist_ok=True, mode=0o755)
-    desktop_path = apps_dir / "bui-manager.desktop"
-    content = (
-        "[Desktop Entry]\n"
-        "Version=1.0\n"
-        "Type=Application\n"
-        "Name=bui Compartment Manager\n"
-        "Comment=Qubes-style sandbox and compartment manager for Bubblewrap\n"
-        f"Exec={exec_cmd}\n"
-        "Terminal=true\n"
-        "Categories=System;Security;Utility;\n"
-        "Keywords=sandbox;bubblewrap;qubes;bui;compartments;\n"
-    )
-    desktop_path.write_text(content, encoding="utf-8")
-    return desktop_path
+__all__ = [
+    "CompartmentManagerApp",
+    "CompartmentRowData",
+    "create_parser",
+    "install_manager_desktop_entry",
+    "main",
+]
 
 
 class CompartmentManagerApp(App):
@@ -220,7 +149,7 @@ class CompartmentManagerApp(App):
         )
         self.refresh_compartments()
         if self.refresh_interval > 0:
-            self.set_interval(self.refresh_interval, self.refresh_compartments)
+            self.set_interval(self.refresh_interval, self._poll_compartments_bg)
 
     def _set_status(self, message: str) -> None:
         self.query_one("#status-bar", Static).update(message)
@@ -238,10 +167,8 @@ class CompartmentManagerApp(App):
         name = self._get_selected_name()
         return self._rows.get(name) if name else None
 
-    def refresh_compartments(self) -> None:
-        """Reload compartments and live cgroup/proc snapshots, preserving row selection."""
-        prev_selected = self._get_selected_name()
-
+    def _collect_rows_data(self) -> tuple[dict[str, CompartmentRowData], list[str]]:
+        """Collect compartments, live snapshots, and network cut state (thread-safe)."""
         compartments = list_compartments(base_dir=self.base_dir)
         snapshots = inspect_all_running(
             prune_stale=True,
@@ -255,13 +182,13 @@ class CompartmentManagerApp(App):
             if key:
                 by_comp.setdefault(key, []).append(snap)
 
-        self._rows = {}
+        rows: dict[str, CompartmentRowData] = {}
         for c in compartments:
             snaps = by_comp.get(c.name, [])
             net_cut = False
             has_net_ctrl = False
             for snap in snaps:
-                if snap.instance.net_control_socket:
+                if snap.instance.net_control_socket and snap.status != "paused":
                     try:
                         client = connect_instance_net_control(snap.instance)
                         client.timeout = 0.35
@@ -271,13 +198,22 @@ class CompartmentManagerApp(App):
                             net_cut = True
                     except NetControlError:
                         pass
-            self._rows[c.name] = CompartmentRowData(
+            rows[c.name] = CompartmentRowData(
                 compartment=c,
                 snapshots=snaps,
                 net_cut=net_cut,
                 has_net_control=has_net_ctrl,
             )
-        self._row_order = [c.name for c in compartments]
+        return rows, [c.name for c in compartments]
+
+    def _apply_rows_data(
+        self,
+        rows: dict[str, CompartmentRowData],
+        row_order: list[str],
+    ) -> None:
+        prev_selected = self._get_selected_name()
+        self._rows = rows
+        self._row_order = row_order
 
         table = self.query_one("#compartments-table", DataTable)
         empty = self.query_one("#empty-state", Static)
@@ -312,7 +248,6 @@ class CompartmentManagerApp(App):
                     key=comp.name,
                 )
 
-            # Restore cursor on previously selected compartment if still present
             target_idx = 0
             if prev_selected and prev_selected in self._row_order:
                 target_idx = self._row_order.index(prev_selected)
@@ -320,6 +255,17 @@ class CompartmentManagerApp(App):
 
         self._update_summary_bar()
         self._update_selected_details()
+
+    @work(thread=True, exclusive=True, group="dashboard-poll")
+    def _poll_compartments_bg(self) -> None:
+        """Background worker polling compartments + sockets off the Textual event loop."""
+        rows, order = self._collect_rows_data()
+        self.call_from_thread(self._apply_rows_data, rows, order)
+
+    def refresh_compartments(self) -> None:
+        """Reload compartments and live cgroup/proc snapshots, preserving row selection."""
+        rows, order = self._collect_rows_data()
+        self._apply_rows_data(rows, order)
 
     def _update_summary_bar(self) -> None:
         total = len(self._rows)
@@ -496,10 +442,10 @@ class CompartmentManagerApp(App):
         if row is None:
             self._set_status("No compartment selected")
             return
-        controllable = [s for s in row.snapshots if s.instance.net_control_socket]
+        controllable = [s for s in row.snapshots if s.instance.net_control_socket and s.status != "paused"]
         if not controllable:
             self._set_status(
-                f"No live network controller for '{row.compartment.name}' (requires running pasta filter)"
+                f"No live network controller for '{row.compartment.name}' (requires running, unpaused pasta filter)"
             )
             return
 
@@ -643,28 +589,15 @@ class CompartmentManagerApp(App):
         bind_cwd: bool = False,
     ) -> None:
         """Invoke ``bui-launch`` (detached in background or suspended in foreground)."""
-        launcher = shutil.which("bui-launch")
-        base_cmd = [launcher] if launcher else [sys.executable, "-m", "bui.core.launch"]
-        full_cmd = [*base_cmd, compartment]
-        if detach:
-            full_cmd.append("--detach")
-        if bind_cwd:
-            full_cmd.append("--bind-cwd")
-        full_cmd.extend(["--", *command])
-
-        if detach:
-            res = subprocess.run(full_cmd, capture_output=True, text=True)
-            if res.returncode != 0:
-                err = res.stderr.strip() or f"exit code {res.returncode}"
-                self._set_status(f"Launch failed: {err}")
-            else:
-                self._set_status(f"Launched in '{compartment}': {' '.join(command)}")
-            self.refresh_compartments()
-        else:
-            with self.suspend():
-                subprocess.run(full_cmd)
-            self.refresh_compartments()
-            self._set_status(f"Session exited in '{compartment}'")
+        _ok, msg = spawn_compartment_launcher(
+            compartment,
+            command,
+            detach=detach,
+            bind_cwd=bind_cwd,
+            suspend_ctx=None if detach else self.suspend(),
+        )
+        self.refresh_compartments()
+        self._set_status(msg)
 
     def action_open_shell(self) -> None:
         row = self._get_selected_row()
@@ -698,46 +631,6 @@ class CompartmentManagerApp(App):
             )
 
         self.push_screen(LaunchCommandModal(name), _handle_result)
-
-
-def create_parser() -> argparse.ArgumentParser:
-    """Create argument parser for ``bui-manager``."""
-    parser = argparse.ArgumentParser(
-        prog="bui-manager",
-        description="Qubes-style Compartment Manager TUI for bui.",
-    )
-    parser.add_argument(
-        "--version",
-        action="version",
-        version=f"bui-manager {BUI_VERSION}",
-    )
-    parser.add_argument(
-        "--refresh",
-        type=float,
-        default=2.0,
-        metavar="SECONDS",
-        help="Live refresh interval in seconds (default: 2.0)",
-    )
-    parser.add_argument(
-        "--install-desktop",
-        action="store_true",
-        help="Install a .desktop launcher for bui Compartment Manager in ~/.local/share/applications",
-    )
-    return parser
-
-
-def main(argv: list[str] | None = None) -> None:
-    """Main entry point for ``bui-manager``."""
-    parser = create_parser()
-    args = parser.parse_args(argv)
-
-    if args.install_desktop:
-        path = install_manager_desktop_entry()
-        print(f"Installed desktop entry: {path}")
-        sys.exit(0)
-
-    app = CompartmentManagerApp(refresh_interval=args.refresh)
-    app.run()
 
 
 if __name__ == "__main__":

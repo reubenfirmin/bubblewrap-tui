@@ -2,8 +2,18 @@
 
 from __future__ import annotations
 
+import json
 import os
+import shutil
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
+
+
+def utc_now_iso() -> str:
+    """Return current UTC timestamp in ISO-8601 format (second precision)."""
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
 
 def write_file_atomic(path: Path, content: str, mode: int) -> None:
@@ -26,3 +36,56 @@ def write_file_atomic(path: Path, content: str, mode: int) -> None:
         os.write(fd, content.encode())
     finally:
         os.close(fd)
+
+
+def atomic_write_json(path: Path, data: dict[str, Any], mode: int = 0o600) -> None:
+    """Atomically write JSON with secure permissions via temp file + ``os.replace``."""
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    tmp_path = path.parent / f".{path.name}.{uuid.uuid4().hex[:8]}.tmp"
+    content = json.dumps(data, indent=2) + "\n"
+    try:
+        write_file_atomic(tmp_path, content, mode)
+        os.replace(tmp_path, path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def safe_rmtree(path: Path) -> None:
+    """Remove a file, symlink, or directory tree without following symlinks outside it.
+
+    Ensures owner rwx permissions on real directories (and owner rw on real files)
+    before deletion so read-only trees created inside a sandbox can always be removed.
+    """
+    if not path.exists() and not path.is_symlink():
+        return
+    if path.is_symlink() or path.is_file():
+        if not path.is_symlink():
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+        path.unlink()
+        return
+
+    for root, dirs, files in os.walk(path, topdown=True, followlinks=False):
+        root_path = Path(root)
+        try:
+            st = root_path.lstat()
+            if st.st_mode & 0o700 != 0o700:
+                os.chmod(root_path, (st.st_mode & 0o7777) | 0o700)
+        except OSError:
+            pass
+        for name in files:
+            fp = root_path / name
+            if not fp.is_symlink():
+                try:
+                    fst = fp.lstat()
+                    if fst.st_mode & 0o600 != 0o600:
+                        os.chmod(fp, (fst.st_mode & 0o7777) | 0o600)
+                except OSError:
+                    pass
+        # Never descend into symlinked directories
+        dirs[:] = [d for d in dirs if not (root_path / d).is_symlink()]
+
+    shutil.rmtree(path)

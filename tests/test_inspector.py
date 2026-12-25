@@ -319,3 +319,29 @@ class TestRuntimeCLI:
         with patch.object(sys, "argv", ["bui", "--", "kill", "-0", "1"]):
             parsed = cli.parse_args()
             assert parsed.command == ["kill", "-0", "1"]
+
+    def test_collect_descendant_pids_uses_task_children_without_full_proc_scan(self, tmp_path):
+        from bui.core.runtime.inspector import _collect_descendant_pids
+
+        proc_root = tmp_path / "proc"
+        # Seed PID 100 -> child 101 via task/100/children
+        (proc_root / "100" / "task" / "100").mkdir(parents=True)
+        (proc_root / "100" / "task" / "100" / "children").write_text("101\n")
+        (proc_root / "101" / "task" / "101").mkdir(parents=True)
+        (proc_root / "101" / "task" / "101" / "children").write_text("")
+        # Unrelated host PID 999 with an unreadable status directory (would blow up or slow down full scan)
+        (proc_root / "999").mkdir(parents=True)
+        (proc_root / "999" / "status").mkdir()
+
+        orig_iterdir = Path.iterdir
+        iterated_paths: list[Path] = []
+
+        def _spy_iterdir(self_path: Path):
+            iterated_paths.append(self_path)
+            return orig_iterdir(self_path)
+
+        with patch.object(Path, "iterdir", _spy_iterdir):
+            pids = _collect_descendant_pids([100], proc_root=proc_root)
+            assert pids == [100, 101]
+            # Verify proc_root itself was NEVER iterated when task/*/children existed
+            assert proc_root not in iterated_paths

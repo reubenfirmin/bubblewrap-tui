@@ -379,3 +379,54 @@ def bind_command_executable(config: SandboxConfig) -> None:
     if not is_path_covered(resolved_path, config.bound_dirs):
         config.bound_dirs.append(BoundDirectory(path=resolved_path, readonly=True))
     config.command[0] = str(resolved_path)
+
+
+def format_package_install_hint(package: str, *, distro: str | None = None) -> str:
+    """Return a distro-appropriate package-manager install command for ``package``."""
+    distro_id = (distro or "").strip().lower()
+    if not distro_id:
+        os_release = Path("/etc/os-release")
+        if os_release.exists():
+            try:
+                for line in os_release.read_text().splitlines():
+                    if line.startswith("ID="):
+                        distro_id = line.split("=", 1)[1].strip().strip('"').lower()
+                        break
+            except OSError:
+                pass
+
+    templates = {
+        "fedora": f"sudo dnf install {package}",
+        "rhel": f"sudo dnf install {package}",
+        "centos": f"sudo dnf install {package}",
+        "rocky": f"sudo dnf install {package}",
+        "alma": f"sudo dnf install {package}",
+        "debian": f"sudo apt install {package}",
+        "ubuntu": f"sudo apt install {package}",
+        "pop": f"sudo apt install {package}",
+        "linuxmint": f"sudo apt install {package}",
+        "arch": f"sudo pacman -S {package}",
+        "manjaro": f"sudo pacman -S {package}",
+        "endeavouros": f"sudo pacman -S {package}",
+        "cachyos": f"sudo pacman -S {package}",
+        "opensuse": f"sudo zypper install {package}",
+        "opensuse-leap": f"sudo zypper install {package}",
+        "opensuse-tumbleweed": f"sudo zypper install {package}",
+        "gentoo": f"sudo emerge {package}",
+        "alpine": f"sudo apk add {package}",
+        "void": f"sudo xbps-install {package}",
+        "nixos": f"nix-env -iA nixpkgs.{package}",
+    }
+    if distro_id in templates:
+        return templates[distro_id]
+
+    for binary, cmd in (
+        ("apt", f"sudo apt install {package}"),
+        ("dnf", f"sudo dnf install {package}"),
+        ("pacman", f"sudo pacman -S {package}"),
+        ("zypper", f"sudo zypper install {package}"),
+    ):
+        if shutil.which(binary):
+            return cmd
+
+    return f"Install {package} using your package manager"

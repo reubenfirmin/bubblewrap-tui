@@ -32,14 +32,14 @@ from bui.core.runtime.join import (
 )
 from bui.core.runtime.join_helper import serve_join_socket
 from bui.core.runtime.registry import RunningInstance, register_running_instance
-from bui.core.shared_folders import (
+from bui.core.desktop.shared_folders import (
     DOCUMENT_PORTAL_DBUS_TALK,
     SharedFolderBridge,
     SharedFolderError,
     detect_document_portal,
     get_document_portal_dbus_rules,
 )
-from bui.core.wayland_security import (
+from bui.core.desktop.wayland_security import (
     SECURITY_CONTEXT_INTERFACE,
     WaylandSecurityContextSession,
     _wl_pack_msg,
@@ -47,6 +47,7 @@ from bui.core.wayland_security import (
     _wl_unpack_string,
     detect_wayland_security_context,
 )
+from bui.core.runtime_bindings import RuntimeBindings
 
 
 class TestSharedNamespaceJoining:
@@ -121,10 +122,12 @@ class TestSharedNamespaceJoining:
         helper_src = Path(__file__).parent.parent / "src" / "bui" / "core" / "runtime" / "join_helper.py"
 
         cfg = SandboxConfig(command=["/bin/bash", "-i"])
-        cmd = BubblewrapSerializer(cfg).serialize({
-            "/join.dir": str(join_dir),
-            "/join.helper": str(helper_src),
-        })
+        cmd = BubblewrapSerializer(cfg).serialize(
+            runtime_bindings=RuntimeBindings(
+                join_dir=str(join_dir),
+                join_helper=str(helper_src),
+            )
+        )
 
         # Helper dir mounted RW, helper script mounted RO so sandbox cannot tamper with it
         assert ["--bind", str(join_dir), SANDBOX_JOIN_DIR] == cmd[cmd.index("--bind") : cmd.index("--bind") + 3]
@@ -134,8 +137,57 @@ class TestSharedNamespaceJoining:
 
         sep = cmd.index("--")
         wrapped = cmd[sep + 1 :]
-        assert wrapped[1:5] == [SANDBOX_JOIN_HELPER, "--socket", SANDBOX_JOIN_SOCKET, "--"]
-        assert wrapped[5:] == ["/bin/bash", "-i"]
+        assert wrapped[0] in ("/usr/bin/python3", "python3")
+        assert wrapped[1:6] == ["-I", SANDBOX_JOIN_HELPER, "--socket", SANDBOX_JOIN_SOCKET, "--"]
+        assert wrapped[6:] == ["/bin/bash", "-i"]
+
+    def test_join_client_caps_response_size_and_rejects_raw_tty_without_pty(self, tmp_path):
+        sock_path = tmp_path / "evil.sock"
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(sock_path))
+        srv.listen(2)
+
+        def _flood_server():
+            conn, _ = srv.accept()
+            with conn:
+                conn.recvmsg(4096, socket.CMSG_SPACE(16))
+                try:
+                    # Stream >64 KiB without newline to simulate hostile sandbox DoS
+                    conn.sendall(b"A" * 80000)
+                except OSError:
+                    pass
+
+        t = threading.Thread(target=_flood_server, daemon=True)
+        t.start()
+        try:
+            in_r, in_w = os.pipe()
+            out_r, out_w = os.pipe()
+            err_r, err_w = os.pipe()
+            try:
+                client = NamespaceJoinClient(sock_path)
+                with pytest.raises(NamespaceJoinError, match="byte limit"):
+                    client.run(["id"], use_pty=False, stdio_fds=(in_r, out_w, err_w))
+            finally:
+                for fd in (in_r, in_w, out_r, out_w, err_r, err_w):
+                    os.close(fd)
+        finally:
+            t.join(timeout=2)
+            srv.close()
+
+        # Under --no-pty, passing a raw host TTY FD must be rejected (TIOCSTI defense)
+        class _FakeStream:
+            def __init__(self, fd: int) -> None:
+                self._fd = fd
+
+            def fileno(self) -> int:
+                return self._fd
+
+        with patch("bui.core.runtime.join.sys.stdin", _FakeStream(0)), \
+             patch("bui.core.runtime.join.sys.stdout", _FakeStream(1)), \
+             patch("bui.core.runtime.join.sys.stderr", _FakeStream(2)), \
+             patch("bui.core.runtime.join.os.isatty", return_value=True):
+            with pytest.raises(NamespaceJoinError, match="raw host TTY"):
+                NamespaceJoinClient(sock_path).run(["id"], use_pty=False)
 
     def test_nsenter_fallback_and_cli_shell_join(self, tmp_path):
         rdir = tmp_path / "running"

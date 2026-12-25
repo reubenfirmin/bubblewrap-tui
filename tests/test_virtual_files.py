@@ -236,3 +236,17 @@ class TestVirtualFileManagerCleanup:
         with patch("bui.core.virtual_files.write_file_atomic", side_effect=OSError("Permission denied")):
             with pytest.raises(OSError, match="Permission denied"):
                 manager.add_file("content", "/etc/passwd", "Test")
+
+    def test_add_binary_file_is_atomic_readonly_and_exclusive(self):
+        """add_binary_file uses O_CREAT|O_EXCL mode 0o444 and cleans up on collision."""
+        manager = VirtualFileManager()
+        try:
+            path = Path(manager.add_binary_file(b"\x01\x02\x03", "/seccomp.bpf", "BPF"))
+            assert path.read_bytes() == b"\x01\x02\x03"
+            assert (path.stat().st_mode & 0o777) == 0o444
+
+            with pytest.raises(FileExistsError):
+                manager.add_binary_file(b"\x04", "/seccomp.bpf", "Duplicate")
+            assert not os.path.exists(manager.tmp_dir)
+        finally:
+            manager.cleanup()

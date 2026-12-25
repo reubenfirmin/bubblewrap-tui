@@ -20,6 +20,7 @@ Architecture:
 from __future__ import annotations
 
 import ipaddress
+import json
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -148,8 +149,8 @@ def generate_dns_proxy_script(
         upstream_port=upstream_port,
         mode=mode,
         hosts=repr(hosts),
-        rules_file=rules_file.replace("\\", "\\\\").replace('"', '\\"'),
-        log_file=log_file.replace("\\", "\\\\").replace('"', '\\"'),
+        rules_file=json.dumps(rules_file),
+        log_file=json.dumps(log_file),
     )
 
 

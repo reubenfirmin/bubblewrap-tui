@@ -240,3 +240,30 @@ class TestShimCLI:
         with patch.object(sys, "argv", ["bui", "--", "shim"]):
             parsed = cli.parse_args()
             assert parsed.command == ["shim"]
+
+    def test_force_replaces_symlink_atomically_without_clobbering_target(self, tmp_path):
+        comp_root = tmp_path / "compartments"
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        create_compartment("agents", base_dir=comp_root)
+
+        host_bin = tmp_path / "pi"
+        host_bin.write_text("#!/bin/sh\n")
+        host_bin.chmod(0o755)
+
+        victim = tmp_path / "victim.txt"
+        victim.write_text("DO NOT OVERWRITE")
+        symlink_path = bin_dir / "pi-link"
+        symlink_path.symlink_to(victim)
+
+        add_shim(
+            "agents",
+            str(host_bin),
+            shim_name="pi-link",
+            force=True,
+            base_dir=comp_root,
+            bin_dir=bin_dir,
+        )
+        assert victim.read_text() == "DO NOT OVERWRITE"
+        assert not symlink_path.is_symlink()
+        assert is_bui_shim(symlink_path)

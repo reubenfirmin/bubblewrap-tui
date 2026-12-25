@@ -94,7 +94,10 @@ def check_iptables() -> bool:
 
 
 def generate_iptables_rules(
-    nf: NetworkFilter, dns_forwarding: "DNSForwarding | None" = None,
+    nf: NetworkFilter,
+    dns_forwarding: "DNSForwarding | None" = None,
+    *,
+    force_dns_proxy: bool = False,
 ) -> tuple[list[str], list[str]]:
     """Generate iptables and ip6tables commands from filter config.
 
@@ -111,8 +114,8 @@ def generate_iptables_rules(
     v4_rules: list[str] = []
     v6_rules: list[str] = []
 
-    # Check if DNS proxy handles hostname filtering
-    dns_proxy_active = needs_dns_proxy(nf.hostname_filter)
+    # Check if DNS proxy handles hostname filtering (or live DNS control/logging)
+    dns_proxy_active = force_dns_proxy or needs_dns_proxy(nf.hostname_filter)
 
     # Collect all IPs to allow/block
     v4_allow: list[str] = []
@@ -181,11 +184,15 @@ def generate_iptables_rules(
     # Pasta translates just these DNS destinations to host resolvers. Permit
     # UDP and TCP DNS before the blacklist, and reserve every other port on
     # the alias so it cannot accidentally expose a host or LAN service.
+    # When dns_proxy_active is True, require SO_MARK 0x53 (which requires
+    # CAP_NET_ADMIN in pasta's userns and cannot be forged by sandboxed apps
+    # inside bwrap --unshare-user) so sandboxed code cannot bypass the proxy.
     if dns_forwarding:
+        mark_clause = " -m mark --mark 0x53" if dns_proxy_active else ""
         for address, _ in dns_forwarding.servers:
             rules, tool = (v6_rules, "ip6tables") if is_ipv6(address) else (v4_rules, "iptables")
             for protocol in ("udp", "tcp"):
-                rules.append(f"{tool} -A OUTPUT -d {address} -p {protocol} --dport 53 -j ACCEPT")
+                rules.append(f"{tool} -A OUTPUT -d {address} -p {protocol} --dport 53{mark_clause} -j ACCEPT")
             rules.append(f"{tool} -A OUTPUT -d {address} -j DROP")
 
     # 2. If DNS proxy is active, allow DNS traffic to loopback before any blocks
@@ -246,6 +253,8 @@ def generate_init_script(
     ip6tables_path: str | None,
     is_multicall: bool,
     dns_forwarding: "DNSForwarding | None" = None,
+    *,
+    force_dns_proxy: bool = False,
 ) -> str:
     """Generate an init script that sets up iptables rules.
 
@@ -261,7 +270,11 @@ def generate_init_script(
     Returns:
         Shell script content as a string.
     """
-    v4_rules, v6_rules = generate_iptables_rules(nf, dns_forwarding)
+    v4_rules, v6_rules = generate_iptables_rules(
+        nf,
+        dns_forwarding,
+        force_dns_proxy=force_dns_proxy,
+    )
 
     lines = []
 

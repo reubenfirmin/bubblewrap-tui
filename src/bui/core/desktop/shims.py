@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import re
 import shlex
-import shutil
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -15,6 +15,7 @@ from bui.core.compartments import (
     load_compartment,
     save_compartment,
 )
+from bui.core.fileutils import write_file_atomic
 
 BUI_BIN_DIR = Path.home() / ".local" / "bin"
 SHIM_MARKER_PREFIX = "# bui-managed-shim:"
@@ -254,8 +255,15 @@ def add_shim(
         extra_env=extra_env,
         launcher_bin=launcher_bin,
     )
-    shim_path.write_text(content, encoding="utf-8")
-    shim_path.chmod(0o755)
+    # Atomic write + os.replace ensures --force replaces a symlink itself rather than
+    # following it and clobbering an unrelated target file.
+    tmp_shim = target_bin_dir / f".{final_name}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        write_file_atomic(tmp_shim, content, 0o755)
+        os.replace(tmp_shim, shim_path)
+    except Exception:
+        tmp_shim.unlink(missing_ok=True)
+        raise
 
     if final_name not in comp.launchers.shims:
         comp.launchers.shims.append(final_name)

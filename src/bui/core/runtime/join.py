@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import array
-import fcntl
 import io
 import json
 import os
@@ -21,10 +20,13 @@ from typing import Any
 
 from bui.core.runtime.inspector import inspect_instance
 from bui.core.runtime.registry import RunningInstance, get_running_dir
+from bui.core.tty import controlling_tty_fd as _controlling_tty_fd
+from bui.core.tty import copy_winsize as _copy_winsize
 
 SANDBOX_JOIN_DIR = "/run/bui-join"
 SANDBOX_JOIN_SOCKET = f"{SANDBOX_JOIN_DIR}/join.sock"
 SANDBOX_JOIN_HELPER = f"{SANDBOX_JOIN_DIR}/join_helper.py"
+MAX_JOIN_RESPONSE_BYTES = 65536
 
 
 class NamespaceJoinError(Exception):
@@ -39,25 +41,6 @@ def get_join_dir_path(instance_id: str, *, running_dir: Path | None = None) -> P
 def get_join_socket_path(instance_id: str, *, running_dir: Path | None = None) -> Path:
     """Return the host Unix socket path for an instance's join helper."""
     return get_join_dir_path(instance_id, running_dir=running_dir) / "join.sock"
-
-
-def _copy_winsize(src_fd: int, dst_fd: int) -> None:
-    try:
-        winsize = fcntl.ioctl(src_fd, termios.TIOCGWINSZ, b"\x00" * 8)
-        fcntl.ioctl(dst_fd, termios.TIOCSWINSZ, winsize)
-    except OSError:
-        pass
-
-
-def _controlling_tty_fd() -> int | None:
-    for stream in (sys.stdin, sys.stdout, sys.stderr):
-        try:
-            fd = stream.fileno()
-        except (io.UnsupportedOperation, OSError, ValueError):
-            continue
-        if os.isatty(fd):
-            return fd
-    return None
 
 
 class NamespaceJoinClient:
@@ -121,7 +104,15 @@ class NamespaceJoinClient:
             send_fds = (slave_fd, slave_fd, slave_fd)
             relay_pty = True
         else:
-            send_fds = (sys.stdin.fileno(), sys.stdout.fileno(), sys.stderr.fileno())
+            raw_fds = (sys.stdin.fileno(), sys.stdout.fileno(), sys.stderr.fileno())
+            # Refuse passing a raw host controlling TTY FD under --no-pty (prevents
+            # TIOCSTI terminal injection on kernels where legacy TIOCSTI is enabled).
+            if any(os.isatty(fd) for fd in raw_fds):
+                raise NamespaceJoinError(
+                    "Refusing to pass a raw host TTY under --no-pty (use default PTY mode "
+                    "or redirect stdio to pipes/files)."
+                )
+            send_fds = raw_fds
             relay_pty = False
 
         payload: dict[str, Any] = {"cmd": "exec", "argv": list(argv)}
@@ -158,6 +149,10 @@ class NamespaceJoinClient:
                     if not chunk:
                         break
                     resp_buf += chunk
+                    if len(resp_buf) > MAX_JOIN_RESPONSE_BYTES:
+                        raise NamespaceJoinError(
+                            f"Join helper response exceeded {MAX_JOIN_RESPONSE_BYTES} byte limit"
+                        )
             finally:
                 sock.close()
             return self._parse_exit_response(resp_buf)
@@ -213,6 +208,10 @@ class NamespaceJoinClient:
                     if not chunk:
                         break
                     resp_buf += chunk
+                    if len(resp_buf) > MAX_JOIN_RESPONSE_BYTES:
+                        raise NamespaceJoinError(
+                            f"Join helper response exceeded {MAX_JOIN_RESPONSE_BYTES} byte limit"
+                        )
                     if b"\n" in resp_buf:
                         break
         finally:

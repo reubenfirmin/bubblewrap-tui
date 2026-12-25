@@ -51,7 +51,7 @@ def compose_sandbox_tab(on_dev_mode_change: Callable[[str], None]) -> ComposeRes
                     # Detect what's available
                     display_info = detect_display_server()
                     dbus_paths = detect_dbus_session()
-                    from bui.core.dbus_proxy import check_dbus_proxy, get_dbus_proxy_install_instructions
+                    from bui.core.desktop.dbus_proxy import check_dbus_proxy, get_dbus_proxy_install_instructions
                     if not dbus_paths:
                         dbus_desc = "Not detected"
                     elif check_dbus_proxy():

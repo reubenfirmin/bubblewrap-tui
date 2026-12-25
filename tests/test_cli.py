@@ -1079,7 +1079,7 @@ class TestApplySandboxToOverlaysErrorHandling:
         config = SandboxConfig(command=["bash"])
         config.overlays = [OverlayConfig(source="/src", dest="/dest", mode="persistent")]
 
-        with patch("bui.cli.get_overlay_write_dir") as mock_get_dir:
+        with patch("bui.core.launch.get_overlay_write_dir") as mock_get_dir:
             mock_dir = tmp_path / "overlay"
             mock_get_dir.return_value = mock_dir
             with patch.object(Path, "mkdir", side_effect=PermissionError("Permission denied")):
@@ -1098,7 +1098,7 @@ class TestApplySandboxToOverlaysErrorHandling:
         config = SandboxConfig(command=["bash"])
         config.overlays = [OverlayConfig(source="/src", dest="/dest", mode="persistent")]
 
-        with patch("bui.cli.get_overlay_write_dir") as mock_get_dir:
+        with patch("bui.core.launch.get_overlay_write_dir") as mock_get_dir:
             mock_dir = tmp_path / "overlay"
             mock_get_dir.return_value = mock_dir
             with patch.object(Path, "mkdir", side_effect=OSError("Disk full")):

@@ -123,30 +123,49 @@ def test_launch_mounts_generated_resolver_and_forwards_host_dns(
         untrusted_config.network.hostname_mode = "whitelist"
         untrusted_config.network.hostname_hosts = ["example.org"]
 
-    assert execute_with_pasta(untrusted_config, None, build_network_command) == 0
     workdir, run = launch
+    captured: dict[str, object] = {}
+
+    def _inspect_during_run(cmd, **kwargs):
+        resolver = workdir / "resolv.conf"
+        captured["wrapper"] = Path(cmd[-1]).read_text()
+        captured["resolver_text"] = resolver.read_text()
+        captured["resolver_mode"] = resolver.stat().st_mode
+        captured["proxy_exists"] = (workdir / "dns_proxy.py").exists()
+        if captured["proxy_exists"]:
+            captured["proxy_text"] = (workdir / "dns_proxy.py").read_text()
+        return 0
+
+    run.side_effect = _inspect_during_run
+
+    assert execute_with_pasta(untrusted_config, None, build_network_command) == 0
+    # Foreground pasta temp dir cleaned up after exit
+    assert not workdir.exists()
+
     command = run.call_args.args[0]
     assert command[command.index("--dns-host") + 1] == "127.0.0.53"
-    wrapper = Path(command[-1]).read_text()
+    wrapper = str(captured["wrapper"])
     bwrap = shlex.split(next(line for line in wrapper.splitlines() if line.startswith("exec bwrap")))[1:]
     resolver = workdir / "resolv.conf"
     index = bwrap.index(str(resolver))
     assert bwrap[index - 1:index + 2] == ["--ro-bind", str(resolver), "/etc/resolv.conf"]
     assert index < bwrap.index("--")
     assert bwrap.count("/etc/resolv.conf") == 1
+    assert str(workdir) not in bwrap  # tmp_dir itself is NEVER bind-mounted into bwrap
     assert "/run/systemd/resolve/stub-resolv.conf" not in bwrap
     assert "/etc/nsswitch.conf" in bwrap
     assert "--share-net" not in bwrap and "--unshare-net" not in bwrap
-    assert resolver.stat().st_mode & 0o222 == 0
+    assert int(captured["resolver_mode"]) & 0o222 == 0
     address = dns.servers[0][0]
     if hostname_filter:
-        assert "nameserver 127.0.0.1" in resolver.read_text()
-        proxy = (workdir / "dns_proxy.py").read_text()
-        assert f'UPSTREAM_DNS = "{address}"' in proxy
+        assert "nameserver 127.0.0.1" in str(captured["resolver_text"])
+        assert f'UPSTREAM_DNS = "{address}"' in str(captured["proxy_text"])
         assert "--sport 53 -m conntrack --ctstate ESTABLISHED -j ACCEPT" in wrapper
+        # Direct DNS alias access restricted by kernel SO_MARK 0x53 when proxy is active
+        assert f"-d {address} -p udp --dport 53 -m mark --mark 0x53 -j ACCEPT" in wrapper
     else:
-        assert f"nameserver {address}" in resolver.read_text()
-        assert not (workdir / "dns_proxy.py").exists()
+        assert f"nameserver {address}" in str(captured["resolver_text"])
+        assert captured["proxy_exists"] is False
     assert "-A OUTPUT -d 127.0.0.0/8 -j DROP" in wrapper
 
 
@@ -154,9 +173,11 @@ def test_no_dns_forwarding_when_dns_is_disabled(monkeypatch, untrusted_config, l
     untrusted_config.network.bind_resolv_conf = False
     read = Mock(side_effect=AssertionError("DNS should not be read"))
     monkeypatch.setattr("bui.core.net.pasta_exec.read_dns_forwarding", read)
-    execute_with_pasta(untrusted_config, None, build_network_command)
     workdir, run = launch
-    assert not (workdir / "resolv.conf").exists()
+    had_resolv = []
+    run.side_effect = lambda cmd, **kwargs: (had_resolv.append((workdir / "resolv.conf").exists()), 0)[1]
+    execute_with_pasta(untrusted_config, None, build_network_command)
+    assert had_resolv == [False]
     assert "--dns-forward" not in run.call_args.args[0]
 
 

@@ -236,12 +236,20 @@ class TestPrepareBwrapCommand:
         result = prepare_bwrap_command(cmd, "/tmp/test")
         assert "--unshare-net" not in result
 
-    def test_adds_tmp_dir_bind(self):
-        """Adds --bind for temp directory."""
+    def test_does_not_bind_tmp_dir_and_mounts_only_resolv_conf(self, tmp_path):
+        """Never bind-mounts tmp_dir RW into bwrap; mounts only resolv.conf RO when present."""
         cmd = ["bwrap", "--ro-bind", "/usr", "/usr", "--", "bash"]
-        result = prepare_bwrap_command(cmd, "/tmp/bui-net-xyz")
-        assert "--bind" in result
-        assert "/tmp/bui-net-xyz" in result
+        result_no_resolv = prepare_bwrap_command(cmd, str(tmp_path))
+        assert "--bind" not in result_no_resolv
+        assert str(tmp_path) not in result_no_resolv
+
+        resolv = tmp_path / "resolv.conf"
+        resolv.write_text("nameserver 127.0.0.1\n")
+        result_with_resolv = prepare_bwrap_command(cmd, str(tmp_path))
+        assert "--bind" not in result_with_resolv
+        assert str(tmp_path) not in result_with_resolv
+        idx = result_with_resolv.index(str(resolv))
+        assert result_with_resolv[idx - 1 : idx + 2] == ["--ro-bind", str(resolv), "/etc/resolv.conf"]
 
     def test_keeps_unshare_user(self):
         """Keeps --unshare-user in command (needed for --disable-userns)."""
@@ -330,7 +338,7 @@ class TestExecuteWithPasta:
     @patch("bui.core.net.pasta_exec._run_with_pty")
     @patch("bui.core.commandoutput.print_execution_header")
     @patch("bui.core.net.pasta_exec.validate_filtering_requirements")
-    def test_creates_wrapper_script(
+    def test_creates_wrapper_script_and_cleans_up_on_foreground_exit(
         self,
         mock_validate,
         mock_print_header,
@@ -339,22 +347,29 @@ class TestExecuteWithPasta:
         mock_build_command,
         tmp_path,
     ):
-        """Creates wrapper script in temp directory."""
+        """Creates wrapper script in temp directory during run and cleans it up on exit."""
         mock_validate.return_value = (
             "/usr/bin/iptables",
             "/usr/bin/ip6tables",
             False,
         )
-        mock_run_pty.return_value = 0
+        run_dir = tmp_path / "bui-net-run"
+        run_dir.mkdir()
+        saw_wrapper = []
+
+        def _capture_run(cmd, **kwargs):
+            saw_wrapper.append((run_dir / "wrapper.sh").exists())
+            return 0
+
+        mock_run_pty.side_effect = _capture_run
 
         from bui.core.net.pasta_exec import execute_with_pasta
 
-        with patch("tempfile.mkdtemp", return_value=str(tmp_path)):
+        with patch("tempfile.mkdtemp", return_value=str(run_dir)):
             execute_with_pasta(minimal_config, None, mock_build_command)
 
-        # Wrapper script should be created
-        wrapper_path = tmp_path / "wrapper.sh"
-        assert wrapper_path.exists()
+        assert saw_wrapper == [True]
+        assert not run_dir.exists()
 
     @patch("bui.core.net.pasta_exec.validate_filtering_requirements")
     def test_handles_hostname_resolution_error(

@@ -150,11 +150,60 @@ def read_process_info(pid: int, *, proc_root: Path = Path("/proc")) -> ProcessIn
 
 
 def _collect_descendant_pids(seed_pids: list[int], *, proc_root: Path = Path("/proc")) -> list[int]:
-    """Collect seed PIDs and all descendants by walking /proc."""
-    seen: list[int] = []
-    queue = [p for p in seed_pids if p > 0]
+    """Collect seed PIDs and all descendants by walking ``/proc``.
 
-    # Build ppid -> children map as a fallback for kernels/threads without task/children
+    Prefers direct ``/proc/<pid>/task/*/children`` lookups (O(sandbox processes))
+    and only falls back to a full ``/proc`` PPid scan when ``children`` files
+    are unavailable.
+    """
+    seen: list[int] = []
+    seen_set: set[int] = set()
+    queue = [p for p in seed_pids if p > 0]
+    found_children_file = False
+
+    while queue:
+        cur = queue.pop(0)
+        if cur in seen_set:
+            continue
+        pid_dir = proc_root / str(cur)
+        if not pid_dir.exists():
+            continue
+        seen.append(cur)
+        seen_set.add(cur)
+
+        main_children = pid_dir / "task" / str(cur) / "children"
+        if main_children.exists():
+            found_children_file = True
+            try:
+                for tok in main_children.read_text().split():
+                    if tok.isdigit():
+                        cpid = int(tok)
+                        if cpid not in seen_set:
+                            queue.append(cpid)
+            except OSError:
+                pass
+
+        task_dir = pid_dir / "task"
+        if task_dir.exists():
+            try:
+                for t in task_dir.iterdir():
+                    if t.name == str(cur):
+                        continue
+                    cfile = t / "children"
+                    if cfile.exists():
+                        found_children_file = True
+                        for tok in cfile.read_text().split():
+                            if tok.isdigit():
+                                cpid = int(tok)
+                                if cpid not in seen_set:
+                                    queue.append(cpid)
+            except OSError:
+                pass
+
+    if found_children_file or not seen:
+        return seen
+
+    # Fallback for kernels without CONFIG_PROC_CHILDREN or minimal test /proc trees
     ppid_map: dict[int, list[int]] = {}
     if proc_root.exists():
         for entry in proc_root.iterdir():
@@ -170,32 +219,14 @@ def _collect_descendant_pids(seed_pids: list[int], *, proc_root: Path = Path("/p
             except (OSError, ValueError):
                 continue
 
-    while queue:
-        cur = queue.pop(0)
-        if cur in seen:
-            continue
-        if not (proc_root / str(cur)).exists():
-            continue
-        seen.append(cur)
-
-        # Direct task children files
-        task_dir = proc_root / str(cur) / "task"
-        if task_dir.exists():
-            try:
-                for t in task_dir.iterdir():
-                    cfile = t / "children"
-                    if cfile.exists():
-                        for tok in cfile.read_text().split():
-                            if tok.isdigit():
-                                cpid = int(tok)
-                                if cpid not in seen:
-                                    queue.append(cpid)
-            except OSError:
-                pass
-
+    fallback_queue = list(seen)
+    while fallback_queue:
+        cur = fallback_queue.pop(0)
         for cpid in ppid_map.get(cur, []):
-            if cpid not in seen:
-                queue.append(cpid)
+            if cpid not in seen_set and (proc_root / str(cpid)).exists():
+                seen.append(cpid)
+                seen_set.add(cpid)
+                fallback_queue.append(cpid)
 
     return seen
 

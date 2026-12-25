@@ -16,6 +16,7 @@ log = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from bui.core.model.sandbox_config import SandboxConfig
+    from bui.core.runtime_bindings import RuntimeBindings
 
 
 # Common capabilities that can be dropped, with descriptions
@@ -148,12 +149,19 @@ class BubblewrapSerializer:
 
         return args
 
-    def serialize(self, file_map: dict[str, str] | None = None) -> list[str]:
+    def serialize(
+        self,
+        file_map: dict[str, str] | None = None,
+        runtime_bindings: RuntimeBindings | None = None,
+    ) -> list[str]:
         """Build the complete bwrap command.
 
         Args:
             file_map: Optional mapping of dest_path -> source_file_path for virtual user files
+            runtime_bindings: Optional typed runtime sockets/helper bindings (defaults to
+                ``self.config.runtime_bindings``)
         """
+        bindings = runtime_bindings if runtime_bindings is not None else getattr(self.config, "runtime_bindings", None)
         args = ["bwrap"]
 
         # Get args from all groups
@@ -164,9 +172,9 @@ class BubblewrapSerializer:
             # Special handling for network group (needs network_filter)
             elif group.name == "network":
                 args.extend(self._get_network_args())
-            # Special handling for desktop group (needs optional xdg-dbus-proxy socket)
+            # Special handling for desktop group (needs optional D-Bus / Wayland sockets)
             elif group.name == "desktop":
-                args.extend(self._get_desktop_args(file_map))
+                args.extend(self._get_desktop_args(bindings))
             else:
                 args.extend(group.to_args())
 
@@ -183,10 +191,10 @@ class BubblewrapSerializer:
             args.extend(self._serialize_virtual_user_args(file_map))
 
         # Optional Bubblejail-style namespace join helper binds
-        join_dir = file_map.get("/join.dir") if file_map else None
-        join_helper = file_map.get("/join.helper") if file_map else None
+        join_dir = bindings.join_dir if bindings else None
+        join_helper = bindings.join_helper if bindings else None
         if join_dir and join_helper:
-            from bui.core.runtime.join import SANDBOX_JOIN_DIR, SANDBOX_JOIN_HELPER, SANDBOX_JOIN_SOCKET
+            from bui.core.runtime.join import SANDBOX_JOIN_DIR, SANDBOX_JOIN_HELPER
 
             args.extend([
                 "--bind", join_dir, SANDBOX_JOIN_DIR,
@@ -200,10 +208,13 @@ class BubblewrapSerializer:
         # Command separator and command
         args.append("--")
         if join_dir and join_helper:
+            from pathlib import Path
             from bui.core.runtime.join import SANDBOX_JOIN_HELPER, SANDBOX_JOIN_SOCKET
 
+            sandbox_python = "/usr/bin/python3" if Path("/usr/bin/python3").exists() else "python3"
             args.extend([
-                sys.executable,
+                sandbox_python,
+                "-I",
                 SANDBOX_JOIN_HELPER,
                 "--socket",
                 SANDBOX_JOIN_SOCKET,
@@ -223,21 +234,16 @@ class BubblewrapSerializer:
         from bui.core.model.groups import _network_to_args
         return _network_to_args(self.config._network_group, self.config.network_filter)
 
-    def _get_desktop_args(self, file_map: dict[str, str] | None = None) -> list[str]:
+    def _get_desktop_args(self, bindings: RuntimeBindings | None = None) -> list[str]:
         """Get desktop args (injecting filtered xdg-dbus-proxy & Wayland security sockets if started)."""
         from bui.core.model.groups import _desktop_to_args
-        dbus_sock = file_map.get("/dbus.sock") if file_map else None
-        dbus_dest = file_map.get("/dbus.sandbox_path") if file_map else None
-        wl_sock = file_map.get("/wayland.sock") if file_map else None
-        wl_dest = file_map.get("/wayland.sandbox_path") if file_map else None
-        wl_display = file_map.get("/wayland.display_name") if file_map else None
         return _desktop_to_args(
             self.config._desktop_group,
-            dbus_proxy_socket=dbus_sock,
-            dbus_sandbox_path=dbus_dest,
-            wayland_security_socket=wl_sock,
-            wayland_sandbox_path=wl_dest,
-            wayland_display_name=wl_display,
+            dbus_proxy_socket=bindings.dbus_proxy_socket if bindings else None,
+            dbus_sandbox_path=bindings.dbus_sandbox_path if bindings else None,
+            wayland_security_socket=bindings.wayland_security_socket if bindings else None,
+            wayland_sandbox_path=bindings.wayland_sandbox_path if bindings else None,
+            wayland_display_name=bindings.wayland_display_name if bindings else None,
         )
 
     def serialize_colored(self) -> str:

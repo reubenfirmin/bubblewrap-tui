@@ -70,34 +70,21 @@ def prepare_bwrap_command(cmd: list[str], tmp_dir: str) -> list[str]:
     """Prepare bwrap command for pasta execution.
 
     Modifies the command to:
-    - Remove --unshare-net (pasta provides the network namespace)
-    - Add bind mount for temp directory (wrapper script, dns proxy, etc.)
-    - Add ro-bind for resolv.conf if DNS proxy is active
+    - Remove ``--unshare-net`` (pasta provides the network namespace)
+    - Add ``--ro-bind`` for ``resolv.conf`` if generated inside ``tmp_dir``
 
-    Note: We KEEP --unshare-user and --disable-userns for namespace isolation.
+    Security: ``tmp_dir`` itself is NEVER bind-mounted into ``bwrap``. It holds
+    host-trusted wrapper/control files (``wrapper.sh``, ``dns_proxy.pid``,
+    ``dns_rules.json``, ``dns_log.jsonl``, ``net_state.json``) that must stay
+    inaccessible to the sandboxed process.
 
-    Args:
-        cmd: The bwrap command list
-        tmp_dir: Temp directory to bind mount
-
-    Returns:
-        Modified command list
+    Note: We KEEP ``--unshare-user`` and ``--disable-userns`` for namespace isolation.
     """
     # Remove --unshare-net since pasta provides the network namespace
     cmd = [arg for arg in cmd if arg != "--unshare-net"]
 
-    # Find the "--" separator and insert bind mount BEFORE it
-    try:
-        separator_idx = cmd.index("--")
-        cmd.insert(separator_idx, "--bind")
-        cmd.insert(separator_idx + 1, tmp_dir)
-        cmd.insert(separator_idx + 2, tmp_dir)
-    except ValueError:
-        cmd.extend(["--bind", tmp_dir, tmp_dir])
-
-    # If DNS proxy is active, ro-bind the resolv.conf
+    # If a generated resolv.conf exists in tmp_dir, ro-bind ONLY that single file
     resolv_conf_path = Path(tmp_dir) / "resolv.conf"
-
     if resolv_conf_path.exists():
         try:
             separator_idx = cmd.index("--")
