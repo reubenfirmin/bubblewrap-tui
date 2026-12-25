@@ -8,7 +8,12 @@ from textual.app import ComposeResult
 from textual.containers import Container, Horizontal, Vertical, VerticalScroll
 from textual.widgets import Input, Label, Static
 
-from bui.core.detection import detect_dbus_session, detect_display_server
+from bui.core.detection import (
+    detect_audio_server,
+    detect_dbus_session,
+    detect_display_server,
+    find_gpu_paths,
+)
 from bui.core.model import groups
 from bui.tui.ui.widgets import DevModeCard, OptionCard
 
@@ -63,11 +68,24 @@ def compose_sandbox_tab(on_dev_mode_change: Callable[[str], None]) -> ComposeRes
                     else:
                         display_desc = "No display detected"
                     yield OptionCard(groups.allow_display, explanation=display_desc)
+                    yield OptionCard(groups.prefer_wayland)
+                    gpu_devs, _ = find_gpu_paths()
+                    gpu_desc = groups.allow_gpu.explanation if gpu_devs else "No /dev/dri detected"
+                    yield OptionCard(groups.allow_gpu, explanation=gpu_desc)
+                    audio_info = detect_audio_server()
+                    audio_desc = (
+                        f"Detected: {audio_info.type}"
+                        if audio_info.type
+                        else "No PipeWire/PulseAudio socket detected"
+                    )
+                    yield OptionCard(groups.allow_audio, explanation=audio_desc)
+                    yield OptionCard(groups.bind_fonts)
                 with Container(classes="options-section"):
                     yield Label(groups.vfs_group.title, classes="section-label")
                     yield DevModeCard(on_dev_mode_change)
                     yield OptionCard(groups.mount_proc)
                     yield OptionCard(groups.mount_tmp)
+                    yield OptionCard(groups.mount_shm)
                     yield Label("Tmpfs size:")
                     yield Input(placeholder="default (half of RAM)", id="opt-tmpfs-size")
                 with Container(classes="options-section"):

@@ -29,6 +29,30 @@ allow_display = _named("allow_display", UIField(
     # bwrap_args handled by group's custom to_args
 ))
 
+prefer_wayland = _named("prefer_wayland", UIField(
+    bool, True, "opt-prefer-wayland",
+    "Wayland-first", "Avoid exposing X11/XWayland when Wayland is available",
+    # bwrap_args handled by group's custom to_args
+))
+
+allow_gpu = _named("allow_gpu", UIField(
+    bool, False, "opt-gpu",
+    "GPU (/dev/dri)", "Selective GPU access without exposing full /dev",
+    # bwrap_args handled by group's custom to_args
+))
+
+allow_audio = _named("allow_audio", UIField(
+    bool, False, "opt-audio",
+    "Audio (PipeWire/Pulse)", "Sound access via PipeWire or PulseAudio socket",
+    # bwrap_args handled by group's custom to_args
+))
+
+bind_fonts = _named("bind_fonts", UIField(
+    bool, False, "opt-fonts",
+    "System fonts", "Read-only /usr/share/fonts and /etc/fonts for GUI apps",
+    # bwrap_args handled by group's custom to_args
+))
+
 bind_user_config = _named("bind_user_config", UIField(
     bool, False, "opt-user-config",
     "~/.config", "App settings - use caution",

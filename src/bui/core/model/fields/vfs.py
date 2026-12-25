@@ -34,6 +34,12 @@ mount_tmp = _named("mount_tmp", UIField(
     # Note: bwrap_args handled by group's custom to_args due to tmpfs_size dependency
 ))
 
+mount_shm = _named("mount_shm", UIField(
+    bool, False, "opt-shm",
+    "/dev/shm", "Private shared memory (needed by browsers/Electron)",
+    # Note: bwrap_args handled by group's custom to_args
+))
+
 tmpfs_size = _named("tmpfs_size", UIField(
     str, "", "opt-tmpfs-size",
     "Tmpfs size", "Size limit for /tmp (e.g., 100M, 1G)",

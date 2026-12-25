@@ -80,6 +80,15 @@ class DisplayServerInfo:
     env_vars: list[str] = field(default_factory=list)
 
 
+@dataclass
+class AudioServerInfo:
+    """Information about detected PipeWire / PulseAudio sockets."""
+
+    type: str | None = None  # "pipewire", "pulse", "both", or None
+    paths: list[str] = field(default_factory=list)
+    env_vars: dict[str, str] = field(default_factory=dict)
+
+
 def find_ssl_cert_paths() -> list[str]:
     """Dynamically find SSL certificate paths on this system."""
     candidates = [
@@ -207,6 +216,84 @@ def detect_dbus_session() -> list[str]:
             paths.append(socket_path)
 
     return paths
+
+
+def filter_display_for_wayland(display_info: DisplayServerInfo) -> DisplayServerInfo:
+    """Strip X11/XWayland paths and env vars when Wayland is already available."""
+    if display_info.type != "both":
+        return display_info
+    x11_env = {"DISPLAY", "XAUTHORITY"}
+    wayland_paths = [
+        p for p in display_info.paths
+        if not p.startswith("/tmp/.X11-unix") and not p.endswith(".Xauthority")
+        and p != os.environ.get("XAUTHORITY")
+    ]
+    wayland_env = [v for v in display_info.env_vars if v not in x11_env]
+    return DisplayServerInfo(type="wayland", paths=wayland_paths, env_vars=wayland_env)
+
+
+def find_gpu_paths() -> tuple[list[str], list[str]]:
+    """Find selective GPU device and minimal read-only /sys paths for Mesa/Vulkan.
+
+    Returns:
+        Tuple of ``(dev_paths, sys_ro_paths)``. Never exposes full ``/dev``.
+    """
+    dev_paths: list[str] = []
+    if Path("/dev/dri").exists():
+        dev_paths.append("/dev/dri")
+
+    sys_ro_paths: list[str] = []
+    for candidate in ("/sys/dev/char", "/sys/class/drm", "/sys/bus/pci"):
+        if Path(candidate).exists():
+            sys_ro_paths.append(candidate)
+
+    return dev_paths, sys_ro_paths
+
+
+def detect_audio_server() -> AudioServerInfo:
+    """Detect PipeWire and/or PulseAudio sockets in XDG_RUNTIME_DIR."""
+    info = AudioServerInfo()
+    try:
+        runtime_dir = get_runtime_dir()
+    except RuntimeDirError:
+        return info
+
+    has_pipewire = False
+    has_pulse = False
+
+    pw_sock = runtime_dir / "pipewire-0"
+    if pw_sock.exists():
+        has_pipewire = True
+        info.paths.append(str(pw_sock))
+
+    pulse_sock = runtime_dir / "pulse" / "native"
+    if pulse_sock.exists():
+        has_pulse = True
+        info.paths.append(str(pulse_sock))
+        info.env_vars["PULSE_SERVER"] = f"unix:{pulse_sock}"
+
+    if has_pipewire or has_pulse:
+        info.env_vars["XDG_RUNTIME_DIR"] = str(runtime_dir)
+
+    if has_pipewire and has_pulse:
+        info.type = "both"
+    elif has_pipewire:
+        info.type = "pipewire"
+    elif has_pulse:
+        info.type = "pulse"
+
+    return info
+
+
+def find_font_paths() -> list[str]:
+    """Find read-only system font and fontconfig paths."""
+    candidates = [
+        "/usr/share/fonts",
+        "/usr/local/share/fonts",
+        "/etc/fonts",
+        "/var/cache/fontconfig",
+    ]
+    return [c for c in candidates if Path(c).exists()]
 
 
 def find_dns_paths() -> list[str]:

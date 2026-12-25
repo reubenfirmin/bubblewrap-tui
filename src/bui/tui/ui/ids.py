@@ -90,6 +90,7 @@ CANCEL_BTN = "cancel-btn"
 # Filesystem options
 OPT_PROC = "opt-proc"
 OPT_TMP = "opt-tmp"
+OPT_SHM = "opt-shm"
 OPT_TMPFS_SIZE = "opt-tmpfs-size"
 OPT_USR = "opt-usr"
 OPT_BIN = "opt-bin"
@@ -107,6 +108,10 @@ OPT_SSL_CERTS = "opt-ssl-certs"
 OPT_DBUS = "opt-dbus"
 OPT_DBUS_RAW = "opt-dbus-raw"
 OPT_DISPLAY = "opt-display"
+OPT_PREFER_WAYLAND = "opt-prefer-wayland"
+OPT_GPU = "opt-gpu"
+OPT_AUDIO = "opt-audio"
+OPT_FONTS = "opt-fonts"
 OPT_USER_CONFIG = "opt-user-config"
 
 # Namespace options

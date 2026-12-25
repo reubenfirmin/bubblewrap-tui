@@ -169,7 +169,12 @@ def test_profile_update_applies_fixes_and_preserves_edits(default_profile):
     assert "my_setting" in updated and updated["my_setting"] is None
     assert json.loads(baseline.read_text()) == defaults
     assert json.loads(default_profile.with_suffix(".json.new").read_text()) == defaults
-    assert [profile.name for profile in Profile.list_profiles(default_profile.parent)] == ["untrusted"]
+    assert [profile.name for profile in Profile.list_profiles(default_profile.parent)] == [
+        "ai-cli",
+        "ai-gui-electron",
+        "browser",
+        "untrusted",
+    ]
 
 
 def test_profile_update_preserves_edited_rule_lists(default_profile):

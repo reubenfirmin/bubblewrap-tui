@@ -8,6 +8,7 @@ from bui.core.model.fields.vfs import (
     dev_mode,
     mount_proc,
     mount_tmp,
+    mount_shm,
     tmpfs_size,
 )
 
@@ -69,6 +70,10 @@ from bui.core.model.fields.desktop import (
     allow_dbus,
     dbus_raw,
     allow_display,
+    prefer_wayland,
+    allow_gpu,
+    allow_audio,
+    bind_fonts,
     bind_user_config,
 )
 

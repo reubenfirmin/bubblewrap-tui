@@ -175,23 +175,37 @@ def _update_default_profile(profile_path: Path, defaults: dict) -> None:
         new_path.unlink(missing_ok=True)
 
 
-def create_default_profiles() -> None:
-    """Update built-in defaults while preserving user profile edits."""
-    profiles_dir = get_profiles_dir()
-    untrusted_profile = profiles_dir / "untrusted.json"
-
-    # Build bound_dirs for system paths that exist
-    # Note: /etc is NOT included - only specific files needed for networking/SSL
-    # are bound via detection (resolv.conf, nsswitch.conf, SSL certs)
+def _default_system_bound_dirs() -> list[dict]:
+    """Build read-only system path binds for directories that exist on host."""
     bound_dirs = []
     for path_str in ["/usr", "/bin", "/lib", "/lib64", "/sbin"]:
         if Path(path_str).exists():
             bound_dirs.append({"path": path_str, "readonly": True})
+    return bound_dirs
 
-    # Persistent overlay for isolated home directory
-    # write_dir is computed at runtime from sandbox name and dest
-    profile_data = {
-        "bound_dirs": bound_dirs,
+
+def _private_network_cidrs() -> list[str]:
+    """CIDRs blocked by default to prevent loopback/LAN exfiltration."""
+    return [
+        # Loopback
+        "127.0.0.0/8",
+        "::1/128",
+        # Private networks
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        # Link-local
+        "169.254.0.0/16",
+        "fe80::/10",
+        # IPv6 unique local
+        "fc00::/7",
+    ]
+
+
+def _make_base_profile(bound_dirs: list[dict]) -> dict:
+    """Return the shared baseline defaults for untrusted sandboxes."""
+    return {
+        "bound_dirs": [dict(d) for d in bound_dirs],
         "overlays": [
             {
                 "source": "",
@@ -254,20 +268,7 @@ def create_default_profiles() -> None:
                 "hostname_mode": "off",
                 "hostname_hosts": [],
                 "ip_mode": "blacklist",
-                "ip_cidrs": [
-                    # Loopback
-                    "127.0.0.0/8",
-                    "::1/128",
-                    # Private networks
-                    "10.0.0.0/8",
-                    "172.16.0.0/12",
-                    "192.168.0.0/16",
-                    # Link-local
-                    "169.254.0.0/16",
-                    "fe80::/10",
-                    # IPv6 unique local
-                    "fc00::/7",
-                ],
+                "ip_cidrs": _private_network_cidrs(),
                 "expose_ports": [],
                 "host_ports": [],
             }
@@ -292,7 +293,81 @@ def create_default_profiles() -> None:
         },
     }
 
-    _update_default_profile(untrusted_profile, profile_data)
+
+def _build_builtin_profiles() -> dict[str, dict]:
+    """Build definitions for all curated built-in profiles."""
+    bound_dirs = _default_system_bound_dirs()
+
+    # 1. untrusted: general-purpose safe CLI sandbox (unchanged defaults)
+    untrusted = _make_base_profile(bound_dirs)
+
+    # 2. ai-cli: CLI/TUI coding agents (pi, Claude Code, Codex, etc.)
+    ai_cli = _make_base_profile(bound_dirs)
+    ai_cli["_vfs_group"]["_values"]["mount_shm"] = False
+    ai_cli["_desktop_group"]["_values"].update({
+        "allow_dbus": False,
+        "dbus_raw": False,
+        "allow_display": False,
+        "prefer_wayland": True,
+        "allow_gpu": False,
+        "allow_audio": False,
+        "bind_fonts": False,
+    })
+    ai_cli["_environment_group"]["_values"]["keep_env_vars"] = ["TERM", "COLORTERM", "LANG"]
+
+    # 3. ai-gui-electron: Electron/Chromium AI harnesses (ChatGPT Desktop, Antigravity, VS Code)
+    # Note: disable_userns is False so Chromium's internal renderer sandbox works
+    # without --no-sandbox; outer bwrap + seccomp_strict + pasta + xdg-dbus-proxy
+    # still isolate the app from the host.
+    ai_gui_electron = _make_base_profile(bound_dirs)
+    ai_gui_electron["_vfs_group"]["_values"]["mount_shm"] = True
+    ai_gui_electron["_isolation_group"]["_values"]["disable_userns"] = False
+    ai_gui_electron["_desktop_group"]["_values"].update({
+        "allow_dbus": True,
+        "dbus_raw": False,
+        "allow_display": True,
+        "prefer_wayland": True,
+        "allow_gpu": True,
+        "allow_audio": True,
+        "bind_fonts": True,
+    })
+    ai_gui_electron["_environment_group"]["_values"]["keep_env_vars"] = ["TERM", "LANG"]
+    ai_gui_electron["_environment_group"]["_values"]["custom_env_vars"].update({
+        "ELECTRON_OZONE_PLATFORM_HINT": "auto",
+    })
+
+    # 4. browser: Sandboxed Chrome/Firefox/Brave with Wayland, GPU, audio, filtered D-Bus
+    browser = _make_base_profile(bound_dirs)
+    browser["_vfs_group"]["_values"]["mount_shm"] = True
+    browser["_isolation_group"]["_values"]["disable_userns"] = False
+    browser["_desktop_group"]["_values"].update({
+        "allow_dbus": True,
+        "dbus_raw": False,
+        "allow_display": True,
+        "prefer_wayland": True,
+        "allow_gpu": True,
+        "allow_audio": True,
+        "bind_fonts": True,
+    })
+    browser["_environment_group"]["_values"]["keep_env_vars"] = ["TERM", "LANG"]
+    browser["_environment_group"]["_values"]["custom_env_vars"].update({
+        "ELECTRON_OZONE_PLATFORM_HINT": "auto",
+        "MOZ_ENABLE_WAYLAND": "1",
+    })
+
+    return {
+        "untrusted": untrusted,
+        "ai-cli": ai_cli,
+        "ai-gui-electron": ai_gui_electron,
+        "browser": browser,
+    }
+
+
+def create_default_profiles() -> None:
+    """Update built-in defaults while preserving user profile edits."""
+    profiles_dir = get_profiles_dir()
+    for name, profile_data in _build_builtin_profiles().items():
+        _update_default_profile(profiles_dir / f"{name}.json", profile_data)
 
 
 def do_install(version: str, source_path: Path | None = None) -> None:

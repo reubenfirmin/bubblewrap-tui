@@ -15,7 +15,7 @@ from bui.core.model.config_group import ConfigGroup
 # Import all field definitions from the fields package
 from bui.core.model.fields import (
     # VFS fields
-    dev_mode, mount_proc, mount_tmp, tmpfs_size,
+    dev_mode, mount_proc, mount_tmp, mount_shm, tmpfs_size,
     # System path fields
     bind_usr, bind_bin, bind_lib, bind_lib64, bind_sbin, bind_etc,
     # User fields
@@ -29,7 +29,8 @@ from bui.core.model.fields import (
     share_net, bind_resolv_conf, bind_ssl_certs,
     network_mode, hostname_mode, hostname_hosts, ip_mode, ip_cidrs, expose_ports, host_ports,
     # Desktop fields
-    allow_dbus, dbus_raw, allow_display, bind_user_config,
+    allow_dbus, dbus_raw, allow_display, prefer_wayland,
+    allow_gpu, allow_audio, bind_fonts, bind_user_config,
     # Environment fields
     clear_env, custom_hostname,
 )
@@ -96,7 +97,7 @@ _environment_to_summary = environment_to_summary
 vfs_group = ConfigGroup(
     name="vfs",
     title="Virtual Filesystems",
-    items=[dev_mode, mount_proc, mount_tmp, tmpfs_size],
+    items=[dev_mode, mount_proc, mount_tmp, mount_shm, tmpfs_size],
     _to_args_fn=_vfs_to_args,
     _to_summary_fn=_vfs_to_summary,
 )
@@ -153,7 +154,10 @@ network_group = ConfigGroup(
 desktop_group = ConfigGroup(
     name="desktop",
     title="Desktop Integration",
-    items=[allow_dbus, dbus_raw, allow_display, bind_user_config],  # bind_user_config also in Quick Shortcuts
+    items=[
+        allow_dbus, dbus_raw, allow_display, prefer_wayland,
+        allow_gpu, allow_audio, bind_fonts, bind_user_config,
+    ],  # bind_user_config also in Quick Shortcuts
     _to_args_fn=_desktop_to_args,
     _to_summary_fn=_desktop_to_summary,
 )

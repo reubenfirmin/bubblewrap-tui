@@ -93,7 +93,7 @@ class FilesystemProxy(GroupProxy):
         vfs = object.__getattribute__(self, "_vfs_group")
         syspaths = object.__getattribute__(self, "_system_paths_group")
 
-        if name in ("dev_mode", "mount_proc", "mount_tmp", "tmpfs_size"):
+        if name in ("dev_mode", "mount_proc", "mount_tmp", "mount_shm", "tmpfs_size"):
             vfs._values[name] = value
         else:
             syspaths._values[name] = value
