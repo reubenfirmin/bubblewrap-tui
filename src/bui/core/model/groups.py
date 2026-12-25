@@ -29,7 +29,7 @@ from bui.core.model.fields import (
     share_net, bind_resolv_conf, bind_ssl_certs,
     network_mode, hostname_mode, hostname_hosts, ip_mode, ip_cidrs, expose_ports, host_ports,
     # Desktop fields
-    allow_dbus, allow_display, bind_user_config,
+    allow_dbus, dbus_raw, allow_display, bind_user_config,
     # Environment fields
     clear_env, custom_hostname,
 )
@@ -153,10 +153,14 @@ network_group = ConfigGroup(
 desktop_group = ConfigGroup(
     name="desktop",
     title="Desktop Integration",
-    items=[allow_dbus, allow_display, bind_user_config],  # bind_user_config also in Quick Shortcuts
+    items=[allow_dbus, dbus_raw, allow_display, bind_user_config],  # bind_user_config also in Quick Shortcuts
     _to_args_fn=_desktop_to_args,
     _to_summary_fn=_desktop_to_summary,
 )
+# Data fields for extra xdg-dbus-proxy filter rules
+desktop_group.set("dbus_talk", [])
+desktop_group.set("dbus_own", [])
+desktop_group.set("dbus_see", [])
 
 
 # --- Environment Tab Group ---

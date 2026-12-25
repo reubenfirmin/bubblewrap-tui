@@ -420,7 +420,7 @@ def clean_temp_files() -> None:
 
     # Check /tmp for bui-* temp directories
     tmp_dir = Path(tempfile.gettempdir())
-    for pattern in ["bui-net-*", "bui-audit-*", "bui-vfiles-*"]:
+    for pattern in ["bui-net-*", "bui-audit-*", "bui-vfiles-*", "bui-dbus-*"]:
         for item in tmp_dir.glob(pattern):
             if item.is_dir():
                 try:

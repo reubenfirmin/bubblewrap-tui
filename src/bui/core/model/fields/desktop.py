@@ -13,7 +13,13 @@ def _named(name: str, field: UIField) -> UIField:
 
 allow_dbus = _named("allow_dbus", UIField(
     bool, False, "opt-dbus",
-    "D-Bus session", "Open browser, notifications, etc.",
+    "D-Bus session (filtered)", "Filtered via xdg-dbus-proxy (portals, notifications, tray)",
+    # bwrap_args handled by group's custom to_args
+))
+
+dbus_raw = _named("dbus_raw", UIField(
+    bool, False, "opt-dbus-raw",
+    "Raw host D-Bus (UNSAFE)", "WARNING: Unfiltered session bus allows host sandbox escape",
     # bwrap_args handled by group's custom to_args
 ))
 

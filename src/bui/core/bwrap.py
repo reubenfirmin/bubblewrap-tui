@@ -163,6 +163,9 @@ class BubblewrapSerializer:
             # Special handling for network group (needs network_filter)
             elif group.name == "network":
                 args.extend(self._get_network_args())
+            # Special handling for desktop group (needs optional xdg-dbus-proxy socket)
+            elif group.name == "desktop":
+                args.extend(self._get_desktop_args(file_map))
             else:
                 args.extend(group.to_args())
 
@@ -197,6 +200,17 @@ class BubblewrapSerializer:
         """Get network args (checks network filtering)."""
         from bui.core.model.groups import _network_to_args
         return _network_to_args(self.config._network_group, self.config.network_filter)
+
+    def _get_desktop_args(self, file_map: dict[str, str] | None = None) -> list[str]:
+        """Get desktop args (injecting filtered xdg-dbus-proxy socket if started)."""
+        from bui.core.model.groups import _desktop_to_args
+        dbus_sock = file_map.get("/dbus.sock") if file_map else None
+        dbus_dest = file_map.get("/dbus.sandbox_path") if file_map else None
+        return _desktop_to_args(
+            self.config._desktop_group,
+            dbus_proxy_socket=dbus_sock,
+            dbus_sandbox_path=dbus_dest,
+        )
 
     def serialize_colored(self) -> str:
         """Build the command with Rich color markup, rotating colors by group."""

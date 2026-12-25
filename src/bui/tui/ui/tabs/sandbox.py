@@ -46,11 +46,13 @@ def compose_sandbox_tab(on_dev_mode_change: Callable[[str], None]) -> ComposeRes
                     # Detect what's available
                     display_info = detect_display_server()
                     dbus_paths = detect_dbus_session()
-                    dbus_desc = (
-                        groups.allow_dbus.explanation
-                        if dbus_paths
-                        else "Not detected"
-                    )
+                    from bui.core.dbus_proxy import check_dbus_proxy, get_dbus_proxy_install_instructions
+                    if not dbus_paths:
+                        dbus_desc = "Not detected"
+                    elif check_dbus_proxy():
+                        dbus_desc = groups.allow_dbus.explanation
+                    else:
+                        dbus_desc = f"Requires xdg-dbus-proxy ({get_dbus_proxy_install_instructions()})"
                     yield OptionCard(groups.allow_dbus, explanation=dbus_desc)
                     if display_info.type == "wayland":
                         display_desc = "Wayland display access"

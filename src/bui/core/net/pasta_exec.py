@@ -59,6 +59,7 @@ def execute_with_pasta(
     detach: bool = False,
     use_pty: bool = True,
     quiet: bool = False,
+    extra_pass_fds: tuple[int, ...] = (),
 ) -> int:
     """Execute bwrap with network filtering via pasta spawn mode.
 
@@ -156,9 +157,9 @@ def execute_with_pasta(
     sys.stdout.flush()
     sys.stderr.flush()
     if detach:
-        return _run_detached(full_cmd)
+        return _run_detached(full_cmd, extra_pass_fds=extra_pass_fds)
     if not use_pty:
-        return _run_without_pty(full_cmd)
+        return _run_without_pty(full_cmd, extra_pass_fds=extra_pass_fds)
     # Use pty to run pasta - this prevents terminal corruption when bwrap
     # --new-session receives SIGINT (a known bwrap issue #369)
     return _run_with_pty(full_cmd)
@@ -173,6 +174,7 @@ def execute_with_audit(
     *,
     detach: bool = False,
     quiet: bool = False,
+    extra_pass_fds: tuple[int, ...] = (),
 ) -> int:
     """Execute bwrap with network auditing via pasta.
 
@@ -235,7 +237,7 @@ def execute_with_audit(
     full_cmd = pasta_args + ["--"] + cmd
 
     if detach:
-        return _run_detached(full_cmd, seccomp_fd)
+        return _run_detached(full_cmd, seccomp_fd, extra_pass_fds=extra_pass_fds)
 
     # Execute with subprocess so we can post-process
     # pass_fds ensures seccomp FD is inherited by subprocess

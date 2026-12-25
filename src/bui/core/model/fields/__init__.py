@@ -67,6 +67,7 @@ from bui.core.model.fields.network import (
 # Desktop Integration
 from bui.core.model.fields.desktop import (
     allow_dbus,
+    dbus_raw,
     allow_display,
     bind_user_config,
 )

@@ -136,20 +136,53 @@ def network_to_summary(group: ConfigGroup, network_filter: "NetworkFilter | None
 # Desktop Integration Serializers
 # =============================================================================
 
-def desktop_to_args(group: ConfigGroup) -> list[str]:
-    """Custom to_args for desktop integration."""
+def desktop_to_args(
+    group: ConfigGroup,
+    dbus_proxy_socket: str | None = None,
+    dbus_sandbox_path: str | None = None,
+) -> list[str]:
+    """Custom to_args for desktop integration.
+
+    When ``allow_dbus`` is enabled, binds a filtered ``xdg-dbus-proxy`` socket
+    by default so sandboxed apps cannot talk to ``org.freedesktop.systemd1`` or
+    arbitrary host services. Raw host D-Bus is only bound when ``dbus_raw`` is
+    explicitly enabled.
+    """
     from bui.core.detection import detect_dbus_session, detect_display_server
 
     args = []
     if group.get("allow_dbus"):
-        dbus_paths = detect_dbus_session()
-        if not dbus_paths:
-            raise ValueError(
-                "D-Bus access enabled but no D-Bus session socket found. "
-                "Check that $XDG_RUNTIME_DIR/bus exists or $DBUS_SESSION_BUS_ADDRESS is valid."
-            )
-        for dbus_path in dbus_paths:
-            args.extend(["--bind", dbus_path, dbus_path])
+        if group.get("dbus_raw"):
+            dbus_paths = detect_dbus_session()
+            if not dbus_paths:
+                raise ValueError(
+                    "D-Bus access enabled but no D-Bus session socket found. "
+                    "Check that $XDG_RUNTIME_DIR/bus exists or $DBUS_SESSION_BUS_ADDRESS is valid."
+                )
+            for dbus_path in dbus_paths:
+                args.extend(["--bind", dbus_path, dbus_path])
+        else:
+            if dbus_proxy_socket:
+                sandbox_bus = dbus_sandbox_path
+                if not sandbox_bus:
+                    dbus_paths = detect_dbus_session()
+                    sandbox_bus = dbus_paths[0] if dbus_paths else "/run/user/1000/bus"
+                args.extend([
+                    "--bind", dbus_proxy_socket, sandbox_bus,
+                    "--setenv", "DBUS_SESSION_BUS_ADDRESS", f"unix:path={sandbox_bus}",
+                ])
+            else:
+                dbus_paths = detect_dbus_session()
+                if not dbus_paths:
+                    raise ValueError(
+                        "D-Bus access enabled but no D-Bus session socket found. "
+                        "Check that $XDG_RUNTIME_DIR/bus exists or $DBUS_SESSION_BUS_ADDRESS is valid."
+                    )
+                sandbox_bus = dbus_paths[0]
+                args.extend([
+                    "--bind", "<xdg-dbus-proxy>", sandbox_bus,
+                    "--setenv", "DBUS_SESSION_BUS_ADDRESS", f"unix:path={sandbox_bus}",
+                ])
 
     if group.get("allow_display"):
         display_info = detect_display_server()
@@ -178,7 +211,25 @@ def desktop_to_summary(group: ConfigGroup) -> str | None:
             lines.append(f"Display: {display_type.upper()}")
 
     if group.get("allow_dbus"):
-        lines.append("D-Bus: Session bus access — can call host services (systemd, portals, etc.)")
+        if group.get("dbus_raw"):
+            lines.append(
+                "D-Bus: WARNING — Raw unfiltered host session bus (can escape sandbox via systemd1)"
+            )
+        else:
+            extras = []
+            extra_talk = group.get("dbus_talk") or []
+            extra_own = group.get("dbus_own") or []
+            extra_see = group.get("dbus_see") or []
+            if extra_talk:
+                extras.append(f"+talk: {', '.join(extra_talk)}")
+            if extra_own:
+                extras.append(f"+own: {', '.join(extra_own)}")
+            if extra_see:
+                extras.append(f"+see: {', '.join(extra_see)}")
+            suffix = f" ({'; '.join(extras)})" if extras else ""
+            lines.append(
+                f"D-Bus: Filtered via xdg-dbus-proxy (portals, notifications, tray){suffix}"
+            )
 
     # Note: bind_user_config is now shown via Quick Shortcuts in directories tab
 

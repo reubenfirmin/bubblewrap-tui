@@ -105,6 +105,7 @@ OPT_SSL_CERTS = "opt-ssl-certs"
 
 # Desktop options
 OPT_DBUS = "opt-dbus"
+OPT_DBUS_RAW = "opt-dbus-raw"
 OPT_DISPLAY = "opt-display"
 OPT_USER_CONFIG = "opt-user-config"
 

@@ -245,6 +245,9 @@ class Compartment:
     bound_dirs: list[BoundDirectory] = field(default_factory=list)
     env_vars: dict[str, str] = field(default_factory=dict)
     network: NetworkOverrides = field(default_factory=NetworkOverrides)
+    dbus_talk: list[str] = field(default_factory=list)
+    dbus_own: list[str] = field(default_factory=list)
+    dbus_see: list[str] = field(default_factory=list)
     launchers: TrackedLaunchers = field(default_factory=TrackedLaunchers)
     description: str = ""
     created_at: str = field(default_factory=_now_iso)
@@ -289,6 +292,9 @@ class Compartment:
             ],
             "env_vars": dict(self.env_vars),
             "network": self.network.to_dict(),
+            "dbus_talk": list(self.dbus_talk),
+            "dbus_own": list(self.dbus_own),
+            "dbus_see": list(self.dbus_see),
             "launchers": self.launchers.to_dict(),
         }
 
@@ -330,6 +336,9 @@ class Compartment:
             bound_dirs=bound_dirs,
             env_vars=env_vars,
             network=NetworkOverrides.from_dict(data.get("network")),
+            dbus_talk=[str(x) for x in data.get("dbus_talk", [])],
+            dbus_own=[str(x) for x in data.get("dbus_own", [])],
+            dbus_see=[str(x) for x in data.get("dbus_see", [])],
             launchers=TrackedLaunchers.from_dict(data.get("launchers")),
             description=str(data.get("description", "")),
             created_at=str(data.get("created_at") or _now_iso()),
@@ -351,6 +360,9 @@ def create_compartment(
     bound_dirs: list[BoundDirectory] | None = None,
     env_vars: dict[str, str] | None = None,
     network: NetworkOverrides | None = None,
+    dbus_talk: list[str] | None = None,
+    dbus_own: list[str] | None = None,
+    dbus_see: list[str] | None = None,
     description: str = "",
     base_dir: Path | None = None,
 ) -> Compartment:
@@ -363,6 +375,9 @@ def create_compartment(
         bound_dirs=list(bound_dirs) if bound_dirs else [],
         env_vars=dict(env_vars) if env_vars else {},
         network=copy.deepcopy(network) if network else NetworkOverrides(),
+        dbus_talk=list(dbus_talk) if dbus_talk else [],
+        dbus_own=list(dbus_own) if dbus_own else [],
+        dbus_see=list(dbus_see) if dbus_see else [],
         description=description,
     )
 
@@ -455,6 +470,9 @@ def clone_compartment(
         bound_dirs=copy.deepcopy(src.bound_dirs),
         env_vars=dict(src.env_vars),
         network=copy.deepcopy(src.network),
+        dbus_talk=list(src.dbus_talk),
+        dbus_own=list(src.dbus_own),
+        dbus_see=list(src.dbus_see),
         description=src.description,
         base_dir=base_dir,
     )
@@ -621,5 +639,14 @@ def apply_compartment_to_config(
         _extend_unique(nv.setdefault("expose_ports", []), net.expose_ports)
     if net.host_ports:
         _extend_unique(nv.setdefault("host_ports", []), net.host_ports)
+
+    # Apply per-compartment D-Bus proxy overrides
+    dv = config._desktop_group._values
+    if compartment.dbus_talk:
+        _extend_unique(dv.setdefault("dbus_talk", []), compartment.dbus_talk)
+    if compartment.dbus_own:
+        _extend_unique(dv.setdefault("dbus_own", []), compartment.dbus_own)
+    if compartment.dbus_see:
+        _extend_unique(dv.setdefault("dbus_see", []), compartment.dbus_see)
 
     return host_home_dir

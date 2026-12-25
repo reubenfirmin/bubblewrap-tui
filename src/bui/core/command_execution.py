@@ -291,13 +291,17 @@ def _run_with_pty(cmd: list[str], seccomp_fd: int | None = None) -> int:
     return cleanup_child()
 
 
-def _run_without_pty(cmd: list[str], seccomp_fd: int | None = None) -> int:
+def _run_without_pty(
+    cmd: list[str],
+    seccomp_fd: int | None = None,
+    extra_pass_fds: tuple[int, ...] = (),
+) -> int:
     """Run command directly without allocating a PTY.
 
     Suitable for non-interactive commands, pipelines, or environments without
     a controlling terminal. Cleans up descendant processes on KeyboardInterrupt.
     """
-    pass_fds = (seccomp_fd,) if seccomp_fd is not None else ()
+    pass_fds = tuple(fd for fd in ((seccomp_fd,) if seccomp_fd is not None else ()) + extra_pass_fds if fd is not None)
     try:
         proc = subprocess.Popen(cmd, pass_fds=pass_fds)
     except FileNotFoundError as e:
@@ -307,9 +311,9 @@ def _run_without_pty(cmd: list[str], seccomp_fd: int | None = None) -> int:
         print(f"Error: Failed to execute {cmd[0]}: {e}", file=sys.stderr)
         return 1
     finally:
-        if seccomp_fd is not None:
+        for fd in pass_fds:
             try:
-                os.close(seccomp_fd)
+                os.close(fd)
             except OSError:
                 pass
 
@@ -342,13 +346,17 @@ def _run_without_pty(cmd: list[str], seccomp_fd: int | None = None) -> int:
         return 130
 
 
-def _run_detached(cmd: list[str], seccomp_fd: int | None = None) -> int:
+def _run_detached(
+    cmd: list[str],
+    seccomp_fd: int | None = None,
+    extra_pass_fds: tuple[int, ...] = (),
+) -> int:
     """Spawn command detached in a new session with stdio redirected to /dev/null.
 
     Suitable for GUI desktop applications and `.desktop` launchers so the
     launcher process exits immediately without hanging or requiring a TTY.
     """
-    pass_fds = (seccomp_fd,) if seccomp_fd is not None else ()
+    pass_fds = tuple(fd for fd in ((seccomp_fd,) if seccomp_fd is not None else ()) + extra_pass_fds if fd is not None)
     try:
         subprocess.Popen(
             cmd,
@@ -367,9 +375,9 @@ def _run_detached(cmd: list[str], seccomp_fd: int | None = None) -> int:
         print(f"Error: Failed to execute {cmd[0]}: {e}", file=sys.stderr)
         return 1
     finally:
-        if seccomp_fd is not None:
+        for fd in pass_fds:
             try:
-                os.close(seccomp_fd)
+                os.close(fd)
             except OSError:
                 pass
 
@@ -435,22 +443,51 @@ def execute_sandbox(
     if detach:
         config.process.die_with_parent = False
 
+    # Start filtered xdg-dbus-proxy if D-Bus is enabled (unless raw host D-Bus was explicitly requested)
+    dbus_session = None
+    runtime_file_map = dict(file_map) if file_map else None
+    extra_pass_fds: tuple[int, ...] = ()
+    if config.desktop.allow_dbus and not config.desktop.dbus_raw:
+        from bui.core.dbus_proxy import DBusProxyError, DBusProxySession
+
+        try:
+            dbus_session = DBusProxySession.start(
+                talk=config._desktop_group.get("dbus_talk") or [],
+                own=config._desktop_group.get("dbus_own") or [],
+                see=config._desktop_group.get("dbus_see") or [],
+            )
+        except DBusProxyError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            sys.exit(1)
+
+        runtime_file_map = dict(file_map) if file_map else {}
+        runtime_file_map["/dbus.sock"] = str(dbus_session.socket_path)
+        runtime_file_map["/dbus.sandbox_path"] = dbus_session.sandbox_socket_path
+        if detach:
+            hold_fd = dbus_session.detach_handover()
+            if hold_fd is not None:
+                extra_pass_fds = (hold_fd,)
+
     network_filter = config.network_filter
     exit_code = 0
-    extra_kwargs: dict[str, bool] = {}
+    extra_kwargs: dict[str, object] = {}
     if detach:
         extra_kwargs["detach"] = True
     if not use_pty:
         extra_kwargs["use_pty"] = False
     if quiet:
         extra_kwargs["quiet"] = True
+    if extra_pass_fds:
+        extra_kwargs["extra_pass_fds"] = extra_pass_fds
 
     try:
         if network_filter.is_audit_mode():
-            audit_kwargs = {k: v for k, v in extra_kwargs.items() if k in ("detach", "quiet")}
+            audit_kwargs = {
+                k: v for k, v in extra_kwargs.items() if k in ("detach", "quiet", "extra_pass_fds")
+            }
             exit_code = execute_with_audit(
                 config,
-                file_map,
+                runtime_file_map,
                 build_command_fn,
                 sandbox_name if overlay_dirs else None,
                 overlay_dirs,
@@ -459,7 +496,7 @@ def execute_sandbox(
         elif network_filter.is_filter_mode() and network_filter.requires_pasta():
             exit_code = execute_with_network_filter(
                 config,
-                file_map,
+                runtime_file_map,
                 build_command_fn,
                 sandbox_name if overlay_dirs else None,
                 overlay_dirs,
@@ -468,7 +505,7 @@ def execute_sandbox(
         else:
             exit_code = _execute_direct(
                 config,
-                file_map,
+                runtime_file_map,
                 build_command_fn,
                 sandbox_name,
                 overlay_dirs,
@@ -476,6 +513,8 @@ def execute_sandbox(
                 **extra_kwargs,
             )
     finally:
+        if dbus_session is not None:
+            dbus_session.stop()
         if not detach and ephemeral_sandbox_dir and ephemeral_sandbox_dir.exists():
             _fix_overlay_workdir_permissions(ephemeral_sandbox_dir)
             shutil.rmtree(ephemeral_sandbox_dir, ignore_errors=True)
@@ -494,6 +533,7 @@ def _execute_direct(
     detach: bool = False,
     use_pty: bool = True,
     quiet: bool = False,
+    extra_pass_fds: tuple[int, ...] = (),
 ) -> int:
     """Execute directly without pasta.
 
@@ -518,7 +558,7 @@ def _execute_direct(
     sys.stderr.flush()
 
     if detach:
-        return _run_detached(cmd, seccomp_fd)
+        return _run_detached(cmd, seccomp_fd, extra_pass_fds=extra_pass_fds)
     if not use_pty:
-        return _run_without_pty(cmd, seccomp_fd)
+        return _run_without_pty(cmd, seccomp_fd, extra_pass_fds=extra_pass_fds)
     return _run_with_pty(cmd, seccomp_fd)
