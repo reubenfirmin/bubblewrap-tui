@@ -10,7 +10,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from command_execution import _get_descendants, _run_with_pty, execute_sandbox
+from bui.core.command_execution import _get_descendants, _run_with_pty, execute_sandbox
 
 
 @pytest.mark.parametrize("share_net", [False, True])
@@ -36,9 +36,9 @@ def test_network_launch_matches_generated_isolation(minimal_config, share_net, m
     assert ("--share-net" in command) == shared
     assert ("--unshare-net" in command) == (not shared)
 
-    with patch("command_execution._execute_direct", return_value=23) as direct, \
-         patch("net.execute_with_network_filter", return_value=23) as filtered, \
-         patch("net.execute_with_audit", return_value=23) as audit:
+    with patch("bui.core.command_execution._execute_direct", return_value=23) as direct, \
+         patch("bui.core.net.execute_with_network_filter", return_value=23) as filtered, \
+         patch("bui.core.net.execute_with_audit", return_value=23) as audit:
         with pytest.raises(SystemExit) as exc:
             execute_sandbox(config, None, lambda cfg, files: cfg.build_command(files), None, [], None)
 
@@ -118,13 +118,13 @@ class TestExecuteDirect:
             return ["bwrap", "--ro-bind", "/usr", "/usr", "--"] + config.command
         return build_fn
 
-    @patch("command_execution._run_with_pty")
-    @patch("commandoutput.print_execution_header")
+    @patch("bui.core.command_execution._run_with_pty")
+    @patch("bui.core.commandoutput.print_execution_header")
     def test_uses_pty_for_execution(
         self, mock_print_header, mock_run_pty, mock_config, mock_build_command
     ):
         """_execute_direct uses _run_with_pty instead of os.execvp."""
-        from command_execution import _execute_direct
+        from bui.core.command_execution import _execute_direct
 
         mock_run_pty.return_value = 0
 
@@ -135,13 +135,13 @@ class TestExecuteDirect:
         mock_run_pty.assert_called_once()
         assert exit_code == 0
 
-    @patch("command_execution._run_with_pty")
-    @patch("commandoutput.print_execution_header")
+    @patch("bui.core.command_execution._run_with_pty")
+    @patch("bui.core.commandoutput.print_execution_header")
     def test_passes_built_command_to_pty(
         self, mock_print_header, mock_run_pty, mock_config, mock_build_command
     ):
         """_execute_direct passes the built bwrap command to _run_with_pty."""
-        from command_execution import _execute_direct
+        from bui.core.command_execution import _execute_direct
 
         mock_run_pty.return_value = 0
 
@@ -154,13 +154,13 @@ class TestExecuteDirect:
         assert "echo" in call_args
         assert "test" in call_args
 
-    @patch("command_execution._run_with_pty")
-    @patch("commandoutput.print_execution_header")
+    @patch("bui.core.command_execution._run_with_pty")
+    @patch("bui.core.commandoutput.print_execution_header")
     def test_returns_exit_code_from_pty(
         self, mock_print_header, mock_run_pty, mock_config, mock_build_command
     ):
         """_execute_direct returns the exit code from _run_with_pty."""
-        from command_execution import _execute_direct
+        from bui.core.command_execution import _execute_direct
 
         mock_run_pty.return_value = 42
 
@@ -170,13 +170,13 @@ class TestExecuteDirect:
 
         assert exit_code == 42
 
-    @patch("command_execution._run_with_pty")
-    @patch("commandoutput.print_execution_header")
+    @patch("bui.core.command_execution._run_with_pty")
+    @patch("bui.core.commandoutput.print_execution_header")
     def test_flushes_stdout_stderr_before_pty(
         self, mock_print_header, mock_run_pty, mock_config, mock_build_command
     ):
         """_execute_direct flushes stdout/stderr before starting PTY."""
-        from command_execution import _execute_direct
+        from bui.core.command_execution import _execute_direct
 
         mock_run_pty.return_value = 0
 
@@ -189,13 +189,13 @@ class TestExecuteDirect:
                 mock_stdout_flush.assert_called()
                 mock_stderr_flush.assert_called()
 
-    @patch("command_execution._run_with_pty")
-    @patch("commandoutput.print_execution_header")
+    @patch("bui.core.command_execution._run_with_pty")
+    @patch("bui.core.commandoutput.print_execution_header")
     def test_prints_execution_header(
         self, mock_print_header, mock_run_pty, mock_config, mock_build_command
     ):
         """_execute_direct prints execution header before running."""
-        from command_execution import _execute_direct
+        from bui.core.command_execution import _execute_direct
 
         mock_run_pty.return_value = 0
 
@@ -279,10 +279,10 @@ class TestFixOverlayWorkdirPermissions:
         errors. This runs inside a `finally`, so a crash here would skip the
         rmtree and leave the sandbox half-cleaned.
         """
-        from command_execution import _fix_overlay_workdir_permissions
+        from bui.core.command_execution import _fix_overlay_workdir_permissions
 
         with patch(
-            "command_execution.os.walk",
+            "bui.core.command_execution.os.walk",
             side_effect=OSError("Too many levels of symbolic links"),
         ):
             # Must return normally, not propagate the OSError.
@@ -290,7 +290,7 @@ class TestFixOverlayWorkdirPermissions:
 
     def test_chmods_directories_missing_owner_perms(self, tmp_path):
         """Directories lacking owner rwx get chmod'd so they can be deleted (#92)."""
-        from command_execution import _fix_overlay_workdir_permissions
+        from bui.core.command_execution import _fix_overlay_workdir_permissions
 
         work = tmp_path / "work"
         (work / "nested").mkdir(parents=True)
@@ -312,7 +312,7 @@ class TestCopyWinsize:
         import struct
         import termios
 
-        from command_execution import _copy_winsize
+        from bui.core.command_execution import _copy_winsize
 
         src_master, src_slave = pty.openpty()
         dst_master, dst_slave = pty.openpty()
@@ -337,7 +337,7 @@ class TestCopyWinsize:
 
     def test_noop_when_source_is_not_a_tty(self, tmp_path):
         """A non-tty source (or any ioctl failure) must be swallowed, not raised."""
-        from command_execution import _copy_winsize
+        from bui.core.command_execution import _copy_winsize
 
         p = tmp_path / "regular_file"
         p.write_text("x")

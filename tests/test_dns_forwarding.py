@@ -6,12 +6,12 @@ from unittest.mock import Mock
 
 import pytest
 
-from model.network_filter import FilterMode
-from model.serializers import network_to_args
-from net.dns_forward import DNSConfigurationError, read_dns_forwarding
-from net.iptables import generate_iptables_rules
-from net.pasta_args import generate_pasta_args
-from net.pasta_exec import execute_with_pasta
+from bui.core.model.network_filter import FilterMode
+from bui.core.model.serializers import network_to_args
+from bui.core.net.dns_forward import DNSConfigurationError, read_dns_forwarding
+from bui.core.net.iptables import generate_iptables_rules
+from bui.core.net.pasta_args import generate_pasta_args
+from bui.core.net.pasta_exec import execute_with_pasta
 
 
 def forwarding_from_text(tmp_path, content):
@@ -93,7 +93,7 @@ def test_dns_forwarding_does_not_remove_ip_whitelist(tmp_path, untrusted_config)
 
 @pytest.fixture
 def launch(monkeypatch, tmp_path):
-    import net.pasta_exec as execution
+    import bui.core.net.pasta_exec as execution
 
     workdir = tmp_path / "launch"
     workdir.mkdir()
@@ -101,7 +101,7 @@ def launch(monkeypatch, tmp_path):
     monkeypatch.setattr(execution, "validate_filtering_requirements", lambda nf: ("/usr/bin/iptables", "/usr/bin/ip6tables", False))
     run = Mock(return_value=0)
     monkeypatch.setattr(execution, "_run_with_pty", run)
-    monkeypatch.setattr("commandoutput.print_execution_header", Mock())
+    monkeypatch.setattr("bui.core.commandoutput.print_execution_header", Mock())
     return workdir, run
 
 
@@ -114,8 +114,8 @@ def test_launch_mounts_generated_resolver_and_forwards_host_dns(
     tmp_path, monkeypatch, untrusted_config, launch, hostname_filter,
 ):
     dns = forwarding_from_text(tmp_path, "nameserver 127.0.0.53\n")
-    monkeypatch.setattr("net.pasta_exec.read_dns_forwarding", lambda: dns)
-    monkeypatch.setattr("detection.find_dns_paths", lambda: [
+    monkeypatch.setattr("bui.core.net.pasta_exec.read_dns_forwarding", lambda: dns)
+    monkeypatch.setattr("bui.core.detection.find_dns_paths", lambda: [
         "/run/systemd/resolve/stub-resolv.conf", "/etc/resolv.conf",
         "/run/systemd/resolve", "/etc/nsswitch.conf",
     ])
@@ -153,7 +153,7 @@ def test_launch_mounts_generated_resolver_and_forwards_host_dns(
 def test_no_dns_forwarding_when_dns_is_disabled(monkeypatch, untrusted_config, launch):
     untrusted_config.network.bind_resolv_conf = False
     read = Mock(side_effect=AssertionError("DNS should not be read"))
-    monkeypatch.setattr("net.pasta_exec.read_dns_forwarding", read)
+    monkeypatch.setattr("bui.core.net.pasta_exec.read_dns_forwarding", read)
     execute_with_pasta(untrusted_config, None, build_network_command)
     workdir, run = launch
     assert not (workdir / "resolv.conf").exists()
@@ -161,7 +161,7 @@ def test_no_dns_forwarding_when_dns_is_disabled(monkeypatch, untrusted_config, l
 
 
 def test_missing_dns_stops_before_launch(monkeypatch, untrusted_config, launch, capsys):
-    monkeypatch.setattr("net.pasta_exec.read_dns_forwarding", Mock(side_effect=DNSConfigurationError("No DNS nameservers configured on host.")))
+    monkeypatch.setattr("bui.core.net.pasta_exec.read_dns_forwarding", Mock(side_effect=DNSConfigurationError("No DNS nameservers configured on host.")))
     with pytest.raises(SystemExit) as exc:
         execute_with_pasta(untrusted_config, None, build_network_command)
     assert exc.value.code == 1
@@ -171,8 +171,8 @@ def test_missing_dns_stops_before_launch(monkeypatch, untrusted_config, launch, 
 
 def test_ipv6_dns_requires_ipv6_firewall(tmp_path, monkeypatch, untrusted_config, launch):
     dns = forwarding_from_text(tmp_path, "nameserver ::1\n")
-    monkeypatch.setattr("net.pasta_exec.read_dns_forwarding", lambda: dns)
-    monkeypatch.setattr("net.pasta_exec.validate_filtering_requirements", lambda nf: ("/usr/bin/iptables", None, False))
+    monkeypatch.setattr("bui.core.net.pasta_exec.read_dns_forwarding", lambda: dns)
+    monkeypatch.setattr("bui.core.net.pasta_exec.validate_filtering_requirements", lambda nf: ("/usr/bin/iptables", None, False))
     with pytest.raises(SystemExit):
         execute_with_pasta(untrusted_config, None, build_network_command)
     launch[1].assert_not_called()

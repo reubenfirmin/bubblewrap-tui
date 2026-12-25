@@ -6,8 +6,8 @@ from unittest.mock import patch
 
 import pytest
 
-from cli import needs_shell_wrap, parse_args
-from sandbox import (
+from bui.cli import needs_shell_wrap, parse_args
+from bui.core.sandbox import (
     BUI_SANDBOXES_DIR,
     find_executables,
     install_sandbox_binary,
@@ -236,21 +236,21 @@ class TestParseArgs:
     def test_install_flag_exits(self):
         """--install flag exits."""
         with patch.object(sys, "argv", ["bui", "--install"]):
-            with patch("cli.do_install"):
+            with patch("bui.cli.do_install"):
                 with pytest.raises(SystemExit):
                     parse_args()
 
     def test_update_flag_exits(self):
         """--update flag exits."""
         with patch.object(sys, "argv", ["bui", "--update"]):
-            with patch("cli.do_update"):
+            with patch("bui.cli.do_update"):
                 with pytest.raises(SystemExit):
                     parse_args()
 
     def test_install_with_sandbox_calls_install_sandbox_binary(self):
         """--install with --sandbox calls install_sandbox_binary."""
         with patch.object(sys, "argv", ["bui", "--sandbox", "test", "--install"]):
-            with patch("cli.install_sandbox_binary") as mock_install:
+            with patch("bui.cli.install_sandbox_binary") as mock_install:
                 mock_install.side_effect = SystemExit(0)
                 with pytest.raises(SystemExit):
                     parse_args()
@@ -259,7 +259,7 @@ class TestParseArgs:
     def test_install_without_sandbox_installs_bui(self):
         """--install without --sandbox installs bui itself."""
         with patch.object(sys, "argv", ["bui", "--install"]):
-            with patch("cli.do_install") as mock_do_install:
+            with patch("bui.cli.do_install") as mock_do_install:
                 with pytest.raises(SystemExit):
                     parse_args()
                 mock_do_install.assert_called_once()
@@ -267,7 +267,7 @@ class TestParseArgs:
     def test_uninstall_with_sandbox_exits(self):
         """--uninstall with --sandbox calls uninstall_sandbox and exits."""
         with patch.object(sys, "argv", ["bui", "--sandbox", "test", "--uninstall"]):
-            with patch("cli.uninstall_sandbox") as mock_uninstall:
+            with patch("bui.cli.uninstall_sandbox") as mock_uninstall:
                 mock_uninstall.side_effect = SystemExit(0)
                 with pytest.raises(SystemExit):
                     parse_args()
@@ -282,7 +282,7 @@ class TestParseArgs:
     def test_list_sandboxes_exits(self):
         """--list-sandboxes calls list_sandboxes and exits."""
         with patch.object(sys, "argv", ["bui", "--list-sandboxes"]):
-            with patch("cli.list_sandboxes") as mock_list:
+            with patch("bui.cli.list_sandboxes") as mock_list:
                 with pytest.raises(SystemExit):
                     parse_args()
                 mock_list.assert_called_once()
@@ -350,8 +350,8 @@ class TestInstallSandboxBinary:
         """Exits with error if sandbox directory doesn't exist."""
         state_dir = tmp_path / ".local" / "state" / "bui"
         sandboxes_dir = state_dir / "sandboxes"
-        with patch("sandbox.BUI_STATE_DIR", state_dir):
-            with patch("sandbox.BUI_SANDBOXES_DIR", sandboxes_dir):
+        with patch("bui.core.sandbox.BUI_STATE_DIR", state_dir):
+            with patch("bui.core.sandbox.BUI_SANDBOXES_DIR", sandboxes_dir):
                 with pytest.raises(SystemExit):
                     install_sandbox_binary("nonexistent")
 
@@ -364,8 +364,8 @@ class TestInstallSandboxBinary:
         # Create a non-executable file
         (overlay_dir / "readme.txt").write_text("readme")
 
-        with patch("sandbox.BUI_STATE_DIR", state_dir):
-            with patch("sandbox.BUI_SANDBOXES_DIR", sandboxes_dir):
+        with patch("bui.core.sandbox.BUI_STATE_DIR", state_dir):
+            with patch("bui.core.sandbox.BUI_SANDBOXES_DIR", sandboxes_dir):
                 with pytest.raises(SystemExit):
                     install_sandbox_binary("test")
 
@@ -384,10 +384,10 @@ class TestInstallSandboxBinary:
         exe.write_text("#!/bin/bash")
         exe.chmod(0o755)
 
-        with patch("sandbox.BUI_STATE_DIR", state_dir):
-            with patch("sandbox.BUI_SANDBOXES_DIR", sandboxes_dir):
-                with patch("sandbox.INSTALLED_SCRIPTS_FILE", installed_file):
-                    with patch("sandbox.Path.home", return_value=tmp_path):
+        with patch("bui.core.sandbox.BUI_STATE_DIR", state_dir):
+            with patch("bui.core.sandbox.BUI_SANDBOXES_DIR", sandboxes_dir):
+                with patch("bui.core.sandbox.INSTALLED_SCRIPTS_FILE", installed_file):
+                    with patch("bui.core.sandbox.Path.home", return_value=tmp_path):
                         with patch("builtins.input", return_value="1"):
                             install_sandbox_binary("test-app")
 
@@ -431,10 +431,10 @@ class TestInstallSandboxBinary:
         exe.write_text("#!/bin/bash")
         exe.chmod(0o755)
 
-        with patch("sandbox.BUI_STATE_DIR", state_dir):
-            with patch("sandbox.BUI_SANDBOXES_DIR", sandboxes_dir):
-                with patch("sandbox.INSTALLED_SCRIPTS_FILE", installed_file):
-                    with patch("sandbox.Path.home", return_value=tmp_path):
+        with patch("bui.core.sandbox.BUI_STATE_DIR", state_dir):
+            with patch("bui.core.sandbox.BUI_SANDBOXES_DIR", sandboxes_dir):
+                with patch("bui.core.sandbox.INSTALLED_SCRIPTS_FILE", installed_file):
+                    with patch("bui.core.sandbox.Path.home", return_value=tmp_path):
                         with patch("builtins.input", return_value="1"):
                             install_sandbox_binary(
                                 "myapp",
@@ -484,10 +484,10 @@ class TestInstallSandboxBinary:
         exe.write_text("#!/bin/bash")
         exe.chmod(0o755)
 
-        with patch("sandbox.BUI_STATE_DIR", state_dir):
-            with patch("sandbox.BUI_SANDBOXES_DIR", sandboxes_dir):
-                with patch("sandbox.INSTALLED_SCRIPTS_FILE", installed_file):
-                    with patch("sandbox.Path.home", return_value=tmp_path):
+        with patch("bui.core.sandbox.BUI_STATE_DIR", state_dir):
+            with patch("bui.core.sandbox.BUI_SANDBOXES_DIR", sandboxes_dir):
+                with patch("bui.core.sandbox.INSTALLED_SCRIPTS_FILE", installed_file):
+                    with patch("bui.core.sandbox.Path.home", return_value=tmp_path):
                         with patch("builtins.input", return_value="1"):
                             # Don't pass bind_paths or bind_env - should read from metadata
                             install_sandbox_binary("cached")
@@ -512,9 +512,9 @@ class TestInstallSandboxBinary:
         exe.write_text("#!/bin/bash")
         exe.chmod(0o755)
 
-        with patch("sandbox.BUI_STATE_DIR", state_dir):
-            with patch("sandbox.BUI_SANDBOXES_DIR", sandboxes_dir):
-                with patch("sandbox.Path.home", return_value=tmp_path):
+        with patch("bui.core.sandbox.BUI_STATE_DIR", state_dir):
+            with patch("bui.core.sandbox.BUI_SANDBOXES_DIR", sandboxes_dir):
+                with patch("bui.core.sandbox.Path.home", return_value=tmp_path):
                     with patch("builtins.input", return_value="invalid"):
                         with pytest.raises(SystemExit):
                             install_sandbox_binary("test")
@@ -531,9 +531,9 @@ class TestInstallSandboxBinary:
         exe.write_text("#!/bin/bash")
         exe.chmod(0o755)
 
-        with patch("sandbox.BUI_STATE_DIR", state_dir):
-            with patch("sandbox.BUI_SANDBOXES_DIR", sandboxes_dir):
-                with patch("sandbox.Path.home", return_value=tmp_path):
+        with patch("bui.core.sandbox.BUI_STATE_DIR", state_dir):
+            with patch("bui.core.sandbox.BUI_SANDBOXES_DIR", sandboxes_dir):
+                with patch("bui.core.sandbox.Path.home", return_value=tmp_path):
                     with patch("builtins.input", return_value="99"):
                         with pytest.raises(SystemExit):
                             install_sandbox_binary("test")
@@ -550,9 +550,9 @@ class TestInstallSandboxBinary:
         exe.write_text("#!/bin/bash")
         exe.chmod(0o755)
 
-        with patch("sandbox.BUI_STATE_DIR", state_dir):
-            with patch("sandbox.BUI_SANDBOXES_DIR", sandboxes_dir):
-                with patch("sandbox.Path.home", return_value=tmp_path):
+        with patch("bui.core.sandbox.BUI_STATE_DIR", state_dir):
+            with patch("bui.core.sandbox.BUI_SANDBOXES_DIR", sandboxes_dir):
+                with patch("bui.core.sandbox.Path.home", return_value=tmp_path):
                     with patch("builtins.input", side_effect=EOFError):
                         with pytest.raises(SystemExit):
                             install_sandbox_binary("test")
@@ -573,10 +573,10 @@ class TestInstallSandboxBinary:
             exe.write_text("#!/bin/bash")
             exe.chmod(0o755)
 
-        with patch("sandbox.BUI_STATE_DIR", state_dir):
-            with patch("sandbox.BUI_SANDBOXES_DIR", sandboxes_dir):
-                with patch("sandbox.INSTALLED_SCRIPTS_FILE", installed_file):
-                    with patch("sandbox.Path.home", return_value=tmp_path):
+        with patch("bui.core.sandbox.BUI_STATE_DIR", state_dir):
+            with patch("bui.core.sandbox.BUI_SANDBOXES_DIR", sandboxes_dir):
+                with patch("bui.core.sandbox.INSTALLED_SCRIPTS_FILE", installed_file):
+                    with patch("bui.core.sandbox.Path.home", return_value=tmp_path):
                         with patch("builtins.input", return_value="2"):
                             install_sandbox_binary("multi")
 
@@ -598,7 +598,7 @@ class TestRegisterSandbox:
         state_dir = tmp_path / ".local" / "state" / "bui"
         installed_file = state_dir / "installed.json"
 
-        with patch("sandbox.INSTALLED_SCRIPTS_FILE", installed_file):
+        with patch("bui.core.sandbox.INSTALLED_SCRIPTS_FILE", installed_file):
             register_sandbox("mysandbox", "untrusted")
 
         import json
@@ -612,7 +612,7 @@ class TestRegisterSandbox:
         state_dir = tmp_path / ".local" / "state" / "bui"
         installed_file = state_dir / "installed.json"
 
-        with patch("sandbox.INSTALLED_SCRIPTS_FILE", installed_file):
+        with patch("bui.core.sandbox.INSTALLED_SCRIPTS_FILE", installed_file):
             register_sandbox(
                 "myapp",
                 "custom-profile",
@@ -642,7 +642,7 @@ class TestRegisterSandbox:
             }
         }))
 
-        with patch("sandbox.INSTALLED_SCRIPTS_FILE", installed_file):
+        with patch("bui.core.sandbox.INSTALLED_SCRIPTS_FILE", installed_file):
             # Try to register same sandbox with different values
             register_sandbox(
                 "existing",
@@ -720,9 +720,9 @@ class TestUninstallSandbox:
         installed_file = state_dir / "installed.json"
         installed_file.write_text("{}")
 
-        with patch("sandbox.BUI_STATE_DIR", state_dir):
-            with patch("sandbox.BUI_SANDBOXES_DIR", sandboxes_dir):
-                with patch("sandbox.INSTALLED_SCRIPTS_FILE", installed_file):
+        with patch("bui.core.sandbox.BUI_STATE_DIR", state_dir):
+            with patch("bui.core.sandbox.BUI_SANDBOXES_DIR", sandboxes_dir):
+                with patch("bui.core.sandbox.INSTALLED_SCRIPTS_FILE", installed_file):
                     with pytest.raises(SystemExit):
                         uninstall_sandbox("nonexistent")
 
@@ -742,10 +742,10 @@ class TestUninstallSandbox:
         script = bin_dir / "myapp"
         script.write_text("#!/bin/sh\nexec bui --sandbox orphan -- ~/bin/myapp\n")
 
-        with patch("sandbox.BUI_STATE_DIR", state_dir):
-            with patch("sandbox.BUI_SANDBOXES_DIR", sandboxes_dir):
-                with patch("sandbox.INSTALLED_SCRIPTS_FILE", installed_file):
-                    with patch("sandbox.Path.home", return_value=tmp_path):
+        with patch("bui.core.sandbox.BUI_STATE_DIR", state_dir):
+            with patch("bui.core.sandbox.BUI_SANDBOXES_DIR", sandboxes_dir):
+                with patch("bui.core.sandbox.INSTALLED_SCRIPTS_FILE", installed_file):
+                    with patch("bui.core.sandbox.Path.home", return_value=tmp_path):
                         uninstall_sandbox("orphan")
 
         captured = capsys.readouterr()
@@ -785,10 +785,10 @@ class TestUninstallSandbox:
         other_script = bin_dir / "other"
         other_script.write_text("#!/bin/sh\necho hello\n")
 
-        with patch("sandbox.BUI_STATE_DIR", state_dir):
-            with patch("sandbox.BUI_SANDBOXES_DIR", sandboxes_dir):
-                with patch("sandbox.INSTALLED_SCRIPTS_FILE", installed_file):
-                    with patch("sandbox.Path.home", return_value=tmp_path):
+        with patch("bui.core.sandbox.BUI_STATE_DIR", state_dir):
+            with patch("bui.core.sandbox.BUI_SANDBOXES_DIR", sandboxes_dir):
+                with patch("bui.core.sandbox.INSTALLED_SCRIPTS_FILE", installed_file):
+                    with patch("bui.core.sandbox.Path.home", return_value=tmp_path):
                         uninstall_sandbox("test")
 
         captured = capsys.readouterr()
@@ -814,10 +814,10 @@ class TestUninstallSandbox:
 
         (overlay_dir / "data").write_text("test")
 
-        with patch("sandbox.BUI_STATE_DIR", state_dir):
-            with patch("sandbox.BUI_SANDBOXES_DIR", sandboxes_dir):
-                with patch("sandbox.INSTALLED_SCRIPTS_FILE", installed_file):
-                    with patch("sandbox.Path.home", return_value=tmp_path):
+        with patch("bui.core.sandbox.BUI_STATE_DIR", state_dir):
+            with patch("bui.core.sandbox.BUI_SANDBOXES_DIR", sandboxes_dir):
+                with patch("bui.core.sandbox.INSTALLED_SCRIPTS_FILE", installed_file):
+                    with patch("bui.core.sandbox.Path.home", return_value=tmp_path):
                         uninstall_sandbox("test")
 
         captured = capsys.readouterr()
@@ -834,7 +834,7 @@ class TestListSandboxes:
         installed_file = state_dir / "installed.json"
         # Don't create the file
 
-        with patch("sandbox.INSTALLED_SCRIPTS_FILE", installed_file):
+        with patch("bui.core.sandbox.INSTALLED_SCRIPTS_FILE", installed_file):
             list_sandboxes()
 
         captured = capsys.readouterr()
@@ -848,7 +848,7 @@ class TestListSandboxes:
         installed_file = state_dir / "installed.json"
         installed_file.write_text("{}")
 
-        with patch("sandbox.INSTALLED_SCRIPTS_FILE", installed_file):
+        with patch("bui.core.sandbox.INSTALLED_SCRIPTS_FILE", installed_file):
             list_sandboxes()
 
         captured = capsys.readouterr()
@@ -864,7 +864,7 @@ class TestListSandboxes:
         # Create metadata for installed scripts
         installed_file.write_text('{"test-app": {"scripts": ["test-app"], "profile": "untrusted"}, "test-tool": {"scripts": ["test-tool", "test-pkg"], "profile": "custom"}}')
 
-        with patch("sandbox.INSTALLED_SCRIPTS_FILE", installed_file):
+        with patch("bui.core.sandbox.INSTALLED_SCRIPTS_FILE", installed_file):
             list_sandboxes()
 
         captured = capsys.readouterr()
@@ -885,8 +885,8 @@ class TestListOverlays:
         state_dir = tmp_path / ".local" / "state" / "bui"
         sandboxes_dir = state_dir / "sandboxes"
 
-        with patch("sandbox.BUI_STATE_DIR", state_dir):
-            with patch("sandbox.BUI_SANDBOXES_DIR", sandboxes_dir):
+        with patch("bui.core.sandbox.BUI_STATE_DIR", state_dir):
+            with patch("bui.core.sandbox.BUI_SANDBOXES_DIR", sandboxes_dir):
                 list_overlays()
 
         captured = capsys.readouterr()
@@ -898,8 +898,8 @@ class TestListOverlays:
         sandboxes_dir = state_dir / "sandboxes"
         sandboxes_dir.mkdir(parents=True)
 
-        with patch("sandbox.BUI_STATE_DIR", state_dir):
-            with patch("sandbox.BUI_SANDBOXES_DIR", sandboxes_dir):
+        with patch("bui.core.sandbox.BUI_STATE_DIR", state_dir):
+            with patch("bui.core.sandbox.BUI_SANDBOXES_DIR", sandboxes_dir):
                 list_overlays()
 
         captured = capsys.readouterr()
@@ -922,9 +922,9 @@ class TestListOverlays:
         installed_file = state_dir / "installed.json"
         installed_file.write_text("{}")
 
-        with patch("sandbox.BUI_STATE_DIR", state_dir):
-            with patch("sandbox.BUI_SANDBOXES_DIR", sandboxes_dir):
-                with patch("sandbox.INSTALLED_SCRIPTS_FILE", installed_file):
+        with patch("bui.core.sandbox.BUI_STATE_DIR", state_dir):
+            with patch("bui.core.sandbox.BUI_SANDBOXES_DIR", sandboxes_dir):
+                with patch("bui.core.sandbox.INSTALLED_SCRIPTS_FILE", installed_file):
                     list_overlays()
 
         captured = capsys.readouterr()
@@ -943,9 +943,9 @@ class TestListOverlays:
         installed_file = state_dir / "installed.json"
         installed_file.write_text('{"test-app": {"scripts": ["test-app"], "profile": "untrusted"}}')
 
-        with patch("sandbox.BUI_STATE_DIR", state_dir):
-            with patch("sandbox.BUI_SANDBOXES_DIR", sandboxes_dir):
-                with patch("sandbox.INSTALLED_SCRIPTS_FILE", installed_file):
+        with patch("bui.core.sandbox.BUI_STATE_DIR", state_dir):
+            with patch("bui.core.sandbox.BUI_SANDBOXES_DIR", sandboxes_dir):
+                with patch("bui.core.sandbox.INSTALLED_SCRIPTS_FILE", installed_file):
                     list_overlays()
 
         captured = capsys.readouterr()
@@ -963,9 +963,9 @@ class TestListOverlays:
         installed_file = state_dir / "installed.json"
         installed_file.write_text("{}")
 
-        with patch("sandbox.BUI_STATE_DIR", state_dir):
-            with patch("sandbox.BUI_SANDBOXES_DIR", sandboxes_dir):
-                with patch("sandbox.INSTALLED_SCRIPTS_FILE", installed_file):
+        with patch("bui.core.sandbox.BUI_STATE_DIR", state_dir):
+            with patch("bui.core.sandbox.BUI_SANDBOXES_DIR", sandboxes_dir):
+                with patch("bui.core.sandbox.INSTALLED_SCRIPTS_FILE", installed_file):
                     list_overlays()
 
         captured = capsys.readouterr()
@@ -981,7 +981,7 @@ class TestListProfiles:
         profiles_dir = tmp_path / ".config" / "bui" / "profiles"
         # Don't create the directory
 
-        with patch("sandbox.BUI_PROFILES_DIR", profiles_dir):
+        with patch("bui.core.sandbox.BUI_PROFILES_DIR", profiles_dir):
             list_profiles()
 
         captured = capsys.readouterr()
@@ -992,7 +992,7 @@ class TestListProfiles:
         profiles_dir = tmp_path / ".config" / "bui" / "profiles"
         profiles_dir.mkdir(parents=True)
 
-        with patch("sandbox.BUI_PROFILES_DIR", profiles_dir):
+        with patch("bui.core.sandbox.BUI_PROFILES_DIR", profiles_dir):
             list_profiles()
 
         captured = capsys.readouterr()
@@ -1007,7 +1007,7 @@ class TestListProfiles:
         (profiles_dir / "untrusted.json").write_text("{}")
         (profiles_dir / "dev.json").write_text("{}")
 
-        with patch("sandbox.BUI_PROFILES_DIR", profiles_dir):
+        with patch("bui.core.sandbox.BUI_PROFILES_DIR", profiles_dir):
             list_profiles()
 
         captured = capsys.readouterr()
@@ -1019,7 +1019,7 @@ class TestListProfiles:
     def test_list_profiles_exits(self):
         """--list-profiles flag exits."""
         with patch.object(sys, "argv", ["bui", "--list-profiles"]):
-            with patch("cli.list_profiles") as mock_list:
+            with patch("bui.cli.list_profiles") as mock_list:
                 with pytest.raises(SystemExit):
                     parse_args()
                 mock_list.assert_called_once()
@@ -1028,12 +1028,12 @@ class TestListProfiles:
 class TestExecuteBwrapErrorHandling:
     """Tests for execute_bwrap error handling."""
 
-    @patch("cli.setup_virtual_files")
+    @patch("bui.cli.setup_virtual_files")
     @patch("os.execvp")
     def test_handles_execvp_oserror(self, mock_execvp, mock_vfiles, capsys):
         """Prints error and exits on OSError from execvp."""
-        from cli import execute_bwrap
-        from model import SandboxConfig
+        from bui.cli import execute_bwrap
+        from bui.core.model import SandboxConfig
 
         mock_vfiles.return_value.get_file_map.return_value = {}
         mock_execvp.side_effect = OSError("No such file or directory")
@@ -1047,12 +1047,12 @@ class TestExecuteBwrapErrorHandling:
         captured = capsys.readouterr()
         assert "Error: Failed to execute bwrap" in captured.err
 
-    @patch("cli.setup_virtual_files")
+    @patch("bui.cli.setup_virtual_files")
     @patch("os.execvp")
     def test_handles_execvp_filenotfound(self, mock_execvp, mock_vfiles, capsys):
         """Prints error and exits when bwrap not found."""
-        from cli import execute_bwrap
-        from model import SandboxConfig
+        from bui.cli import execute_bwrap
+        from bui.core.model import SandboxConfig
 
         mock_vfiles.return_value.get_file_map.return_value = {}
         mock_execvp.side_effect = FileNotFoundError("bwrap not found")
@@ -1072,13 +1072,13 @@ class TestApplySandboxToOverlaysErrorHandling:
 
     def test_handles_permission_error_on_write_dir(self, tmp_path, capsys):
         """Prints error and exits on PermissionError creating write dir."""
-        from cli import apply_sandbox_to_overlays
-        from model import SandboxConfig, OverlayConfig
+        from bui.cli import apply_sandbox_to_overlays
+        from bui.core.model import SandboxConfig, OverlayConfig
 
         config = SandboxConfig(command=["bash"])
         config.overlays = [OverlayConfig(source="/src", dest="/dest", mode="persistent")]
 
-        with patch("cli.get_overlay_write_dir") as mock_get_dir:
+        with patch("bui.cli.get_overlay_write_dir") as mock_get_dir:
             mock_dir = tmp_path / "overlay"
             mock_get_dir.return_value = mock_dir
             with patch.object(Path, "mkdir", side_effect=PermissionError("Permission denied")):
@@ -1091,13 +1091,13 @@ class TestApplySandboxToOverlaysErrorHandling:
 
     def test_handles_oserror_on_write_dir(self, tmp_path, capsys):
         """Prints error and exits on OSError creating write dir."""
-        from cli import apply_sandbox_to_overlays
-        from model import SandboxConfig, OverlayConfig
+        from bui.cli import apply_sandbox_to_overlays
+        from bui.core.model import SandboxConfig, OverlayConfig
 
         config = SandboxConfig(command=["bash"])
         config.overlays = [OverlayConfig(source="/src", dest="/dest", mode="persistent")]
 
-        with patch("cli.get_overlay_write_dir") as mock_get_dir:
+        with patch("bui.cli.get_overlay_write_dir") as mock_get_dir:
             mock_dir = tmp_path / "overlay"
             mock_get_dir.return_value = mock_dir
             with patch.object(Path, "mkdir", side_effect=OSError("Disk full")):

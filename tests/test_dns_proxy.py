@@ -4,8 +4,8 @@ import struct
 
 import pytest
 
-from model.network_filter import FilterMode, HostnameFilter
-from net.dns_proxy import (
+from bui.core.model.network_filter import FilterMode, HostnameFilter
+from bui.core.net.dns_proxy import (
     DNS_PROXY_SCRIPT,
     generate_dns_proxy_script,
     get_dns_proxy_init_commands,
@@ -149,7 +149,7 @@ class TestGenerateDnsProxyScript:
 
         hf = HostnameFilter(mode=FilterMode.BLACKLIST, hosts=["test.com"])
         # Mock the host nameservers
-        with patch("net.dns_proxy.get_host_nameservers", return_value=["9.9.9.9"]):
+        with patch("bui.core.net.dns_proxy.get_host_nameservers", return_value=["9.9.9.9"]):
             script = generate_dns_proxy_script(hf)
             assert 'UPSTREAM_DNS = "9.9.9.9"' in script
 
@@ -159,7 +159,7 @@ class TestGenerateDnsProxyScript:
 
         hf = HostnameFilter(mode=FilterMode.BLACKLIST, hosts=["test.com"])
         # Mock no nameservers available
-        with patch("net.dns_proxy.get_host_nameservers", return_value=[]):
+        with patch("bui.core.net.dns_proxy.get_host_nameservers", return_value=[]):
             with pytest.raises(ValueError, match="No DNS nameservers configured"):
                 generate_dns_proxy_script(hf)
 
@@ -169,7 +169,7 @@ class TestGenerateDnsProxyScript:
 
         hf = HostnameFilter(mode=FilterMode.BLACKLIST, hosts=["test.com"])
         # Even with no host nameservers, explicit upstream works
-        with patch("net.dns_proxy.get_host_nameservers", return_value=[]):
+        with patch("bui.core.net.dns_proxy.get_host_nameservers", return_value=[]):
             script = generate_dns_proxy_script(hf, upstream_dns="8.8.8.8")
             assert 'UPSTREAM_DNS = "8.8.8.8"' in script
 

@@ -36,12 +36,13 @@ Instead of memorizing dozens of `bwrap` flags, visually configure your sandbox a
 ## Installation
 
 ```bash
-curl -LO https://github.com/reubenfirmin/bubblewrap-tui/releases/latest/download/bui
-chmod +x bui
-./bui --install
+uv tool install git+https://github.com/reubenfirmin/bubblewrap-tui
+bui --install
 ```
 
-Update to latest: `bui --update`
+This installs `bui`, `bui-launch`, and `bui-manager` into `~/.local/bin`, and `bui --install` creates or refreshes the built-in default profiles.
+
+Update to latest: `bui --update` (or `uv tool upgrade bubblewrap-tui && bui --install`)
 
 When upgrading from v0.6.6, use the download and `./bui --install` commands above
 once to preserve profile edits. That release's updater overwrites the profile
@@ -354,59 +355,59 @@ The TUI shows installation commands if dependencies are missing.
 ## Development
 
 ```bash
+# Install dev dependencies into .venv
+uv sync --dev
+
 # Run directly from source
-uv run python src/cli.py -- bash
+uv run bui -- bash
+uv run bui-launch --help
+uv run bui-manager --help
 
-# Build single-file executable
-./build.py
-
-# Run built version
-./bui -- bash
+# Editable install into ~/.local/bin (changes take effect immediately)
+uv tool install -e .
 
 # Run tests
-uv run --with pytest --with pytest-cov --with pytest-asyncio --with textual pytest tests/ -v
+uv run pytest tests/ -v
 
 # With coverage
-uv run --with pytest --with pytest-cov --with pytest-asyncio --with textual pytest tests/ --cov=src --cov-report=term-missing
+uv run pytest tests/ --cov=bui --cov-report=term-missing
 
 # Optional live isolation/DNS/firewall tests (rootless; use controlled listeners)
-BUI_TEST_NETWORK=1 uv run --with pytest --with pytest-asyncio --with textual pytest tests/test_live_dns.py tests/test_live_network.py tests/test_executable_binding.py -v
+BUI_TEST_NETWORK=1 uv run pytest tests/test_live_dns.py tests/test_live_network.py tests/test_executable_binding.py -v
 
 # Also exercise the real host resolver and a public HTTPS connection
-BUI_TEST_NETWORK=1 BUI_TEST_HOST_DNS=1 uv run --with pytest --with pytest-asyncio --with textual pytest tests/test_live_dns.py -v
+BUI_TEST_NETWORK=1 BUI_TEST_HOST_DNS=1 uv run pytest tests/test_live_dns.py -v
 ```
 
 ### Code Layout
 
 ```
-src/
-├── cli.py              # Entry point
-├── app.py              # Main TUI app (composes UI, orchestrates mixins)
-├── bwrap.py            # bwrap command generation
-├── profiles.py         # Profile save/load
-├── installer.py        # Self-install, managed sandboxes
-├── sandbox.py          # Sandbox/overlay management
-│
-├── net/                # Network filtering (pasta, iptables, audit)
-├── model/              # Data models
-│   ├── sandbox_config.py
-│   ├── fields/         # Field definitions
-│   └── ...             # Config primitives, serializers
-│
-├── controller/         # Event handlers & UI sync
-│   ├── sync.py         # Bidirectional UI ↔ config sync
-│   └── ...             # Per-tab event mixins
-│
-└── ui/                 # UI components
-    ├── tabs/           # Tab layouts
-    ├── widgets/        # Reusable widgets
-    └── ...             # Modals, IDs, CSS
+src/bui/
+├── cli.py                  # Unified CLI entry point (`bui`)
+├── core/                   # Pure sandboxing engine (no Textual/UI deps)
+│   ├── bwrap.py            # bwrap command generation
+│   ├── command_execution.py# Sandbox execution & cleanup
+│   ├── installer.py        # Built-in profiles & updates
+│   ├── launch.py           # Headless launcher entry point (`bui-launch`)
+│   ├── profiles.py         # Profile save/load/validation
+│   ├── sandbox.py          # Sandbox/overlay management
+│   ├── validators.py       # Input validation helpers
+│   ├── net/                # Network filtering (pasta, iptables, DNS proxy, audit)
+│   └── model/              # Data models, fields, serializers
+├── tui/                    # Single-sandbox policy editor TUI (Textual)
+│   ├── app.py              # Main TUI app (composes UI, orchestrates mixins)
+│   ├── profile_manager.py  # TUI profile list/load/save glue
+│   ├── controller/         # Event handlers & UI ↔ config sync
+│   └── ui/                 # Tabs, widgets, modals, IDs, CSS
+└── manager/                # Compartment Manager TUI (`bui-manager`)
+    └── app.py              # Entry point (dashboard implemented in bui 2.0)
 ```
 
 **Key patterns:**
-- `model/` defines data structures, `controller/` handles events, `ui/` renders
-- Each tab has a composition function in `ui/tabs/` and event handlers in `controller/`
-- `app.py` inherits from controller mixins and composes the full UI
+- `bui.core` never imports `textual`, `bui.tui`, or `bui.manager` (enforced by tests)
+- `core/model/` defines data structures, `tui/controller/` handles events, `tui/ui/` renders
+- Each tab has a composition function in `tui/ui/tabs/` and event handlers in `tui/controller/`
+- `tui/app.py` inherits from controller mixins and composes the full UI
 
 ## License
 

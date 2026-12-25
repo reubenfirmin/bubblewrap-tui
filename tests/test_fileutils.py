@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from fileutils import write_file_atomic
+from bui.core.fileutils import write_file_atomic
 
 
 class TestWriteFileAtomic:

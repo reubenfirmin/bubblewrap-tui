@@ -2,7 +2,7 @@
 
 import pytest
 
-from controller.validators import (
+from bui.core.validators import (
     sanitize_input,
     validate_chdir,
     validate_hostname,

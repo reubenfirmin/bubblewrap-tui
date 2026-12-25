@@ -7,10 +7,10 @@ import sys
 
 import pytest
 
-import cli
-from app import BubblewrapTUI
-from model import BoundDirectory
-from profiles import Profile
+from bui import cli
+from bui.tui.app import BubblewrapTUI
+from bui.core.model import BoundDirectory
+from bui.core.profiles import Profile
 
 
 @pytest.fixture
@@ -72,7 +72,7 @@ def isolated_cli(tmp_path, monkeypatch):
     # Exercise parsing/loading/launch while keeping real installation state intact.
     monkeypatch.setattr(cli, "cleanup_orphaned_sandboxes", lambda: None)
     monkeypatch.setattr(cli, "check_for_updates", lambda version: None)
-    monkeypatch.setattr("virtual_files.tempfile.tempdir", str(tmp_path))
+    monkeypatch.setattr("bui.core.virtual_files.tempfile.tempdir", str(tmp_path))
 
 
 def run_cli(profile_path, command, monkeypatch, extra=()):
@@ -195,7 +195,7 @@ def test_executable_runs_without_implicit_sibling_access(
             if seccomp_fd is not None:
                 os.close(seccomp_fd)
 
-    monkeypatch.setattr("command_execution._run_with_pty", run_without_terminal)
+    monkeypatch.setattr("bui.core.command_execution._run_with_pty", run_without_terminal)
     expected = "blocked" if grant == "none" else "allowed"
     code = run_cli(profile.path, [executable_command, expected], monkeypatch, extra)
     result = results[-1]

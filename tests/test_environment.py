@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 import pytest
 
-from environment import get_all_env_var_names, get_system_env_vars, split_env_vars_into_columns
+from bui.core.environment import get_all_env_var_names, get_system_env_vars, split_env_vars_into_columns
 
 
 class TestGetSystemEnvVars:

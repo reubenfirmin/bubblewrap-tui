@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from model import BoundDirectory
+from bui.core.model import BoundDirectory
 
 
 class TestBoundDirectory:

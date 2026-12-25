@@ -10,10 +10,10 @@ from textual.widgets import Button, Checkbox, Input, Static
 from textual.containers import VerticalScroll
 
 # Import from src modules
-from app import BubblewrapTUI
-from model import SandboxConfig, BoundDirectory
-import ui.ids as ids
-from ui.ids import css
+from bui.tui.app import BubblewrapTUI
+from bui.core.model import SandboxConfig, BoundDirectory
+import bui.tui.ui.ids as ids
+from bui.tui.ui.ids import css
 
 
 class TestDirectoryEvents:
@@ -410,7 +410,7 @@ class TestProfileEvents:
 
             # Verify the modal opened by checking for the modal screen
             # The modal is pushed as a new screen
-            from ui.modals import SaveProfileModal
+            from bui.tui.ui.modals import SaveProfileModal
             screens = list(app.screen_stack)
             modal_found = any(isinstance(s, SaveProfileModal) for s in screens)
             assert modal_found, "SaveProfileModal should be in screen stack"
@@ -459,7 +459,7 @@ class TestNetworkFilterSync:
     @pytest.mark.asyncio
     async def test_network_filter_lists_sync_on_profile_load(self):
         """Loading a config with network filter data should display it in widgets."""
-        from ui.widgets.network import FilterList, PortList, FilterModeRadio
+        from bui.tui.ui.widgets.network import FilterList, PortList, FilterModeRadio
 
         # Create config with network filter values
         config = SandboxConfig(command=["bash"])
@@ -549,7 +549,7 @@ class TestProfileLoadEnvCheckboxes:
     @pytest.mark.asyncio
     async def test_unchecked_env_var_reflected_after_load(self):
         import os
-        from ui.widgets import EnvVarItem
+        from bui.tui.ui.widgets import EnvVarItem
 
         target = sorted(os.environ.keys())[0]
         app = BubblewrapTUI(command=["bash"])
@@ -578,7 +578,7 @@ class TestProfileLoadEnvCheckboxes:
     @pytest.mark.asyncio
     async def test_kept_env_var_stays_checked_after_load(self):
         import os
-        from ui.widgets import EnvVarItem
+        from bui.tui.ui.widgets import EnvVarItem
 
         target = sorted(os.environ.keys())[0]
         app = BubblewrapTUI(command=["bash"])
@@ -605,7 +605,7 @@ class TestSecurityWarningBanner:
 
     @pytest.mark.asyncio
     async def test_toggling_dev_mode_to_full_shows_warning(self):
-        from ui.widgets import DevModeCard
+        from bui.tui.ui.widgets import DevModeCard
 
         app = BubblewrapTUI(command=["bash"], config=SandboxConfig(command=["bash"]))
         async with app.run_test() as pilot:
@@ -650,7 +650,7 @@ class TestInputNewlineSanitization:
 
     @pytest.mark.asyncio
     async def test_overlay_dest_sanitized(self):
-        from ui.widgets import OverlayItem
+        from bui.tui.ui.widgets import OverlayItem
 
         app = BubblewrapTUI(command=["bash"], config=SandboxConfig(command=["bash"]))
         async with app.run_test() as pilot:
@@ -666,7 +666,7 @@ class TestInputNewlineSanitization:
 
     @pytest.mark.asyncio
     async def test_overlay_source_sanitized(self):
-        from ui.widgets import OverlayItem
+        from bui.tui.ui.widgets import OverlayItem
 
         app = BubblewrapTUI(command=["bash"], config=SandboxConfig(command=["bash"]))
         async with app.run_test() as pilot:
@@ -684,8 +684,8 @@ class TestInputNewlineSanitization:
 
     @pytest.mark.asyncio
     async def test_add_env_dialog_strips_newlines(self):
-        from ui.widgets import AddEnvDialog
-        from ui.widgets.environment import EnvVarRow
+        from bui.tui.ui.widgets import AddEnvDialog
+        from bui.tui.ui.widgets.environment import EnvVarRow
 
         app = BubblewrapTUI(command=["bash"], config=SandboxConfig(command=["bash"]))
         async with app.run_test() as pilot:

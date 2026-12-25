@@ -7,8 +7,8 @@ from unittest.mock import patch
 
 import pytest
 
-from model import SandboxConfig
-from virtual_files import VirtualFile, VirtualFileManager, create_virtual_files
+from bui.core.model import SandboxConfig
+from bui.core.virtual_files import VirtualFile, VirtualFileManager, create_virtual_files
 
 
 class TestVirtualFile:
@@ -222,7 +222,7 @@ class TestVirtualFileManagerCleanup:
         assert os.path.isdir(tmp_dir)
 
         # Mock write_file_atomic to raise OSError
-        with patch("virtual_files.write_file_atomic", side_effect=OSError("Disk full")):
+        with patch("bui.core.virtual_files.write_file_atomic", side_effect=OSError("Disk full")):
             with pytest.raises(OSError):
                 manager.add_file("content", "/etc/passwd", "Test")
 
@@ -233,6 +233,6 @@ class TestVirtualFileManagerCleanup:
         """OSError is re-raised after cleanup."""
         manager = VirtualFileManager()
 
-        with patch("virtual_files.write_file_atomic", side_effect=OSError("Permission denied")):
+        with patch("bui.core.virtual_files.write_file_atomic", side_effect=OSError("Permission denied")):
             with pytest.raises(OSError, match="Permission denied"):
                 manager.add_file("content", "/etc/passwd", "Test")

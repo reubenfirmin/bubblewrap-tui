@@ -9,7 +9,7 @@ import pytest
 # Add src to path for imports
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
-from seccomp_filter import (
+from bui.core.seccomp_filter import (
     BLOCKED_SYSCALLS,
     BLOCKED_SYSCALLS_BASE,
     BLOCKED_SYSCALLS_STRICT,
@@ -118,8 +118,8 @@ class TestCreateSeccompFilterFile:
 
     def test_returns_none_when_unavailable(self, tmp_path):
         """When libseccomp unavailable, should return None."""
-        with patch("seccomp_filter.check_seccomp", return_value=False):
-            with patch("seccomp_filter.generate_seccomp_filter", return_value=None):
+        with patch("bui.core.seccomp_filter.check_seccomp", return_value=False):
+            with patch("bui.core.seccomp_filter.generate_seccomp_filter", return_value=None):
                 result = create_seccomp_filter_file(str(tmp_path))
                 assert result is None
 

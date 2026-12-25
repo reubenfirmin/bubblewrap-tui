@@ -4,14 +4,14 @@ from unittest.mock import patch, MagicMock
 
 import pytest
 
-from model.network_filter import (
+from bui.core.model.network_filter import (
     FilterMode,
     HostnameFilter,
     IPFilter,
     NetworkFilter,
     PortForwarding,
 )
-from net import (
+from bui.core.net import (
     HostnameResolutionError,
     check_pasta,
     generate_iptables_rules,
@@ -25,7 +25,7 @@ from net import (
     validate_cidr,
     validate_port,
 )
-from net.iptables import _overlaps_loopback_v4, _overlaps_loopback_v6
+from bui.core.net.iptables import _overlaps_loopback_v4, _overlaps_loopback_v6
 
 
 class TestCheckPasta:
@@ -359,7 +359,7 @@ class TestGeneratePastaArgs:
 class TestGetPastaStatus:
     """Test get_pasta_status function."""
 
-    @patch("net.pasta_install.check_pasta")
+    @patch("bui.core.net.pasta_install.check_pasta")
     def test_installed(self, mock_check):
         """Returns installed status when installed."""
         mock_check.return_value = True
@@ -367,8 +367,8 @@ class TestGetPastaStatus:
         assert installed is True
         assert "installed" in message
 
-    @patch("net.pasta_install.check_pasta")
-    @patch("net.pasta_install.get_install_instructions")
+    @patch("bui.core.net.pasta_install.check_pasta")
+    @patch("bui.core.net.pasta_install.get_install_instructions")
     def test_not_installed(self, mock_instructions, mock_check):
         """Returns install instructions when not installed."""
         mock_check.return_value = False

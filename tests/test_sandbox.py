@@ -11,12 +11,12 @@ class TestMetadataFilePermissions:
 
     def test_installed_json_has_restricted_permissions(self, tmp_path):
         """installed.json should be owner-readable only (0o600)."""
-        from sandbox import _save_installed, INSTALLED_SCRIPTS_FILE
+        from bui.core.sandbox import _save_installed, INSTALLED_SCRIPTS_FILE
 
         # Mock the installed file path to use tmp_path
         mock_file = tmp_path / "state" / "bui" / "installed.json"
 
-        with patch("sandbox.INSTALLED_SCRIPTS_FILE", mock_file):
+        with patch("bui.core.sandbox.INSTALLED_SCRIPTS_FILE", mock_file):
             _save_installed({"test-sandbox": {"scripts": [], "profile": "untrusted"}})
 
         # Check file permissions (0o600 = owner read/write only)
@@ -26,11 +26,11 @@ class TestMetadataFilePermissions:
 
     def test_installed_json_parent_dir_has_restricted_permissions(self, tmp_path):
         """installed.json parent directory should be owner-only (0o700)."""
-        from sandbox import _save_installed
+        from bui.core.sandbox import _save_installed
 
         mock_file = tmp_path / "state" / "bui" / "installed.json"
 
-        with patch("sandbox.INSTALLED_SCRIPTS_FILE", mock_file):
+        with patch("bui.core.sandbox.INSTALLED_SCRIPTS_FILE", mock_file):
             _save_installed({})
 
         # Check directory permissions (0o700 = owner only)
@@ -45,14 +45,14 @@ class TestInstallSandboxBinary:
     def isolate_sandbox_paths(self, tmp_path):
         """Ensure tests don't write to real sandbox manifest."""
         installed_file = tmp_path / "state" / "bui" / "installed.json"
-        with patch("sandbox.BUI_SANDBOXES_DIR", tmp_path / "sandboxes"):
-            with patch("sandbox.INSTALLED_SCRIPTS_FILE", installed_file):
-                with patch("sandbox.Path.home", return_value=tmp_path):
+        with patch("bui.core.sandbox.BUI_SANDBOXES_DIR", tmp_path / "sandboxes"):
+            with patch("bui.core.sandbox.INSTALLED_SCRIPTS_FILE", installed_file):
+                with patch("bui.core.sandbox.Path.home", return_value=tmp_path):
                     yield
 
     def test_script_quotes_profile_with_spaces(self, tmp_path):
         """Profile names with spaces are properly quoted."""
-        from sandbox import install_sandbox_binary
+        from bui.core.sandbox import install_sandbox_binary
 
         # Set up mock sandbox directory with an executable
         sandbox_dir = tmp_path / "sandboxes" / "test"
@@ -76,7 +76,7 @@ class TestInstallSandboxBinary:
 
     def test_script_quotes_sandbox_name_with_metacharacters(self, tmp_path):
         """Sandbox names with shell metacharacters are properly quoted."""
-        from sandbox import install_sandbox_binary
+        from bui.core.sandbox import install_sandbox_binary
 
         sandbox_name = "test;id"
         sandbox_dir = tmp_path / "sandboxes" / sandbox_name
@@ -99,7 +99,7 @@ class TestInstallSandboxBinary:
 
     def test_script_quotes_bind_paths_with_special_chars(self, tmp_path):
         """Bind paths with special characters are properly quoted."""
-        from sandbox import install_sandbox_binary
+        from bui.core.sandbox import install_sandbox_binary
 
         sandbox_dir = tmp_path / "sandboxes" / "test"
         overlays_dir = sandbox_dir / "overlays" / "home-sandbox" / "bin"
@@ -123,7 +123,7 @@ class TestInstallSandboxBinary:
 
     def test_script_quotes_bind_env_with_special_chars(self, tmp_path):
         """Bind env specs with special characters are properly quoted."""
-        from sandbox import install_sandbox_binary
+        from bui.core.sandbox import install_sandbox_binary
 
         sandbox_dir = tmp_path / "sandboxes" / "test"
         overlays_dir = sandbox_dir / "overlays" / "home-sandbox" / "bin"
@@ -149,7 +149,7 @@ class TestInstallSandboxBinary:
 
     def test_script_prevents_command_injection(self, tmp_path):
         """Malicious input cannot inject shell commands."""
-        from sandbox import install_sandbox_binary
+        from bui.core.sandbox import install_sandbox_binary
 
         # Attempt command injection via sandbox name
         malicious_name = "test$(id>/tmp/pwned)"
@@ -174,7 +174,7 @@ class TestFixOverlayWorkdirPermissions:
     """Cleanup must survive os.walk errors so uninstall's rmtree still runs (#92)."""
 
     def test_does_not_raise_when_walk_errors(self):
-        from sandbox import _fix_overlay_workdir_permissions
+        from bui.core.sandbox import _fix_overlay_workdir_permissions
 
-        with patch("sandbox.os.walk", side_effect=OSError("simulated walk failure")):
+        with patch("bui.core.sandbox.os.walk", side_effect=OSError("simulated walk failure")):
             _fix_overlay_workdir_permissions(Path("/nonexistent"))

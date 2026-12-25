@@ -1,21 +1,19 @@
 """Regression coverage for installation, updates, and the untrusted profile."""
 
-import hashlib
-import io
 import json
 import os
-import sys
+import subprocess
 from copy import deepcopy
 from pathlib import Path
 
 import pytest
 
-import installer
-from model import SandboxConfig
-from model.network_filter import FilterMode, NetworkMode
-from model.serializers import network_to_args
-from net.iptables import generate_iptables_rules
-from profiles import Profile, deserialize, serialize
+from bui.core import installer
+from bui.core.model import SandboxConfig
+from bui.core.model.network_filter import FilterMode, NetworkMode
+from bui.core.model.serializers import network_to_args
+from bui.core.net.iptables import generate_iptables_rules
+from bui.core.profiles import Profile, deserialize, serialize
 
 
 @pytest.fixture
@@ -35,28 +33,12 @@ def default_profile(install_home):
     return install_home / ".config" / "bui" / "profiles" / "untrusted.json"
 
 
-def mock_release(monkeypatch, content, checksum=None):
-    responses = {
-        installer.BUI_API_URL: b'{"tag_name": "v9.9.9"}',
-        installer.BUI_RELEASE_URL: content,
-        installer.BUI_CHECKSUM_URL: (
-            f"{checksum or hashlib.sha256(content).hexdigest()}  bui\n".encode()
-        ),
-    }
-
-    def urlopen(request, **kwargs):
-        url = request if isinstance(request, str) else request.full_url
-        return io.BytesIO(responses[url])
-
-    monkeypatch.setattr(installer.urllib.request, "urlopen", urlopen)
-
-
-@pytest.mark.parametrize("source_kind", ["installed", "symlink", "hardlink", "download"])
-def test_install_refreshes_profile_even_from_installed_file(
-    install_home, default_profile, tmp_path, monkeypatch, source_kind
+def test_install_refreshes_profile_without_overwriting_managed_binary(
+    install_home, default_profile, capfd
 ):
     install_path = install_home / ".local" / "bin" / "bui"
-    install_path.write_text("existing executable\n")
+    install_path.write_text("#!/bin/sh\n# managed by uv tool\n")
+    install_path.chmod(0o755)
     profiles_dir = install_home / ".config" / "bui" / "profiles"
     profile_data = json.loads(default_profile.read_text())
     profile_data["_hostname_group"]["_values"]["custom_hostname"] = "my-sandbox"
@@ -64,11 +46,26 @@ def test_install_refreshes_profile_even_from_installed_file(
     custom_profile = profiles_dir / "custom.json"
     custom_profile.write_text('{"custom": true}')
 
+    installer.do_install("9.9.9")
+
+    assert install_path.read_text() == "#!/bin/sh\n# managed by uv tool\n"
+    profile = deserialize(SandboxConfig, json.loads((profiles_dir / "untrusted.json").read_text()))
+    assert profile.network_filter.requires_pasta()
+    assert profile.network_filter.ip_filter.mode == FilterMode.BLACKLIST
+    assert json.loads(default_profile.read_text()) == profile_data
+    assert custom_profile.read_text() == '{"custom": true}'
+    assert "Configured bui v9.9.9" in capfd.readouterr().out
+
+
+@pytest.mark.parametrize("source_kind", ["symlink", "hardlink", "download"])
+def test_install_with_explicit_source_path(
+    install_home, default_profile, tmp_path, source_kind
+):
+    install_path = install_home / ".local" / "bin" / "bui"
+    install_path.write_text("existing executable\n")
+
     source_path = tmp_path / "source.py"
-    if source_kind == "installed":
-        monkeypatch.setattr(installer, "__file__", str(install_path))
-        source_path = None
-    elif source_kind == "symlink":
+    if source_kind == "symlink":
         source_path.symlink_to(install_path)
     elif source_kind == "hardlink":
         source_path.hardlink_to(install_path)
@@ -80,69 +77,65 @@ def test_install_refreshes_profile_even_from_installed_file(
     expected = "downloaded executable\n" if source_kind == "download" else "existing executable\n"
     assert install_path.read_text() == expected
     assert install_path.stat().st_mode & 0o777 == 0o755
-    profile = deserialize(SandboxConfig, json.loads((profiles_dir / "untrusted.json").read_text()))
-    assert profile.network_filter.requires_pasta()
-    assert profile.network_filter.ip_filter.mode == FilterMode.BLACKLIST
-    assert json.loads(default_profile.read_text()) == profile_data
-    assert custom_profile.read_text() == '{"custom": true}'
 
 
-@pytest.mark.parametrize("custom_hostname", [None, "my-sandbox"])
-def test_update_uses_downloaded_versions_profile(
-    install_home, default_profile, monkeypatch, capfd, custom_hostname
-):
-    profiles_dir = install_home / ".config" / "bui" / "profiles"
-    profile_data = json.loads(default_profile.read_text())
-    profile_data["_environment_group"]["_values"]["custom_env_vars"]["MY_VAR"] = "keep-me"
-    if custom_hostname:
-        profile_data["_hostname_group"]["_values"]["custom_hostname"] = custom_hostname
-    default_profile.write_text(json.dumps(profile_data))
-    custom_profile = profiles_dir / "custom.json"
-    custom_profile.write_text('{"custom": true}')
+def test_update_upgrades_via_uv_and_refreshes_profiles(install_home, monkeypatch):
+    calls: list[list[str]] = []
 
-    # Simulate a newer release with a changed built-in profile. Run its real
-    # installer in a child process so the running updater cannot supply defaults.
-    new_installer = Path(installer.__file__).read_text().replace(
-        '"custom_hostname": "sandbox"', '"custom_hostname": "updated-sandbox"'
-    )
-    content = (
-        f"#!{sys.executable}\n" + new_installer
-        + '\nif __name__ == "__main__":\n    do_install("9.9.9")\n'
-    ).encode()
-    mock_release(monkeypatch, content)
+    def fake_which(name: str) -> str | None:
+        if name == "uv":
+            return "/usr/bin/uv"
+        if name == "bui":
+            return str(install_home / ".local" / "bin" / "bui")
+        return None
 
-    installer.do_update("0.0.1")
+    def fake_run(cmd: list[str], check: bool = False):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0)
 
-    assert (install_home / ".local" / "bin" / "bui").read_bytes() == content
-    profile_data = json.loads((profiles_dir / "untrusted.json").read_text())
-    assert profile_data["_hostname_group"]["_values"]["custom_hostname"] == (
-        custom_hostname or "updated-sandbox"
-    )
-    assert profile_data["_environment_group"]["_values"]["custom_env_vars"]["MY_VAR"] == "keep-me"
-    assert deserialize(SandboxConfig, profile_data).network_filter.requires_pasta()
-    assert custom_profile.read_text() == '{"custom": true}'
-    assert "Installed bui v9.9.9" in capfd.readouterr().out
+    monkeypatch.setattr(installer.shutil, "which", fake_which)
+    monkeypatch.setattr(installer, "get_latest_version", lambda: "9.9.9")
+    monkeypatch.setattr(installer.subprocess, "run", fake_run)
+
+    installer.do_update("0.6.7")
+
+    assert calls == [
+        ["uv", "tool", "upgrade", installer.BUI_PACKAGE_NAME],
+        [str(install_home / ".local" / "bin" / "bui"), "--install"],
+    ]
 
 
-@pytest.mark.parametrize("failure", ["checksum", "installer"])
-def test_failed_update_leaves_existing_install_and_profile(
-    install_home, monkeypatch, capfd, failure
-):
-    install_path = install_home / ".local" / "bin" / "bui"
-    install_path.write_text("existing executable\n")
-    profile_path = install_home / ".config" / "bui" / "profiles" / "untrusted.json"
-    profile_path.write_text('{"existing": true}')
-    content = f"#!{sys.executable}\nraise SystemExit(23)\n".encode()
-    mock_release(monkeypatch, content, "bad-checksum" if failure == "checksum" else None)
+@pytest.mark.parametrize("failure", ["missing_uv", "upgrade", "refresh"])
+def test_failed_update_exits_cleanly(install_home, monkeypatch, capfd, failure):
+    def fake_which(name: str) -> str | None:
+        if name == "uv":
+            return None if failure == "missing_uv" else "/usr/bin/uv"
+        if name == "bui":
+            return str(install_home / ".local" / "bin" / "bui")
+        return None
+
+    def fake_run(cmd: list[str], check: bool = False):
+        if failure == "upgrade" and cmd[:3] == ["uv", "tool", "upgrade"]:
+            raise subprocess.CalledProcessError(1, cmd)
+        if failure == "refresh" and cmd[-1] == "--install":
+            raise subprocess.CalledProcessError(1, cmd)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(installer.shutil, "which", fake_which)
+    monkeypatch.setattr(installer, "get_latest_version", lambda: "9.9.9")
+    monkeypatch.setattr(installer.subprocess, "run", fake_run)
 
     with pytest.raises(SystemExit) as exc:
-        installer.do_update("0.0.1")
+        installer.do_update("0.6.7")
 
     assert exc.value.code == 1
-    assert install_path.read_text() == "existing executable\n"
-    assert profile_path.read_text() == '{"existing": true}'
-    error = "Checksum verification failed" if failure == "checksum" else "Error installing update"
-    assert error in capfd.readouterr().err
+    stderr = capfd.readouterr().err
+    if failure == "missing_uv":
+        assert "'uv' is required" in stderr
+    elif failure == "upgrade":
+        assert "Error upgrading via uv" in stderr
+    else:
+        assert "Error refreshing default profiles" in stderr
 
 
 def test_profile_update_applies_fixes_and_preserves_edits(default_profile):

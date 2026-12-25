@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from model import (
+from bui.core.model import (
     BoundDirectory,
     FilterMode,
     HostnameFilter,
@@ -21,8 +21,8 @@ from model import (
 @pytest.fixture
 def untrusted_config(tmp_path, monkeypatch):
     """Load the real installed default, not a hand-written profile fixture."""
-    import installer
-    from profiles import Profile
+    from bui.core import installer
+    from bui.core.profiles import Profile
 
     monkeypatch.setattr(installer, "get_profiles_dir", lambda: tmp_path)
     installer.create_default_profiles()

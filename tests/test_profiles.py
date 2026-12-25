@@ -5,12 +5,12 @@ from pathlib import Path
 
 import pytest
 
-from model import (
+from bui.core.model import (
     BoundDirectory,
     OverlayConfig,
     SandboxConfig,
 )
-from profiles import (
+from bui.core.profiles import (
     Profile,
     ProfileError,
     ProfileValidationError,

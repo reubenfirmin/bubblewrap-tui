@@ -1,0 +1,284 @@
+"""Headless sandbox launcher entrypoint (`bui-launch`).
+
+This module imports ONLY from ``bui.core`` (never ``textual``, ``bui.tui``,
+or ``bui.manager``) so that ``.desktop`` entries and CLI shims start quickly
+with zero TUI dependency overhead.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import shlex
+import sys
+import uuid
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from bui.core.command_execution import execute_sandbox
+from bui.core.detection import bind_command_executable
+from bui.core.model import BoundDirectory
+from bui.core.net import check_pasta, get_install_instructions
+from bui.core.profiles import BUI_PROFILES_DIR, Profile, ProfileError, ProfileValidationError
+from bui.core.sandbox import (
+    cleanup_orphaned_sandboxes,
+    get_overlay_write_dir,
+    get_sandbox_dir,
+    get_sandbox_work_dir,
+    register_sandbox,
+)
+
+if TYPE_CHECKING:
+    from bui.core.model import SandboxConfig
+    from bui.core.virtual_files import VirtualFileManager
+
+
+def print_error_box(title: str, *lines: str) -> None:
+    """Print a formatted error box to stderr."""
+    print("=" * 60, file=sys.stderr)
+    print(f"Error: {title}", file=sys.stderr)
+    print("", file=sys.stderr)
+    for line in lines:
+        print(line, file=sys.stderr)
+    print("=" * 60, file=sys.stderr)
+
+
+def load_profile(profile_name: str, command: list[str]) -> SandboxConfig:
+    """Load a profile from the profiles directory or explicit path."""
+    if "/" not in profile_name and "\\" not in profile_name:
+        if not profile_name.endswith(".json"):
+            profile_name = f"{profile_name}.json"
+        path = BUI_PROFILES_DIR / profile_name
+    else:
+        path = Path(profile_name).expanduser().resolve()
+
+    if not path.exists():
+        print(f"Error: Profile not found: {path}", file=sys.stderr)
+        sys.exit(1)
+
+    try:
+        profile = Profile(path)
+        config, warnings = profile.load(command)
+        for warning in warnings:
+            print(f"Warning: {warning}", file=sys.stderr)
+        return config
+    except ProfileValidationError as e:
+        print(f"Profile validation error: {e}", file=sys.stderr)
+        sys.exit(1)
+    except ProfileError as e:
+        print(f"Profile error: {e}", file=sys.stderr)
+        sys.exit(1)
+    except Exception as e:
+        print(f"Error loading profile: {e}", file=sys.stderr)
+        sys.exit(1)
+
+
+def needs_shell_wrap(command: list[str]) -> bool:
+    """Check if command needs to be wrapped in a shell."""
+    shell_chars = ["|", "&&", "||", ";", ">", "<", "$(", "`"]
+    for arg in command:
+        if any(c in arg for c in shell_chars):
+            return True
+    return False
+
+
+def setup_virtual_files(config: SandboxConfig) -> VirtualFileManager:
+    """Set up virtual files for the sandbox."""
+    from bui.core.virtual_files import create_virtual_files
+
+    return create_virtual_files(config)
+
+
+def apply_sandbox_to_overlays(config: SandboxConfig, sandbox_name: str) -> list[Path]:
+    """Apply sandbox name to persistent overlay write directories."""
+    overlay_dirs: list[Path] = []
+    shared_work_dir = get_sandbox_work_dir(sandbox_name)
+
+    for overlay in config.overlays:
+        if overlay.mode == "persistent":
+            write_dir = get_overlay_write_dir(sandbox_name, overlay.dest)
+            try:
+                write_dir.mkdir(parents=True, exist_ok=True)
+            except PermissionError:
+                print(f"Error: Cannot create overlay directory: {write_dir}", file=sys.stderr)
+                print("Check permissions on ~/.local/state/bui/", file=sys.stderr)
+                sys.exit(1)
+            except OSError as e:
+                print(f"Error: Failed to create overlay directory: {e}", file=sys.stderr)
+                sys.exit(1)
+            overlay.write_dir = str(write_dir)
+            overlay.work_dir = str(shared_work_dir)
+            overlay_dirs.append(write_dir)
+
+    if overlay_dirs:
+        try:
+            shared_work_dir.mkdir(parents=True, exist_ok=True)
+        except PermissionError:
+            print(f"Error: Cannot create work directory: {shared_work_dir}", file=sys.stderr)
+            print("Check permissions on ~/.local/state/bui/", file=sys.stderr)
+            sys.exit(1)
+        except OSError as e:
+            print(f"Error: Failed to create work directory: {e}", file=sys.stderr)
+            sys.exit(1)
+
+    return overlay_dirs
+
+
+def validate_network_filter(config: SandboxConfig) -> bool:
+    """Validate network filtering requirements."""
+    nf = config.network_filter
+    if not nf.requires_pasta():
+        return True
+
+    if not check_pasta():
+        print_error_box(
+            "Network filtering requires pasta",
+            f"Install with: {get_install_instructions()}",
+            "",
+            "Or disable network filtering in the profile.",
+        )
+        return False
+
+    return True
+
+
+def _build_bwrap_command(config: SandboxConfig, file_map: dict[str, str] | None) -> list[str]:
+    """Build bwrap command from config."""
+    return config.build_command(file_map)
+
+
+def run_profile_command(
+    profile_path: str,
+    command: list[str],
+    sandbox_name: str | None = None,
+    bind_cwd: bool = False,
+    bind_paths: list[Path] | None = None,
+    bind_env: list[str] | None = None,
+) -> None:
+    """Load a profile, apply CLI overrides, and execute the sandboxed command."""
+    config = load_profile(profile_path, command)
+
+    for path in bind_paths or []:
+        config.bound_dirs.append(BoundDirectory(path=path, readonly=True))
+
+    if bind_cwd:
+        cwd = Path(os.getcwd())
+        config.bound_dirs.append(BoundDirectory(path=cwd, readonly=False))
+
+    bind_command_executable(config)
+
+    for env_spec in bind_env or []:
+        if "=" in env_spec:
+            var, value = env_spec.split("=", 1)
+            config.environment.custom_env_vars[var] = value
+
+    overlay_dirs: list[Path] = []
+    user_provided_sandbox = sandbox_name is not None
+    ephemeral_sandbox_dir = None
+    if config.overlays:
+        if sandbox_name is None:
+            sandbox_name = str(uuid.uuid4())[:8]
+            ephemeral_sandbox_dir = get_sandbox_dir(sandbox_name)
+        overlay_dirs = apply_sandbox_to_overlays(config, sandbox_name)
+
+    if user_provided_sandbox:
+        bind_paths_str = [str(p) for p in bind_paths] if bind_paths else None
+        register_sandbox(sandbox_name, profile_path, bind_paths_str, bind_env)
+
+    if not validate_network_filter(config):
+        sys.exit(1)
+
+    vfiles = setup_virtual_files(config)
+    file_map = vfiles.get_file_map()
+
+    execute_sandbox(
+        config,
+        file_map if file_map else None,
+        _build_bwrap_command,
+        sandbox_name,
+        overlay_dirs,
+        ephemeral_sandbox_dir,
+    )
+
+
+def create_parser() -> argparse.ArgumentParser:
+    """Create argument parser for bui-launch."""
+    parser = argparse.ArgumentParser(
+        prog="bui-launch",
+        description="Headless sandbox launcher for bui profiles and compartments.",
+    )
+    parser.add_argument(
+        "--profile",
+        metavar="NAME",
+        default="untrusted",
+        help="Profile name or path (default: untrusted)",
+    )
+    parser.add_argument(
+        "--sandbox",
+        metavar="NAME",
+        help="Named persistent sandbox for overlay storage",
+    )
+    parser.add_argument(
+        "--bind",
+        "--bind-dir",
+        metavar="PATH",
+        action="append",
+        default=[],
+        help="Bind path read-only (repeatable)",
+    )
+    parser.add_argument(
+        "--bind-cwd",
+        action="store_true",
+        help="Bind current working directory read-write",
+    )
+    parser.add_argument(
+        "--bind-env",
+        metavar="VAR=VALUE",
+        action="append",
+        default=[],
+        help="Set environment variable in sandbox (repeatable)",
+    )
+    parser.add_argument("command", nargs="*", help="Command to execute inside the sandbox")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> None:
+    """Main entry point for ``bui-launch``."""
+    raw_argv = sys.argv[1:] if argv is None else list(argv)
+    if "--" in raw_argv:
+        sep_idx = raw_argv.index("--")
+        launch_args = raw_argv[:sep_idx]
+        command_args = raw_argv[sep_idx + 1 :]
+    else:
+        launch_args = raw_argv
+        command_args = []
+
+    parser = create_parser()
+    args = parser.parse_args(launch_args)
+    command = command_args if command_args else args.command
+
+    if not command:
+        parser.print_help()
+        sys.exit(0)
+
+    if needs_shell_wrap(command):
+        if len(command) == 1:
+            command = ["/bin/bash", "-c", command[0]]
+        else:
+            command = ["/bin/bash", "-c", shlex.join(command)]
+
+    cleanup_orphaned_sandboxes()
+
+    bind_paths = [Path(p).expanduser().resolve() for p in args.bind]
+    run_profile_command(
+        profile_path=args.profile,
+        command=command,
+        sandbox_name=args.sandbox,
+        bind_cwd=args.bind_cwd,
+        bind_paths=bind_paths,
+        bind_env=args.bind_env,
+    )
+
+
+if __name__ == "__main__":
+    main()

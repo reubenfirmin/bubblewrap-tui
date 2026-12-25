@@ -2,9 +2,9 @@
 
 import pytest
 
-from model.serializers import isolation_to_args, isolation_to_summary, network_to_summary, process_to_summary
-from model.config_group import ConfigGroup
-from model.network_filter import NetworkFilter, NetworkMode, FilterMode
+from bui.core.model.serializers import isolation_to_args, isolation_to_summary, network_to_summary, process_to_summary
+from bui.core.model.config_group import ConfigGroup
+from bui.core.model.network_filter import NetworkFilter, NetworkMode, FilterMode
 
 
 class TestProcessToSummary:
@@ -266,7 +266,7 @@ class TestIsolationToArgs:
 
     def _make_isolation_group(self, **kwargs) -> ConfigGroup:
         """Create an isolation group with real field items."""
-        from model.fields.isolation import (
+        from bui.core.model.fields.isolation import (
             unshare_pid, unshare_ipc, unshare_cgroup,
             disable_userns, enable_seccomp, seccomp_strict,
         )
@@ -361,7 +361,7 @@ class TestIsolationToSummary:
 
     def _make_isolation_group(self, **kwargs) -> ConfigGroup:
         """Create an isolation group with real field items."""
-        from model.fields.isolation import (
+        from bui.core.model.fields.isolation import (
             unshare_pid, unshare_ipc, unshare_cgroup,
             disable_userns, enable_seccomp, seccomp_strict,
         )
