@@ -147,6 +147,10 @@ def desktop_to_args(
     group: ConfigGroup,
     dbus_proxy_socket: str | None = None,
     dbus_sandbox_path: str | None = None,
+    *,
+    wayland_security_socket: str | None = None,
+    wayland_sandbox_path: str | None = None,
+    wayland_display_name: str | None = None,
 ) -> list[str]:
     """Custom to_args for desktop integration.
 
@@ -210,10 +214,28 @@ def desktop_to_args(
         display_info = detect_display_server()
         if group.get("prefer_wayland") is not False:
             display_info = filter_display_for_wayland(display_info)
-        for display_path in display_info.paths:
-            if display_path not in bound_paths:
-                args.extend(["--ro-bind", display_path, display_path])
-                bound_paths.add(display_path)
+        host_wayland = os.environ.get("WAYLAND_DISPLAY")
+        if wayland_security_socket and wayland_sandbox_path:
+            # Bind compositor-enforced wp_security_context_v1 socket instead of raw host Wayland socket
+            args.extend(["--bind", wayland_security_socket, wayland_sandbox_path])
+            bound_paths.add(wayland_sandbox_path)
+            if wayland_display_name:
+                args.extend(["--setenv", "WAYLAND_DISPLAY", wayland_display_name])
+                set_env_vars.add("WAYLAND_DISPLAY")
+            for display_path in display_info.paths:
+                if host_wayland and (
+                    display_path.endswith(f"/{host_wayland}")
+                    or display_path.endswith(f"/{host_wayland}.lock")
+                ):
+                    continue
+                if display_path not in bound_paths:
+                    args.extend(["--ro-bind", display_path, display_path])
+                    bound_paths.add(display_path)
+        else:
+            for display_path in display_info.paths:
+                if display_path not in bound_paths:
+                    args.extend(["--ro-bind", display_path, display_path])
+                    bound_paths.add(display_path)
         for env_var in display_info.env_vars:
             if env_var in os.environ and env_var not in set_env_vars:
                 args.extend(["--setenv", env_var, os.environ[env_var]])

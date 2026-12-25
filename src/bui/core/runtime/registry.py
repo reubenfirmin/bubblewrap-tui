@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import tempfile
 import uuid
 from dataclasses import dataclass, field
@@ -65,6 +66,7 @@ class RunningInstance:
     network_mode: str = "off"
     dbus_proxy_socket: str | None = None
     net_control_socket: str | None = None
+    join_socket: str | None = None
     namespaces: dict[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -83,6 +85,7 @@ class RunningInstance:
             "network_mode": self.network_mode,
             "dbus_proxy_socket": self.dbus_proxy_socket,
             "net_control_socket": self.net_control_socket,
+            "join_socket": self.join_socket,
             "namespaces": dict(self.namespaces),
         }
 
@@ -104,6 +107,7 @@ class RunningInstance:
             network_mode=str(data.get("network_mode", "off")),
             dbus_proxy_socket=data.get("dbus_proxy_socket"),
             net_control_socket=data.get("net_control_socket"),
+            join_socket=data.get("join_socket"),
             namespaces={str(k): int(v) for k, v in (data.get("namespaces") or {}).items()},
         )
 
@@ -139,6 +143,7 @@ def unregister_running_instance(
     rdir = get_running_dir(running_dir)
     (rdir / f"{instance_id}.json").unlink(missing_ok=True)
     (rdir / f"{instance_id}.net.sock").unlink(missing_ok=True)
+    shutil.rmtree(rdir / f"{instance_id}.join.d", ignore_errors=True)
 
 
 def _is_pid_alive(pid: int, proc_root: Path = Path("/proc")) -> bool:

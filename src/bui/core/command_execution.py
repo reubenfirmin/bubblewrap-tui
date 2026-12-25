@@ -440,6 +440,7 @@ def execute_sandbox(
     detach: bool = False,
     use_pty: bool = True,
     quiet: bool = False,
+    enable_join: bool = False,
 ) -> None:
     """Execute a sandboxed command and handle cleanup.
 
@@ -476,8 +477,11 @@ def execute_sandbox(
 
     # Start filtered xdg-dbus-proxy if D-Bus is enabled (unless raw host D-Bus was explicitly requested)
     dbus_session = None
+    wayland_sec_session = None
     runtime_file_map = dict(file_map) if file_map else None
     extra_pass_fds: tuple[int, ...] = ()
+    instance_id = uuid.uuid4().hex[:8]
+
     if config.desktop.allow_dbus and not config.desktop.dbus_raw:
         from bui.core.dbus_proxy import DBusProxyError, DBusProxySession
 
@@ -491,13 +495,43 @@ def execute_sandbox(
             print(f"Error: {e}", file=sys.stderr)
             sys.exit(1)
 
-        runtime_file_map = dict(file_map) if file_map else {}
+        runtime_file_map = dict(runtime_file_map) if runtime_file_map else {}
         runtime_file_map["/dbus.sock"] = str(dbus_session.socket_path)
         runtime_file_map["/dbus.sandbox_path"] = dbus_session.sandbox_socket_path
         if detach:
             hold_fd = dbus_session.detach_handover()
             if hold_fd is not None:
-                extra_pass_fds = (hold_fd,)
+                extra_pass_fds = (*extra_pass_fds, hold_fd)
+
+    # Opportunistically upgrade Wayland display access to compositor-enforced wp_security_context_v1
+    if config.desktop.allow_display:
+        from bui.core.wayland_security import WaylandSecurityContextSession
+
+        wayland_sec_session = WaylandSecurityContextSession.start(
+            app_id=sandbox_name or (Path(config.command[0]).name if config.command else "bui"),
+            instance_id=instance_id,
+        )
+        if wayland_sec_session is not None:
+            runtime_file_map = dict(runtime_file_map) if runtime_file_map else {}
+            runtime_file_map["/wayland.sock"] = str(wayland_sec_session.socket_path)
+            runtime_file_map["/wayland.sandbox_path"] = wayland_sec_session.sandbox_socket_path
+            runtime_file_map["/wayland.display_name"] = wayland_sec_session.sandbox_display_name
+            if detach:
+                wl_hold_fd = wayland_sec_session.detach_handover()
+                if wl_hold_fd is not None:
+                    extra_pass_fds = (*extra_pass_fds, wl_hold_fd)
+
+    join_socket_path: Path | None = None
+    if enable_join:
+        from bui.core.runtime.join import get_join_dir_path, get_join_socket_path
+
+        join_dir = get_join_dir_path(instance_id)
+        join_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        join_socket_path = get_join_socket_path(instance_id)
+        join_helper_script = Path(__file__).parent / "runtime" / "join_helper.py"
+        runtime_file_map = dict(runtime_file_map) if runtime_file_map else {}
+        runtime_file_map["/join.dir"] = str(join_dir)
+        runtime_file_map["/join.helper"] = str(join_helper_script)
 
     network_filter = config.network_filter
     if network_filter.is_audit_mode():
@@ -509,7 +543,6 @@ def execute_sandbox(
     else:
         effective_net_mode = "offline"
 
-    instance_id = uuid.uuid4().hex[:8]
     use_scope = has_systemd_user_session()
     scope_unit = make_scope_unit_name(sandbox_name, instance_id) if use_scope else None
     registered_instance: RunningInstance | None = None
@@ -537,6 +570,7 @@ def execute_sandbox(
             network_mode=effective_net_mode,
             dbus_proxy_socket=str(dbus_session.socket_path) if dbus_session else None,
             net_control_socket=str(net_control_socket_path) if net_control_socket_path else None,
+            join_socket=str(join_socket_path) if join_socket_path else None,
         )
         registered_instance = inst
         try:
@@ -631,6 +665,8 @@ def execute_sandbox(
                 pass
         if dbus_session is not None:
             dbus_session.stop()
+        if wayland_sec_session is not None:
+            wayland_sec_session.stop()
         if not detach and ephemeral_sandbox_dir and ephemeral_sandbox_dir.exists():
             _fix_overlay_workdir_permissions(ephemeral_sandbox_dir)
             shutil.rmtree(ephemeral_sandbox_dir, ignore_errors=True)

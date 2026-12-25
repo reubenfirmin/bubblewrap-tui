@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 import shlex
+import sys
 from typing import TYPE_CHECKING
 
 from bui.core.model.groups import COLORS, DEFAULT_COLOR
@@ -181,12 +182,33 @@ class BubblewrapSerializer:
         if file_map:
             args.extend(self._serialize_virtual_user_args(file_map))
 
+        # Optional Bubblejail-style namespace join helper binds
+        join_dir = file_map.get("/join.dir") if file_map else None
+        join_helper = file_map.get("/join.helper") if file_map else None
+        if join_dir and join_helper:
+            from bui.core.runtime.join import SANDBOX_JOIN_DIR, SANDBOX_JOIN_HELPER, SANDBOX_JOIN_SOCKET
+
+            args.extend([
+                "--bind", join_dir, SANDBOX_JOIN_DIR,
+                "--ro-bind", join_helper, SANDBOX_JOIN_HELPER,
+            ])
+
         # Capability drops
         for cap in self.config.drop_caps:
             args.extend(["--cap-drop", cap])
 
         # Command separator and command
         args.append("--")
+        if join_dir and join_helper:
+            from bui.core.runtime.join import SANDBOX_JOIN_HELPER, SANDBOX_JOIN_SOCKET
+
+            args.extend([
+                sys.executable,
+                SANDBOX_JOIN_HELPER,
+                "--socket",
+                SANDBOX_JOIN_SOCKET,
+                "--",
+            ])
         args.extend(self.config.command)
 
         return args
@@ -202,14 +224,20 @@ class BubblewrapSerializer:
         return _network_to_args(self.config._network_group, self.config.network_filter)
 
     def _get_desktop_args(self, file_map: dict[str, str] | None = None) -> list[str]:
-        """Get desktop args (injecting filtered xdg-dbus-proxy socket if started)."""
+        """Get desktop args (injecting filtered xdg-dbus-proxy & Wayland security sockets if started)."""
         from bui.core.model.groups import _desktop_to_args
         dbus_sock = file_map.get("/dbus.sock") if file_map else None
         dbus_dest = file_map.get("/dbus.sandbox_path") if file_map else None
+        wl_sock = file_map.get("/wayland.sock") if file_map else None
+        wl_dest = file_map.get("/wayland.sandbox_path") if file_map else None
+        wl_display = file_map.get("/wayland.display_name") if file_map else None
         return _desktop_to_args(
             self.config._desktop_group,
             dbus_proxy_socket=dbus_sock,
             dbus_sandbox_path=dbus_dest,
+            wayland_security_socket=wl_sock,
+            wayland_sandbox_path=wl_dest,
+            wayland_display_name=wl_display,
         )
 
     def serialize_colored(self) -> str:

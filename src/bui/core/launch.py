@@ -179,6 +179,7 @@ def run_profile_command(
     detach: bool = False,
     use_pty: bool = True,
     quiet: bool = False,
+    enable_join: bool = False,
 ) -> None:
     """Load a profile, apply CLI overrides, and execute the sandboxed command."""
     config = load_profile(profile_path, command)
@@ -219,6 +220,13 @@ def run_profile_command(
     vfiles = setup_virtual_files(config)
     file_map = vfiles.get_file_map()
 
+    exec_kwargs: dict[str, bool] = {
+        "detach": detach,
+        "use_pty": use_pty,
+        "quiet": quiet,
+    }
+    if enable_join:
+        exec_kwargs["enable_join"] = True
     execute_sandbox(
         config,
         file_map if file_map else None,
@@ -226,9 +234,7 @@ def run_profile_command(
         sandbox_name,
         overlay_dirs,
         ephemeral_sandbox_dir,
-        detach=detach,
-        use_pty=use_pty,
-        quiet=quiet,
+        **exec_kwargs,
     )
 
 
@@ -245,6 +251,7 @@ def run_compartment_command(
     detach: bool = False,
     use_pty: bool = True,
     quiet: bool = False,
+    enable_join: bool = False,
 ) -> None:
     """Load a compartment and its base policy, apply overrides, and execute."""
     try:
@@ -297,6 +304,13 @@ def run_compartment_command(
     vfiles = setup_virtual_files(config)
     file_map = vfiles.get_file_map()
 
+    exec_kwargs: dict[str, bool] = {
+        "detach": detach,
+        "use_pty": use_pty,
+        "quiet": quiet,
+    }
+    if enable_join:
+        exec_kwargs["enable_join"] = True
     execute_sandbox(
         config,
         file_map if file_map else None,
@@ -304,9 +318,7 @@ def run_compartment_command(
         compartment.name,
         overlay_dirs,
         None,
-        detach=detach,
-        use_pty=use_pty,
-        quiet=quiet,
+        **exec_kwargs,
     )
 
 
@@ -384,6 +396,11 @@ def create_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Suppress execution summary header",
     )
+    parser.add_argument(
+        "--enable-join",
+        action="store_true",
+        help="Start in-sandbox namespace join helper so `bui shell --join` can enter live namespaces",
+    )
     return parser
 
 
@@ -437,31 +454,37 @@ def main(argv: list[str] | None = None) -> None:
     use_pty = not args.no_pty
 
     if compartment:
-        run_compartment_command(
-            compartment_name=compartment,
-            command=command,
-            profile_override=args.profile,
-            bind_cwd=args.bind_cwd,
-            bind_paths=bind_paths,
-            bind_rw_paths=bind_rw_paths,
-            bind_env=args.bind_env,
-            detach=args.detach,
-            use_pty=use_pty,
-            quiet=args.quiet,
-        )
+        comp_kwargs: dict[str, object] = {
+            "compartment_name": compartment,
+            "command": command,
+            "profile_override": args.profile,
+            "bind_cwd": args.bind_cwd,
+            "bind_paths": bind_paths,
+            "bind_rw_paths": bind_rw_paths,
+            "bind_env": args.bind_env,
+            "detach": args.detach,
+            "use_pty": use_pty,
+            "quiet": args.quiet,
+        }
+        if args.enable_join:
+            comp_kwargs["enable_join"] = True
+        run_compartment_command(**comp_kwargs)  # type: ignore[arg-type]
     else:
-        run_profile_command(
-            profile_path=args.profile or "untrusted",
-            command=command,
-            sandbox_name=args.sandbox,
-            bind_cwd=args.bind_cwd,
-            bind_paths=bind_paths,
-            bind_rw_paths=bind_rw_paths,
-            bind_env=args.bind_env,
-            detach=args.detach,
-            use_pty=use_pty,
-            quiet=args.quiet,
-        )
+        prof_kwargs: dict[str, object] = {
+            "profile_path": args.profile or "untrusted",
+            "command": command,
+            "sandbox_name": args.sandbox,
+            "bind_cwd": args.bind_cwd,
+            "bind_paths": bind_paths,
+            "bind_rw_paths": bind_rw_paths,
+            "bind_env": args.bind_env,
+            "detach": args.detach,
+            "use_pty": use_pty,
+            "quiet": args.quiet,
+        }
+        if args.enable_join:
+            prof_kwargs["enable_join"] = True
+        run_profile_command(**prof_kwargs)  # type: ignore[arg-type]
 
 
 if __name__ == "__main__":

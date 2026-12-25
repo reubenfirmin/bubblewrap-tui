@@ -96,6 +96,7 @@ class ParsedArgs:
     detach: bool = False
     use_pty: bool = True
     quiet: bool = False
+    enable_join: bool = False
     open_manager: bool = False
 
 
@@ -220,7 +221,7 @@ class BuiHelpFormatter(argparse.RawDescriptionHelpFormatter):
             "  bui pause <compartment|id>            Freeze all processes in a sandbox",
             "  bui resume <compartment|id>           Unfreeze a paused sandbox",
             "  bui kill <compartment|id> [--pid PID] Terminate a sandbox (or single PID inside it)",
-            "  bui shell <compartment> [--bind-cwd]  Open an interactive shell in a compartment",
+            "  bui shell <compartment> [--join]      Open a shell in (or join a running) compartment",
             "  bui net cut|restore <target>          Live network kill switch for a running sandbox",
             "  bui net allow-host|block-host <t> <h> Live DNS rule update for a running sandbox",
             "  bui net log|status <target> [--json]  Inspect live DNS queries & firewall state",
@@ -281,6 +282,7 @@ def create_parser() -> argparse.ArgumentParser:
     parser.add_argument("--detach", "-d", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--no-pty", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--quiet", "-q", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--enable-join", action="store_true", help=argparse.SUPPRESS)
 
     # Sandbox management
     parser.add_argument("--uninstall", action="store_true", help=argparse.SUPPRESS)
@@ -846,10 +848,18 @@ def handle_shell_command(
     command_args: list[str],
     *,
     base_dir: Path | None = None,
+    running_dir: Path | None = None,
+    proc_root: Path = Path("/proc"),
 ) -> None:
     """Handle ``bui shell <compartment> [options] [-- <shell-cmd>]``."""
     parser = argparse.ArgumentParser(prog="bui shell", description="Open an interactive shell inside a compartment.")
-    parser.add_argument("compartment", help="Compartment name")
+    parser.add_argument("compartment", help="Compartment name (or running instance ID with --join)")
+    parser.add_argument(
+        "--join",
+        action="store_true",
+        help="Join an already-running compartment's live namespaces (helper socket or nsenter)",
+    )
+    parser.add_argument("--no-pty", action="store_true", help="Do not allocate a PTY when joining")
     parser.add_argument("--profile", default=None, help="Optional profile override")
     parser.add_argument("--bind", action="append", default=[], metavar="PATH", help="Extra read-only host path")
     parser.add_argument("--bind-rw", action="append", default=[], metavar="PATH", help="Extra read-write host path")
@@ -858,6 +868,31 @@ def handle_shell_command(
     args = parser.parse_args(argv)
 
     shell_cmd = command_args if command_args else ["/bin/bash"]
+
+    if args.join:
+        from bui.core.runtime.join import NamespaceJoinError, join_running_instance
+
+        matches = get_running_instances_for(args.compartment, running_dir=running_dir)
+        if not matches:
+            print(
+                f"Error: No running compartment or instance found matching '{args.compartment}'",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        # Prefer an instance that has an active join helper socket
+        target = next((m for m in matches if m.join_socket), matches[-1])
+        try:
+            code = join_running_instance(
+                target,
+                shell_cmd,
+                use_pty=not args.no_pty,
+                proc_root=proc_root,
+            )
+        except NamespaceJoinError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            sys.exit(1)
+        sys.exit(code)
+
     bind_paths = [Path(p).expanduser().resolve() for p in args.bind]
     bind_rw_paths = [Path(p).expanduser().resolve() for p in args.bind_rw]
 
@@ -1010,6 +1045,7 @@ def parse_args() -> ParsedArgs:
         detach=args.detach,
         use_pty=not args.no_pty,
         quiet=args.quiet,
+        enable_join=args.enable_join,
     )
 
 
@@ -1136,18 +1172,21 @@ def main() -> None:
 
     # If compartment specified, run directly inside compartment without TUI
     if args.compartment_name:
-        run_compartment_command(
-            compartment_name=args.compartment_name,
-            command=args.command,
-            profile_override=args.profile_path,
-            bind_cwd=args.bind_cwd,
-            bind_paths=args.bind_paths,
-            bind_rw_paths=args.bind_rw_paths,
-            bind_env=args.bind_env,
-            detach=args.detach,
-            use_pty=args.use_pty,
-            quiet=args.quiet,
-        )
+        comp_kwargs: dict[str, object] = {
+            "compartment_name": args.compartment_name,
+            "command": args.command,
+            "profile_override": args.profile_path,
+            "bind_cwd": args.bind_cwd,
+            "bind_paths": args.bind_paths,
+            "bind_rw_paths": args.bind_rw_paths,
+            "bind_env": args.bind_env,
+            "detach": args.detach,
+            "use_pty": args.use_pty,
+            "quiet": args.quiet,
+        }
+        if args.enable_join:
+            comp_kwargs["enable_join"] = True
+        run_compartment_command(**comp_kwargs)  # type: ignore[arg-type]
         return
 
     # If profile specified, run directly without TUI
@@ -1208,6 +1247,8 @@ def main() -> None:
             exec_kwargs["use_pty"] = False
         if args.quiet:
             exec_kwargs["quiet"] = True
+        if args.enable_join:
+            exec_kwargs["enable_join"] = True
         execute_sandbox(
             config,
             file_map if file_map else None,
