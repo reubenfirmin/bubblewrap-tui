@@ -249,7 +249,7 @@ class TestCompartmentStorageLifecycle:
 
         comp = create_compartment("chatgpt", base_dir=comp_root)
         shim = bin_dir / "chatgpt-sb"
-        shim.write_text("#!/bin/sh\n")
+        shim.write_text("#!/bin/sh\n# bui-managed-shim: compartment=chatgpt target=/usr/bin/chatgpt\nexec bui-launch chatgpt -- /usr/bin/chatgpt \"$@\"\n")
         desktop = apps_dir / "bui-chatgpt-app.desktop"
         desktop.write_text("[Desktop Entry]\n")
         untouched = bin_dir / "unrelated"

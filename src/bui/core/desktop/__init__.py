@@ -16,18 +16,43 @@ from bui.core.desktop.entries import (
     rewrite_desktop_exec,
 )
 
+from bui.core.desktop.shims import (
+    BUI_BIN_DIR,
+    SHIM_MARKER_PREFIX,
+    ManagedShim,
+    ShimError,
+    add_shim,
+    is_bui_shim,
+    list_shims,
+    remove_shim,
+    render_shim_script,
+    resolve_target_binary,
+    validate_shim_name,
+)
+
 __all__ = [
     "BUI_APPLICATIONS_DIR",
+    "BUI_BIN_DIR",
     "BUI_ICONS_DIR",
     "COLOR_HEX",
     "DesktopEntryError",
     "DesktopEntryInfo",
     "ManagedDesktopEntry",
+    "ManagedShim",
+    "SHIM_MARKER_PREFIX",
+    "ShimError",
     "add_desktop_entry",
+    "add_shim",
     "discover_host_desktop_entries",
     "find_host_desktop_entry",
+    "is_bui_shim",
     "list_managed_desktop_entries",
+    "list_shims",
     "parse_desktop_file",
     "remove_desktop_entry",
+    "remove_shim",
+    "render_shim_script",
+    "resolve_target_binary",
     "rewrite_desktop_exec",
+    "validate_shim_name",
 ]

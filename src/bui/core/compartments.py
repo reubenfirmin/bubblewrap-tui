@@ -523,13 +523,16 @@ def destroy_compartment(
         else (Path.home() / ".local" / "share" / "icons" / "bui")
     )
 
+    from bui.core.desktop.shims import is_bui_shim
+
     removed_shims: list[str] = []
     for shim_name in compartment.launchers.shims:
         # Guard against path traversal in metadata
         if "/" in shim_name or "\\" in shim_name or shim_name in ("", ".", ".."):
             continue
         shim_path = bin_root / shim_name
-        if shim_path.exists() or shim_path.is_symlink():
+        # Only delete verified bui-managed shims; never delete unrelated host binaries
+        if shim_path.exists() and is_bui_shim(shim_path):
             shim_path.unlink()
             removed_shims.append(str(shim_path))
 

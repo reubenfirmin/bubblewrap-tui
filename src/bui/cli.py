@@ -29,10 +29,14 @@ from bui.core.compartments import (
 )
 from bui.core.desktop import (
     DesktopEntryError,
+    ShimError,
     add_desktop_entry,
+    add_shim,
     discover_host_desktop_entries,
     list_managed_desktop_entries,
+    list_shims,
     remove_desktop_entry,
+    remove_shim,
 )
 from bui.core.detection import bind_command_executable
 from bui.core.installer import check_for_updates, do_install, do_update, show_update_notice
@@ -194,11 +198,14 @@ class BuiHelpFormatter(argparse.RawDescriptionHelpFormatter):
             "  bui compartment reset <name>          Wipe compartment home directory",
             "  bui compartment destroy <name>        Remove compartment and tracked launchers",
             "",
-            "Desktop Launchers (.desktop):",
+            "Desktop Launchers (.desktop) & CLI Shims:",
             "  bui desktop list-host [--search Q]    List installed host desktop applications",
             "  bui desktop add <comp> <app>          Create sandboxed .desktop launcher for app",
             "  bui desktop list [compartment]        List managed sandboxed .desktop launchers",
             "  bui desktop remove <id>               Remove a managed .desktop launcher",
+            "  bui shim add <comp> <binary> [--as N] Wrap host/sandbox binary in ~/.local/bin",
+            "  bui shim list [compartment] [--json]  List managed CLI shims",
+            "  bui shim remove <name>                Remove a managed CLI shim",
             "",
             "Runtime Inspection & Control:",
             "  bui ps [--tree] [--json]              List running sandboxes & process trees",
@@ -536,6 +543,77 @@ def handle_desktop_command(
         sys.exit(1)
 
 
+def handle_shim_command(
+    argv: list[str],
+    *,
+    base_dir: Path | None = None,
+    bin_dir: Path | None = None,
+) -> None:
+    """Handle ``bui shim add|list|remove ...``."""
+    parser = argparse.ArgumentParser(
+        prog="bui shim",
+        description="Manage host-binary and compartment-local CLI shims in ~/.local/bin.",
+    )
+    sub = parser.add_subparsers(dest="action", required=True)
+
+    p_add = sub.add_parser("add", help="Create a CLI shim bound to a compartment")
+    p_add.add_argument("compartment", help="Target compartment name")
+    p_add.add_argument("binary", help="Host binary path/name or /home/sandbox/... path")
+    p_add.add_argument("--as", dest="shim_name", default=None, help="Custom shim name in ~/.local/bin")
+    p_add.add_argument("--no-bind-cwd", action="store_true", help="Do not automatically bind CWD read-write")
+    p_add.add_argument("--bind", action="append", default=[], metavar="PATH", help="Extra read-only host path")
+    p_add.add_argument("--bind-env", action="append", default=[], metavar="VAR=VALUE", help="Extra env var")
+    p_add.add_argument("--force", action="store_true", help="Overwrite an existing non-bui executable")
+
+    p_list = sub.add_parser("list", help="List bui-managed CLI shims")
+    p_list.add_argument("compartment", nargs="?", default=None, help="Optional compartment filter")
+    p_list.add_argument("--json", action="store_true", dest="as_json", help="Output as JSON")
+
+    p_rm = sub.add_parser("remove", help="Remove a bui-managed CLI shim")
+    p_rm.add_argument("shim_name", help="Name of the shim in ~/.local/bin")
+
+    args = parser.parse_args(argv)
+
+    try:
+        if args.action == "add":
+            extra_binds = [Path(p).expanduser().resolve() for p in args.bind]
+            shim = add_shim(
+                args.compartment,
+                args.binary,
+                shim_name=args.shim_name,
+                bind_cwd=not args.no_bind_cwd,
+                extra_binds=extra_binds,
+                extra_env=args.bind_env,
+                force=args.force,
+                base_dir=base_dir,
+                bin_dir=bin_dir,
+            )
+            print(f"Created shim: {shim.path}")
+            print(f"  Compartment: {shim.compartment}")
+            print(f"  Target:      {shim.target_binary}")
+            print(f"  Bind CWD:    {shim.bind_cwd}")
+
+        elif args.action == "list":
+            shims = list_shims(compartment=args.compartment, bin_dir=bin_dir)
+            if args.as_json:
+                print(json.dumps([s.to_dict() for s in shims], indent=2))
+                return
+            if not shims:
+                print("No managed CLI shims found")
+                return
+            for s in shims:
+                cwd_tag = "bind-cwd" if s.bind_cwd else "no-cwd"
+                print(f"  {s.name:<24} [{s.compartment}]  ({cwd_tag})  -> {s.target_binary}")
+
+        elif args.action == "remove":
+            removed = remove_shim(args.shim_name, base_dir=base_dir, bin_dir=bin_dir)
+            print(f"Removed: {removed}")
+
+    except ShimError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
+
+
 def handle_ps_command(
     argv: list[str],
     *,
@@ -700,6 +778,9 @@ def parse_args() -> ParsedArgs:
             sys.exit(0)
         if subcmd == "desktop":
             handle_desktop_command(bui_args[1:])
+            sys.exit(0)
+        if subcmd == "shim":
+            handle_shim_command(bui_args[1:])
             sys.exit(0)
         if subcmd == "ps":
             handle_ps_command(bui_args[1:])
