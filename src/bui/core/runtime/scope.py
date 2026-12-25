@@ -1,0 +1,186 @@
+"""Transient systemd user scope wrapping and ``bwrap --info-fd`` fallback."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import select
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Any
+
+from bui.core.detection import RuntimeDirError, get_runtime_dir
+
+_UNIT_SAFE_RE = re.compile(r"[^a-zA-Z0-9_-]+")
+
+
+def find_systemd_run() -> str | None:
+    """Return path to ``systemd-run`` binary, or None if not installed."""
+    return shutil.which("systemd-run")
+
+
+def has_systemd_user_session() -> bool:
+    """Return True if a usable systemd user session is available for ``--scope``."""
+    if os.environ.get("BUI_DISABLE_SYSTEMD") == "1":
+        return False
+
+    if find_systemd_run() is None:
+        return False
+
+    # Fast check: systemd --user creates $XDG_RUNTIME_DIR/systemd/private
+    try:
+        runtime_dir = get_runtime_dir()
+    except RuntimeDirError:
+        return False
+
+    if not (runtime_dir / "systemd" / "private").exists():
+        return False
+
+    # Verify the user bus / manager is actually responsive (fails inside some sandboxes)
+    systemctl = shutil.which("systemctl")
+    if systemctl is None:
+        return False
+
+    try:
+        res = subprocess.run(
+            [systemctl, "--user", "show-environment"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+        )
+        return res.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def make_scope_unit_name(compartment: str | None, instance_id: str) -> str:
+    """Build a valid systemd transient scope unit name."""
+    raw_label = compartment or "adhoc"
+    safe_label = _UNIT_SAFE_RE.sub("-", raw_label).strip("-") or "adhoc"
+    safe_id = _UNIT_SAFE_RE.sub("", instance_id)[:16] or "0"
+    # Keep unit name comfortably short
+    safe_label = safe_label[:40]
+    return f"bui-{safe_label}-{safe_id}.scope"
+
+
+def wrap_with_systemd_scope(
+    cmd: list[str],
+    unit_name: str,
+    *,
+    description: str | None = None,
+    systemd_run_bin: str | None = None,
+) -> list[str]:
+    """Wrap a command in ``systemd-run --user --scope``."""
+    binary = systemd_run_bin or find_systemd_run()
+    if not binary:
+        return cmd
+
+    desc = description or f"bui sandbox ({unit_name})"
+    return [
+        binary,
+        "--user",
+        "--scope",
+        "--quiet",
+        "--collect",
+        f"--unit={unit_name}",
+        f"--description={desc}",
+        "--",
+        *cmd,
+    ]
+
+
+def find_scope_cgroup_path(
+    unit_name: str | None,
+    *,
+    pid: int | None = None,
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
+    proc_root: Path = Path("/proc"),
+) -> Path | None:
+    """Resolve the cgroup v2 directory for a running scope unit or PID."""
+    # 1. Most exact & fastest: inspect /proc/<pid>/cgroup directly
+    if pid is not None:
+        cgroup_file = proc_root / str(pid) / "cgroup"
+        try:
+            for line in cgroup_file.read_text().splitlines():
+                # cgroup v2 unified hierarchy line: "0::/user.slice/.../bui-foo.scope"
+                if line.startswith("0::"):
+                    rel = line[3:].lstrip("/")
+                    if rel:
+                        candidate = cgroup_root / rel
+                        if unit_name is None or candidate.name == unit_name:
+                            if candidate.exists():
+                                return candidate
+        except OSError:
+            pass
+
+    # 2. Fallback: search user's systemd cgroup subtree for the scope directory
+    if unit_name:
+        uid = os.getuid()
+        user_service_dir = cgroup_root / "user.slice" / f"user-{uid}.slice" / f"user@{uid}.service"
+        if user_service_dir.exists():
+            try:
+                for match in user_service_dir.rglob(unit_name):
+                    if match.is_dir():
+                        return match
+            except OSError:
+                pass
+
+    return None
+
+
+def prepare_info_fd(cmd: list[str]) -> tuple[list[str], int | None, int | None]:
+    """Attach ``--info-fd FD`` to a direct ``bwrap`` command for fallback tracking.
+
+    Returns:
+        ``(modified_cmd, read_fd, write_fd)``. If ``cmd`` is not a direct
+        ``bwrap`` invocation, returns ``(cmd, None, None)``.
+    """
+    if not cmd or Path(cmd[0]).name != "bwrap":
+        return cmd, None, None
+
+    r_fd, w_fd = os.pipe()
+    os.set_inheritable(r_fd, False)
+    os.set_inheritable(w_fd, True)
+
+    new_cmd = [cmd[0], "--info-fd", str(w_fd), *cmd[1:]]
+    return new_cmd, r_fd, w_fd
+
+
+def parse_bwrap_info(raw: bytes | str) -> dict[str, Any]:
+    """Parse JSON written by ``bwrap --info-fd``."""
+    text = raw.decode(errors="replace") if isinstance(raw, bytes) else raw
+    text = text.strip()
+    if not text:
+        return {}
+    try:
+        data = json.loads(text)
+        return data if isinstance(data, dict) else {}
+    except json.JSONDecodeError:
+        return {}
+
+
+def read_info_fd(r_fd: int, timeout: float = 1.0) -> dict[str, Any]:
+    """Read and parse ``bwrap --info-fd`` output with a bounded timeout, then close ``r_fd``."""
+    chunks: list[bytes] = []
+    try:
+        ready, _, _ = select.select([r_fd], [], [], timeout)
+        if ready:
+            while True:
+                data = os.read(r_fd, 4096)
+                if not data:
+                    break
+                chunks.append(data)
+                more, _, _ = select.select([r_fd], [], [], 0.05)
+                if not more:
+                    break
+    except (OSError, ValueError):
+        pass
+    finally:
+        try:
+            os.close(r_fd)
+        except OSError:
+            pass
+
+    return parse_bwrap_info(b"".join(chunks))

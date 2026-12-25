@@ -60,6 +60,8 @@ def execute_with_pasta(
     use_pty: bool = True,
     quiet: bool = False,
     extra_pass_fds: tuple[int, ...] = (),
+    scope_unit: str | None = None,
+    on_spawn: Callable[[int], None] | None = None,
 ) -> int:
     """Execute bwrap with network filtering via pasta spawn mode.
 
@@ -154,15 +156,25 @@ def execute_with_pasta(
     pasta_args = generate_pasta_args(nf, dns_forwarding=dns_forwarding)
     full_cmd = pasta_args + ["--", "/bin/sh", str(wrapper_script_path)]
 
+    if scope_unit:
+        from bui.core.runtime.scope import wrap_with_systemd_scope
+        full_cmd = wrap_with_systemd_scope(full_cmd, scope_unit)
+
+    run_kwargs = {}
+    if extra_pass_fds:
+        run_kwargs["extra_pass_fds"] = extra_pass_fds
+    if on_spawn is not None:
+        run_kwargs["on_spawn"] = on_spawn
+
     sys.stdout.flush()
     sys.stderr.flush()
     if detach:
-        return _run_detached(full_cmd, extra_pass_fds=extra_pass_fds)
+        return _run_detached(full_cmd, **run_kwargs)
     if not use_pty:
-        return _run_without_pty(full_cmd, extra_pass_fds=extra_pass_fds)
+        return _run_without_pty(full_cmd, **run_kwargs)
     # Use pty to run pasta - this prevents terminal corruption when bwrap
     # --new-session receives SIGINT (a known bwrap issue #369)
-    return _run_with_pty(full_cmd)
+    return _run_with_pty(full_cmd, **run_kwargs)
 
 
 def execute_with_audit(
@@ -175,6 +187,8 @@ def execute_with_audit(
     detach: bool = False,
     quiet: bool = False,
     extra_pass_fds: tuple[int, ...] = (),
+    scope_unit: str | None = None,
+    on_spawn: Callable[[int], None] | None = None,
 ) -> int:
     """Execute bwrap with network auditing via pasta.
 
@@ -236,8 +250,17 @@ def execute_with_audit(
     pasta_args = generate_pasta_args(nf, pcap_path)
     full_cmd = pasta_args + ["--"] + cmd
 
+    if scope_unit:
+        from bui.core.runtime.scope import wrap_with_systemd_scope
+        full_cmd = wrap_with_systemd_scope(full_cmd, scope_unit)
+
     if detach:
-        return _run_detached(full_cmd, seccomp_fd, extra_pass_fds=extra_pass_fds)
+        det_kwargs = {}
+        if extra_pass_fds:
+            det_kwargs["extra_pass_fds"] = extra_pass_fds
+        if on_spawn is not None:
+            det_kwargs["on_spawn"] = on_spawn
+        return _run_detached(full_cmd, seccomp_fd, **det_kwargs)
 
     # Execute with subprocess so we can post-process
     # pass_fds ensures seccomp FD is inherited by subprocess

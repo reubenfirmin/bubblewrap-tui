@@ -14,8 +14,9 @@ import sys
 import termios
 import time
 import tty
+import uuid
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 if TYPE_CHECKING:
     from bui.core.model.sandbox_config import SandboxConfig
@@ -107,7 +108,13 @@ def _get_descendants(pid: int) -> list[int]:
     return descendants
 
 
-def _run_with_pty(cmd: list[str], seccomp_fd: int | None = None) -> int:
+def _run_with_pty(
+    cmd: list[str],
+    seccomp_fd: int | None = None,
+    *,
+    extra_pass_fds: tuple[int, ...] = (),
+    on_spawn: Callable[[int], None] | None = None,
+) -> int:
     """Run command in a pty with proper cleanup of orphaned processes.
 
     This handles the case where pasta exits but bwrap gets orphaned to init,
@@ -117,6 +124,8 @@ def _run_with_pty(cmd: list[str], seccomp_fd: int | None = None) -> int:
     Args:
         cmd: Command to execute
         seccomp_fd: Optional FD for seccomp filter (closed in parent after fork)
+        extra_pass_fds: Optional additional inherited FDs to close in parent after fork
+        on_spawn: Optional callback invoked in parent with the spawned child PID
     """
     pid, fd = pty.fork()
 
@@ -194,12 +203,16 @@ def _run_with_pty(cmd: list[str], seccomp_fd: int | None = None) -> int:
         except ChildProcessError:
             return 0
 
-    # Parent - close seccomp FD (child inherited it)
-    if seccomp_fd is not None:
-        try:
-            os.close(seccomp_fd)
-        except OSError:
-            pass
+    # Parent - close inherited FDs (child inherited them)
+    for inherited_fd in ((seccomp_fd,) if seccomp_fd is not None else ()) + extra_pass_fds:
+        if inherited_fd is not None:
+            try:
+                os.close(inherited_fd)
+            except OSError:
+                pass
+
+    if on_spawn is not None:
+        on_spawn(pid)
 
     # Parent - propagate the terminal window size to the PTY. A fresh PTY slave
     # defaults to 0x0, which collapses size-sensitive TUIs (bubbletea, etc.).
@@ -295,6 +308,7 @@ def _run_without_pty(
     cmd: list[str],
     seccomp_fd: int | None = None,
     extra_pass_fds: tuple[int, ...] = (),
+    on_spawn: Callable[[int], None] | None = None,
 ) -> int:
     """Run command directly without allocating a PTY.
 
@@ -316,6 +330,9 @@ def _run_without_pty(
                 os.close(fd)
             except OSError:
                 pass
+
+    if on_spawn is not None:
+        on_spawn(proc.pid)
 
     try:
         return proc.wait()
@@ -350,6 +367,7 @@ def _run_detached(
     cmd: list[str],
     seccomp_fd: int | None = None,
     extra_pass_fds: tuple[int, ...] = (),
+    on_spawn: Callable[[int], None] | None = None,
 ) -> int:
     """Spawn command detached in a new session with stdio redirected to /dev/null.
 
@@ -357,8 +375,9 @@ def _run_detached(
     launcher process exits immediately without hanging or requiring a TTY.
     """
     pass_fds = tuple(fd for fd in ((seccomp_fd,) if seccomp_fd is not None else ()) + extra_pass_fds if fd is not None)
+    proc = None
     try:
-        subprocess.Popen(
+        proc = subprocess.Popen(
             cmd,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
@@ -367,7 +386,6 @@ def _run_detached(
             close_fds=True,
             pass_fds=pass_fds,
         )
-        return 0
     except FileNotFoundError as e:
         print(f"Error: Command not found: {e}", file=sys.stderr)
         return 127
@@ -380,6 +398,10 @@ def _run_detached(
                 os.close(fd)
             except OSError:
                 pass
+
+    if on_spawn is not None and proc is not None:
+        on_spawn(proc.pid)
+    return 0
 
 
 def _fix_overlay_workdir_permissions(path: Path) -> None:
@@ -437,6 +459,15 @@ def execute_sandbox(
         quiet: If True, suppress execution header output
     """
     from bui.core.net import execute_with_audit, execute_with_network_filter
+    from bui.core.runtime import (
+        RunningInstance,
+        find_scope_cgroup_path,
+        has_systemd_user_session,
+        make_scope_unit_name,
+        register_running_instance,
+        unregister_running_instance,
+        update_running_instance,
+    )
 
     # Detached processes must survive after this launcher exits; PR_SET_PDEATHSIG
     # from --die-with-parent would otherwise kill bwrap immediately on launcher exit.
@@ -469,8 +500,73 @@ def execute_sandbox(
                 extra_pass_fds = (hold_fd,)
 
     network_filter = config.network_filter
+    if network_filter.is_audit_mode():
+        effective_net_mode = "audit"
+    elif network_filter.is_filter_mode() and network_filter.requires_pasta():
+        effective_net_mode = "filter"
+    elif config.network.share_net:
+        effective_net_mode = "full"
+    else:
+        effective_net_mode = "offline"
+
+    instance_id = uuid.uuid4().hex[:8]
+    use_scope = has_systemd_user_session()
+    scope_unit = make_scope_unit_name(sandbox_name, instance_id) if use_scope else None
+    registered_instance: RunningInstance | None = None
+
+    def _on_spawn(pid: int) -> None:
+        nonlocal registered_instance
+        cgroup_path = find_scope_cgroup_path(scope_unit, pid=pid) if scope_unit else None
+        inst = RunningInstance(
+            instance_id=instance_id,
+            compartment=sandbox_name,
+            command=list(config.command),
+            root_pid=pid,
+            systemd_unit=scope_unit,
+            cgroup_path=str(cgroup_path) if cgroup_path else None,
+            detached=detach,
+            bound_dirs=[
+                {"path": str(bd.path), "readonly": bd.readonly}
+                for bd in config.bound_dirs
+            ],
+            network_mode=effective_net_mode,
+            dbus_proxy_socket=str(dbus_session.socket_path) if dbus_session else None,
+        )
+        registered_instance = inst
+        try:
+            register_running_instance(inst)
+        except OSError:
+            pass
+
+    def _on_bwrap_info(info: dict[str, Any]) -> None:
+        if registered_instance is None or not info:
+            return
+        child_pid = info.get("child-pid")
+        if isinstance(child_pid, int):
+            registered_instance.child_pid = child_pid
+        ns: dict[str, int] = {}
+        for key, short in (
+            ("mnt-namespace", "mnt"),
+            ("pid-namespace", "pid"),
+            ("net-namespace", "net"),
+            ("user-namespace", "user"),
+        ):
+            val = info.get(key)
+            if isinstance(val, int):
+                ns[short] = val
+        if ns:
+            registered_instance.namespaces = ns
+        try:
+            update_running_instance(registered_instance)
+        except OSError:
+            pass
+
     exit_code = 0
-    extra_kwargs: dict[str, object] = {}
+    extra_kwargs: dict[str, Any] = {
+        "on_spawn": _on_spawn,
+    }
+    if scope_unit:
+        extra_kwargs["scope_unit"] = scope_unit
     if detach:
         extra_kwargs["detach"] = True
     if not use_pty:
@@ -483,7 +579,9 @@ def execute_sandbox(
     try:
         if network_filter.is_audit_mode():
             audit_kwargs = {
-                k: v for k, v in extra_kwargs.items() if k in ("detach", "quiet", "extra_pass_fds")
+                k: v
+                for k, v in extra_kwargs.items()
+                if k in ("detach", "quiet", "extra_pass_fds", "scope_unit", "on_spawn")
             }
             exit_code = execute_with_audit(
                 config,
@@ -503,6 +601,10 @@ def execute_sandbox(
                 **extra_kwargs,
             )
         else:
+            direct_kwargs = dict(extra_kwargs)
+            if not scope_unit:
+                direct_kwargs["use_info_fd"] = True
+                direct_kwargs["on_info"] = _on_bwrap_info
             exit_code = _execute_direct(
                 config,
                 runtime_file_map,
@@ -510,9 +612,14 @@ def execute_sandbox(
                 sandbox_name,
                 overlay_dirs,
                 ephemeral_sandbox_dir,
-                **extra_kwargs,
+                **direct_kwargs,
             )
     finally:
+        if not detach and registered_instance is not None:
+            try:
+                unregister_running_instance(instance_id)
+            except OSError:
+                pass
         if dbus_session is not None:
             dbus_session.stop()
         if not detach and ephemeral_sandbox_dir and ephemeral_sandbox_dir.exists():
@@ -534,18 +641,35 @@ def _execute_direct(
     use_pty: bool = True,
     quiet: bool = False,
     extra_pass_fds: tuple[int, ...] = (),
+    scope_unit: str | None = None,
+    on_spawn: Callable[[int], None] | None = None,
+    use_info_fd: bool = False,
+    on_info: Callable[[dict[str, Any]], None] | None = None,
 ) -> int:
     """Execute directly without pasta.
 
     Uses PTY by default to handle --new-session terminal issues (bwrap issue #369).
-    Supports non-PTY foreground execution and detached background execution for GUI apps.
+    Supports non-PTY foreground execution, detached background execution for GUI apps,
+    transient systemd user scope wrapping, and ``bwrap --info-fd`` fallback tracking.
     """
     from bui.core.commandoutput import print_execution_header
+    from bui.core.runtime.scope import prepare_info_fd, read_info_fd, wrap_with_systemd_scope
 
     cmd = build_command_fn(config, file_map)
 
     # Prepare seccomp FD if seccomp filter is present
     cmd, seccomp_fd = prepare_seccomp_fd(cmd, file_map)
+
+    # Fallback tracking via bwrap --info-fd when systemd scope is not used
+    info_r_fd: int | None = None
+    info_w_fd: int | None = None
+    if use_info_fd and not scope_unit:
+        cmd, info_r_fd, info_w_fd = prepare_info_fd(cmd)
+        if info_w_fd is not None:
+            extra_pass_fds = (*extra_pass_fds, info_w_fd)
+
+    if scope_unit:
+        cmd = wrap_with_systemd_scope(cmd, scope_unit)
 
     if not quiet and not detach:
         print_execution_header(
@@ -554,11 +678,35 @@ def _execute_direct(
             overlay_dirs=overlay_dirs,
         )
 
+    def _combined_on_spawn(pid: int) -> None:
+        if on_spawn is not None:
+            on_spawn(pid)
+        if info_r_fd is not None:
+            info = read_info_fd(info_r_fd)
+            if on_info is not None and info:
+                on_info(info)
+
+    effective_on_spawn = _combined_on_spawn if (on_spawn is not None or info_r_fd is not None) else None
+
     sys.stdout.flush()
     sys.stderr.flush()
 
-    if detach:
-        return _run_detached(cmd, seccomp_fd, extra_pass_fds=extra_pass_fds)
-    if not use_pty:
-        return _run_without_pty(cmd, seccomp_fd, extra_pass_fds=extra_pass_fds)
-    return _run_with_pty(cmd, seccomp_fd)
+    run_kwargs: dict[str, Any] = {}
+    if extra_pass_fds:
+        run_kwargs["extra_pass_fds"] = extra_pass_fds
+    if effective_on_spawn is not None:
+        run_kwargs["on_spawn"] = effective_on_spawn
+
+    try:
+        if detach:
+            return _run_detached(cmd, seccomp_fd, **run_kwargs)
+        if not use_pty:
+            return _run_without_pty(cmd, seccomp_fd, **run_kwargs)
+        return _run_with_pty(cmd, seccomp_fd, **run_kwargs)
+    except Exception:
+        if info_r_fd is not None:
+            try:
+                os.close(info_r_fd)
+            except OSError:
+                pass
+        raise

@@ -94,7 +94,7 @@ class TestExecutionModeDispatch:
 
         captured_cmds: list[list[str]] = []
 
-        def fake_detached(cmd, seccomp_fd=None, extra_pass_fds=()):
+        def fake_detached(cmd, seccomp_fd=None, **kwargs):
             captured_cmds.append(cmd)
             return 0
 
