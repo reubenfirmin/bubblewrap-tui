@@ -16,6 +16,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from bui.core.command_execution import execute_sandbox
+from bui.core.compartments import (
+    CompartmentError,
+    apply_compartment_to_config,
+    load_compartment,
+)
 from bui.core.detection import bind_command_executable
 from bui.core.model import BoundDirectory
 from bui.core.net import check_pasta, get_install_instructions
@@ -201,6 +206,74 @@ def run_profile_command(
     )
 
 
+def run_compartment_command(
+    compartment_name: str,
+    command: list[str],
+    *,
+    profile_override: str | None = None,
+    bind_cwd: bool = False,
+    bind_paths: list[Path] | None = None,
+    bind_env: list[str] | None = None,
+    base_dir: Path | None = None,
+) -> None:
+    """Load a compartment and its base policy, apply overrides, and execute."""
+    try:
+        compartment = load_compartment(compartment_name, base_dir=base_dir)
+    except CompartmentError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    policy = profile_override or compartment.policy
+    config = load_profile(policy, command)
+
+    host_home_dir = apply_compartment_to_config(config, compartment, base_dir=base_dir)
+
+    for path in bind_paths or []:
+        config.bound_dirs.append(BoundDirectory(path=path, readonly=True))
+
+    if bind_cwd:
+        cwd = Path(os.getcwd())
+        config.bound_dirs.append(BoundDirectory(path=cwd, readonly=False))
+
+    bind_command_executable(config)
+
+    for env_spec in bind_env or []:
+        if "=" in env_spec:
+            var, value = env_spec.split("=", 1)
+            config.environment.custom_env_vars[var] = value
+
+    # Configure any remaining non-home persistent overlays under the compartment dir
+    overlay_dirs: list[Path] = [host_home_dir] if host_home_dir is not None else []
+    non_home_work_dir = compartment.get_dir(base_dir) / ".overlay-work"
+    has_non_home_overlay = False
+    for overlay in config.overlays:
+        if overlay.mode == "persistent" and not overlay.write_dir:
+            dest_slug = overlay.dest.strip("/").replace("/", "-") or "root"
+            write_dir = compartment.get_dir(base_dir) / "overlays" / dest_slug
+            write_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            overlay.write_dir = str(write_dir)
+            overlay.work_dir = str(non_home_work_dir)
+            overlay_dirs.append(write_dir)
+            has_non_home_overlay = True
+    if has_non_home_overlay:
+        non_home_work_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+    if not validate_network_filter(config):
+        sys.exit(1)
+
+    vfiles = setup_virtual_files(config)
+    file_map = vfiles.get_file_map()
+
+    execute_sandbox(
+        config,
+        file_map if file_map else None,
+        _build_bwrap_command,
+        compartment.name,
+        overlay_dirs,
+        None,
+    )
+
+
 def create_parser() -> argparse.ArgumentParser:
     """Create argument parser for bui-launch."""
     parser = argparse.ArgumentParser(
@@ -208,15 +281,21 @@ def create_parser() -> argparse.ArgumentParser:
         description="Headless sandbox launcher for bui profiles and compartments.",
     )
     parser.add_argument(
+        "--compartment",
+        "-c",
+        metavar="NAME",
+        help="Named compartment to run inside (uses its policy, home, and overrides)",
+    )
+    parser.add_argument(
         "--profile",
         metavar="NAME",
-        default="untrusted",
-        help="Profile name or path (default: untrusted)",
+        default=None,
+        help="Profile name or path (default: compartment's policy, or 'untrusted')",
     )
     parser.add_argument(
         "--sandbox",
         metavar="NAME",
-        help="Named persistent sandbox for overlay storage",
+        help="Named persistent sandbox for overlay storage (legacy; prefer --compartment)",
     )
     parser.add_argument(
         "--bind",
@@ -270,14 +349,24 @@ def main(argv: list[str] | None = None) -> None:
     cleanup_orphaned_sandboxes()
 
     bind_paths = [Path(p).expanduser().resolve() for p in args.bind]
-    run_profile_command(
-        profile_path=args.profile,
-        command=command,
-        sandbox_name=args.sandbox,
-        bind_cwd=args.bind_cwd,
-        bind_paths=bind_paths,
-        bind_env=args.bind_env,
-    )
+    if args.compartment:
+        run_compartment_command(
+            compartment_name=args.compartment,
+            command=command,
+            profile_override=args.profile,
+            bind_cwd=args.bind_cwd,
+            bind_paths=bind_paths,
+            bind_env=args.bind_env,
+        )
+    else:
+        run_profile_command(
+            profile_path=args.profile or "untrusted",
+            command=command,
+            sandbox_name=args.sandbox,
+            bind_cwd=args.bind_cwd,
+            bind_paths=bind_paths,
+            bind_env=args.bind_env,
+        )
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 """Command-line interface for bui."""
 
 import argparse
+import json
 import os
 import shlex
 import sys
@@ -14,8 +15,19 @@ if TYPE_CHECKING:
 
 from bui import BUI_VERSION
 from bui.core.command_execution import execute_sandbox
+from bui.core.compartments import (
+    COMPARTMENT_COLORS,
+    CompartmentError,
+    clone_compartment,
+    create_compartment,
+    destroy_compartment,
+    list_compartments,
+    load_compartment,
+    reset_compartment,
+)
 from bui.core.detection import bind_command_executable
 from bui.core.installer import check_for_updates, do_install, do_update, show_update_notice
+from bui.core.launch import run_compartment_command
 from bui.core.model import BoundDirectory, SandboxConfig
 from bui.core.net import check_pasta, get_install_instructions
 from bui.core.profiles import BUI_PROFILES_DIR, Profile
@@ -49,6 +61,7 @@ class ParsedArgs:
     bind_cwd: bool
     bind_paths: list[Path]
     bind_env: list[str]
+    compartment_name: str | None = None
 
 
 def print_error_box(title: str, *lines: str) -> None:
@@ -136,15 +149,24 @@ class BuiHelpFormatter(argparse.RawDescriptionHelpFormatter):
             "  bui --install                         Install bui to ~/.local/bin",
             "  bui --update                          Download latest version and install",
             "",
-            "Profile Options:",
+            "Profile & Compartment Options:",
+            "  bui --compartment <name> -- <cmd>     Run command inside a named compartment",
             "  bui --profile <name> -- <command>     Load profile and run command",
-            "  bui --sandbox <name>                  Name for overlay storage (use with --profile)",
+            "  bui --sandbox <name>                  Name for overlay storage (legacy; use --profile)",
             "  bui --bind[-dir] <path>               Bind path read-only (repeatable)",
             "  bui --bind-cwd                        Bind CWD read-write",
             "  bui --bind-env <VAR=VALUE>            Set env var in sandbox (repeatable)",
             "  bui --list-profiles                   List available profiles",
             "",
-            "Sandbox Management:",
+            "Compartment Management:",
+            "  bui compartment create <name>         Create a compartment (--policy, --color, --disposable)",
+            "  bui compartment list [--json]         List compartments",
+            "  bui compartment show <name> [--json]  Show compartment details",
+            "  bui compartment clone <src> <dst>     Clone a compartment (--no-copy-home)",
+            "  bui compartment reset <name>          Wipe compartment home directory",
+            "  bui compartment destroy <name>        Remove compartment and tracked launchers",
+            "",
+            "Legacy Sandbox Management:",
             "  bui --sandbox <name> --install [--profile <p>]",
             "                                        Create wrapper script in ~/.local/bin",
             "                                        (uses 'untrusted' profile by default)",
@@ -189,7 +211,8 @@ def create_parser() -> argparse.ArgumentParser:
     parser.add_argument("--install", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--update", action="store_true", help=argparse.SUPPRESS)
 
-    # Profile options
+    # Profile & compartment options
+    parser.add_argument("--compartment", "-c", metavar="NAME", help=argparse.SUPPRESS)
     parser.add_argument("--profile", metavar="NAME", help=argparse.SUPPRESS)
     parser.add_argument("--sandbox", metavar="NAME", help=argparse.SUPPRESS)
     parser.add_argument("--bind", "--bind-dir", metavar="PATH", action="append", default=[], help=argparse.SUPPRESS)
@@ -209,11 +232,138 @@ def create_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def handle_compartment_command(argv: list[str], base_dir: Path | None = None) -> None:
+    """Handle ``bui compartment <action> ...`` subcommands."""
+    parser = argparse.ArgumentParser(
+        prog="bui compartment",
+        description="Manage Qubes-style isolated compartments.",
+    )
+    sub = parser.add_subparsers(dest="action", required=True)
+
+    p_create = sub.add_parser("create", help="Create a new compartment")
+    p_create.add_argument("name", help="Compartment name")
+    p_create.add_argument("--policy", default="untrusted", help="Base policy/profile name (default: untrusted)")
+    p_create.add_argument("--color", default="blue", choices=COMPARTMENT_COLORS, help="Color tag (default: blue)")
+    p_create.add_argument("--disposable", action="store_true", help="Use tmpfs home wiped on exit")
+    p_create.add_argument("--bind", action="append", default=[], metavar="PATH", help="Extra read-only host path")
+    p_create.add_argument("--bind-rw", action="append", default=[], metavar="PATH", help="Extra read-write host path")
+    p_create.add_argument("--bind-env", action="append", default=[], metavar="VAR=VALUE", help="Extra env var")
+    p_create.add_argument("--description", default="", help="Optional description")
+
+    p_list = sub.add_parser("list", help="List compartments")
+    p_list.add_argument("--json", action="store_true", dest="as_json", help="Output as JSON")
+
+    p_show = sub.add_parser("show", help="Show compartment details")
+    p_show.add_argument("name", help="Compartment name")
+    p_show.add_argument("--json", action="store_true", dest="as_json", help="Output as JSON")
+
+    p_clone = sub.add_parser("clone", help="Clone a compartment")
+    p_clone.add_argument("src", help="Source compartment name")
+    p_clone.add_argument("dst", help="Destination compartment name")
+    p_clone.add_argument("--no-copy-home", action="store_true", help="Do not copy persistent home contents")
+
+    p_reset = sub.add_parser("reset", help="Wipe a compartment's persistent home directory")
+    p_reset.add_argument("name", help="Compartment name")
+
+    p_destroy = sub.add_parser("destroy", help="Delete a compartment and its tracked launchers")
+    p_destroy.add_argument("name", help="Compartment name")
+
+    args = parser.parse_args(argv)
+
+    try:
+        if args.action == "create":
+            bound_dirs = [
+                BoundDirectory(path=Path(p).expanduser().resolve(), readonly=True)
+                for p in args.bind
+            ] + [
+                BoundDirectory(path=Path(p).expanduser().resolve(), readonly=False)
+                for p in args.bind_rw
+            ]
+            env_vars: dict[str, str] = {}
+            for spec in args.bind_env:
+                if "=" not in spec:
+                    print(f"Error: Invalid --bind-env value {spec!r} (expected VAR=VALUE)", file=sys.stderr)
+                    sys.exit(1)
+                k, v = spec.split("=", 1)
+                env_vars[k] = v
+            comp = create_compartment(
+                args.name,
+                policy=args.policy,
+                color=args.color,
+                disposable=args.disposable,
+                bound_dirs=bound_dirs,
+                env_vars=env_vars,
+                description=args.description,
+                base_dir=base_dir,
+            )
+            mode = "disposable (tmpfs)" if comp.disposable else f"persistent ({comp.get_home_dir(base_dir)})"
+            print(f"Created compartment '{comp.name}' [policy={comp.policy}, color={comp.color}, home={mode}]")
+
+        elif args.action == "list":
+            comps = list_compartments(base_dir=base_dir)
+            if args.as_json:
+                print(json.dumps([c.to_dict() for c in comps], indent=2))
+                return
+            if not comps:
+                print("No compartments found")
+                return
+            print("Compartments:")
+            for c in comps:
+                kind = "disposable" if c.disposable else "persistent"
+                print(f"  {c.name}  [{c.color}]  policy={c.policy}  ({kind})")
+
+        elif args.action == "show":
+            comp = load_compartment(args.name, base_dir=base_dir)
+            if args.as_json:
+                print(json.dumps(comp.to_dict(), indent=2))
+                return
+            print(f"Compartment: {comp.name}")
+            print(f"  policy:      {comp.policy}")
+            print(f"  color:       {comp.color}")
+            print(f"  disposable:  {comp.disposable}")
+            if not comp.disposable:
+                print(f"  home:        {comp.get_home_dir(base_dir)}")
+            if comp.description:
+                print(f"  description: {comp.description}")
+            if comp.bound_dirs:
+                print("  bound_dirs:")
+                for bd in comp.bound_dirs:
+                    print(f"    - {bd}")
+            if comp.env_vars:
+                print(f"  env_vars:    {', '.join(sorted(comp.env_vars))}")
+            if comp.launchers.desktop_entries:
+                print(f"  desktop:     {', '.join(comp.launchers.desktop_entries)}")
+            if comp.launchers.shims:
+                print(f"  shims:       {', '.join(comp.launchers.shims)}")
+
+        elif args.action == "clone":
+            comp = clone_compartment(
+                args.src,
+                args.dst,
+                copy_home=not args.no_copy_home,
+                base_dir=base_dir,
+            )
+            print(f"Cloned compartment '{args.src}' -> '{comp.name}'")
+
+        elif args.action == "reset":
+            reset_compartment(args.name, base_dir=base_dir)
+            print(f"Reset home directory for compartment '{args.name}'")
+
+        elif args.action == "destroy":
+            summary = destroy_compartment(args.name, base_dir=base_dir)
+            for item in summary["removed_shims"] + summary["removed_desktop_entries"] + summary["removed_dir"]:
+                print(f"Removed: {item}")
+
+    except CompartmentError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
+
+
 def parse_args() -> ParsedArgs:
     """Parse command line arguments.
 
     Returns:
-        ParsedArgs with command, profile, sandbox, and bind options.
+        ParsedArgs with command, profile, sandbox, compartment, and bind options.
     """
     parser = create_parser()
 
@@ -227,6 +377,11 @@ def parse_args() -> ParsedArgs:
     else:
         bui_args = argv
         command_args = []
+
+    # Dispatch `bui compartment <action> ...` subcommands before flat flag parsing
+    if bui_args and bui_args[0] == "compartment":
+        handle_compartment_command(bui_args[1:])
+        sys.exit(0)
 
     # Parse bui's own arguments
     args = parser.parse_args(bui_args)
@@ -301,6 +456,7 @@ def parse_args() -> ParsedArgs:
         bind_cwd=args.bind_cwd,
         bind_paths=bind_paths,
         bind_env=args.bind_env,
+        compartment_name=args.compartment,
     )
 
 
@@ -415,6 +571,18 @@ def main() -> None:
 
     # Check for updates in background (non-blocking, cached for 1 day)
     _update_available = check_for_updates(BUI_VERSION)
+
+    # If compartment specified, run directly inside compartment without TUI
+    if args.compartment_name:
+        run_compartment_command(
+            compartment_name=args.compartment_name,
+            command=args.command,
+            profile_override=args.profile_path,
+            bind_cwd=args.bind_cwd,
+            bind_paths=args.bind_paths,
+            bind_env=args.bind_env,
+        )
+        return
 
     # If profile specified, run directly without TUI
     if args.profile_path:
