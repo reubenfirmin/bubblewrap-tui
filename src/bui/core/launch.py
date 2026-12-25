@@ -152,13 +152,33 @@ def _build_bwrap_command(config: SandboxConfig, file_map: dict[str, str] | None)
     return config.build_command(file_map)
 
 
+def _bind_command_if_host_binary(config: SandboxConfig) -> None:
+    """Bind host-installed executables read-only while leaving sandbox-local ones intact.
+
+    Commands explicitly targeting the sandbox's own home directory (e.g.,
+    ``/home/sandbox/.local/bin/claude``) are never resolved against the host.
+    """
+    if not config.command:
+        return
+    sandbox_home = config.environment.custom_env_vars.get("HOME", "/home/sandbox").rstrip("/")
+    cmd0 = config.command[0]
+    if sandbox_home and (cmd0 == sandbox_home or cmd0.startswith(f"{sandbox_home}/")):
+        return
+    bind_command_executable(config)
+
+
 def run_profile_command(
     profile_path: str,
     command: list[str],
     sandbox_name: str | None = None,
     bind_cwd: bool = False,
     bind_paths: list[Path] | None = None,
+    bind_rw_paths: list[Path] | None = None,
     bind_env: list[str] | None = None,
+    *,
+    detach: bool = False,
+    use_pty: bool = True,
+    quiet: bool = False,
 ) -> None:
     """Load a profile, apply CLI overrides, and execute the sandboxed command."""
     config = load_profile(profile_path, command)
@@ -166,11 +186,14 @@ def run_profile_command(
     for path in bind_paths or []:
         config.bound_dirs.append(BoundDirectory(path=path, readonly=True))
 
+    for path in bind_rw_paths or []:
+        config.bound_dirs.append(BoundDirectory(path=path, readonly=False))
+
     if bind_cwd:
         cwd = Path(os.getcwd())
         config.bound_dirs.append(BoundDirectory(path=cwd, readonly=False))
 
-    bind_command_executable(config)
+    _bind_command_if_host_binary(config)
 
     for env_spec in bind_env or []:
         if "=" in env_spec:
@@ -203,6 +226,9 @@ def run_profile_command(
         sandbox_name,
         overlay_dirs,
         ephemeral_sandbox_dir,
+        detach=detach,
+        use_pty=use_pty,
+        quiet=quiet,
     )
 
 
@@ -213,8 +239,12 @@ def run_compartment_command(
     profile_override: str | None = None,
     bind_cwd: bool = False,
     bind_paths: list[Path] | None = None,
+    bind_rw_paths: list[Path] | None = None,
     bind_env: list[str] | None = None,
     base_dir: Path | None = None,
+    detach: bool = False,
+    use_pty: bool = True,
+    quiet: bool = False,
 ) -> None:
     """Load a compartment and its base policy, apply overrides, and execute."""
     try:
@@ -231,11 +261,14 @@ def run_compartment_command(
     for path in bind_paths or []:
         config.bound_dirs.append(BoundDirectory(path=path, readonly=True))
 
+    for path in bind_rw_paths or []:
+        config.bound_dirs.append(BoundDirectory(path=path, readonly=False))
+
     if bind_cwd:
         cwd = Path(os.getcwd())
         config.bound_dirs.append(BoundDirectory(path=cwd, readonly=False))
 
-    bind_command_executable(config)
+    _bind_command_if_host_binary(config)
 
     for env_spec in bind_env or []:
         if "=" in env_spec:
@@ -271,6 +304,9 @@ def run_compartment_command(
         compartment.name,
         overlay_dirs,
         None,
+        detach=detach,
+        use_pty=use_pty,
+        quiet=quiet,
     )
 
 
@@ -278,7 +314,14 @@ def create_parser() -> argparse.ArgumentParser:
     """Create argument parser for bui-launch."""
     parser = argparse.ArgumentParser(
         prog="bui-launch",
-        description="Headless sandbox launcher for bui profiles and compartments.",
+        usage="bui-launch [compartment] [options] -- <command> [args...]",
+        description="Fast headless sandbox launcher for bui compartments and profiles.",
+    )
+    parser.add_argument(
+        "target",
+        nargs="?",
+        metavar="COMPARTMENT",
+        help="Compartment name (positional shorthand for --compartment)",
     )
     parser.add_argument(
         "--compartment",
@@ -295,7 +338,7 @@ def create_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--sandbox",
         metavar="NAME",
-        help="Named persistent sandbox for overlay storage (legacy; prefer --compartment)",
+        help="Named persistent sandbox for overlay storage (legacy; prefer compartment)",
     )
     parser.add_argument(
         "--bind",
@@ -303,7 +346,14 @@ def create_parser() -> argparse.ArgumentParser:
         metavar="PATH",
         action="append",
         default=[],
-        help="Bind path read-only (repeatable)",
+        help="Bind host path read-only (repeatable)",
+    )
+    parser.add_argument(
+        "--bind-rw",
+        metavar="PATH",
+        action="append",
+        default=[],
+        help="Bind host path read-write (repeatable)",
     )
     parser.add_argument(
         "--bind-cwd",
@@ -317,14 +367,30 @@ def create_parser() -> argparse.ArgumentParser:
         default=[],
         help="Set environment variable in sandbox (repeatable)",
     )
-    parser.add_argument("command", nargs="*", help="Command to execute inside the sandbox")
+    parser.add_argument(
+        "--detach",
+        "-d",
+        action="store_true",
+        help="Launch detached in a new session without PTY (for GUI apps and .desktop entries)",
+    )
+    parser.add_argument(
+        "--no-pty",
+        action="store_true",
+        help="Run in foreground without allocating a PTY",
+    )
+    parser.add_argument(
+        "--quiet",
+        "-q",
+        action="store_true",
+        help="Suppress execution summary header",
+    )
     return parser
 
 
-def main(argv: list[str] | None = None) -> None:
-    """Main entry point for ``bui-launch``."""
-    raw_argv = sys.argv[1:] if argv is None else list(argv)
-    if "--" in raw_argv:
+def parse_launch_args(raw_argv: list[str]) -> tuple[argparse.Namespace, list[str], str | None]:
+    """Parse ``bui-launch`` arguments, supporting ``bui-launch <compartment> ... -- <cmd>``."""
+    has_sep = "--" in raw_argv
+    if has_sep:
         sep_idx = raw_argv.index("--")
         launch_args = raw_argv[:sep_idx]
         command_args = raw_argv[sep_idx + 1 :]
@@ -333,11 +399,29 @@ def main(argv: list[str] | None = None) -> None:
         command_args = []
 
     parser = create_parser()
-    args = parser.parse_args(launch_args)
-    command = command_args if command_args else args.command
+    if has_sep:
+        args = parser.parse_args(launch_args)
+        compartment = args.compartment or args.target
+        command = command_args
+    else:
+        # Without `--`: parse known flags; any remaining positionals form the command
+        args, extra = parser.parse_known_args(launch_args)
+        compartment = args.compartment
+        if args.target is not None:
+            command = [args.target, *extra]
+        else:
+            command = extra
+
+    return args, command, compartment
+
+
+def main(argv: list[str] | None = None) -> None:
+    """Main entry point for ``bui-launch``."""
+    raw_argv = sys.argv[1:] if argv is None else list(argv)
+    args, command, compartment = parse_launch_args(raw_argv)
 
     if not command:
-        parser.print_help()
+        create_parser().print_help()
         sys.exit(0)
 
     if needs_shell_wrap(command):
@@ -349,14 +433,21 @@ def main(argv: list[str] | None = None) -> None:
     cleanup_orphaned_sandboxes()
 
     bind_paths = [Path(p).expanduser().resolve() for p in args.bind]
-    if args.compartment:
+    bind_rw_paths = [Path(p).expanduser().resolve() for p in args.bind_rw]
+    use_pty = not args.no_pty
+
+    if compartment:
         run_compartment_command(
-            compartment_name=args.compartment,
+            compartment_name=compartment,
             command=command,
             profile_override=args.profile,
             bind_cwd=args.bind_cwd,
             bind_paths=bind_paths,
+            bind_rw_paths=bind_rw_paths,
             bind_env=args.bind_env,
+            detach=args.detach,
+            use_pty=use_pty,
+            quiet=args.quiet,
         )
     else:
         run_profile_command(
@@ -365,7 +456,11 @@ def main(argv: list[str] | None = None) -> None:
             sandbox_name=args.sandbox,
             bind_cwd=args.bind_cwd,
             bind_paths=bind_paths,
+            bind_rw_paths=bind_rw_paths,
             bind_env=args.bind_env,
+            detach=args.detach,
+            use_pty=use_pty,
+            quiet=args.quiet,
         )
 
 

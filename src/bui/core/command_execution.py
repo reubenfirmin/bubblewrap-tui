@@ -291,6 +291,89 @@ def _run_with_pty(cmd: list[str], seccomp_fd: int | None = None) -> int:
     return cleanup_child()
 
 
+def _run_without_pty(cmd: list[str], seccomp_fd: int | None = None) -> int:
+    """Run command directly without allocating a PTY.
+
+    Suitable for non-interactive commands, pipelines, or environments without
+    a controlling terminal. Cleans up descendant processes on KeyboardInterrupt.
+    """
+    pass_fds = (seccomp_fd,) if seccomp_fd is not None else ()
+    try:
+        proc = subprocess.Popen(cmd, pass_fds=pass_fds)
+    except FileNotFoundError as e:
+        print(f"Error: Command not found: {e}", file=sys.stderr)
+        return 127
+    except OSError as e:
+        print(f"Error: Failed to execute {cmd[0]}: {e}", file=sys.stderr)
+        return 1
+    finally:
+        if seccomp_fd is not None:
+            try:
+                os.close(seccomp_fd)
+            except OSError:
+                pass
+
+    try:
+        return proc.wait()
+    except KeyboardInterrupt:
+        descendants = _get_descendants(proc.pid)
+        for desc_pid in descendants:
+            try:
+                os.kill(desc_pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                pass
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            for desc_pid in descendants:
+                try:
+                    os.kill(desc_pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            proc.wait()
+        return 130
+
+
+def _run_detached(cmd: list[str], seccomp_fd: int | None = None) -> int:
+    """Spawn command detached in a new session with stdio redirected to /dev/null.
+
+    Suitable for GUI desktop applications and `.desktop` launchers so the
+    launcher process exits immediately without hanging or requiring a TTY.
+    """
+    pass_fds = (seccomp_fd,) if seccomp_fd is not None else ()
+    try:
+        subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+            pass_fds=pass_fds,
+        )
+        return 0
+    except FileNotFoundError as e:
+        print(f"Error: Command not found: {e}", file=sys.stderr)
+        return 127
+    except OSError as e:
+        print(f"Error: Failed to execute {cmd[0]}: {e}", file=sys.stderr)
+        return 1
+    finally:
+        if seccomp_fd is not None:
+            try:
+                os.close(seccomp_fd)
+            except OSError:
+                pass
+
+
 def _fix_overlay_workdir_permissions(path: Path) -> None:
     """Fix permissions on overlayfs workdir before deletion.
 
@@ -323,11 +406,16 @@ def execute_sandbox(
     sandbox_name: str | None,
     overlay_dirs: list[Path],
     ephemeral_sandbox_dir: Path | None,
+    *,
+    detach: bool = False,
+    use_pty: bool = True,
+    quiet: bool = False,
 ) -> None:
     """Execute a sandboxed command and handle cleanup.
 
     Dispatches to the appropriate execution path based on network mode.
-    Cleans up ephemeral sandbox directories after execution.
+    Cleans up ephemeral sandbox directories after execution (skipped in
+    detached mode since the sandbox continues running after this process exits).
 
     Args:
         config: SandboxConfig with all sandbox settings
@@ -336,19 +424,37 @@ def execute_sandbox(
         sandbox_name: Sandbox name for overlay info display
         overlay_dirs: List of overlay directories being used
         ephemeral_sandbox_dir: Directory to clean up after execution (for auto-generated sandboxes)
+        detach: If True, launch detached in a new session without PTY and exit immediately
+        use_pty: If False (and not detach), run foreground without allocating a PTY
+        quiet: If True, suppress execution header output
     """
     from bui.core.net import execute_with_audit, execute_with_network_filter
 
+    # Detached processes must survive after this launcher exits; PR_SET_PDEATHSIG
+    # from --die-with-parent would otherwise kill bwrap immediately on launcher exit.
+    if detach:
+        config.process.die_with_parent = False
+
     network_filter = config.network_filter
     exit_code = 0
+    extra_kwargs: dict[str, bool] = {}
+    if detach:
+        extra_kwargs["detach"] = True
+    if not use_pty:
+        extra_kwargs["use_pty"] = False
+    if quiet:
+        extra_kwargs["quiet"] = True
+
     try:
         if network_filter.is_audit_mode():
+            audit_kwargs = {k: v for k, v in extra_kwargs.items() if k in ("detach", "quiet")}
             exit_code = execute_with_audit(
                 config,
                 file_map,
                 build_command_fn,
                 sandbox_name if overlay_dirs else None,
                 overlay_dirs,
+                **audit_kwargs,
             )
         elif network_filter.is_filter_mode() and network_filter.requires_pasta():
             exit_code = execute_with_network_filter(
@@ -357,13 +463,20 @@ def execute_sandbox(
                 build_command_fn,
                 sandbox_name if overlay_dirs else None,
                 overlay_dirs,
+                **extra_kwargs,
             )
         else:
             exit_code = _execute_direct(
-                config, file_map, build_command_fn, sandbox_name, overlay_dirs, ephemeral_sandbox_dir
+                config,
+                file_map,
+                build_command_fn,
+                sandbox_name,
+                overlay_dirs,
+                ephemeral_sandbox_dir,
+                **extra_kwargs,
             )
     finally:
-        if ephemeral_sandbox_dir and ephemeral_sandbox_dir.exists():
+        if not detach and ephemeral_sandbox_dir and ephemeral_sandbox_dir.exists():
             _fix_overlay_workdir_permissions(ephemeral_sandbox_dir)
             shutil.rmtree(ephemeral_sandbox_dir, ignore_errors=True)
 
@@ -377,11 +490,15 @@ def _execute_direct(
     sandbox_name: str | None,
     overlay_dirs: list[Path],
     ephemeral_sandbox_dir: Path | None,
+    *,
+    detach: bool = False,
+    use_pty: bool = True,
+    quiet: bool = False,
 ) -> int:
     """Execute directly without pasta.
 
-    Uses PTY to handle --new-session terminal issues (bwrap issue #369).
-    This prevents interactive CLI tools from freezing.
+    Uses PTY by default to handle --new-session terminal issues (bwrap issue #369).
+    Supports non-PTY foreground execution and detached background execution for GUI apps.
     """
     from bui.core.commandoutput import print_execution_header
 
@@ -390,14 +507,18 @@ def _execute_direct(
     # Prepare seccomp FD if seccomp filter is present
     cmd, seccomp_fd = prepare_seccomp_fd(cmd, file_map)
 
-    print_execution_header(
-        cmd,
-        sandbox_name=sandbox_name if overlay_dirs else None,
-        overlay_dirs=overlay_dirs,
-    )
+    if not quiet and not detach:
+        print_execution_header(
+            cmd,
+            sandbox_name=sandbox_name if overlay_dirs else None,
+            overlay_dirs=overlay_dirs,
+        )
 
-    # Use PTY to handle --new-session terminal issues (bwrap #369)
-    # This prevents interactive CLI tools from freezing
     sys.stdout.flush()
     sys.stderr.flush()
+
+    if detach:
+        return _run_detached(cmd, seccomp_fd)
+    if not use_pty:
+        return _run_without_pty(cmd, seccomp_fd)
     return _run_with_pty(cmd, seccomp_fd)

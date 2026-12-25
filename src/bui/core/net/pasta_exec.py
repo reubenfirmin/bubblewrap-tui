@@ -10,7 +10,7 @@ if TYPE_CHECKING:
     from bui.core.model.network_filter import NetworkFilter
     from bui.core.model.sandbox_config import SandboxConfig
 
-from bui.core.command_execution import _run_with_pty
+from bui.core.command_execution import _run_detached, _run_with_pty, _run_without_pty
 from bui.core.net.dns_forward import DNSConfigurationError, read_dns_forwarding
 from bui.core.net.dns_proxy import needs_dns_proxy
 from bui.core.net.filtering import create_wrapper_script, validate_filtering_requirements
@@ -55,6 +55,10 @@ def execute_with_pasta(
     build_command_fn: Callable[["SandboxConfig", dict[str, str] | None], list[str]],
     sandbox_name: str | None = None,
     overlay_dirs: list[str] | None = None,
+    *,
+    detach: bool = False,
+    use_pty: bool = True,
+    quiet: bool = False,
 ) -> int:
     """Execute bwrap with network filtering via pasta spawn mode.
 
@@ -131,16 +135,17 @@ def execute_with_pasta(
     # pasta with --quiet silently fails if a port is already in use
     _check_port_availability(nf)
 
-    # Print header
+    # Print header (suppressed in quiet/detached mode)
     bwrap_cmd = prepare_bwrap_command(bwrap_cmd, tmp_dir)
-    from bui.core.commandoutput import print_execution_header
-    print_execution_header(
-        bwrap_cmd,
-        network_filter=nf,
-        sandbox_name=sandbox_name,
-        overlay_dirs=overlay_dirs,
-        dns_forwarding=dns_forwarding,
-    )
+    if not quiet and not detach:
+        from bui.core.commandoutput import print_execution_header
+        print_execution_header(
+            bwrap_cmd,
+            network_filter=nf,
+            sandbox_name=sandbox_name,
+            overlay_dirs=overlay_dirs,
+            dns_forwarding=dns_forwarding,
+        )
 
     # Build pasta command: pasta [args] -- /bin/sh wrapper.sh
     # We use /bin/sh to execute the script rather than directly because
@@ -148,10 +153,14 @@ def execute_with_pasta(
     pasta_args = generate_pasta_args(nf, dns_forwarding=dns_forwarding)
     full_cmd = pasta_args + ["--", "/bin/sh", str(wrapper_script_path)]
 
-    # Use pty to run pasta - this prevents terminal corruption when bwrap
-    # --new-session receives SIGINT (a known bwrap issue #369)
     sys.stdout.flush()
     sys.stderr.flush()
+    if detach:
+        return _run_detached(full_cmd)
+    if not use_pty:
+        return _run_without_pty(full_cmd)
+    # Use pty to run pasta - this prevents terminal corruption when bwrap
+    # --new-session receives SIGINT (a known bwrap issue #369)
     return _run_with_pty(full_cmd)
 
 
@@ -161,6 +170,9 @@ def execute_with_audit(
     build_command_fn: Callable[["SandboxConfig", dict[str, str] | None], list[str]],
     sandbox_name: str | None = None,
     overlay_dirs: list[str] | None = None,
+    *,
+    detach: bool = False,
+    quiet: bool = False,
 ) -> int:
     """Execute bwrap with network auditing via pasta.
 
@@ -209,17 +221,21 @@ def execute_with_audit(
     cmd, seccomp_fd = prepare_seccomp_fd(cmd, file_map)
 
     # Print header
-    from bui.core.commandoutput import print_audit_header
-    print_audit_header(
-        cmd,
-        pcap_path=pcap_path,
-        sandbox_name=sandbox_name,
-        overlay_dirs=overlay_dirs,
-    )
+    if not quiet and not detach:
+        from bui.core.commandoutput import print_audit_header
+        print_audit_header(
+            cmd,
+            pcap_path=pcap_path,
+            sandbox_name=sandbox_name,
+            overlay_dirs=overlay_dirs,
+        )
 
     # Build pasta command with audit options
     pasta_args = generate_pasta_args(nf, pcap_path)
     full_cmd = pasta_args + ["--"] + cmd
+
+    if detach:
+        return _run_detached(full_cmd, seccomp_fd)
 
     # Execute with subprocess so we can post-process
     # pass_fds ensures seccomp FD is inherited by subprocess

@@ -6,7 +6,7 @@ import os
 import shlex
 import sys
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -62,6 +62,10 @@ class ParsedArgs:
     bind_paths: list[Path]
     bind_env: list[str]
     compartment_name: str | None = None
+    bind_rw_paths: list[Path] = field(default_factory=list)
+    detach: bool = False
+    use_pty: bool = True
+    quiet: bool = False
 
 
 def print_error_box(title: str, *lines: str) -> None:
@@ -154,8 +158,11 @@ class BuiHelpFormatter(argparse.RawDescriptionHelpFormatter):
             "  bui --profile <name> -- <command>     Load profile and run command",
             "  bui --sandbox <name>                  Name for overlay storage (legacy; use --profile)",
             "  bui --bind[-dir] <path>               Bind path read-only (repeatable)",
+            "  bui --bind-rw <path>                  Bind path read-write (repeatable)",
             "  bui --bind-cwd                        Bind CWD read-write",
             "  bui --bind-env <VAR=VALUE>            Set env var in sandbox (repeatable)",
+            "  bui --detach, -d                      Launch detached without PTY (for GUI apps)",
+            "  bui --no-pty                          Run foreground without allocating a PTY",
             "  bui --list-profiles                   List available profiles",
             "",
             "Compartment Management:",
@@ -216,8 +223,12 @@ def create_parser() -> argparse.ArgumentParser:
     parser.add_argument("--profile", metavar="NAME", help=argparse.SUPPRESS)
     parser.add_argument("--sandbox", metavar="NAME", help=argparse.SUPPRESS)
     parser.add_argument("--bind", "--bind-dir", metavar="PATH", action="append", default=[], help=argparse.SUPPRESS)
+    parser.add_argument("--bind-rw", metavar="PATH", action="append", default=[], help=argparse.SUPPRESS)
     parser.add_argument("--bind-cwd", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--bind-env", metavar="VAR=VALUE", action="append", default=[], help=argparse.SUPPRESS)
+    parser.add_argument("--detach", "-d", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--no-pty", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--quiet", "-q", action="store_true", help=argparse.SUPPRESS)
 
     # Sandbox management
     parser.add_argument("--uninstall", action="store_true", help=argparse.SUPPRESS)
@@ -448,6 +459,7 @@ def parse_args() -> ParsedArgs:
 
     # Resolve bind paths
     bind_paths = [Path(p).expanduser().resolve() for p in args.bind]
+    bind_rw_paths = [Path(p).expanduser().resolve() for p in args.bind_rw]
 
     return ParsedArgs(
         command=command,
@@ -457,6 +469,10 @@ def parse_args() -> ParsedArgs:
         bind_paths=bind_paths,
         bind_env=args.bind_env,
         compartment_name=args.compartment,
+        bind_rw_paths=bind_rw_paths,
+        detach=args.detach,
+        use_pty=not args.no_pty,
+        quiet=args.quiet,
     )
 
 
@@ -580,7 +596,11 @@ def main() -> None:
             profile_override=args.profile_path,
             bind_cwd=args.bind_cwd,
             bind_paths=args.bind_paths,
+            bind_rw_paths=args.bind_rw_paths,
             bind_env=args.bind_env,
+            detach=args.detach,
+            use_pty=args.use_pty,
+            quiet=args.quiet,
         )
         return
 
@@ -591,6 +611,10 @@ def main() -> None:
         # Apply --bind: add paths as read-only bound directories
         for path in args.bind_paths:
             config.bound_dirs.append(BoundDirectory(path=path, readonly=True))
+
+        # Apply --bind-rw: add paths as read-write bound directories
+        for path in args.bind_rw_paths:
+            config.bound_dirs.append(BoundDirectory(path=path, readonly=False))
 
         # Apply --bind-cwd: add current directory as read-write bound directory
         if args.bind_cwd:
@@ -631,6 +655,13 @@ def main() -> None:
         file_map = vfiles.get_file_map()
 
         # Execute command (handles dispatch, cleanup, and exit)
+        exec_kwargs: dict[str, bool] = {}
+        if args.detach:
+            exec_kwargs["detach"] = True
+        if not args.use_pty:
+            exec_kwargs["use_pty"] = False
+        if args.quiet:
+            exec_kwargs["quiet"] = True
         execute_sandbox(
             config,
             file_map if file_map else None,
@@ -638,6 +669,7 @@ def main() -> None:
             sandbox_name,
             overlay_dirs,
             ephemeral_sandbox_dir,
+            **exec_kwargs,
         )
 
     # Otherwise show TUI for configuration (lazy-import textual only when needed)
