@@ -25,7 +25,6 @@ dev = [
 [project.scripts]
 bui = "bui.cli:main"
 bui-launch = "bui.core.launch:main"
-bui-manager = "bui.manager.app:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/bui"]

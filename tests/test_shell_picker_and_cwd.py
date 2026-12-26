@@ -43,7 +43,7 @@ class TestDefaultCompartmentBindCwd:
         ensure_profiles_initialized(profiles_dir)
 
         browser_cfg, _ = Profile(profiles_dir / "browser.json").load(["/usr/bin/true"])
-        assert browser_cfg._process_group.get("bind_cwd") is False
+        assert browser_cfg.process.bind_cwd is False
 
         comp_root = tmp_path / "compartments"
         project_dir = tmp_path / "code" / "tuneconsole"
@@ -344,7 +344,7 @@ class TestInteractiveUserShellAndPrompt:
 
         assert untrusted_config.environment.custom_env_vars["BUI_COMPARTMENT"] == "tuneconsole"
         assert untrusted_config.environment.custom_env_vars["BUI_COLOR"] == "green"
-        assert untrusted_config._hostname_group.get("custom_hostname") == "tuneconsole"
+        assert untrusted_config.hostname.custom_hostname == "tuneconsole"
 
 
 class TestHostPathBinding:

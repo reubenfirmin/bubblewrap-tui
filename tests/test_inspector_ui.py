@@ -249,7 +249,7 @@ class TestCompartmentInspectorUI:
             assert cfg.vfs.mount_shm is True
 
             # Click Restart Now -> kills running instance and re-launches detached
-            with patch("bui.core.runtime.inspector.os.kill"), \
+            with patch("bui.core.runtime.lifecycle.os.kill"), \
                  patch.object(app, "_spawn_launcher") as mock_spawn:
                 await pilot.click("#btn-restart-compartment")
                 await pilot.pause()
@@ -326,3 +326,81 @@ class TestCompartmentInspectorUI:
             await pilot.pause()
             usage_text = str(app.screen.query_one("#home-usage", Static).render())
             assert "2 file(s)" in usage_text
+
+    @pytest.mark.asyncio
+    async def test_policy_editor_modal_exposes_all_profile_tabs(self, tmp_path):
+        """Edit Base Profile opens the full multi-tab ProfileEditorTabs (T35/T39)."""
+        from bui.tui.ui import ProfileEditorTabs
+
+        comp_root = tmp_path / "compartments"
+        profiles_dir = tmp_path / "profiles"
+        ensure_profiles_initialized(profiles_dir)
+        create_compartment("devbox", policy="untrusted", base_dir=comp_root)
+
+        app = CompartmentManagerApp(
+            base_dir=comp_root,
+            running_dir=tmp_path / "running",
+            proc_root=tmp_path / "proc",
+            profiles_dir=profiles_dir,
+            refresh_interval=0,
+        )
+        async with app.run_test(size=(120, 38)) as pilot:
+            await pilot.pause()
+            await pilot.press("i")
+            await pilot.pause()
+            await pilot.click("#--content-tab-tab-policy")
+            await pilot.pause()
+            await pilot.click("#btn-edit-base-profile")
+            await pilot.pause()
+
+            editor = app.screen.query_one(ProfileEditorTabs)
+            tabs = editor.query_one("#config-tabs", TabbedContent)
+            # Opens directly on Sandbox tab, with all 6 tabs available
+            assert tabs.active == "sandbox-tab"
+
+            # Edit Sandbox tab (/dev/shm)
+            app.screen.query_one("#opt-shm", Checkbox).value = True
+            # Switch to Network tab and enable network access
+            tabs.active = "network-tab"
+            await pilot.pause()
+            app.screen.query_one("#opt-net", Checkbox).value = True
+            await pilot.pause()
+
+            await pilot.click("#policy-editor-save-btn")
+            await pilot.pause()
+
+            cfg, _ = Profile(profiles_dir / "untrusted.json").load(["true"])
+            assert cfg.vfs.mount_shm is True
+            assert cfg.network.share_net is True
+
+    @pytest.mark.asyncio
+    async def test_dashboard_responsive_columns_narrow_vs_wide(self, tmp_path):
+        """Narrow terminals show compact 7 columns; wide terminals show all 11 (#17)."""
+        comp_root = tmp_path / "compartments"
+        create_compartment("alpha", policy="untrusted", base_dir=comp_root)
+
+        app_narrow = CompartmentManagerApp(
+            base_dir=comp_root,
+            running_dir=tmp_path / "running",
+            proc_root=tmp_path / "proc",
+            profiles_dir=tmp_path / "profiles",
+            refresh_interval=0,
+        )
+        async with app_narrow.run_test(size=(80, 30)) as pilot:
+            await pilot.pause()
+            table = app_narrow.query_one("#compartments-table", DataTable)
+            assert len(table.columns) == 7
+            assert app_narrow.screen.has_class("narrow")
+
+        app_wide = CompartmentManagerApp(
+            base_dir=comp_root,
+            running_dir=tmp_path / "running",
+            proc_root=tmp_path / "proc",
+            profiles_dir=tmp_path / "profiles",
+            refresh_interval=0,
+        )
+        async with app_wide.run_test(size=(120, 35)) as pilot:
+            await pilot.pause()
+            table = app_wide.query_one("#compartments-table", DataTable)
+            assert len(table.columns) == 11
+            assert not app_wide.screen.has_class("narrow")

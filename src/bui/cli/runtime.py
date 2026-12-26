@@ -164,20 +164,8 @@ def handle_lifecycle_command(
         sys.exit(1)
 
 
-def handle_shell_command(
-    argv: list[str],
-    command_args: list[str],
-    *,
-    base_dir: Path | None = None,
-    running_dir: Path | None = None,
-    proc_root: Path = Path("/proc"),
-) -> None:
-    """Handle ``bui shell [compartment] [options] [-- <shell-cmd>]``.
-
-    If ``compartment`` is omitted on an interactive terminal, launches a
-    searchable compartment picker menu with fuzzy autosuggest and overflow
-    scrolling.
-    """
+def _create_shell_parser() -> argparse.ArgumentParser:
+    """Build the argument parser for ``bui shell``."""
     parser = argparse.ArgumentParser(
         prog="bui shell",
         description="Open an interactive shell inside a compartment (opens picker if none given).",
@@ -205,55 +193,97 @@ def handle_shell_command(
         help="Do not bind current working directory into the compartment",
     )
     parser.add_argument("--bind-env", action="append", default=[], metavar="VAR=VALUE", help="Extra env var")
-    args = parser.parse_args(argv)
+    return parser
 
-    compartment = args.compartment
-    if compartment is None:
-        from bui.core.compartments import list_compartments
 
-        available = list_compartments(base_dir=base_dir)
-        if not available:
-            print(
-                "No compartments found. Create one with: bui compartment create <name>",
-                file=sys.stderr,
-            )
-            sys.exit(1)
+def _resolve_shell_compartment(
+    requested: str | None,
+    *,
+    base_dir: Path | None,
+    running_dir: Path | None,
+    proc_root: Path,
+) -> str:
+    """Return ``requested`` or prompt via interactive picker when omitted."""
+    if requested is not None:
+        return requested
 
-        if sys.stdin.isatty() and sys.stdout.isatty():
-            from bui.manager.picker import pick_compartment
+    from bui.core.compartments import list_compartments
 
-            chosen = pick_compartment(
-                base_dir=base_dir,
-                running_dir=running_dir,
-                proc_root=proc_root,
-                title="Select a compartment for shell",
-            )
-            if not chosen:
-                sys.exit(0)
-            compartment = chosen
-        else:
-            print("Available compartments (pass one to `bui shell <name>`):", file=sys.stderr)
-            for c in available:
-                print(f"  {c.name}  [{c.color}]  policy={c.policy}", file=sys.stderr)
-            sys.exit(1)
+    available = list_compartments(base_dir=base_dir)
+    if not available:
+        print(
+            "No compartments found. Create one with: bui compartment create <name>",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    if sys.stdin.isatty() and sys.stdout.isatty():
+        from bui.manager.picker import pick_compartment
+
+        chosen = pick_compartment(
+            base_dir=base_dir,
+            running_dir=running_dir,
+            proc_root=proc_root,
+            title="Select a compartment for shell",
+        )
+        if not chosen:
+            sys.exit(0)
+        return chosen
+
+    print("Available compartments (pass one to `bui shell <name>`):", file=sys.stderr)
+    for comp in available:
+        print(f"  {comp.name}  [{comp.color}]  policy={comp.policy}", file=sys.stderr)
+    sys.exit(1)
+
+
+def _build_shell_launch_spec(
+    compartment: str,
+    command_args: list[str],
+    *,
+    base_dir: Path | None,
+) -> tuple[list[str], list[str]]:
+    """Build ``(shell_cmd, env_specs)`` for ``bui shell``."""
+    if command_args:
+        return list(command_args), []
 
     from bui.core.compartments import CompartmentError, load_compartment
     from bui.core.shell import build_interactive_shell_command
 
-    def _lookup_color(name: str) -> str:
-        try:
-            return load_compartment(name, base_dir=base_dir).color
-        except CompartmentError:
-            return "blue"
+    try:
+        color = load_compartment(compartment, base_dir=base_dir).color
+    except CompartmentError:
+        color = "blue"
 
-    shell_env_specs: list[str] = []
-    if command_args:
-        shell_cmd = command_args
-    else:
-        shell_cmd, shell_env = build_interactive_shell_command(
-            compartment, color=_lookup_color(compartment)
-        )
-        shell_env_specs = [f"{k}={v}" for k, v in shell_env.items()]
+    shell_cmd, shell_env = build_interactive_shell_command(compartment, color=color)
+    return shell_cmd, [f"{k}={v}" for k, v in shell_env.items()]
+
+
+def handle_shell_command(
+    argv: list[str],
+    command_args: list[str],
+    *,
+    base_dir: Path | None = None,
+    running_dir: Path | None = None,
+    proc_root: Path = Path("/proc"),
+) -> None:
+    """Handle ``bui shell [compartment] [options] [-- <shell-cmd>]``.
+
+    If ``compartment`` is omitted on an interactive terminal, launches a
+    searchable compartment picker menu with fuzzy autosuggest and overflow
+    scrolling.
+    """
+    args = _create_shell_parser().parse_args(argv)
+    compartment = _resolve_shell_compartment(
+        args.compartment,
+        base_dir=base_dir,
+        running_dir=running_dir,
+        proc_root=proc_root,
+    )
+    shell_cmd, shell_env_specs = _build_shell_launch_spec(
+        compartment,
+        command_args,
+        base_dir=base_dir,
+    )
 
     bind_paths = [Path(p).expanduser().resolve() for p in args.bind]
     bind_rw_paths = [Path(p).expanduser().resolve() for p in args.bind_rw]

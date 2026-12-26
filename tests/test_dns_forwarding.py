@@ -1,5 +1,6 @@
 """Host DNS forwarding and launch-path regressions for filtered sandboxes."""
 
+import json
 import shlex
 from pathlib import Path
 from unittest.mock import Mock
@@ -106,7 +107,7 @@ def launch(monkeypatch, tmp_path):
 
 
 def build_network_command(config, file_map):
-    return ["bwrap", *network_to_args(config._network_group, config.network_filter), "--", "true"]
+    return ["bwrap", *network_to_args(config.network, config.network_filter), "--", "true"]
 
 
 @pytest.mark.parametrize("hostname_filter", [False, True])
@@ -131,9 +132,9 @@ def test_launch_mounts_generated_resolver_and_forwards_host_dns(
         captured["wrapper"] = Path(cmd[-1]).read_text()
         captured["resolver_text"] = resolver.read_text()
         captured["resolver_mode"] = resolver.stat().st_mode
-        captured["proxy_exists"] = (workdir / "dns_proxy.py").exists()
-        if captured["proxy_exists"]:
-            captured["proxy_text"] = (workdir / "dns_proxy.py").read_text()
+        captured["proxy_cfg_exists"] = (workdir / "dns_config.json").exists()
+        if captured["proxy_cfg_exists"]:
+            captured["proxy_cfg"] = json.loads((workdir / "dns_config.json").read_text())
         return 0
 
     run.side_effect = _inspect_during_run
@@ -159,13 +160,14 @@ def test_launch_mounts_generated_resolver_and_forwards_host_dns(
     address = dns.servers[0][0]
     if hostname_filter:
         assert "nameserver 127.0.0.1" in str(captured["resolver_text"])
-        assert f'UPSTREAM_DNS = "{address}"' in str(captured["proxy_text"])
+        assert captured["proxy_cfg"]["upstream_dns"] == address
+        assert "dns_proxy_script.py" in wrapper
         assert "--sport 53 -m conntrack --ctstate ESTABLISHED -j ACCEPT" in wrapper
         # Direct DNS alias access restricted by kernel SO_MARK 0x53 when proxy is active
         assert f"-d {address} -p udp --dport 53 -m mark --mark 0x53 -j ACCEPT" in wrapper
     else:
         assert f"nameserver {address}" in str(captured["resolver_text"])
-        assert captured["proxy_exists"] is False
+        assert captured["proxy_cfg_exists"] is False
     assert "-A OUTPUT -d 127.0.0.0/8 -j DROP" in wrapper
 
 

@@ -1,0 +1,457 @@
+"""Typed dataclass sections for ``SandboxConfig``.
+
+Each section holds explicit, statically typed fields (with ``default_factory``
+for all mutable defaults) and references its immutable ``UIField`` metadata
+descriptors for TUI binding and bwrap serialization.
+"""
+
+from __future__ import annotations
+
+from dataclasses import MISSING, dataclass, field, fields as dc_fields
+from typing import Any, ClassVar
+
+from bui.core.model.fields import (
+    # Desktop
+    allow_audio,
+    allow_dbus,
+    allow_display,
+    allow_gpu,
+    allow_pipewire_raw,
+    bind_fonts,
+    bind_user_config,
+    dbus_raw,
+    prefer_wayland,
+    require_wayland_security_context,
+    # Environment
+    clear_env,
+    custom_hostname,
+    # Isolation
+    disable_userns,
+    enable_seccomp,
+    seccomp_strict,
+    unshare_cgroup,
+    unshare_ipc,
+    unshare_pid,
+    unshare_uts,
+    # Network
+    bind_resolv_conf,
+    bind_ssl_certs,
+    expose_ports,
+    host_ports,
+    hostname_hosts,
+    hostname_mode,
+    ip_cidrs,
+    ip_mode,
+    network_mode,
+    share_net,
+    # Process
+    as_pid_1,
+    bind_cwd,
+    bind_host_path,
+    bind_opt_apps,
+    chdir,
+    cpu_quota,
+    die_with_parent,
+    memory_max,
+    new_session,
+    protect_git,
+    tasks_max,
+    # System paths
+    bind_bin,
+    bind_etc,
+    bind_lib,
+    bind_lib64,
+    bind_sbin,
+    bind_usr,
+    # User
+    gid_field,
+    synthetic_passwd,
+    uid_field,
+    unshare_user,
+    username_field,
+    # VFS
+    dev_mode,
+    mount_proc,
+    mount_shm,
+    mount_tmp,
+    tmpfs_size,
+)
+from bui.core.model.ui_field import UIField
+
+
+@dataclass
+class SectionBase:
+    """Common metadata and serialization helpers shared by all config sections."""
+
+    section_name: ClassVar[str]
+    section_title: ClassVar[str]
+    wire_key: ClassVar[str]
+    ui_fields: ClassVar[tuple[UIField, ...]] = ()
+
+    @property
+    def name(self) -> str:
+        return self.section_name
+
+    @property
+    def title(self) -> str:
+        return self.section_title
+
+    @property
+    def items(self) -> tuple[UIField, ...]:
+        return self.ui_fields
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a dict mapping each dataclass field name to its current value."""
+        return {f.name: getattr(self, f.name) for f in dc_fields(self)}
+
+    def apply_dict(self, values: dict[str, Any]) -> None:
+        """Apply serialized field values into this section.
+
+        Mutates existing ``list`` fields in place so widgets holding references
+        to filter/port lists stay synchronized; converts list values to ``set``
+        for set-typed fields. Unknown keys are ignored for forward/backward
+        compatibility with user profile files.
+        """
+        valid_fields = {f.name: f for f in dc_fields(self)}
+        for key, value in values.items():
+            if key not in valid_fields:
+                continue
+            current = getattr(self, key)
+            if isinstance(current, list) and isinstance(value, list):
+                current.clear()
+                current.extend(value)
+            elif isinstance(current, set) and isinstance(value, (list, set)):
+                setattr(self, key, set(value))
+            elif isinstance(current, dict) and isinstance(value, dict):
+                setattr(self, key, dict(value))
+            else:
+                setattr(self, key, value)
+
+    def reset_to_defaults(self) -> None:
+        """Reset all fields to their defaults, clearing lists in place."""
+        for f in dc_fields(self):
+            current = getattr(self, f.name)
+            if f.default_factory is not MISSING:
+                fresh = f.default_factory()
+                if isinstance(current, list) and isinstance(fresh, list):
+                    current.clear()
+                    current.extend(fresh)
+                else:
+                    setattr(self, f.name, fresh)
+            elif f.default is not MISSING:
+                setattr(self, f.name, f.default)
+
+    def to_args(self) -> list[str]:
+        """Serialize this section's fields to bwrap CLI arguments."""
+        args: list[str] = []
+        for item in self.ui_fields:
+            if item.name:
+                args.extend(item.to_bwrap_args(getattr(self, item.name)))
+        return args
+
+    def to_summary(self) -> str | None:
+        """Return a human-readable summary bullet for this section, or None."""
+        active = []
+        for item in self.ui_fields:
+            if not item.name:
+                continue
+            value = getattr(self, item.name)
+            if value and value != item.default:
+                active.append(item.label)
+        if active:
+            return f"• {self.section_title}: {', '.join(active)}"
+        return None
+
+
+@dataclass
+class VfsConfig(SectionBase):
+    """Virtual filesystem mounts (``/dev``, ``/proc``, ``/tmp``, ``/dev/shm``)."""
+
+    section_name: ClassVar[str] = "vfs"
+    section_title: ClassVar[str] = "Virtual Filesystems"
+    wire_key: ClassVar[str] = "_vfs_group"
+    ui_fields: ClassVar[tuple[UIField, ...]] = (
+        dev_mode,
+        mount_proc,
+        mount_tmp,
+        mount_shm,
+        tmpfs_size,
+    )
+
+    dev_mode: str = "minimal"
+    mount_proc: bool = True
+    mount_tmp: bool = True
+    mount_shm: bool = False
+    tmpfs_size: str = ""
+
+    def to_args(self) -> list[str]:
+        from bui.core.model.serializers import vfs_to_args
+        return vfs_to_args(self)
+
+    def to_summary(self) -> str | None:
+        from bui.core.model.serializers import vfs_to_summary
+        return vfs_to_summary(self)
+
+
+@dataclass
+class SystemPathsConfig(SectionBase):
+    """UI shortcut state for read-only host system paths (derived from ``bound_dirs``)."""
+
+    section_name: ClassVar[str] = "system_paths"
+    section_title: ClassVar[str] = "System Paths (read-only)"
+    wire_key: ClassVar[str] = "_system_paths_group"
+    ui_fields: ClassVar[tuple[UIField, ...]] = (
+        bind_usr,
+        bind_bin,
+        bind_lib,
+        bind_lib64,
+        bind_sbin,
+        bind_etc,
+    )
+
+    bind_usr: bool = True
+    bind_bin: bool = True
+    bind_lib: bool = True
+    bind_lib64: bool = True
+    bind_sbin: bool = True
+    bind_etc: bool = False
+
+    def to_summary(self) -> str | None:
+        return None
+
+
+@dataclass
+class UserConfig(SectionBase):
+    """User namespace identity and synthetic ``/etc/passwd`` settings."""
+
+    section_name: ClassVar[str] = "user"
+    section_title: ClassVar[str] = "User"
+    wire_key: ClassVar[str] = "_user_group"
+    ui_fields: ClassVar[tuple[UIField, ...]] = (
+        unshare_user,
+        synthetic_passwd,
+        uid_field,
+        gid_field,
+        username_field,
+    )
+
+    unshare_user: bool = True
+    synthetic_passwd: bool = True
+    uid: int = 1000
+    gid: int = 1000
+    username: str = ""
+
+    def to_args(self) -> list[str]:
+        from bui.core.model.serializers import user_to_args
+        return user_to_args(self)
+
+    def to_summary(self) -> str | None:
+        from bui.core.model.serializers import user_to_summary
+        return user_to_summary(self)
+
+
+@dataclass
+class IsolationConfig(SectionBase):
+    """Kernel namespace isolation and seccomp syscall filtering."""
+
+    section_name: ClassVar[str] = "isolation"
+    section_title: ClassVar[str] = "Isolate"
+    wire_key: ClassVar[str] = "_isolation_group"
+    ui_fields: ClassVar[tuple[UIField, ...]] = (
+        unshare_pid,
+        unshare_ipc,
+        unshare_cgroup,
+        disable_userns,
+        enable_seccomp,
+        seccomp_strict,
+    )
+
+    unshare_pid: bool = True
+    unshare_ipc: bool = True
+    unshare_cgroup: bool = True
+    disable_userns: bool = True
+    enable_seccomp: bool = True
+    seccomp_strict: bool = True
+
+    def to_args(self) -> list[str]:
+        from bui.core.model.serializers import isolation_to_args
+        return isolation_to_args(self)
+
+    def to_summary(self) -> str | None:
+        from bui.core.model.serializers import isolation_to_summary
+        return isolation_to_summary(self)
+
+
+@dataclass
+class HostnameConfig(SectionBase):
+    """UTS namespace isolation and custom sandbox hostname."""
+
+    section_name: ClassVar[str] = "hostname"
+    section_title: ClassVar[str] = "Hostname"
+    wire_key: ClassVar[str] = "_hostname_group"
+    ui_fields: ClassVar[tuple[UIField, ...]] = (
+        unshare_uts,
+        custom_hostname,
+    )
+
+    unshare_uts: bool = True
+    custom_hostname: str = ""
+
+    def to_summary(self) -> str | None:
+        from bui.core.model.serializers import hostname_to_summary
+        return hostname_to_summary(self)
+
+
+@dataclass
+class ProcessConfig(SectionBase):
+    """Process lifecycle, CWD/PATH/opt auto-binding, git protection, and cgroup limits."""
+
+    section_name: ClassVar[str] = "process"
+    section_title: ClassVar[str] = "Process"
+    wire_key: ClassVar[str] = "_process_group"
+    ui_fields: ClassVar[tuple[UIField, ...]] = (
+        die_with_parent,
+        new_session,
+        as_pid_1,
+        chdir,
+        bind_cwd,
+        bind_host_path,
+        bind_opt_apps,
+        protect_git,
+        tasks_max,
+        memory_max,
+        cpu_quota,
+    )
+
+    die_with_parent: bool = True
+    new_session: bool = True
+    as_pid_1: bool = False
+    chdir: str = ""
+    bind_cwd: bool = True
+    bind_host_path: bool = False
+    bind_opt_apps: bool = False
+    protect_git: bool = True
+    tasks_max: str = ""
+    memory_max: str = ""
+    cpu_quota: str = ""
+
+
+@dataclass
+class NetworkConfig(SectionBase):
+    """Network isolation, DNS/SSL mounts, pasta filtering, and port forwarding."""
+
+    section_name: ClassVar[str] = "network"
+    section_title: ClassVar[str] = "Network"
+    wire_key: ClassVar[str] = "_network_group"
+    ui_fields: ClassVar[tuple[UIField, ...]] = (
+        share_net,
+        bind_resolv_conf,
+        bind_ssl_certs,
+        network_mode,
+        hostname_mode,
+        hostname_hosts,
+        ip_mode,
+        ip_cidrs,
+        expose_ports,
+        host_ports,
+    )
+
+    share_net: bool = False
+    bind_resolv_conf: bool = False
+    bind_ssl_certs: bool = False
+    network_mode: str = "off"
+    hostname_mode: str = "off"
+    hostname_hosts: list[str] = field(default_factory=list)
+    ip_mode: str = "off"
+    ip_cidrs: list[str] = field(default_factory=list)
+    expose_ports: list[int | str] = field(default_factory=list)
+    host_ports: list[int] = field(default_factory=list)
+
+    def to_args(self) -> list[str]:
+        from bui.core.model.serializers import network_to_args
+        return network_to_args(self)
+
+    def to_summary(self) -> str | None:
+        from bui.core.model.serializers import network_to_summary
+        return network_to_summary(self)
+
+
+@dataclass
+class DesktopConfig(SectionBase):
+    """Desktop integration: filtered D-Bus, Wayland/X11 display, GPU, audio, fonts."""
+
+    section_name: ClassVar[str] = "desktop"
+    section_title: ClassVar[str] = "Desktop Integration"
+    wire_key: ClassVar[str] = "_desktop_group"
+    ui_fields: ClassVar[tuple[UIField, ...]] = (
+        allow_dbus,
+        dbus_raw,
+        allow_display,
+        prefer_wayland,
+        require_wayland_security_context,
+        allow_gpu,
+        allow_audio,
+        allow_pipewire_raw,
+        bind_fonts,
+        bind_user_config,
+    )
+
+    allow_dbus: bool = False
+    dbus_raw: bool = False
+    allow_display: bool = False
+    prefer_wayland: bool = True
+    require_wayland_security_context: bool = False
+    allow_gpu: bool = False
+    allow_audio: bool = False
+    allow_pipewire_raw: bool = False
+    bind_fonts: bool = False
+    bind_user_config: bool = False
+    dbus_talk: list[str] = field(default_factory=list)
+    dbus_call: list[str] = field(default_factory=list)
+    dbus_own: list[str] = field(default_factory=list)
+    dbus_see: list[str] = field(default_factory=list)
+
+    def to_args(self) -> list[str]:
+        from bui.core.model.serializers import desktop_to_args
+        return desktop_to_args(self)
+
+    def to_summary(self) -> str | None:
+        from bui.core.model.serializers import desktop_to_summary
+        return desktop_to_summary(self)
+
+
+@dataclass
+class EnvironmentConfig(SectionBase):
+    """Environment variable clearing, passthrough, unsets, and custom values."""
+
+    section_name: ClassVar[str] = "env_vars"
+    section_title: ClassVar[str] = "Environment Variables"
+    wire_key: ClassVar[str] = "_environment_group"
+    ui_fields: ClassVar[tuple[UIField, ...]] = (clear_env,)
+
+    clear_env: bool = True
+    keep_env_vars: set[str] = field(default_factory=set)
+    unset_env_vars: set[str] = field(default_factory=set)
+    custom_env_vars: dict[str, str] = field(default_factory=dict)
+
+    def to_args(self) -> list[str]:
+        from bui.core.model.serializers import environment_to_args
+        return environment_to_args(self)
+
+    def to_summary(self) -> str | None:
+        from bui.core.model.serializers import environment_to_summary
+        return environment_to_summary(self)
+
+
+__all__ = [
+    "DesktopConfig",
+    "EnvironmentConfig",
+    "HostnameConfig",
+    "IsolationConfig",
+    "NetworkConfig",
+    "ProcessConfig",
+    "SectionBase",
+    "SystemPathsConfig",
+    "UserConfig",
+    "VfsConfig",
+]

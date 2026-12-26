@@ -71,7 +71,7 @@ def test_offline_profile_blocks_host_listeners(
     def unexpected_pasta(*args, **kwargs):
         pytest.fail("A profile without active filters/audit must not launch pasta")
 
-    monkeypatch.setattr("bui.core.net.execute_with_network_filter", unexpected_pasta)
+    monkeypatch.setattr("bui.core.net.execute_with_pasta", unexpected_pasta)
     monkeypatch.setattr("bui.core.net.execute_with_audit", unexpected_pasta)
 
     results = []
@@ -129,7 +129,7 @@ print("CONNECTED" if connected else "ISOLATED", flush=True)
         with pytest.raises(SystemExit) as exc:
             execute_sandbox(
                 loaded, vfiles.get_file_map(), lambda cfg, files: cfg.build_command(files),
-                None, [], None,
+                None, [],
             )
         result = results[-1]
         assert exc.value.code == 0, result.stdout + result.stderr

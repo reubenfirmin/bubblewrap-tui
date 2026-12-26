@@ -12,15 +12,11 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from bui.core import launch
-from bui.core.command_execution import (
-    _execute_direct,
-    _run_detached,
-    _run_without_pty,
-    execute_sandbox,
-)
+from bui.core.command_execution import _execute_direct, execute_sandbox
 from bui.core.compartments import create_compartment
 from bui.core.model import BoundDirectory, SandboxConfig
 from bui.core.net.pasta_exec import execute_with_audit, execute_with_pasta
+from bui.core.process_runner import _run_detached, _run_without_pty
 
 
 class TestRunDetached:
@@ -85,12 +81,14 @@ class TestRunWithoutPty:
 class TestExecutionModeDispatch:
     """Verify detach/use_pty routing across direct, pasta, and audit modes."""
 
-    def test_detach_disables_die_with_parent_and_skips_ephemeral_cleanup(
+    def test_detach_disables_die_with_parent_and_skips_vfiles_cleanup(
         self, minimal_config, tmp_path
     ):
         minimal_config.process.die_with_parent = True
-        ephem = tmp_path / "ephem"
-        ephem.mkdir()
+        vdir = tmp_path / "bui-vfiles-test1234"
+        vdir.mkdir()
+        passwd_file = vdir / "passwd"
+        passwd_file.write_text("user:x:1000:1000::/home/sandbox:/bin/sh\n")
 
         captured_cmds: list[list[str]] = []
 
@@ -103,11 +101,10 @@ class TestExecutionModeDispatch:
             with pytest.raises(SystemExit) as exc:
                 execute_sandbox(
                     minimal_config,
-                    None,
+                    {"/etc/passwd": str(passwd_file)},
                     lambda cfg, files: cfg.build_command(files),
                     "test",
                     [],
-                    ephem,
                     detach=True,
                 )
 
@@ -116,8 +113,8 @@ class TestExecutionModeDispatch:
         mock_hdr.assert_not_called()
         assert minimal_config.process.die_with_parent is False
         assert "--die-with-parent" not in captured_cmds[0]
-        # Must not delete ephemeral dir while detached sandbox runs
-        assert ephem.exists()
+        # Must not delete virtual-files dir while detached sandbox runs
+        assert vdir.exists()
 
     def test_direct_no_pty_routes_to_run_without_pty(self, minimal_config):
         with patch("bui.core.command_execution._run_without_pty", return_value=7) as mock_nopty, \
@@ -128,7 +125,6 @@ class TestExecutionModeDispatch:
                 lambda cfg, files: cfg.build_command(files),
                 None,
                 [],
-                None,
                 use_pty=False,
             )
         assert rc == 7
@@ -320,7 +316,6 @@ assert not bad, f"Unexpected UI imports: {bad}"
                     fake_build,
                     None,
                     [],
-                    None,
                     quiet=True,
                     use_info_fd=True,
                 )

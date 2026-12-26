@@ -18,7 +18,6 @@ from bui.tui.ui.widgets.sandbox import (
     DevModeCard,
     OptionCard,
 )
-from bui.tui.ui.widgets.profiles import ProfileItem
 from bui.tui.ui.widgets.network import (
     PastaStatus,
     FilterModeRadio,
@@ -42,8 +41,6 @@ __all__ = [
     # Sandbox widgets
     "DevModeCard",
     "OptionCard",
-    # Profile widgets
-    "ProfileItem",
     # Network widgets
     "PastaStatus",
     "FilterModeRadio",

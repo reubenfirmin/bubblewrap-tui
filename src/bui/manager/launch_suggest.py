@@ -9,6 +9,8 @@ from pathlib import Path
 
 from bui.core.compartments import Compartment
 from bui.core.desktop import (
+    DesktopEntryError,
+    ShimError,
     discover_host_desktop_entries,
     list_managed_desktop_entries,
     list_shims,
@@ -29,7 +31,7 @@ _HOME_BIN_RELDIRS: tuple[str, ...] = (
     "bin",
 )
 
-_SKIP_HOST_BINARIES = frozenset({"bui", "bui-launch", "bui-manager"})
+_SKIP_HOST_BINARIES = frozenset({"bui", "bui-launch"})
 
 _SOURCE_PRIORITY: dict[str, int] = {
     "compartment": 0,
@@ -94,7 +96,7 @@ def collect_compartment_suggestions(
             compartment=compartment.name,
             applications_dir=applications_dir,
         )
-    except Exception:
+    except (OSError, DesktopEntryError):
         managed_apps = []
 
     for app in managed_apps:
@@ -120,7 +122,7 @@ def collect_compartment_suggestions(
     # 1b. Managed CLI shims registered to this compartment
     try:
         shims = list_shims(compartment=compartment.name, bin_dir=bin_dir)
-    except Exception:
+    except (OSError, ShimError):
         shims = []
 
     for shim in shims:
@@ -199,7 +201,7 @@ def collect_host_suggestions(
     # 3. Host .desktop applications
     try:
         entries = discover_host_desktop_entries(search_dirs=host_desktop_dirs)
-    except Exception:
+    except (OSError, DesktopEntryError):
         entries = []
 
     for entry in entries:

@@ -1,5 +1,22 @@
-"""UI module containing widgets, styles, and tab compositions."""
+"""UI module containing widgets, self-contained tabs, messages, and ProfileEditorTabs."""
 
+from bui.tui.ui import ids
+from bui.tui.ui.editor import ProfileEditorTabs
+from bui.tui.ui.messages import (
+    ConfigChanged,
+    EditorStatus,
+    HomeOverlayRemoved,
+    HomeOverlayToggled,
+)
+from bui.tui.ui.tabs import (
+    DirectoriesTab,
+    EnvironmentTab,
+    NetworkConfigTab,
+    OverlaysTab,
+    SandboxTab,
+    SummaryTab,
+    env_column_count_for_width,
+)
 from bui.tui.ui.widgets import (
     AddEnvDialog,
     BoundDirItem,
@@ -12,25 +29,27 @@ from bui.tui.ui.widgets import (
     FilterModeRadio,
     OptionCard,
     OverlayItem,
+    PastaStatus,
     PortList,
     PortListItem,
-    ProfileItem,
-    PastaStatus,
     is_user_owned,
 )
-from bui.tui.ui.tabs import (
-    compose_directories_tab,
-    compose_environment_tab,
-    compose_network_tab,
-    compose_overlays_tab,
-    compose_profiles_tab,
-    compose_sandbox_tab,
-    compose_summary_tab,
-)
-from bui.tui.ui.helpers import reflow_env_columns
-from bui.tui.ui import ids
 
 __all__ = [
+    # Editor & messages
+    "ProfileEditorTabs",
+    "ConfigChanged",
+    "EditorStatus",
+    "HomeOverlayRemoved",
+    "HomeOverlayToggled",
+    # Self-contained tab widgets
+    "DirectoriesTab",
+    "EnvironmentTab",
+    "NetworkConfigTab",
+    "OverlaysTab",
+    "SandboxTab",
+    "SummaryTab",
+    "env_column_count_for_width",
     # Widgets
     "AddEnvDialog",
     "BoundDirItem",
@@ -45,17 +64,7 @@ __all__ = [
     "OverlayItem",
     "PortList",
     "PortListItem",
-    "ProfileItem",
     "PastaStatus",
     "is_user_owned",
-    # Tab composers
-    "compose_directories_tab",
-    "compose_environment_tab",
-    "compose_network_tab",
-    "compose_overlays_tab",
-    "compose_profiles_tab",
-    "compose_sandbox_tab",
-    "compose_summary_tab",
-    # Helpers
-    "reflow_env_columns",
+    "ids",
 ]

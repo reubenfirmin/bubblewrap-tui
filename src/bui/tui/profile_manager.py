@@ -4,9 +4,8 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Callable
 
-from bui.core.default_profiles import ensure_profiles_initialized
 from bui.core.profiles import (
     BUI_PROFILES_DIR,
     Profile,
@@ -52,32 +51,6 @@ class ProfileManager:
         self._on_config_loaded = on_config_loaded
         self.profiles_dir = profiles_dir
 
-    def refresh_profiles_list(self, profile_item_class: type) -> None:
-        """Refresh the list of saved profiles.
-
-        Args:
-            profile_item_class: The ProfileItem widget class
-        """
-        from textual.containers import VerticalScroll
-        from textual.css.query import NoMatches
-
-        from bui.tui.ui.ids import css
-        import bui.tui.ui.ids as ids
-
-        try:
-            profiles_list = self.app.query_one(css(ids.PROFILES_LIST), VerticalScroll)
-            # Clear existing items
-            for item in list(profiles_list.query(profile_item_class)):
-                item.remove()
-            # Seed out-of-the-box starter profiles on first run, then load from directory
-            ensure_profiles_initialized(self.profiles_dir)
-            for profile in Profile.list_profiles(self.profiles_dir):
-                profiles_list.mount(
-                    profile_item_class(profile.path, self.load_profile, self.delete_profile)
-                )
-        except NoMatches:
-            log.debug("Profiles list not found")
-
     def load_profile(self, profile_path: Path) -> None:
         """Load a profile from file."""
         try:
@@ -93,22 +66,8 @@ class ProfileManager:
                 self._on_status(f"Loaded profile: {profile.name}")
         except ProfileValidationError as e:
             self._on_status(f"Profile invalid: {e}")
-        except Exception as e:
+        except (ProfileError, OSError) as e:
             self._on_status(f"Error loading profile: {e}")
-
-    def delete_profile(self, item: Any) -> None:
-        """Delete a profile.
-
-        Args:
-            item: ProfileItem widget instance with profile_path attribute
-        """
-        try:
-            profile = Profile(item.profile_path)
-            profile.delete()
-            item.remove()
-            self._on_status(f"Deleted profile: {profile.name}")
-        except Exception as e:
-            self._on_status(f"Error deleting profile: {e}")
 
     def save_profile(self, name: str, sync_config: Callable[[], None]) -> None:
         """Save current config as a profile.

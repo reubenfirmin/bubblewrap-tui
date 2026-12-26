@@ -13,9 +13,9 @@ from bui.core.model.sandbox_config import SandboxConfig
 
 def _resolve_sandbox_home(config: SandboxConfig) -> str:
     """Determine the target home mount point inside the sandbox."""
-    uid = config._user_group.get("uid")
-    username = config._user_group.get("username")
-    synthetic_passwd = config._user_group.get("synthetic_passwd")
+    uid = config.user.uid
+    username = config.user.username
+    synthetic_passwd = config.user.synthetic_passwd
 
     if synthetic_passwd and username:
         return "/root" if uid == 0 else f"/home/{username}"
@@ -74,10 +74,10 @@ def apply_compartment_to_config(
     config.environment.custom_env_vars["BUI_COLOR"] = compartment.color
 
     # Give the compartment its own hostname unless the base profile customized it
-    if config._hostname_group.get("unshare_uts"):
-        current_host = config._hostname_group.get("custom_hostname") or ""
+    if config.hostname.unshare_uts:
+        current_host = config.hostname.custom_hostname or ""
         if current_host in ("", "sandbox"):
-            config._hostname_group.set("custom_hostname", compartment.name)
+            config.hostname.custom_hostname = compartment.name
 
     for bd in compartment.bound_dirs:
         config.bound_dirs.append(
@@ -88,30 +88,28 @@ def apply_compartment_to_config(
         config.environment.custom_env_vars[key] = value
 
     net = compartment.network
-    nv = config._network_group._values
     if net.share_net is not None:
-        config._network_group.set("share_net", net.share_net)
+        config.network.share_net = net.share_net
     if net.network_mode is not None:
-        config._network_group.set("network_mode", net.network_mode)
+        config.network.network_mode = net.network_mode
     if net.hostname_mode is not None:
-        config._network_group.set("hostname_mode", net.hostname_mode)
+        config.network.hostname_mode = net.hostname_mode
     if net.extra_hosts:
-        _extend_unique(nv.setdefault("hostname_hosts", []), net.extra_hosts)
+        _extend_unique(config.network.hostname_hosts, net.extra_hosts)
     if net.ip_mode is not None:
-        config._network_group.set("ip_mode", net.ip_mode)
+        config.network.ip_mode = net.ip_mode
     if net.extra_cidrs:
-        _extend_unique(nv.setdefault("ip_cidrs", []), net.extra_cidrs)
+        _extend_unique(config.network.ip_cidrs, net.extra_cidrs)
     if net.expose_ports:
-        _extend_unique(nv.setdefault("expose_ports", []), net.expose_ports)
+        _extend_unique(config.network.expose_ports, net.expose_ports)
     if net.host_ports:
-        _extend_unique(nv.setdefault("host_ports", []), net.host_ports)
+        _extend_unique(config.network.host_ports, net.host_ports)
 
-    dv = config._desktop_group._values
     if compartment.dbus_talk:
-        _extend_unique(dv.setdefault("dbus_talk", []), compartment.dbus_talk)
+        _extend_unique(config.desktop.dbus_talk, compartment.dbus_talk)
     if compartment.dbus_own:
-        _extend_unique(dv.setdefault("dbus_own", []), compartment.dbus_own)
+        _extend_unique(config.desktop.dbus_own, compartment.dbus_own)
     if compartment.dbus_see:
-        _extend_unique(dv.setdefault("dbus_see", []), compartment.dbus_see)
+        _extend_unique(config.desktop.dbus_see, compartment.dbus_see)
 
     return host_home_dir

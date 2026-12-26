@@ -29,7 +29,7 @@ from bui.core.desktop import (
 class TestShimValidationAndResolution:
     """Test name validation, binary resolution, and strict shell quoting."""
 
-    @pytest.mark.parametrize("bad", ["", "../evil", "a/b", "-flag", "bui", "bui-launch", "bui-manager", "a..b"])
+    @pytest.mark.parametrize("bad", ["", "../evil", "a/b", "-flag", "bui", "bui-launch", "a..b"])
     def test_invalid_or_reserved_shim_names_rejected(self, bad):
         with pytest.raises(ShimError):
             validate_shim_name(bad)

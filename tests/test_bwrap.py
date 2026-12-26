@@ -39,10 +39,11 @@ def make_config(
         drop_caps=drop_caps or set(),
     )
 
-    # Apply filesystem settings
+    # Apply VFS / system_paths settings
     if filesystem:
         for key, value in filesystem.items():
-            setattr(config.filesystem, key, value)
+            target = config.vfs if key in ("dev_mode", "mount_proc", "mount_tmp", "mount_shm", "tmpfs_size") else config.system_paths
+            setattr(target, key, value)
 
     # Apply network settings
     if network:
@@ -423,9 +424,9 @@ class TestCapabilities:
         assert cfg.user.uid == 1000
         assert cfg.user.gid == 1000
         assert cfg.namespace.disable_userns is True
-        assert cfg._isolation_group.get("seccomp_strict") is True
+        assert cfg.namespace.seccomp_strict is True
         assert cfg.environment.clear_env is True
-        assert cfg._process_group.get("protect_git") is True
+        assert cfg.process.protect_git is True
 
         app = BubblewrapTUI(command=["bash"])
         assert "BUI_TEST_SECRET_TOKEN" not in app.config.environment.keep_env_vars

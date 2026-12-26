@@ -1,4 +1,4 @@
-"""Tests for T14 stretch features: Wayland security context and dynamic folder sharing."""
+"""Tests for Wayland wp_security_context_v1 isolation and legacy join removal."""
 
 from __future__ import annotations
 
@@ -14,17 +14,9 @@ from unittest.mock import patch
 import pytest
 
 from bui import cli
-from bui.core.compartments import create_compartment
 from bui.core.detection import DisplayServerInfo
 from bui.core.model import SandboxConfig
 from bui.core.model.serializers import desktop_to_args
-from bui.core.desktop.shared_folders import (
-    DOCUMENT_PORTAL_DBUS_TALK,
-    SharedFolderBridge,
-    SharedFolderError,
-    detect_document_portal,
-    get_document_portal_dbus_rules,
-)
 from bui.core.desktop.wayland_security import (
     SECURITY_CONTEXT_INTERFACE,
     WaylandSecurityContextSession,
@@ -213,7 +205,7 @@ class TestWaylandSecurityContext:
 
         with patch("bui.core.detection.detect_display_server", return_value=fake_display):
             args = desktop_to_args(
-                cfg._desktop_group,
+                cfg.desktop,
                 wayland_security_socket="/run/user/1000/bui/wayland/sec.sock",
                 wayland_sandbox_path=f"{tmp_path}/wayland-0",
                 wayland_display_name="wayland-0",
@@ -227,47 +219,3 @@ class TestWaylandSecurityContext:
         assert str(tmp_path / "wayland-1.lock") not in args
         wl_idx = args.index("WAYLAND_DISPLAY")
         assert args[wl_idx + 1] == "wayland-0"
-
-
-class TestDynamicFolderSharingPrototype:
-    """Verify xdg-document-portal detection and SharedFolderBridge staging."""
-
-    def test_detect_document_portal_and_dbus_rules(self, tmp_path):
-        assert detect_document_portal(runtime_dir=tmp_path).available is False
-        (tmp_path / "doc").mkdir()
-        st = detect_document_portal(runtime_dir=tmp_path)
-        assert st.available is True
-        assert st.mount_path == tmp_path / "doc"
-        assert tuple(get_document_portal_dbus_rules()) == DOCUMENT_PORTAL_DBUS_TALK
-
-    def test_shared_folder_bridge_share_list_and_unshare(self, tmp_path):
-        comp_root = tmp_path / "compartments"
-        create_compartment("agents", base_dir=comp_root)
-        bridge = SharedFolderBridge("agents", base_dir=comp_root)
-
-        # Share a single file read-only
-        src_file = tmp_path / "notes.txt"
-        src_file.write_text("secret notes")
-        staged_file = bridge.share_path(src_file, readonly=True)
-        assert staged_file.read_text() == "secret notes"
-        assert (staged_file.stat().st_mode & 0o222) == 0
-
-        # Share a directory read-only
-        src_dir = tmp_path / "repo"
-        src_dir.mkdir()
-        (src_dir / "main.py").write_text("print('hi')\n")
-        staged_dir = bridge.share_path(src_dir, name="my-repo", readonly=True)
-        assert (staged_dir / "main.py").read_text() == "print('hi')\n"
-        assert bridge.list_shared() == ["my-repo", "notes.txt"]
-
-        # Duplicate name and traversal names rejected
-        with pytest.raises(SharedFolderError, match="already exists"):
-            bridge.share_path(src_file)
-        with pytest.raises(SharedFolderError, match="Invalid share entry name"):
-            bridge.share_path(src_file, name="../escape")
-
-        # Unshare both cleanly (including read-only directory)
-        assert bridge.unshare_path("notes.txt") is True
-        assert bridge.unshare_path("my-repo") is True
-        assert bridge.unshare_path("missing") is False
-        assert bridge.list_shared() == []

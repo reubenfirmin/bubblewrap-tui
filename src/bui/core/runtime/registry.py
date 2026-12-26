@@ -189,10 +189,10 @@ def unregister_running_instance(
     fwd_sock = rdir / f"{instance_id}.fwd.sock"
     if fwd_sock.exists():
         try:
-            from bui.core.net.port_forwarder import stop_instance_forwarder
+            from bui.core.net.port_forwarder import PortForwardError, stop_instance_forwarder
 
             stop_instance_forwarder(instance_id, running_dir=rdir)
-        except Exception:
+        except (PortForwardError, OSError):
             fwd_sock.unlink(missing_ok=True)
     (rdir / f"{instance_id}.json").unlink(missing_ok=True)
     (rdir / f"{instance_id}.net.sock").unlink(missing_ok=True)

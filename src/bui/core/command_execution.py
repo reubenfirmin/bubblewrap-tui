@@ -1,8 +1,4 @@
-"""Sandbox session orchestration, runtime lifecycle, and cleanup.
-
-Low-level process runners (PTY, non-PTY, detached, seccomp FD) live in
-``bui.core.process_runner`` and are re-exported here for backwards compatibility.
-"""
+"""Sandbox session orchestration, runtime lifecycle, and cleanup."""
 
 from __future__ import annotations
 
@@ -11,153 +7,132 @@ import shlex
 import shutil
 import sys
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
 from bui.core.fileutils import utc_now_iso
-
 from bui.core.process_runner import (
-    _controlling_tty_fd,
-    _copy_winsize,
-    _get_descendants,
     _run_detached,
     _run_with_pty,
     _run_without_pty,
     prepare_seccomp_fd,
+    prepare_secrets_fd,
 )
 from bui.core.runtime_bindings import RuntimeBindings
 
 if TYPE_CHECKING:
     from bui.core.model.sandbox_config import SandboxConfig
+    from bui.core.runtime.registry import RunningInstance
 
 __all__ = [
     "RuntimeBindings",
-    "_controlling_tty_fd",
-    "_copy_winsize",
     "_execute_direct",
-    "_fix_overlay_workdir_permissions",
-    "_get_descendants",
-    "_run_detached",
-    "_run_with_pty",
-    "_run_without_pty",
     "execute_sandbox",
-    "prepare_seccomp_fd",
 ]
 
 
-def _fix_overlay_workdir_permissions(path: Path) -> None:
-    """Fix permissions on overlayfs workdir before deletion.
+@dataclass
+class _DesktopSessions:
+    """Helper desktop sessions started alongside a sandbox instance."""
 
-    Overlayfs sets workdir permissions to 000 to prevent direct access.
-    Runs during cleanup (inside a ``finally``), so it never raises.
-    """
-    try:
-        for root, dirs, _files in os.walk(path, topdown=True, onerror=lambda e: None):
-            for d in dirs:
-                dir_path = Path(root) / d
-                try:
-                    current_mode = dir_path.stat().st_mode
-                    if current_mode & 0o700 != 0o700:
-                        os.chmod(dir_path, current_mode | 0o700)
-                except OSError:
-                    pass
-    except OSError:
-        pass
+    dbus_session: Any = None
+    wayland_sec_session: Any = None
+    wayland_raw_fallback: bool = False
+
+    def handover_fds(self) -> tuple[int, ...]:
+        """Transfer ownership of helper hold FDs to a detached child."""
+        fds: list[int] = []
+        if self.dbus_session is not None:
+            hold_fd = self.dbus_session.detach_handover()
+            if hold_fd is not None:
+                fds.append(hold_fd)
+        if self.wayland_sec_session is not None:
+            wl_hold_fd = self.wayland_sec_session.detach_handover()
+            if wl_hold_fd is not None:
+                fds.append(wl_hold_fd)
+        return tuple(fds)
+
+    def stop_all(self) -> None:
+        if self.dbus_session is not None:
+            self.dbus_session.stop()
+        if self.wayland_sec_session is not None:
+            self.wayland_sec_session.stop()
+
+
+@dataclass
+class _InstanceHandle:
+    """Mutable container sharing the registered ``RunningInstance`` across callbacks."""
+
+    instance: RunningInstance | None = None
 
 
 def _extract_resource_limits(config: "SandboxConfig") -> dict[str, str]:
     """Extract configured systemd cgroup v2 resource limits from ``config``."""
     limits: dict[str, str] = {}
-    pg = getattr(config, "_process_group", None)
-    if pg is None:
+    proc = getattr(config, "process", None)
+    if proc is None:
         return limits
     for field_name, prop_name in (
         ("tasks_max", "TasksMax"),
         ("memory_max", "MemoryMax"),
         ("cpu_quota", "CPUQuota"),
     ):
-        val = (pg.get(field_name) or "").strip()
+        val = (getattr(proc, field_name, "") or "").strip()
         if val:
             limits[prop_name] = val
     return limits
 
 
-def execute_sandbox(
+def _start_desktop_sessions(
     config: "SandboxConfig",
-    file_map: dict[str, str] | None,
-    build_command_fn: Callable[["SandboxConfig", dict[str, str] | None], list[str]],
     sandbox_name: str | None,
-    overlay_dirs: list[Path],
-    ephemeral_sandbox_dir: Path | None,
+    instance_id: str,
+    bindings: RuntimeBindings,
     *,
-    detach: bool = False,
-    use_pty: bool = True,
-    quiet: bool = False,
-    secrets_file: str | None = None,
-    secret_keys: list[str] | None = None,
-    log_path: Path | None = None,
-) -> None:
-    """Execute a sandboxed command, manage helper daemons, and handle cleanup."""
-    from bui.core.net import execute_with_audit, execute_with_network_filter
-    from bui.core.runtime import (
-        RunningInstance,
-        find_scope_cgroup_path,
-        has_systemd_user_session,
-        make_scope_unit_name,
-        register_running_instance,
-        unregister_running_instance,
-        update_running_instance,
-    )
-
-    if detach:
-        config.process.die_with_parent = False
-
-    dbus_session = None
-    wayland_sec_session = None
-    bindings = RuntimeBindings()
-    extra_pass_fds: tuple[int, ...] = ()
-    instance_id = uuid.uuid4().hex[:8]
+    quiet: bool,
+) -> _DesktopSessions:
+    """Start optional filtered D-Bus proxy and Wayland security-context sessions."""
+    sessions = _DesktopSessions()
 
     # 1. Start filtered xdg-dbus-proxy when D-Bus is enabled (unless raw opt-in)
     if config.desktop.allow_dbus and not config.desktop.dbus_raw:
         from bui.core.desktop.dbus_proxy import DBusProxyError, DBusProxySession
 
         try:
-            dbus_session = DBusProxySession.start(
-                talk=config._desktop_group.get("dbus_talk") or [],
-                call=config._desktop_group.get("dbus_call") or [],
-                own=config._desktop_group.get("dbus_own") or [],
-                see=config._desktop_group.get("dbus_see") or [],
+            sessions.dbus_session = DBusProxySession.start(
+                talk=config.desktop.dbus_talk,
+                call=config.desktop.dbus_call,
+                own=config.desktop.dbus_own,
+                see=config.desktop.dbus_see,
             )
         except DBusProxyError as e:
             print(f"Error: {e}", file=sys.stderr)
             sys.exit(1)
 
-        bindings.dbus_proxy_socket = str(dbus_session.socket_path)
-        bindings.dbus_sandbox_path = dbus_session.sandbox_socket_path
+        bindings.dbus_proxy_socket = str(sessions.dbus_session.socket_path)
+        bindings.dbus_sandbox_path = sessions.dbus_session.sandbox_socket_path
 
     # 2. Upgrade Wayland display access to wp_security_context_v1 when available;
     # warn on raw Wayland fallback or fail closed when require_wayland_security_context=True.
-    wayland_raw_fallback = False
     if config.desktop.allow_display:
         from bui.core.desktop.wayland_security import WaylandSecurityContextSession
         from bui.core.detection import detect_display_server
 
-        wayland_sec_session = WaylandSecurityContextSession.start(
-            app_id=sandbox_name or (Path(config.command[0]).name if config.command else "bui"),
+        app_id = sandbox_name or (Path(config.command[0]).name if config.command else "bui")
+        sessions.wayland_sec_session = WaylandSecurityContextSession.start(
+            app_id=app_id,
             instance_id=instance_id,
         )
-        if wayland_sec_session is not None:
-            bindings.wayland_security_socket = str(wayland_sec_session.socket_path)
-            bindings.wayland_sandbox_path = wayland_sec_session.sandbox_socket_path
-            bindings.wayland_display_name = wayland_sec_session.sandbox_display_name
+        if sessions.wayland_sec_session is not None:
+            bindings.wayland_security_socket = str(sessions.wayland_sec_session.socket_path)
+            bindings.wayland_sandbox_path = sessions.wayland_sec_session.sandbox_socket_path
+            bindings.wayland_display_name = sessions.wayland_sec_session.sandbox_display_name
         else:
             disp_info = detect_display_server()
             if disp_info.type in ("wayland", "both"):
-                require_wl_sec = bool(config._desktop_group.get("require_wayland_security_context"))
-                if require_wl_sec:
-                    if dbus_session is not None:
-                        dbus_session.stop()
+                if config.desktop.require_wayland_security_context:
+                    sessions.stop_all()
                     print(
                         "Error: Profile requires Wayland wp_security_context_v1, but the compositor "
                         "does not support it (or setup failed). Refusing to fall back to the raw "
@@ -165,7 +140,7 @@ def execute_sandbox(
                         file=sys.stderr,
                     )
                     sys.exit(1)
-                wayland_raw_fallback = True
+                sessions.wayland_raw_fallback = True
                 if not quiet:
                     print(
                         "Warning: Wayland compositor lacks wp_security_context_v1; falling back to "
@@ -173,45 +148,44 @@ def execute_sandbox(
                         file=sys.stderr,
                     )
 
-    # Hand over helper lifecycle FDs only after all desktop sessions succeed
-    if detach:
-        if dbus_session is not None:
-            hold_fd = dbus_session.detach_handover()
-            if hold_fd is not None:
-                extra_pass_fds = (*extra_pass_fds, hold_fd)
-        if wayland_sec_session is not None:
-            wl_hold_fd = wayland_sec_session.detach_handover()
-            if wl_hold_fd is not None:
-                extra_pass_fds = (*extra_pass_fds, wl_hold_fd)
+    return sessions
 
-    if secrets_file:
-        bindings.secrets_file = secrets_file
-        bindings.secrets_keys = list(secret_keys or [])
 
-    network_filter = config.network_filter
-    if network_filter.is_audit_mode():
-        effective_net_mode = "audit"
-    elif network_filter.is_filter_mode() and network_filter.requires_pasta():
-        effective_net_mode = "filter"
-    elif config.network.share_net:
-        effective_net_mode = "full"
-    else:
-        effective_net_mode = "offline"
+def _resolve_effective_net_mode(config: "SandboxConfig") -> str:
+    """Classify the effective runtime network mode for tracking and diagnostics."""
+    nf = config.network_filter
+    if nf.is_audit_mode():
+        return "audit"
+    if nf.is_filter_mode() and nf.requires_pasta():
+        return "filter"
+    if config.network.share_net:
+        return "full"
+    return "offline"
 
-    use_scope = has_systemd_user_session()
-    scope_unit = make_scope_unit_name(sandbox_name, instance_id) if use_scope else None
-    registered_instance: RunningInstance | None = None
 
-    net_control_socket_path: Path | None = None
-    if network_filter.is_filter_mode() and network_filter.requires_pasta():
-        from bui.core.net.control import get_net_control_socket_path
+def _make_runtime_callbacks(
+    config: "SandboxConfig",
+    *,
+    instance_id: str,
+    sandbox_name: str | None,
+    scope_unit: str | None,
+    detach: bool,
+    effective_net_mode: str,
+    sessions: _DesktopSessions,
+    net_control_socket_path: Path | None,
+) -> tuple[_InstanceHandle, Callable[[int], None], Callable[[dict[str, Any]], None]]:
+    """Build ``on_spawn`` and ``on_bwrap_info`` callbacks for runtime registration."""
+    from bui.core.runtime import (
+        RunningInstance,
+        find_scope_cgroup_path,
+        register_running_instance,
+        update_running_instance,
+    )
+    from bui.core.runtime.registry import read_pid_starttime
 
-        net_control_socket_path = get_net_control_socket_path(instance_id)
+    handle = _InstanceHandle()
 
     def _on_spawn(pid: int) -> None:
-        nonlocal registered_instance
-        from bui.core.runtime.registry import read_pid_starttime
-
         cgroup_path = find_scope_cgroup_path(scope_unit, pid=pid) if scope_unit else None
         inst = RunningInstance(
             instance_id=instance_id,
@@ -227,24 +201,25 @@ def execute_sandbox(
                 for bd in config.bound_dirs
             ],
             network_mode=effective_net_mode,
-            dbus_proxy_socket=str(dbus_session.socket_path) if dbus_session else None,
+            dbus_proxy_socket=(
+                str(sessions.dbus_session.socket_path) if sessions.dbus_session else None
+            ),
             net_control_socket=str(net_control_socket_path) if net_control_socket_path else None,
         )
-        registered_instance = inst
+        handle.instance = inst
         try:
             register_running_instance(inst)
         except OSError:
             pass
 
     def _on_bwrap_info(info: dict[str, Any]) -> None:
-        if registered_instance is None or not info:
+        inst = handle.instance
+        if inst is None or not info:
             return
-        from bui.core.runtime.registry import read_pid_starttime
-
         child_pid = info.get("child-pid")
         if isinstance(child_pid, int):
-            registered_instance.child_pid = child_pid
-            registered_instance.child_pid_starttime = read_pid_starttime(child_pid)
+            inst.child_pid = child_pid
+            inst.child_pid_starttime = read_pid_starttime(child_pid)
         ns: dict[str, int] = {}
         for key, short in (
             ("mnt-namespace", "mnt"),
@@ -256,15 +231,158 @@ def execute_sandbox(
             if isinstance(val, int):
                 ns[short] = val
         if ns:
-            registered_instance.namespaces = ns
+            inst.namespaces = ns
         try:
-            update_running_instance(registered_instance)
+            update_running_instance(inst)
         except OSError:
             pass
 
-    exit_code = 0
+    return handle, _on_spawn, _on_bwrap_info
+
+
+def _build_detach_metadata(
+    config: "SandboxConfig",
+    sessions: _DesktopSessions,
+    file_map: dict[str, str] | None,
+    *,
+    instance_id: str,
+    sandbox_name: str | None,
+    effective_net_mode: str,
+    scope_unit: str | None,
+    log_path: Path | None,
+) -> dict[str, Any]:
+    """Build cleanup paths and launch-log metadata for detached execution."""
+    meta: dict[str, Any] = {"detach": True}
+    detach_cleanup: list[str] = []
+    if sessions.dbus_session is not None:
+        detach_cleanup.append(str(sessions.dbus_session.proxy_dir))
+    if sessions.wayland_sec_session is not None:
+        detach_cleanup.append(str(sessions.wayland_sec_session.socket_path))
+    if file_map:
+        for src in file_map.values():
+            parent = Path(src).parent
+            if parent.name.startswith("bui-vfiles-"):
+                detach_cleanup.append(str(parent))
+    if detach_cleanup:
+        meta["cleanup_paths"] = tuple(dict.fromkeys(detach_cleanup))
+
+    if log_path is not None:
+        display_state = (
+            "wayland-sec"
+            if sessions.wayland_sec_session is not None
+            else (
+                "wayland-raw-fallback"
+                if sessions.wayland_raw_fallback
+                else ("enabled" if config.desktop.allow_display else "off")
+            )
+        )
+        dbus_state = (
+            "raw"
+            if (config.desktop.allow_dbus and config.desktop.dbus_raw)
+            else ("proxy" if sessions.dbus_session is not None else "off")
+        )
+        meta["log_path"] = log_path
+        meta["log_header"] = (
+            f"[{utc_now_iso()}] launch (id={instance_id}): {shlex.join(config.command)}"
+        )
+        meta["log_details"] = [
+            f"[bui] compartment={sandbox_name or '-'} net={effective_net_mode} "
+            f"display={display_state} dbus={dbus_state} "
+            f"opt_apps={'on' if config.process.bind_opt_apps else 'off'} "
+            f"disable_userns={'on' if config.namespace.disable_userns else 'off'} "
+            f"scope={scope_unit or 'none'}"
+        ]
+        meta["crash_check_seconds"] = 0.5
+    return meta
+
+
+def _cleanup_after_execution(
+    *,
+    instance_id: str,
+    handle: _InstanceHandle,
+    sessions: _DesktopSessions,
+    file_map: dict[str, str] | None,
+    detach: bool,
+    exit_code: int,
+) -> None:
+    """Tear down registry entries, desktop helper daemons, and temp virtual-file dirs."""
+    from bui.core.runtime import unregister_running_instance
+
+    if (not detach or exit_code != 0) and handle.instance is not None:
+        try:
+            unregister_running_instance(instance_id)
+        except OSError:
+            pass
+    sessions.stop_all()
+    if not detach and file_map:
+        vfile_dirs = {
+            Path(src).parent
+            for src in file_map.values()
+            if Path(src).parent.name.startswith("bui-vfiles-")
+        }
+        for vdir in vfile_dirs:
+            shutil.rmtree(vdir, ignore_errors=True)
+
+
+def execute_sandbox(
+    config: "SandboxConfig",
+    file_map: dict[str, str] | None,
+    build_command_fn: Callable[["SandboxConfig", dict[str, str] | None], list[str]],
+    sandbox_name: str | None,
+    overlay_dirs: list[Path],
+    *,
+    detach: bool = False,
+    use_pty: bool = True,
+    quiet: bool = False,
+    secrets_file: str | None = None,
+    secret_keys: list[str] | None = None,
+    log_path: Path | None = None,
+) -> None:
+    """Execute a sandboxed command, manage helper daemons, and handle cleanup."""
+    from bui.core.net import execute_with_audit, execute_with_pasta
+    from bui.core.runtime import has_systemd_user_session, make_scope_unit_name
+
+    if detach:
+        config.process.die_with_parent = False
+
+    bindings = RuntimeBindings()
+    instance_id = uuid.uuid4().hex[:8]
+    sessions = _start_desktop_sessions(
+        config, sandbox_name, instance_id, bindings, quiet=quiet
+    )
+    extra_pass_fds: tuple[int, ...] = sessions.handover_fds() if detach else ()
+
+    if secrets_file:
+        bindings.secrets_file = secrets_file
+        bindings.secrets_keys = list(secret_keys or [])
+
+    network_filter = config.network_filter
+    effective_net_mode = _resolve_effective_net_mode(config)
+    scope_unit = (
+        make_scope_unit_name(sandbox_name, instance_id)
+        if has_systemd_user_session()
+        else None
+    )
+
+    net_control_socket_path: Path | None = None
+    if network_filter.is_filter_mode() and network_filter.requires_pasta():
+        from bui.core.net.control import get_net_control_socket_path
+
+        net_control_socket_path = get_net_control_socket_path(instance_id)
+
+    handle, on_spawn, on_bwrap_info = _make_runtime_callbacks(
+        config,
+        instance_id=instance_id,
+        sandbox_name=sandbox_name,
+        scope_unit=scope_unit,
+        detach=detach,
+        effective_net_mode=effective_net_mode,
+        sessions=sessions,
+        net_control_socket_path=net_control_socket_path,
+    )
+
     resource_limits = _extract_resource_limits(config)
-    extra_kwargs: dict[str, Any] = {"on_spawn": _on_spawn}
+    extra_kwargs: dict[str, Any] = {"on_spawn": on_spawn}
     if scope_unit:
         extra_kwargs["scope_unit"] = scope_unit
     if resource_limits:
@@ -272,48 +390,18 @@ def execute_sandbox(
     if secret_keys:
         extra_kwargs["secret_keys"] = list(secret_keys)
     if detach:
-        extra_kwargs["detach"] = True
-        detach_cleanup: list[str] = []
-        if dbus_session is not None:
-            detach_cleanup.append(str(dbus_session.proxy_dir))
-        if wayland_sec_session is not None:
-            detach_cleanup.append(str(wayland_sec_session.socket_path))
-        if file_map:
-            for src in file_map.values():
-                parent = Path(src).parent
-                if parent.name.startswith("bui-vfiles-"):
-                    detach_cleanup.append(str(parent))
-        if ephemeral_sandbox_dir is not None:
-            detach_cleanup.append(str(ephemeral_sandbox_dir))
-        if detach_cleanup:
-            extra_kwargs["cleanup_paths"] = tuple(dict.fromkeys(detach_cleanup))
-        if log_path is not None:
-            display_state = (
-                "wayland-sec"
-                if wayland_sec_session is not None
-                else (
-                    "wayland-raw-fallback"
-                    if wayland_raw_fallback
-                    else ("enabled" if config.desktop.allow_display else "off")
-                )
+        extra_kwargs.update(
+            _build_detach_metadata(
+                config,
+                sessions,
+                file_map,
+                instance_id=instance_id,
+                sandbox_name=sandbox_name,
+                effective_net_mode=effective_net_mode,
+                scope_unit=scope_unit,
+                log_path=log_path,
             )
-            dbus_state = (
-                "raw"
-                if (config.desktop.allow_dbus and config.desktop.dbus_raw)
-                else ("proxy" if dbus_session is not None else "off")
-            )
-            extra_kwargs["log_path"] = log_path
-            extra_kwargs["log_header"] = (
-                f"[{utc_now_iso()}] launch (id={instance_id}): {shlex.join(config.command)}"
-            )
-            extra_kwargs["log_details"] = [
-                f"[bui] compartment={sandbox_name or '-'} net={effective_net_mode} "
-                f"display={display_state} dbus={dbus_state} "
-                f"opt_apps={'on' if config._process_group.get('bind_opt_apps') else 'off'} "
-                f"disable_userns={'on' if config.namespace.disable_userns else 'off'} "
-                f"scope={scope_unit or 'none'}"
-            ]
-            extra_kwargs["crash_check_seconds"] = 0.5
+        )
     if not use_pty:
         extra_kwargs["use_pty"] = False
     if quiet:
@@ -324,35 +412,31 @@ def execute_sandbox(
     prev_bindings = getattr(config, "runtime_bindings", None)
     config.runtime_bindings = bindings
 
-    # When running in foreground PTY mode, _run_with_pty() allocates a dedicated
-    # isolated PTY via pty.fork(), which already prevents TIOCSTI against the
-    # host terminal. Passing bwrap --new-session inside that isolated PTY strips
-    # the sandbox's controlling terminal, breaking job control in bash/zsh and
-    # causing interactive fish to exit immediately with ENOTTY.
+    # Foreground PTY mode allocates an isolated PTY via pty.fork(), which already
+    # prevents TIOCSTI against the host terminal; omitting --new-session keeps job
+    # control working for bash/zsh/fish.
     pty_isolated = use_pty and not detach and not network_filter.is_audit_mode()
     prev_new_session = config.process.new_session
     if pty_isolated:
         config.process.new_session = False
 
+    exit_code = 0
     try:
         if network_filter.is_audit_mode():
-            audit_kwargs = {
-                k: v
-                for k, v in extra_kwargs.items()
-                if k in (
-                    "detach",
-                    "quiet",
-                    "extra_pass_fds",
-                    "scope_unit",
-                    "resource_limits",
-                    "on_spawn",
-                    "log_path",
-                    "log_header",
-                    "log_details",
-                    "crash_check_seconds",
-                    "cleanup_paths",
-                )
+            audit_allowed = {
+                "detach",
+                "quiet",
+                "extra_pass_fds",
+                "scope_unit",
+                "resource_limits",
+                "on_spawn",
+                "log_path",
+                "log_header",
+                "log_details",
+                "crash_check_seconds",
+                "cleanup_paths",
             }
+            audit_kwargs = {k: v for k, v in extra_kwargs.items() if k in audit_allowed}
             exit_code = execute_with_audit(
                 config,
                 file_map,
@@ -365,7 +449,7 @@ def execute_sandbox(
             pasta_kwargs = dict(extra_kwargs)
             if net_control_socket_path is not None:
                 pasta_kwargs["net_control_socket"] = net_control_socket_path
-            exit_code = execute_with_network_filter(
+            exit_code = execute_with_pasta(
                 config,
                 file_map,
                 build_command_fn,
@@ -377,39 +461,26 @@ def execute_sandbox(
             direct_kwargs = dict(extra_kwargs)
             if not scope_unit:
                 direct_kwargs["use_info_fd"] = True
-                direct_kwargs["on_info"] = _on_bwrap_info
+                direct_kwargs["on_info"] = on_bwrap_info
             exit_code = _execute_direct(
                 config,
                 file_map,
                 build_command_fn,
                 sandbox_name,
                 overlay_dirs,
-                ephemeral_sandbox_dir,
                 **direct_kwargs,
             )
     finally:
         config.process.new_session = prev_new_session
         config.runtime_bindings = prev_bindings
-        if (not detach or exit_code != 0) and registered_instance is not None:
-            try:
-                unregister_running_instance(instance_id)
-            except OSError:
-                pass
-        if dbus_session is not None:
-            dbus_session.stop()
-        if wayland_sec_session is not None:
-            wayland_sec_session.stop()
-        if not detach and file_map:
-            vfile_dirs = {
-                Path(src).parent
-                for src in file_map.values()
-                if Path(src).parent.name.startswith("bui-vfiles-")
-            }
-            for vdir in vfile_dirs:
-                shutil.rmtree(vdir, ignore_errors=True)
-        if not detach and ephemeral_sandbox_dir and ephemeral_sandbox_dir.exists():
-            _fix_overlay_workdir_permissions(ephemeral_sandbox_dir)
-            shutil.rmtree(ephemeral_sandbox_dir, ignore_errors=True)
+        _cleanup_after_execution(
+            instance_id=instance_id,
+            handle=handle,
+            sessions=sessions,
+            file_map=file_map,
+            detach=detach,
+            exit_code=exit_code,
+        )
 
     sys.exit(exit_code)
 
@@ -420,7 +491,6 @@ def _execute_direct(
     build_command_fn: Callable[["SandboxConfig", dict[str, str] | None], list[str]],
     sandbox_name: str | None,
     overlay_dirs: list[Path],
-    ephemeral_sandbox_dir: Path | None,
     *,
     detach: bool = False,
     use_pty: bool = True,
@@ -451,8 +521,6 @@ def _execute_direct(
 
     try:
         cmd, seccomp_fd = prepare_seccomp_fd(cmd, file_map)
-        from bui.core.process_runner import prepare_secrets_fd
-
         cmd, secrets_fd = prepare_secrets_fd(cmd)
 
         if secrets_fd is not None:

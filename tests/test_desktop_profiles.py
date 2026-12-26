@@ -111,7 +111,7 @@ class TestGranularDesktopAndHardwareToggles:
              patch("bui.core.detection.detect_display_server", return_value=fake_wl), \
              patch("bui.core.command_execution._execute_direct", return_value=0):
             with pytest.raises(SystemExit) as exc:
-                execute_sandbox(cfg, None, lambda c, fm: ["bwrap", "--", "true"], None, [], None)
+                execute_sandbox(cfg, None, lambda c, fm: ["bwrap", "--", "true"], None, [])
             assert exc.value.code == 0
         assert "falling back to raw host Wayland socket" in capsys.readouterr().err
 
@@ -123,7 +123,7 @@ class TestGranularDesktopAndHardwareToggles:
              patch("bui.core.detection.detect_display_server", return_value=fake_wl), \
              patch("bui.core.command_execution._execute_direct") as mock_direct:
             with pytest.raises(SystemExit) as exc2:
-                execute_sandbox(cfg_strict, None, lambda c, fm: ["bwrap", "--", "true"], None, [], None)
+                execute_sandbox(cfg_strict, None, lambda c, fm: ["bwrap", "--", "true"], None, [])
             assert exc2.value.code == 1
             mock_direct.assert_not_called()
         assert "Refusing to fall back" in capsys.readouterr().err
@@ -248,7 +248,7 @@ class TestBuiltinProfiles:
             assert cfg.network_filter.mode == NetworkMode.FILTER
             assert cfg.network_filter.ip_filter.mode == FilterMode.BLACKLIST
             assert cfg.vfs.dev_mode == "minimal"
-            assert cfg._isolation_group.get("seccomp_strict") is True
+            assert cfg.namespace.seccomp_strict is True
 
     def test_ai_cli_profile_settings(self, installed_profiles):
         cfg, _ = Profile(installed_profiles / "ai-cli.json").load(["pi"])
@@ -257,7 +257,7 @@ class TestBuiltinProfiles:
         assert cfg.desktop.allow_gpu is False
         assert cfg.desktop.allow_audio is False
         assert cfg.vfs.mount_shm is False
-        assert cfg._isolation_group.get("disable_userns") is True
+        assert cfg.namespace.disable_userns is True
         assert "TERM" in cfg.environment.keep_env_vars
         assert "COLORTERM" in cfg.environment.keep_env_vars
 
@@ -277,7 +277,7 @@ class TestBuiltinProfiles:
         assert gui_cfg.desktop.allow_gpu is True
         assert gui_cfg.desktop.allow_audio is True
         assert gui_cfg.desktop.bind_fonts is True
-        assert gui_cfg._isolation_group.get("disable_userns") is False
+        assert gui_cfg.namespace.disable_userns is False
         assert gui_cfg.environment.custom_env_vars["ELECTRON_OZONE_PLATFORM_HINT"] == "auto"
 
         # End-to-end compartment + GUI command smoke check (no full /dev, no raw host D-Bus)
@@ -394,7 +394,7 @@ class TestTuiDesktopToggleWidgets:
             app.query_one(css(ids.OPT_PREFER_WAYLAND), Checkbox).value = False
             await pilot.pause()
 
-            app._get_sync_manager().sync_config_from_ui()
+            app._sync_config_from_ui()
             assert app.config.vfs.mount_shm is True
             assert app.config.desktop.allow_gpu is True
             assert app.config.desktop.allow_audio is True

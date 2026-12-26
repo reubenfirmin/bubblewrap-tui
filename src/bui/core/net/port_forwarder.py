@@ -364,7 +364,7 @@ class HostPortForwarderServer:
                 task.cancel()
             try:
                 await entry.server.wait_closed()
-            except Exception:
+            except (OSError, asyncio.CancelledError):
                 pass
 
         should_exit = self.exit_when_empty and not self._forwards
@@ -450,7 +450,7 @@ class HostPortForwarderServer:
             ctl_server.close()
             try:
                 await ctl_server.wait_closed()
-            except Exception:
+            except (OSError, asyncio.CancelledError):
                 pass
             for entry in list(self._forwards.values()):
                 entry.server.close()
@@ -458,7 +458,7 @@ class HostPortForwarderServer:
                     task.cancel()
                 try:
                     await entry.server.wait_closed()
-                except Exception:
+                except (OSError, asyncio.CancelledError):
                     pass
             self._forwards.clear()
             self.control_socket.unlink(missing_ok=True)

@@ -5,19 +5,18 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from textual import on
+from textual import events, on
 from textual.app import ComposeResult
-from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
 from textual.widgets import Button, Checkbox, DataTable, Input, Label, Select, Static
 
+from bui import BUI_VERSION
 from bui.core.desktop import DesktopEntryInfo, discover_host_desktop_entries
 from bui.core.model.bound_directory import BoundDirectory
 from bui.core.net import ExposePortSpec, validate_port
 from bui.core.profiles import Profile, ProfileError
-from bui.tui.controller.sync import ConfigSyncManager
-from bui.tui.ui.tabs.sandbox import compose_sandbox_tab
-from bui.tui.ui.widgets import DevModeCard
+from bui.tui.ui import EditorStatus, ProfileEditorTabs
 
 
 class SandboxAppPickerModal(ModalScreen[DesktopEntryInfo | None]):
@@ -262,37 +261,72 @@ class SetSecretModal(ModalScreen[dict[str, Any] | None]):
 
 
 class PolicyEditorModal(ModalScreen[bool]):
-    """Reusable full-profile editor embedding ``bui.tui``'s sandbox configuration tab."""
+    """Unified full multi-tab profile editor embedded in Compartment Inspector."""
 
-    BINDINGS = [("escape", "cancel", "Cancel")]
+    BINDINGS = [
+        ("escape", "cancel", "Cancel"),
+        ("ctrl+s", "save", "Save"),
+    ]
 
     def __init__(self, profile_path: Path) -> None:
         super().__init__()
         self._profile_path = profile_path
         self._profile = Profile(profile_path)
         self._config, _warnings = self._profile.load(["/bin/bash"])
-        self._sync: ConfigSyncManager | None = None
+
+    @property
+    def editor(self) -> ProfileEditorTabs:
+        return self.query_one("#policy-editor-tabs", ProfileEditorTabs)
 
     def compose(self) -> ComposeResult:
         with Vertical(classes="manager-modal policy-editor-modal", id="policy-editor-modal"):
             yield Label(f"Edit Base Profile: {self._profile.name}", classes="modal-title")
-            with VerticalScroll(id="policy-editor-scroll"):
-                yield from compose_sandbox_tab(self._on_dev_mode_change)
-            yield Static("", classes="modal-error", id="policy-editor-error")
+            yield ProfileEditorTabs(
+                self._config,
+                version=BUI_VERSION,
+                initial_tab="sandbox-tab",
+                id="policy-editor-tabs",
+            )
+            yield Static("", classes="modal-error hidden", id="policy-editor-error")
             with Horizontal(classes="modal-buttons"):
+                yield Static("", id="policy-editor-status")
                 yield Button("Cancel", id="policy-editor-cancel-btn", variant="default")
                 yield Button("Save Profile", id="policy-editor-save-btn", variant="success")
 
     def on_mount(self) -> None:
-        self._sync = ConfigSyncManager(self, self._config)
-        self._sync.sync_ui_from_config()
-        self._sync.sync_dev_mode(DevModeCard)
+        self.editor.sync_shortcuts_from_bound_dirs()
+        self.editor.sync_from_config()
+        self.call_after_refresh(self._apply_responsive_layout)
 
-    def _on_dev_mode_change(self, mode: str) -> None:
-        self._config.vfs.dev_mode = mode
+    def _apply_responsive_layout(
+        self,
+        width: int | None = None,
+        height: int | None = None,
+    ) -> None:
+        if not self.is_mounted:
+            return
+        w = width if width is not None else self.size.width
+        h = height if height is not None else self.size.height
+        self.editor.apply_responsive_layout(w, h)
+
+    @on(events.Resize)
+    def _on_resize(self, event: events.Resize) -> None:
+        self._apply_responsive_layout(event.size.width, event.size.height)
+
+    @on(EditorStatus)
+    def _on_editor_status(self, event: EditorStatus) -> None:
+        self.query_one("#policy-editor-status", Static).update(event.text)
+
+    def _show_error(self, message: str) -> None:
+        err = self.query_one("#policy-editor-error", Static)
+        err.remove_class("hidden")
+        err.update(message)
 
     def action_cancel(self) -> None:
         self.dismiss(False)
+
+    def action_save(self) -> None:
+        self.on_save()
 
     @on(Button.Pressed, "#policy-editor-cancel-btn")
     def on_cancel(self) -> None:
@@ -300,13 +334,16 @@ class PolicyEditorModal(ModalScreen[bool]):
 
     @on(Button.Pressed, "#policy-editor-save-btn")
     def on_save(self) -> None:
-        if self._sync is not None:
-            self._sync.sync_config_from_ui()
+        self.editor.sync_to_config()
+        error = self.editor.validate_config(for_save=True)
+        if error:
+            self._show_error(error)
+            return
         try:
             self._profile.save(self._config)
             self.dismiss(True)
         except ProfileError as e:
-            self.query_one("#policy-editor-error", Static).update(str(e))
+            self._show_error(str(e))
 
 
 class ExposePortModal(ModalScreen[dict[str, Any] | None]):

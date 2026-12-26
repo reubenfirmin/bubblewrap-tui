@@ -1,27 +1,31 @@
 """Runtime tracking, systemd user scopes, and cgroup v2 process registry."""
 
 from bui.core.runtime.inspector import (
-    CpuRateTracker,
     InstanceSnapshot,
-    NetRateTracker,
     ProcessInfo,
-    RuntimeControlError,
     build_process_tree,
+    get_instance_pids,
+    inspect_all_running,
+    inspect_instance,
+    parse_proc_net_dev,
+    read_instance_net_bytes,
+    read_process_info,
+)
+from bui.core.runtime.lifecycle import (
+    RuntimeControlError,
+    kill_instance,
+    kill_pid_in_instance,
+    pause_instance,
+    resume_instance,
+)
+from bui.core.runtime.metrics import (
+    CpuRateTracker,
+    NetRateTracker,
     format_byte_rate,
     format_bytes,
     format_cpu_percent,
     format_cpu_usec,
-    get_instance_pids,
-    inspect_all_running,
-    inspect_instance,
-    kill_instance,
-    kill_pid_in_instance,
-    parse_proc_net_dev,
-    pause_instance,
-    read_instance_net_bytes,
-    read_process_info,
     render_process_tree,
-    resume_instance,
 )
 from bui.core.runtime.ports import (
     ListeningPort,

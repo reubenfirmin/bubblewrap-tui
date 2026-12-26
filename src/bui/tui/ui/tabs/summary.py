@@ -1,28 +1,91 @@
-"""Summary tab composition."""
+"""Self-contained Summary tab widget for ProfileEditorTabs."""
 
 from __future__ import annotations
 
+import logging
+from typing import TYPE_CHECKING
+
 from textual.app import ComposeResult
-from textual.containers import Vertical
+from textual.containers import Vertical, VerticalScroll
+from textual.css.query import NoMatches
 from textual.widgets import Label, Static
 
+from bui.tui.ui.ids import css
+import bui.tui.ui.ids as ids
 
-def compose_summary_tab(version: str, command_preview: str, explanation: str) -> ComposeResult:
-    """Compose the summary tab content.
+if TYPE_CHECKING:
+    from bui.core.model import SandboxConfig
 
-    Args:
-        version: Application version string
-        command_preview: Formatted bwrap command preview
-        explanation: Human-readable explanation of sandbox settings
+log = logging.getLogger(__name__)
 
-    Yields:
-        Textual widgets for the summary tab
-    """
-    with Vertical(id="summary-tab-content"):
-        yield Static(f"Bubblewrap TUI\nVersion {version}", id="summary-header")
-        # Security warning banner - hidden by default, shown for dangerous configs
-        yield Static("", id="security-warning", classes="security-warning")
-        yield Label("Command Preview", classes="section-label")
-        yield Static(command_preview, id="command-preview", markup=True)
-        yield Label("Summary", classes="section-label")
-        yield Static(explanation, id="explanation", markup=True)
+
+class SummaryTab(Vertical):
+    """Read-only preview tab rendering the live bwrap command, summary, and security warnings."""
+
+    def __init__(self, config: SandboxConfig, *, version: str = "0.0", **kwargs) -> None:
+        super().__init__(**kwargs)
+        self._config = config
+        self._version = version
+
+    def set_config(self, config: SandboxConfig) -> None:
+        self._config = config
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll(id="summary-tab-content"):
+            yield Static(f"Bubblewrap TUI\nVersion {self._version}", id="summary-header")
+            yield Static("", id="security-warning", classes="security-warning")
+            yield Label("Command Preview", classes="section-label")
+            yield Static(self._format_command_colored(), id="command-preview", markup=True)
+            yield Label("Summary", classes="section-label")
+            yield Static(self._format_explanation_colored(), id="explanation", markup=True)
+
+    def _format_command_colored(self) -> str:
+        from bui.core.bwrap import BubblewrapSerializer
+
+        try:
+            return BubblewrapSerializer(self._config).serialize_colored()
+        except ValueError as exc:
+            return f"[dim](Command preview unavailable: {exc})[/dim]"
+
+    def _format_explanation_colored(self) -> str:
+        from bui.core.bwrap import BubblewrapSummarizer
+
+        try:
+            return BubblewrapSummarizer(self._config).summarize_colored()
+        except ValueError as exc:
+            return f"[dim](Summary preview unavailable: {exc})[/dim]"
+
+    def _get_security_warnings(self) -> list[str]:
+        warnings: list[str] = []
+        if self._config.vfs.dev_mode == "full":
+            warnings.append(
+                "WARNING: Full /dev mode enabled. Sandbox has access to dangerous "
+                "devices like /dev/mem and /dev/sda which can enable sandbox escape."
+            )
+        return warnings
+
+    def refresh_security_warning(self) -> None:
+        try:
+            warning_widget = self.query_one(css(ids.SECURITY_WARNING), Static)
+            warnings = self._get_security_warnings()
+            if warnings:
+                warning_widget.update("\n".join(warnings))
+                warning_widget.add_class("-visible")
+            else:
+                warning_widget.update("")
+                warning_widget.remove_class("-visible")
+        except NoMatches:
+            pass
+
+    def refresh_preview(self) -> None:
+        """Re-render the command preview, summary explanation, and security warning."""
+        try:
+            self.query_one(css(ids.COMMAND_PREVIEW), Static).update(
+                self._format_command_colored()
+            )
+            self.query_one(css(ids.EXPLANATION), Static).update(
+                self._format_explanation_colored()
+            )
+            self.refresh_security_warning()
+        except NoMatches:
+            log.debug("Preview widgets not mounted yet")

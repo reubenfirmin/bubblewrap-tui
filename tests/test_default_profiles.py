@@ -183,7 +183,7 @@ def test_seeded_untrusted_activates_network_filtering(untrusted_config):
         "64:ff9b::/96", "64:ff9b:1::/48", "::ffff:0.0.0.0/96",
         "192.0.0.0/24", "198.18.0.0/15", "240.0.0.0/4",
     }
-    args = network_to_args(untrusted_config._network_group, nf)
+    args = network_to_args(untrusted_config.network, nf)
     assert "--unshare-net" in args
     assert "--share-net" not in args
 

@@ -14,25 +14,24 @@ from bui.core.desktop.icons import (
     COLOR_HEX,
     MAX_ICON_BYTES,
     generate_badged_icon as _generate_badged_icon,
-    resolve_icon_file as _resolve_icon_file,
 )
 from bui.core.desktop.parser import (
     DesktopEntryError,
     DesktopEntryInfo,
     parse_desktop_file,
-    quote_desktop_exec_arg as _quote_desktop_exec_arg,
     rewrite_desktop_exec,
     section_to_dict as _section_to_dict,
     slugify_desktop_id as _slugify,
 )
+from bui.core.paths import get_applications_dir, get_xdg_data_home
 
 # Default user location per XDG Base Directory Specification
-BUI_APPLICATIONS_DIR = Path.home() / ".local" / "share" / "applications"
+BUI_APPLICATIONS_DIR = get_applications_dir()
 
 # Standard directories searched for host .desktop applications
 DEFAULT_HOST_DESKTOP_DIRS: tuple[Path, ...] = (
-    Path.home() / ".local" / "share" / "applications",
-    Path.home() / ".local" / "share" / "flatpak" / "exports" / "share" / "applications",
+    BUI_APPLICATIONS_DIR,
+    get_xdg_data_home() / "flatpak" / "exports" / "share" / "applications",
     Path("/var/lib/flatpak/exports/share/applications"),
     Path("/usr/local/share/applications"),
     Path("/usr/share/applications"),
@@ -418,3 +417,27 @@ def remove_desktop_entry(
 
     _refresh_desktop_database(apps_dir)
     return removed
+
+
+def install_manager_desktop_entry(
+    *,
+    applications_dir: Path | None = None,
+    exec_cmd: str = "bui",
+) -> Path:
+    """Create a ``.desktop`` launcher so the Compartment Manager TUI opens from desktop menus."""
+    apps_dir = applications_dir if applications_dir is not None else BUI_APPLICATIONS_DIR
+    apps_dir.mkdir(parents=True, exist_ok=True, mode=0o755)
+    desktop_path = apps_dir / "bui.desktop"
+    content = (
+        "[Desktop Entry]\n"
+        "Version=1.0\n"
+        "Type=Application\n"
+        "Name=bui Compartment Manager\n"
+        "Comment=Qubes-style compartment manager built on Bubblewrap\n"
+        f"Exec={exec_cmd}\n"
+        "Terminal=true\n"
+        "Categories=System;Security;Utility;\n"
+        "Keywords=sandbox;bubblewrap;qubes;bui;compartments;\n"
+    )
+    desktop_path.write_text(content, encoding="utf-8")
+    return desktop_path

@@ -1,64 +1,293 @@
-"""Directories tab composition."""
+"""Self-contained Directories tab widget for ProfileEditorTabs."""
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING
 
+from textual import on
 from textual.app import ComposeResult
-from textual.containers import Container, Horizontal, Vertical, VerticalScroll
-from textual.widgets import Button, Input, Label, Static
+from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.css.query import NoMatches
+from textual.widgets import Button, Checkbox, Input, Label, Static
 
-from bui.core.model import groups
-from bui.core.model.groups import QUICK_SHORTCUTS
+from bui.core.model import BoundDirectory, groups
+from bui.core.model.groups import QUICK_SHORTCUT_BY_CHECKBOX_ID, QUICK_SHORTCUTS
+from bui.tui.ui.field_sync import (
+    sync_field_from_ui,
+    sync_field_to_ui,
+    sync_section_from_ui,
+    sync_section_to_ui,
+)
+from bui.tui.ui.ids import css
+from bui.tui.ui.messages import ConfigChanged, EditorStatus
 from bui.tui.ui.widgets import BoundDirItem, FilteredDirectoryTree, OptionCard
+import bui.tui.ui.ids as ids
 
 if TYPE_CHECKING:
-    from bui.core.model import BoundDirectory
+    from bui.core.model import SandboxConfig
+
+log = logging.getLogger(__name__)
 
 
-def compose_directories_tab(
-    bound_dirs: list[BoundDirectory],
-    on_update: Callable[[], None],
-    on_remove: Callable[[BoundDirItem], None],
-) -> ComposeResult:
-    """Compose the directories tab content.
+class DirectoriesTab(Vertical):
+    """Self-contained tab for browsing host directories and managing bind mounts."""
 
-    Args:
-        bound_dirs: List of bound directory configurations
-        on_update: Callback when a directory is updated
-        on_remove: Callback when a directory is removed
+    def __init__(self, config: SandboxConfig, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self._config = config
+        self._synced: bool = False
 
-    Yields:
-        Textual widgets for the directories tab
-    """
-    dir_items = [BoundDirItem(bd, on_update, on_remove) for bd in bound_dirs]
+    def set_config(self, config: SandboxConfig) -> None:
+        self._config = config
 
-    yield Static(
-        "Files and directories listed here will be accessible inside the sandbox.",
-        id="dirs-hint",
-    )
-    with Horizontal(id="dirs-tab-content"):
-        with Vertical(id="dir-browser-container"):
-            yield Label("Browser")
-            with Horizontal(id="dir-nav-buttons"):
-                yield Button("..", id="parent-dir-btn")
-                yield Button("Add Selected (a)", id="add-dir-btn", variant="primary")
-            yield FilteredDirectoryTree(Path.cwd(), id="dir-tree")
-            with Horizontal(id="path-input-row"):
-                yield Input(placeholder="/path/to/add", id="path-input")
-                yield Button("+", id="add-path-btn", variant="success")
-            # Quick shortcuts card - scrollable, shrinks on small screens
-            with VerticalScroll(id="quick-shortcuts-section"):
-                yield Label("Quick Shortcuts", classes="section-label")
-                for field in QUICK_SHORTCUTS:
-                    # Use field's default, except disable if path doesn't exist
-                    path = getattr(field, "shortcut_path", None)
-                    if path and not path.exists():
-                        default = False
-                    else:
-                        default = field.default
-                    yield OptionCard(field, default=default)
-        with Vertical(id="bound-dirs-container"):
-            yield Label("Bound Paths (click ro/rw to toggle)")
-            yield VerticalScroll(*dir_items, id="bound-dirs-list")
+    def compose(self) -> ComposeResult:
+        yield Static(
+            "Files and directories listed here will be accessible inside the sandbox.",
+            id="dirs-hint",
+        )
+        with Horizontal(id="dirs-tab-content"):
+            with Vertical(id="dir-browser-container"):
+                yield Label("Browser")
+                with Horizontal(id="dir-nav-buttons"):
+                    yield Button("..", id="parent-dir-btn")
+                    yield Button("Add Selected (a)", id="add-dir-btn", variant="primary")
+                yield FilteredDirectoryTree(Path.cwd(), id="dir-tree")
+                with Horizontal(id="path-input-row"):
+                    yield Input(placeholder="/path/to/add", id="path-input")
+                    yield Button("+", id="add-path-btn", variant="success")
+                with VerticalScroll(id="quick-shortcuts-section"):
+                    yield Label("Quick Shortcuts", classes="section-label")
+                    for field in QUICK_SHORTCUTS:
+                        path = getattr(field, "shortcut_path", None)
+                        default = False if (path and not path.exists()) else field.default
+                        yield OptionCard(field, default=default)
+            with Vertical(id="bound-dirs-container"):
+                yield Label("Bound Paths (click ro/rw to toggle)")
+                yield VerticalScroll(
+                    *[
+                        BoundDirItem(bd, self._on_item_updated, self._remove_bound_dir)
+                        for bd in self._config.bound_dirs
+                    ],
+                    id="bound-dirs-list",
+                )
+
+    def _is_path_already_bound(self, path: Path) -> bool:
+        resolved = path.resolve()
+        return any(bd.path.resolve() == resolved for bd in self._config.bound_dirs)
+
+    def _check_vfs_conflict(self, path: Path) -> str | None:
+        resolved = path.resolve()
+        if resolved == Path("/proc") and self._config.vfs.mount_proc:
+            return "/proc is already mounted via Virtual Filesystems"
+        if resolved == Path("/tmp") and self._config.vfs.mount_tmp:
+            return "/tmp is already mounted via Virtual Filesystems"
+        return None
+
+    def _on_item_updated(self) -> None:
+        self.post_message(ConfigChanged())
+
+    def _remove_bound_dir(self, item: BoundDirItem) -> None:
+        if item.bound_dir not in self._config.bound_dirs:
+            return
+        removed_path = item.bound_dir.path
+        resolved = removed_path.resolve()
+        self._config.bound_dirs.remove(item.bound_dir)
+        item.remove()
+
+        # Keep quick shortcut checkbox in sync if the removed path matches one
+        for field in QUICK_SHORTCUTS:
+            shortcut_path = getattr(field, "shortcut_path", None)
+            if shortcut_path is not None and shortcut_path.exists() and shortcut_path.resolve() == resolved:
+                if field.name == "bind_user_config":
+                    self._config.desktop.bind_user_config = False
+                elif field.name:
+                    setattr(self._config.system_paths, field.name, False)
+                try:
+                    cb = self.query_one(f"#{field.widget_id}", Checkbox)
+                    with cb.prevent(Checkbox.Changed):
+                        cb.value = False
+                except NoMatches:
+                    pass
+                break
+
+        self.post_message(ConfigChanged())
+        self.post_message(EditorStatus(f"Removed: {removed_path}"))
+
+    def _mount_bound_dir(self, bound_dir: BoundDirectory) -> None:
+        try:
+            dirs_list = self.query_one(css(ids.BOUND_DIRS_LIST), VerticalScroll)
+            dirs_list.mount(BoundDirItem(bound_dir, self._on_item_updated, self._remove_bound_dir))
+        except NoMatches:
+            log.debug("bound-dirs-list not found when mounting item")
+
+    def _apply_quick_shortcut(self, field, enabled: bool) -> None:
+        path = getattr(field, "shortcut_path", None)
+        if path is None or not path.exists():
+            return
+        resolved = path.resolve()
+        if enabled:
+            if self._is_path_already_bound(path):
+                return
+            bound_dir = BoundDirectory(path=path, readonly=True)
+            self._config.bound_dirs.append(bound_dir)
+            self._mount_bound_dir(bound_dir)
+        else:
+            try:
+                dirs_list = self.query_one(css(ids.BOUND_DIRS_LIST), VerticalScroll)
+            except NoMatches:
+                dirs_list = None
+            for bd in list(self._config.bound_dirs):
+                if bd.path.resolve() == resolved:
+                    self._config.bound_dirs.remove(bd)
+                    if dirs_list is not None:
+                        for item in dirs_list.query(BoundDirItem):
+                            if item.bound_dir is bd:
+                                item.remove()
+                                break
+                    break
+
+    def sync_shortcuts_from_bound_dirs(self) -> None:
+        """Derive quick shortcut flags from ``config.bound_dirs`` (inverse sync on profile load)."""
+        bound_paths = {bd.path.resolve() for bd in self._config.bound_dirs}
+        for field in QUICK_SHORTCUTS:
+            shortcut_path = getattr(field, "shortcut_path", None)
+            if shortcut_path is None:
+                continue
+            enabled = shortcut_path.resolve() in bound_paths
+            if field.name == "bind_user_config":
+                self._config.desktop.bind_user_config = enabled
+            elif field.name:
+                setattr(self._config.system_paths, field.name, enabled)
+
+    def sync_from_config(self) -> None:
+        """Sync quick shortcut checkboxes and bound directory list from config."""
+        sync_section_to_ui(self, self._config.system_paths)
+        sync_field_to_ui(self, self._config.desktop, groups.bind_user_config)
+
+        # Ensure any enabled quick shortcuts exist in bound_dirs (avoid duplicates)
+        for field in QUICK_SHORTCUTS:
+            if field.name == "bind_user_config":
+                enabled = self._config.desktop.bind_user_config
+            elif field.name:
+                enabled = bool(getattr(self._config.system_paths, field.name, False))
+            else:
+                enabled = False
+            path = getattr(field, "shortcut_path", None)
+            if enabled and path is not None and path.exists() and not self._is_path_already_bound(path):
+                self._config.bound_dirs.append(BoundDirectory(path=path, readonly=True))
+
+        try:
+            dirs_list = self.query_one(css(ids.BOUND_DIRS_LIST), VerticalScroll)
+            for item in list(dirs_list.query(BoundDirItem)):
+                item.remove()
+            for bd in self._config.bound_dirs:
+                dirs_list.mount(BoundDirItem(bd, self._on_item_updated, self._remove_bound_dir))
+        except NoMatches:
+            log.debug("bound-dirs-list not found during sync")
+        self._synced = True
+
+    def sync_to_config(self) -> None:
+        """Sync quick shortcut checkboxes into config."""
+        sync_section_from_ui(self, self._config.system_paths)
+        sync_field_from_ui(self, self._config.desktop, groups.bind_user_config)
+
+    def set_compact_height(self, compact: bool) -> None:
+        """Hide quick shortcuts on short terminals to prioritize the file picker."""
+        try:
+            shortcuts = self.query_one(css(ids.QUICK_SHORTCUTS_SECTION))
+            if compact:
+                shortcuts.add_class("hidden")
+            else:
+                shortcuts.remove_class("hidden")
+        except NoMatches:
+            pass
+
+    def add_path_from_input(self) -> None:
+        """Validate and add the path typed into ``#path-input``."""
+        try:
+            path_input = self.query_one(css(ids.PATH_INPUT), Input)
+        except NoMatches:
+            return
+        path_str = path_input.value.strip()
+        if not path_str:
+            return
+        path = Path(path_str).expanduser().resolve()
+        if not path.exists():
+            self.post_message(EditorStatus(f"Path does not exist: {path}"))
+            return
+        if not path.is_dir():
+            self.post_message(EditorStatus(f"Not a directory: {path}"))
+            return
+        if self._is_path_already_bound(path):
+            self.post_message(EditorStatus(f"Already added: {path}"))
+            return
+        conflict = self._check_vfs_conflict(path)
+        if conflict:
+            self.post_message(EditorStatus(conflict))
+            return
+        bound_dir = BoundDirectory(path=path, readonly=True)
+        self._config.bound_dirs.append(bound_dir)
+        self._mount_bound_dir(bound_dir)
+        path_input.value = ""
+        self.post_message(ConfigChanged())
+        self.post_message(EditorStatus(f"Added: {path}"))
+
+    def add_selected_directory(self) -> None:
+        """Add the directory currently selected in ``#dir-tree``."""
+        try:
+            tree = self.query_one(css(ids.DIR_TREE), FilteredDirectoryTree)
+        except NoMatches:
+            return
+        if not (tree.cursor_node and tree.cursor_node.data):
+            return
+        data = tree.cursor_node.data
+        path = data.path if hasattr(data, "path") else data
+        if not (isinstance(path, Path) and path.is_dir()):
+            return
+        if self._is_path_already_bound(path):
+            self.post_message(EditorStatus(f"Already added: {path}"))
+            return
+        conflict = self._check_vfs_conflict(path)
+        if conflict:
+            self.post_message(EditorStatus(conflict))
+            return
+        bound_dir = BoundDirectory(path=path, readonly=True)
+        self._config.bound_dirs.append(bound_dir)
+        self._mount_bound_dir(bound_dir)
+        self.post_message(ConfigChanged())
+        self.post_message(EditorStatus(f"Added: {path}"))
+
+    @on(Button.Pressed, css(ids.PARENT_DIR_BTN))
+    def _on_parent_dir(self) -> None:
+        try:
+            tree = self.query_one(css(ids.DIR_TREE), FilteredDirectoryTree)
+            if tree.path.parent != tree.path:
+                tree.path = tree.path.parent
+        except NoMatches:
+            pass
+
+    @on(Button.Pressed, css(ids.ADD_DIR_BTN))
+    def _on_add_dir(self) -> None:
+        self.add_selected_directory()
+
+    @on(Button.Pressed, css(ids.ADD_PATH_BTN))
+    def _on_add_path(self) -> None:
+        self.add_path_from_input()
+
+    @on(Input.Submitted, css(ids.PATH_INPUT))
+    def _on_path_submitted(self) -> None:
+        self.add_path_from_input()
+
+    @on(Checkbox.Changed)
+    def _on_checkbox_changed(self, event: Checkbox.Changed) -> None:
+        event.stop()
+        if not self._synced:
+            return
+        checkbox_id = event.checkbox.id
+        if checkbox_id in QUICK_SHORTCUT_BY_CHECKBOX_ID:
+            field = QUICK_SHORTCUT_BY_CHECKBOX_ID[checkbox_id]
+            self._apply_quick_shortcut(field, event.value)
+        self.sync_to_config()
+        self.post_message(ConfigChanged())

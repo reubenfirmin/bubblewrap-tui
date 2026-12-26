@@ -1,50 +1,27 @@
-"""DNS proxy generation for dynamic hostname filtering.
+"""DNS proxy configuration and launch helpers for dynamic hostname filtering.
 
-This module generates a lightweight Python DNS proxy script that runs inside
-the sandbox to intercept DNS requests. Unlike static IP-based filtering,
-this approach handles IP rotation (CDNs, load balancers) by filtering at
-the DNS layer.
-
-Architecture:
-    pasta --config-net -- bwrap -- init.sh
-                                     |
-                                     v
-                            1. Apply iptables rules
-                            2. Write DNS proxy script to /tmp
-                            3. Start proxy on 127.0.0.1:53
-                            4. Override /etc/resolv.conf -> nameserver 127.0.0.1
-                            5. Drop CAP_NET_ADMIN
-                            6. exec user command
+Launches the standalone stdlib module ``bui/core/net/dns_proxy_script.py``
+with a JSON configuration file inside the pasta network namespace so hostname
+filtering handles IP rotation (CDNs, load balancers) without code-generation
+templating.
 """
 
 from __future__ import annotations
 
 import ipaddress
-import json
 import shlex
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from bui.core.model.network_filter import HostnameFilter
 
+DNS_PROXY_SCRIPT_PATH = Path(__file__).parent / "dns_proxy_script.py"
+
 
 def _validate_dns_server(addr: str) -> str:
-    """Validate that addr is a valid IP address.
-
-    This prevents code injection via malicious /etc/resolv.conf entries
-    being interpolated into the generated DNS proxy script.
-
-    Args:
-        addr: String that should be an IP address
-
-    Returns:
-        The validated address string
-
-    Raises:
-        ValueError: If addr is not a valid IPv4 or IPv6 address
-    """
+    """Validate that ``addr`` is a valid IPv4 or IPv6 address."""
     try:
         ipaddress.ip_address(addr)
         return addr
@@ -52,33 +29,17 @@ def _validate_dns_server(addr: str) -> str:
         raise ValueError(f"Invalid DNS server address: {addr!r}")
 
 
-def _load_dns_proxy_script() -> str:
-    """Load the DNS proxy script template from package resources."""
-    script_path = Path(__file__).parent / "dns_proxy_script.py"
-    return script_path.read_text()
-
-
-DNS_PROXY_SCRIPT = _load_dns_proxy_script()
-
-
 def get_host_nameservers() -> list[str]:
-    """Read nameservers from the host's /etc/resolv.conf.
+    """Read nameservers from the host's ``/etc/resolv.conf``.
 
-    Returns:
-        List of nameserver IPs. Empty list if none found (no fallback).
-
-    Note:
-        Localhost entries (e.g., 127.0.0.53 for systemd-resolved) are included.
-        Pasta must forward these from a namespace DNS address to the host;
-        the sandbox's own loopback cannot reach a host loopback resolver.
+    Returns an empty list if none are found (no silent fallback to public DNS).
     """
     resolv_conf = Path("/etc/resolv.conf")
-    nameservers = []
+    nameservers: list[str] = []
 
     try:
         if resolv_conf.exists():
             content = resolv_conf.read_text()
-            # Match "nameserver <ip>" lines
             for line in content.splitlines():
                 line = line.strip()
                 if line.startswith("nameserver"):
@@ -92,15 +53,11 @@ def get_host_nameservers() -> list[str]:
 
 
 def has_host_dns() -> bool:
-    """Check if the host has DNS configured.
-
-    Returns:
-        True if at least one nameserver is configured.
-    """
+    """Return True if at least one host nameserver is configured."""
     return len(get_host_nameservers()) > 0
 
 
-def generate_dns_proxy_script(
+def build_dns_proxy_config(
     hostname_filter: "HostnameFilter",
     upstream_dns: str | None = None,
     upstream_port: int = 53,
@@ -112,27 +69,8 @@ def generate_dns_proxy_script(
     ip6tables_path: str = "",
     is_multicall: bool = False,
     blocked_cidrs: list[str] | None = None,
-) -> str:
-    """Generate a DNS proxy script configured for the given hostname filter.
-
-    Args:
-        hostname_filter: HostnameFilter configuration with mode and hosts
-        upstream_dns: Upstream DNS server IP (default: read from host's resolv.conf)
-        upstream_port: Upstream DNS port (default: 53)
-        rules_file: Optional host JSON file path for SIGHUP live rule reloading
-        log_file: Optional host JSONL file path for live DNS query logging
-        deny_hosts: Optional explicit deny patterns evaluated before allowlist
-        iptables_path: Path to iptables binary for dynamic BUI_DNS_ALLOW updates
-        ip6tables_path: Path to ip6tables binary for dynamic BUI_DNS_ALLOW updates
-        is_multicall: Whether iptables is a multicall binary (xtables-nft-multi)
-        blocked_cidrs: Blacklisted IP CIDRs never added to BUI_DNS_ALLOW (anti-rebinding)
-
-    Returns:
-        Complete Python script as a string, ready to be written to a file
-
-    Raises:
-        ValueError: If no upstream DNS is available or if the DNS address is invalid
-    """
+) -> dict[str, Any]:
+    """Build a JSON-serializable configuration dict for ``dns_proxy_script.py``."""
     from bui.core.model.network_filter import FilterMode
 
     if hostname_filter.mode == FilterMode.WHITELIST:
@@ -141,9 +79,7 @@ def generate_dns_proxy_script(
         mode = "blacklist"
     else:
         mode = "off"
-    hosts = list(hostname_filter.hosts)
 
-    # Use host's DNS if not specified
     if upstream_dns is None:
         nameservers = get_host_nameservers()
         if not nameservers:
@@ -153,55 +89,40 @@ def generate_dns_proxy_script(
             )
         upstream_dns = nameservers[0]
 
-    # Validate DNS address to prevent code injection via malicious resolv.conf
     upstream_dns = _validate_dns_server(upstream_dns)
 
-    return DNS_PROXY_SCRIPT.format(
-        upstream_dns=upstream_dns,
-        upstream_port=upstream_port,
-        mode=mode,
-        hosts=repr(hosts),
-        deny_hosts=repr(list(deny_hosts or [])),
-        rules_file=json.dumps(rules_file),
-        log_file=json.dumps(log_file),
-        iptables_path=json.dumps(iptables_path or ""),
-        ip6tables_path=json.dumps(ip6tables_path or ""),
-        is_multicall=repr(bool(is_multicall)),
-        blocked_cidrs=repr(list(blocked_cidrs or [])),
-    )
+    return {
+        "upstream_dns": upstream_dns,
+        "upstream_port": int(upstream_port),
+        "mode": mode,
+        "hosts": list(hostname_filter.hosts),
+        "deny_hosts": list(deny_hosts or []),
+        "rules_file": rules_file,
+        "log_file": log_file,
+        "iptables_path": iptables_path or "",
+        "ip6tables_path": ip6tables_path or "",
+        "is_multicall": bool(is_multicall),
+        "blocked_cidrs": list(blocked_cidrs or []),
+    }
 
 
 def get_dns_proxy_init_commands(
-    proxy_script_path: str,
+    config_path: str,
     *,
     pid_file: str | None = None,
+    script_path: Path | str | None = None,
 ) -> str:
-    """Generate shell commands to start the DNS proxy in the init script.
-
-    This sets up the DNS proxy before dropping CAP_NET_ADMIN:
-    1. Start the proxy in background
-    2. Optionally record its PID for SIGHUP rule reloads
-    3. Wait for proxy to be ready
-
-    Note: resolv.conf is ro-bind mounted by bwrap, not created here.
-    This is more secure as the sandboxed process cannot modify it.
-
-    Args:
-        proxy_script_path: Path where the proxy script will be written (e.g., /tmp/dns_proxy.py)
-        pid_file: Optional file path where the proxy PID will be written
-
-    Returns:
-        Shell commands as a string to embed in init.sh
-    """
+    """Generate shell commands to start ``dns_proxy_script.py`` in the wrapper script."""
     quoted_py = shlex.quote(sys.executable)
-    quoted_script = shlex.quote(proxy_script_path)
+    quoted_script = shlex.quote(str(script_path if script_path is not None else DNS_PROXY_SCRIPT_PATH))
+    quoted_config = shlex.quote(config_path)
     pid_record = f'\necho "$DNS_PROXY_PID" > {shlex.quote(pid_file)}' if pid_file else ""
     return f'''
 # DNS Proxy Setup
 # Note: /etc/resolv.conf is ro-bind mounted by bwrap pointing to 127.0.0.1
 
 # Start DNS proxy in background
-{quoted_py} {quoted_script} &
+{quoted_py} {quoted_script} --config {quoted_config} &
 DNS_PROXY_PID=$!{pid_record}
 
 # Give proxy time to bind (port 53 binding is fast)
@@ -216,14 +137,7 @@ fi
 
 
 def needs_dns_proxy(hostname_filter: "HostnameFilter") -> bool:
-    """Check if DNS proxy is needed for the given hostname filter.
-
-    Args:
-        hostname_filter: HostnameFilter configuration
-
-    Returns:
-        True if DNS proxy should be used (hostname filtering is active)
-    """
+    """Return True if DNS proxy is needed for the given hostname filter."""
     from bui.core.model.network_filter import FilterMode
 
     return hostname_filter.mode != FilterMode.OFF and len(hostname_filter.hosts) > 0

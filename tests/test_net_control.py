@@ -20,7 +20,8 @@ from bui.core.model.network_filter import FilterMode, HostnameFilter, IPFilter, 
 from bui.core.net.control import NetControlClient, NetControlError
 from bui.core.net.control_server import LiveNetController, serve_control_socket
 from bui.core.net.dns_forward import DNSForwarding
-from bui.core.net.dns_proxy import generate_dns_proxy_script
+from bui.core.net.dns_proxy import build_dns_proxy_config
+from bui.core.net.dns_proxy_script import DnsProxy
 from bui.core.net.filtering import create_wrapper_script
 from bui.core.runtime import RunningInstance, register_running_instance
 
@@ -166,7 +167,7 @@ class TestLiveNetController:
 
 
 class TestReloadableDnsProxyScript:
-    """Verify generated dns_proxy_script.py supports off mode, live SIGHUP reload, and JSONL logging."""
+    """Verify dns_proxy_script.DnsProxy supports off mode, live SIGHUP reload, and JSONL logging."""
 
     def test_dns_proxy_reloads_rules_and_logs_queries(self, tmp_path):
         rules_file = tmp_path / "rules.json"
@@ -174,26 +175,25 @@ class TestReloadableDnsProxyScript:
         rules_file.write_text(json.dumps({"mode": "off", "hosts": []}))
 
         hf = HostnameFilter(mode=FilterMode.OFF, hosts=[])
-        code = generate_dns_proxy_script(
+        cfg = build_dns_proxy_config(
             hf,
             upstream_dns="1.1.1.1",
             rules_file=str(rules_file),
             log_file=str(log_file),
         )
-        ns: dict = {}
-        exec(compile(code, "<dns_proxy>", "exec"), ns)
+        proxy = DnsProxy.from_config_dict(cfg)
 
-        assert ns["should_block"]("api.openai.com") is False
-        ns["log_query"]("api.openai.com", False)
+        assert proxy.should_block("api.openai.com") is False
+        proxy.log_query("api.openai.com", False)
 
         # Live reload into blacklist mode
         rules_file.write_text(json.dumps({"mode": "blacklist", "hosts": ["evil.example"]}))
-        ns["reload_rules"]()
-        assert ns["MODE"] == "blacklist"
-        assert ns["should_block"]("evil.example") is True
-        assert ns["should_block"]("sub.evil.example") is True
-        assert ns["should_block"]("good.example") is False
-        ns["log_query"]("evil.example", True)
+        proxy.reload_rules()
+        assert proxy.mode == "blacklist"
+        assert proxy.should_block("evil.example") is True
+        assert proxy.should_block("sub.evil.example") is True
+        assert proxy.should_block("good.example") is False
+        proxy.log_query("evil.example", True)
 
         lines = [json.loads(line) for line in log_file.read_text().splitlines() if line.strip()]
         assert len(lines) == 2
@@ -205,21 +205,19 @@ class TestReloadableDnsProxyScript:
     def test_dns_proxy_safe_path_escaping_and_log_rotation(self, tmp_path):
         log_file = tmp_path / "rotate.jsonl"
         hf = HostnameFilter(mode=FilterMode.OFF, hosts=[])
-        # Newlines/quotes in paths must not break generated Python syntax
-        code = generate_dns_proxy_script(
+        cfg = build_dns_proxy_config(
             hf,
             upstream_dns="1.1.1.1",
             rules_file='/tmp/bad\nname"test.json',
             log_file=str(log_file),
         )
-        ns: dict = {}
-        exec(compile(code, "<dns_proxy>", "exec"), ns)
-        assert ns["RULES_FILE"] == '/tmp/bad\nname"test.json'
+        # Round-trip through JSON just like wrapper startup does
+        proxy = DnsProxy.from_config_dict(json.loads(json.dumps(cfg)))
+        assert proxy.rules_file == '/tmp/bad\nname"test.json'
 
-        # Lower MAX_LOG_BYTES to verify ring-buffer rotation caps disk usage
-        ns["MAX_LOG_BYTES"] = 400
+        proxy.max_log_bytes = 400
         for i in range(40):
-            ns["log_query"](f"host-{i}.example.com", False)
+            proxy.log_query(f"host-{i}.example.com", False)
         assert log_file.stat().st_size <= 500
         entries = [json.loads(line) for line in log_file.read_text().splitlines() if line.strip()]
         assert entries[-1]["hostname"] == "host-39.example.com"
@@ -402,9 +400,8 @@ class TestUnixControlSocketAndSecurity:
         rules_file = tmp_path / "rules.json"
         rules_file.write_text(json.dumps({"mode": "off", "hosts": []}))
         hf = HostnameFilter(mode=FilterMode.OFF, hosts=[])
-        code = generate_dns_proxy_script(hf, upstream_dns="1.1.1.1", rules_file=str(rules_file))
-        ns: dict = {}
-        exec(compile(code, "<dns_proxy>", "exec"), ns)
-        assert ns["_RELOAD_EVENT"].is_set() is False
-        ns["_handle_sighup"](signal.SIGHUP, None)
-        assert ns["_RELOAD_EVENT"].is_set() is True
+        cfg = build_dns_proxy_config(hf, upstream_dns="1.1.1.1", rules_file=str(rules_file))
+        proxy = DnsProxy.from_config_dict(cfg)
+        assert proxy._reload_event.is_set() is False
+        proxy._handle_sighup(signal.SIGHUP, None)
+        assert proxy._reload_event.is_set() is True

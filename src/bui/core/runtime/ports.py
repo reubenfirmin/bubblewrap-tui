@@ -16,7 +16,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from bui.core.runtime.inspector import InstanceSnapshot, ProcessInfo
+from bui.core.runtime.inspector import (
+    InstanceSnapshot,
+    ProcessInfo,
+    is_dns_proxy_proc,
+    is_infra_proc,
+    is_pasta_proc,
+    read_netns_link,
+)
 
 _TCP_LISTEN_STATE = "0A"
 _UDP_UNCONNECTED_STATE = "07"
@@ -163,35 +170,6 @@ def parse_proc_net_file(path: Path, *, proto: str) -> list[tuple[str, int, int]]
     return results
 
 
-def _read_netns(proc_dir: Path) -> str | None:
-    """Return ``net:[<inode>]`` for a process directory, or None if unreadable."""
-    try:
-        return os.readlink(proc_dir / "ns" / "net")
-    except OSError:
-        return None
-
-
-def _is_pasta_process(proc: ProcessInfo) -> bool:
-    if proc.name == "pasta":
-        return True
-    first = proc.cmdline.split()[0] if proc.cmdline else ""
-    return Path(first).name == "pasta" if first else False
-
-
-def _is_dns_proxy_process(proc: ProcessInfo) -> bool:
-    return "dns_proxy.py" in proc.cmdline and "bui-net-" in proc.cmdline
-
-
-def _is_infra_process(proc: ProcessInfo) -> bool:
-    if _is_pasta_process(proc) or _is_dns_proxy_process(proc):
-        return True
-    if proc.name == "bwrap":
-        return True
-    if "control_server.py" in proc.cmdline:
-        return True
-    return False
-
-
 def _collect_process_socket_inodes(
     processes: list[ProcessInfo],
     *,
@@ -208,10 +186,10 @@ def _collect_process_socket_inodes(
     dns_proxy_inodes: set[int] = set()
 
     for proc in sorted(processes, key=lambda p: p.pid):
-        if _is_pasta_process(proc):
+        if is_pasta_proc(proc):
             continue
-        is_dns_proxy = _is_dns_proxy_process(proc)
-        is_other_infra = (not is_dns_proxy) and _is_infra_process(proc)
+        is_dns_proxy = is_dns_proxy_proc(proc)
+        is_other_infra = (not is_dns_proxy) and is_infra_proc(proc)
         if is_other_infra:
             continue
 
@@ -248,13 +226,13 @@ def _select_netns_representatives(
 ) -> list[int]:
     """Choose one host PID per distinct sandbox network namespace to inspect."""
     mode = snapshot.instance.network_mode
-    non_pasta = [p for p in snapshot.processes if not _is_pasta_process(p)]
+    non_pasta = [p for p in snapshot.processes if not is_pasta_proc(p)]
     if not non_pasta:
         return []
 
     if mode == "full":
         # Shared host netns: any single non-infra PID suffices; filtering uses inode ownership.
-        app_procs = [p for p in non_pasta if not _is_infra_process(p)]
+        app_procs = [p for p in non_pasta if not is_infra_proc(p)]
         chosen = app_procs[0] if app_procs else non_pasta[0]
         return [chosen.pid]
 
@@ -267,7 +245,7 @@ def _select_netns_representatives(
     ordered = sorted(
         non_pasta,
         key=lambda p: (
-            0 if not _is_infra_process(p) else 1,
+            0 if not is_infra_proc(p) else 1,
             0 if (p.ns_pid is not None and p.ns_pid != p.pid) else 1,
             p.pid,
         ),
@@ -278,7 +256,7 @@ def _select_netns_representatives(
         net_dir = proc_dir / "net"
         if not net_dir.exists():
             continue
-        ns = _read_netns(proc_dir)
+        ns = read_netns_link(proc_dir)
         if ns is not None:
             if host_netns is not None and ns == host_netns:
                 continue
@@ -287,7 +265,7 @@ def _select_netns_representatives(
                 reps.append(proc.pid)
         else:
             # ns/net symlink unreadable (e.g. non-dumpable or minimal fake /proc in tests)
-            if not _is_infra_process(proc) or (proc.ns_pid is not None and proc.ns_pid != proc.pid):
+            if not is_infra_proc(proc) or (proc.ns_pid is not None and proc.ns_pid != proc.pid):
                 fallback_pids.append(proc.pid)
 
     if not reps and fallback_pids:
@@ -305,7 +283,7 @@ def inspect_instance_ports(
     if not snapshot.processes:
         return []
 
-    host_netns = _read_netns(proc_root / "self")
+    host_netns = read_netns_link(proc_root / "self")
     inode_to_proc, dns_proxy_inodes = _collect_process_socket_inodes(
         snapshot.processes,
         proc_root=proc_root,
@@ -333,7 +311,7 @@ def inspect_instance_ports(
                     continue
                 if has_internal_dns and proto == "udp" and addr == "127.0.0.1" and port == 53:
                     owner_check = inode_to_proc.get(inode)
-                    if owner_check is None or _is_dns_proxy_process(owner_check):
+                    if owner_check is None or is_dns_proxy_proc(owner_check):
                         continue
 
                 owner = inode_to_proc.get(inode)

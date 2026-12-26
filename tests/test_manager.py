@@ -11,8 +11,9 @@ import pytest
 from textual.widgets import Button, Checkbox, DataTable, Input, Select, Static
 
 from bui.core.compartments import create_compartment, list_compartments, load_compartment
+from bui.core.desktop import install_manager_desktop_entry
 from bui.core.runtime import RunningInstance, register_running_instance, unregister_running_instance
-from bui.manager.app import CompartmentManagerApp, install_manager_desktop_entry
+from bui.manager.app import CompartmentManagerApp
 
 
 def _write_fake_proc(proc_root: Path, *, pid: int, ppid: int, name: str, cmdline: list[str], rss_kb: int = 2048) -> None:
@@ -233,7 +234,7 @@ class TestCompartmentManagerDashboard:
             assert app._rows["work"].status == "running"
 
             # Stop via 's' -> Confirm stops compartment and disables Pause/Stop
-            with patch("bui.core.runtime.inspector.os.kill"):
+            with patch("bui.core.runtime.lifecycle.os.kill"):
                 await pilot.press("s")
                 await pilot.pause()
                 await pilot.click("#confirm-ok-btn")
@@ -463,9 +464,10 @@ async def test_dashboard_live_net_columns_and_inspector_cumulative_details(tmp_p
 def test_install_manager_desktop_entry_validates(tmp_path):
     path = install_manager_desktop_entry(applications_dir=tmp_path)
     assert path.is_file()
+    assert path.name == "bui.desktop"
     content = path.read_text()
     assert "Name=bui Compartment Manager" in content
-    assert "Exec=bui-manager" in content
+    assert "Exec=bui\n" in content
     assert "Terminal=true" in content
 
     validator = shutil.which("desktop-file-validate")

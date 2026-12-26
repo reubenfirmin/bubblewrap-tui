@@ -41,10 +41,11 @@ def make_config(
         drop_caps=drop_caps or set(),
     )
 
-    # Apply filesystem settings
+    # Apply VFS / system_paths settings
     if filesystem:
         for key, value in filesystem.items():
-            setattr(config.filesystem, key, value)
+            target = config.vfs if key in ("dev_mode", "mount_proc", "mount_tmp", "mount_shm", "tmpfs_size") else config.system_paths
+            setattr(target, key, value)
 
     # Apply network settings
     if network:
@@ -92,17 +93,13 @@ class TestSerialize:
     def test_serialize_preserves_basic_types(self):
         """Basic types are preserved."""
         config = make_config(
-            environment={
-                "clear_env": True,
-                "custom_hostname": "test-host",
-            },
+            environment={"clear_env": True},
         )
+        config.hostname.custom_hostname = "test-host"
         data = serialize(config)
-        # The structure is now group-based, check the environment group
         assert "_environment_group" in data
-        env_data = data["_environment_group"]["_values"]
-        assert env_data["clear_env"] is True
-        assert env_data["custom_hostname"] == "test-host"
+        assert data["_environment_group"]["_values"]["clear_env"] is True
+        assert data["_hostname_group"]["_values"]["custom_hostname"] == "test-host"
 
     def test_serialize_sets_to_lists(self):
         """Sets are serialized as lists."""
@@ -174,7 +171,7 @@ class TestDeserialize:
         }
         config = deserialize(SandboxConfig, data, command=["bash"])
         assert config.command == ["bash"]
-        assert config.filesystem.dev_mode == "minimal"
+        assert config.vfs.dev_mode == "minimal"
 
     def test_deserialize_sets(self):
         """Lists deserialize to sets where expected."""
@@ -240,11 +237,11 @@ class TestRoundTrip:
         # Compare command
         assert restored.command == full_config.command
 
-        # Compare filesystem
-        assert restored.filesystem.dev_mode == full_config.filesystem.dev_mode
-        assert restored.filesystem.mount_proc == full_config.filesystem.mount_proc
-        assert restored.filesystem.mount_tmp == full_config.filesystem.mount_tmp
-        assert restored.filesystem.tmpfs_size == full_config.filesystem.tmpfs_size
+        # Compare VFS
+        assert restored.vfs.dev_mode == full_config.vfs.dev_mode
+        assert restored.vfs.mount_proc == full_config.vfs.mount_proc
+        assert restored.vfs.mount_tmp == full_config.vfs.mount_tmp
+        assert restored.vfs.tmpfs_size == full_config.vfs.tmpfs_size
 
         # Compare user
         assert restored.user.unshare_user == full_config.user.unshare_user
@@ -291,11 +288,11 @@ class TestRoundTrip:
         # Compare drop_caps
         assert restored.drop_caps == full_config.drop_caps
 
-        # Compare network filter (now in group values)
-        assert restored._network_group._values.get("hostname_mode") == "whitelist"
-        assert restored._network_group._values.get("hostname_hosts") == ["github.com", "registry.npmjs.org"]
-        assert restored._network_group._values.get("expose_ports") == [8080]
-        assert restored._network_group._values.get("host_ports") == [5432, 6379]
+        # Compare network filter
+        assert restored.network.hostname_mode == "whitelist"
+        assert restored.network.hostname_hosts == ["github.com", "registry.npmjs.org"]
+        assert restored.network.expose_ports == [8080]
+        assert restored.network.host_ports == [5432, 6379]
 
         # Verify computed network_filter property works
         nf = restored.network_filter
@@ -345,7 +342,7 @@ class TestValidateConfig:
         warnings = validate_config(config)
         assert any("dev_mode" in w for w in warnings)
         # Should be fixed to minimal
-        assert config.filesystem.dev_mode == "minimal"
+        assert config.vfs.dev_mode == "minimal"
 
     def test_valid_dev_modes(self):
         """Valid dev_modes produce no warnings."""
@@ -575,40 +572,40 @@ class TestProfileSecurityValidation:
 
         # /etc/passwd newline injection / traversal in username
         cfg_user = SandboxConfig(command=["bash"])
-        cfg_user._user_group.set("username", "bob:x:0:0::/root:/bin/sh\nevil")
+        cfg_user.user.username = "bob:x:0:0::/root:/bin/sh\nevil"
         with pytest.raises(ProfileValidationError, match="Invalid username"):
             validate_config(cfg_user)
 
         cfg_user2 = SandboxConfig(command=["bash"])
-        cfg_user2._user_group.set("username", "../etc")
+        cfg_user2.user.username = "../etc"
         with pytest.raises(ProfileValidationError, match="Invalid username"):
             validate_config(cfg_user2)
 
         # Invalid hostname
         cfg_host = SandboxConfig(command=["bash"])
-        cfg_host._hostname_group.set("custom_hostname", "bad host;id")
+        cfg_host.hostname.custom_hostname = "bad host;id"
         with pytest.raises(ProfileValidationError, match="Invalid hostname"):
             validate_config(cfg_host)
 
         # Invalid tmpfs_size
         cfg_tmp = SandboxConfig(command=["bash"])
-        cfg_tmp._vfs_group.set("tmpfs_size", "100M;rm -rf /")
+        cfg_tmp.vfs.tmpfs_size = "100M;rm -rf /"
         with pytest.raises(ProfileValidationError, match="Invalid tmpfs_size"):
             validate_config(cfg_tmp)
 
         # Invalid tasks_max
         cfg_tasks = SandboxConfig(command=["bash"])
-        cfg_tasks._process_group.set("tasks_max", "512\nExecStart=/bin/sh")
+        cfg_tasks.process.tasks_max = "512\nExecStart=/bin/sh"
         with pytest.raises(ProfileValidationError, match="Invalid tasks_max"):
             validate_config(cfg_tasks)
 
         # Invalid D-Bus talk / call rules
         cfg_dbus = SandboxConfig(command=["bash"])
-        cfg_dbus._desktop_group.set("dbus_talk", ["--talk=org.freedesktop.systemd1"])
+        cfg_dbus.desktop.dbus_talk = ["--talk=org.freedesktop.systemd1"]
         with pytest.raises(ProfileValidationError, match="Invalid D-Bus"):
             validate_config(cfg_dbus)
 
         cfg_call = SandboxConfig(command=["bash"])
-        cfg_call._desktop_group.set("dbus_call", ["not-a-valid-call"])
+        cfg_call.desktop.dbus_call = ["not-a-valid-call"]
         with pytest.raises(ProfileValidationError, match="Invalid D-Bus call"):
             validate_config(cfg_call)

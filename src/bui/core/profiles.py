@@ -11,12 +11,11 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Union, get_args, get_origin, get_type_hints
 
-log = logging.getLogger(__name__)
-
 from bui.core.constants import MAX_UID_GID
-from bui.core.model import BoundDirectory, OverlayConfig, SandboxConfig
-from bui.core.model.config_group import ConfigGroup
-from bui.core.model.ui_field import ConfigBase, Field, UIField
+from bui.core.model import SandboxConfig, SectionBase
+from bui.core.paths import get_profiles_dir
+
+log = logging.getLogger(__name__)
 
 
 class ProfileValidationError(Exception):
@@ -88,19 +87,19 @@ def validate_config(config: SandboxConfig, profile_name: str | None = None) -> l
             )
 
     # Validate username (blocks /etc/passwd newline/colon injection and /home/.. traversal)
-    raw_username = config._user_group.get("username")
+    raw_username = config.user.username
     if raw_username:
         if not isinstance(raw_username, str) or validate_username(raw_username) is None:
             raise ProfileValidationError(f"{prefix}Invalid username: {raw_username!r}")
 
     # Validate custom hostname
-    raw_hostname = config._hostname_group.get("custom_hostname")
+    raw_hostname = config.hostname.custom_hostname
     if raw_hostname:
         if not isinstance(raw_hostname, str) or validate_hostname(raw_hostname) is None:
             raise ProfileValidationError(f"{prefix}Invalid hostname: {raw_hostname!r}")
 
     # Validate tmpfs size
-    raw_tmpfs_size = config._vfs_group.get("tmpfs_size")
+    raw_tmpfs_size = config.vfs.tmpfs_size
     if raw_tmpfs_size:
         if not isinstance(raw_tmpfs_size, str) or validate_tmpfs_size(raw_tmpfs_size) is None:
             raise ProfileValidationError(f"{prefix}Invalid tmpfs_size: {raw_tmpfs_size!r}")
@@ -111,14 +110,14 @@ def validate_config(config: SandboxConfig, profile_name: str | None = None) -> l
         ("memory_max", validate_memory_max),
         ("cpu_quota", validate_cpu_quota),
     ):
-        raw_val = config._process_group.get(field_name)
+        raw_val = getattr(config.process, field_name)
         if raw_val:
             if not isinstance(raw_val, str) or validator(raw_val) is None:
                 raise ProfileValidationError(f"{prefix}Invalid {field_name}: {raw_val!r}")
 
     # Validate D-Bus filter names and call rules
     for dbus_field in ("dbus_talk", "dbus_own", "dbus_see"):
-        entries = config._desktop_group.get(dbus_field) or []
+        entries = getattr(config.desktop, dbus_field) or []
         if not isinstance(entries, list):
             raise ProfileValidationError(f"{prefix}{dbus_field} must be a list")
         for entry in entries:
@@ -127,7 +126,7 @@ def validate_config(config: SandboxConfig, profile_name: str | None = None) -> l
             except DBusProxyError as e:
                 raise ProfileValidationError(f"{prefix}{e}") from e
 
-    dbus_call_entries = config._desktop_group.get("dbus_call") or []
+    dbus_call_entries = config.desktop.dbus_call or []
     if not isinstance(dbus_call_entries, list):
         raise ProfileValidationError(f"{prefix}dbus_call must be a list")
     for entry in dbus_call_entries:
@@ -182,56 +181,47 @@ def validate_config(config: SandboxConfig, profile_name: str | None = None) -> l
     return warnings
 
 # Default profiles directory
-BUI_PROFILES_DIR = Path.home() / ".config" / "bui" / "profiles"
+BUI_PROFILES_DIR = get_profiles_dir()
 
-# Fields to exclude from profile serialization
-# _system_paths_group is UI-only state - checkbox values are derived from bound_dirs
-EXCLUDE_FIELDS = {"command", "_system_paths_group", "runtime_bindings"}
+# Fields excluded from profile JSON (system_paths is UI-only, derived from bound_dirs)
+EXCLUDE_FIELDS = {"command", "system_paths", "runtime_bindings"}
 
-
-def _has_ui_fields(obj: Any) -> bool:
-    """Check if an object uses UIField/Field descriptors."""
-    cls = obj if isinstance(obj, type) else type(obj)
-    return hasattr(cls, "_ui_fields") or hasattr(cls, "_data_fields")
-
-
-def _get_all_fields(cls: type) -> dict[str, UIField | Field]:
-    """Get all UIField and Field descriptors from a class."""
-    result = {}
-    if hasattr(cls, "_ui_fields"):
-        result.update(cls._ui_fields)
-    if hasattr(cls, "_data_fields"):
-        result.update(cls._data_fields)
-    return result
+# Section attribute names on SandboxConfig mapped to their typed section attributes
+_SECTION_ATTRS = (
+    "vfs",
+    "user",
+    "namespace",
+    "hostname",
+    "process",
+    "network",
+    "desktop",
+    "environment",
+)
 
 
 def serialize(obj: Any) -> dict | list | str | int | float | bool | None:
     """Recursively serialize a config object to JSON-compatible dict."""
-    # Handle ConfigGroup objects - only serialize their _values
-    if isinstance(obj, ConfigGroup):
-        return {"_values": serialize(obj._values)}
-
-    # Handle UIField-based classes
-    if _has_ui_fields(obj) and not isinstance(obj, type):
-        result = {}
-        for name, field in _get_all_fields(type(obj)).items():
-            if name in EXCLUDE_FIELDS:
-                continue
-            value = getattr(obj, name)
-            result[name] = serialize(value)
+    if isinstance(obj, SandboxConfig):
+        result: dict[str, Any] = {
+            "bound_dirs": serialize(obj.bound_dirs),
+            "overlays": serialize(obj.overlays),
+            "drop_caps": serialize(obj.drop_caps),
+        }
+        for section in obj.persisted_sections():
+            result[section.wire_key] = {"_values": serialize(section.to_dict())}
         return result
 
-    # Handle dataclasses (for BoundDirectory, OverlayConfig, SandboxConfig)
+    if isinstance(obj, SectionBase):
+        return {"_values": serialize(obj.to_dict())}
+
     if is_dataclass(obj) and not isinstance(obj, type):
         result = {}
         for f in fields(obj):
             if f.name in EXCLUDE_FIELDS:
                 continue
-            value = getattr(obj, f.name)
-            result[f.name] = serialize(value)
+            result[f.name] = serialize(getattr(obj, f.name))
         return result
 
-    # Handle other types
     if isinstance(obj, Enum):
         return obj.value
     if isinstance(obj, Path):
@@ -247,80 +237,25 @@ def serialize(obj: Any) -> dict | list | str | int | float | bool | None:
 
 def deserialize(cls: type, data: dict, **overrides) -> Any:
     """Deserialize a dict into a config instance."""
-    # Handle SandboxConfig specially to restore group values
     if cls is SandboxConfig:
-        config = _deserialize_sandbox_config(data, **overrides)
-        return config
+        return _deserialize_sandbox_config(data, **overrides)
 
-    # Handle UIField-based classes
-    if hasattr(cls, "_ui_fields") or hasattr(cls, "_data_fields"):
-        kwargs = {}
-        all_fields = _get_all_fields(cls)
-
-        for name, field in all_fields.items():
-            if name in overrides:
-                kwargs[name] = overrides[name]
-                continue
-            if name not in data:
-                continue
-
-            value = data[name]
-            kwargs[name] = _deserialize_field_value(value, field)
-
-        return cls(**kwargs)
-
-    # Handle dataclasses
     if is_dataclass(cls):
         hints = get_type_hints(cls)
         kwargs = {}
-
         for f in fields(cls):
             if f.name in overrides:
                 kwargs[f.name] = overrides[f.name]
                 continue
             if f.name not in data:
                 continue
-
-            value = data[f.name]
-            field_type = hints.get(f.name)
-            kwargs[f.name] = _deserialize_value(value, field_type)
-
+            kwargs[f.name] = _deserialize_value(data[f.name], hints.get(f.name))
         return cls(**kwargs)
 
     raise ValueError(f"Cannot deserialize {cls}")
 
 
-def _deserialize_field_value(value: Any, field: UIField | Field) -> Any:
-    """Deserialize a value based on a UIField/Field's type."""
-    if value is None:
-        return None
-
-    field_type = field.type_
-
-    # Handle set
-    if field_type == set:
-        return set(value) if value else set()
-
-    # Handle dict
-    if field_type == dict:
-        return value if value else {}
-
-    # Handle Path
-    if field_type == Path:
-        return Path(value)
-
-    # Handle nested UIField-based class
-    if hasattr(field_type, "_ui_fields") or hasattr(field_type, "_data_fields"):
-        return deserialize(field_type, value)
-
-    # Handle nested dataclass
-    if is_dataclass(field_type):
-        return deserialize(field_type, value)
-
-    return value
-
-
-def _deserialize_value(value: Any, field_type: type) -> Any:
+def _deserialize_value(value: Any, field_type: Any) -> Any:
     """Deserialize a value based on its type hint (for dataclasses)."""
     if value is None:
         return None
@@ -328,45 +263,29 @@ def _deserialize_value(value: Any, field_type: type) -> Any:
     origin = get_origin(field_type)
     args = get_args(field_type)
 
-    # Handle Optional[X] / X | None
     if origin in (Union, types.UnionType) and args:
         non_none = [a for a in args if a is not type(None)]
         if len(non_none) == 1:
             return _deserialize_value(value, non_none[0])
 
-    # Handle Enum types
     if field_type is not None and isinstance(field_type, type) and issubclass(field_type, Enum):
         return field_type(value)
 
-    # Handle ConfigGroup - don't deserialize here, handled specially in SandboxConfig
-    if field_type is ConfigGroup:
-        return None  # Will be reconstructed by SandboxConfig.__post_init__
-
-    # Handle list[X]
     if origin is list and args:
         item_type = args[0]
         if is_dataclass(item_type):
-            return [deserialize(item_type, v) for v in value]
-        if _has_ui_fields(item_type):
             return [deserialize(item_type, v) for v in value]
         if item_type is Path:
             return [Path(v) for v in value]
         return value
 
-    # Handle set[X]
     if origin is set:
         return set(value)
 
-    # Handle Path
     if field_type is Path:
         return Path(value)
 
-    # Handle nested dataclass
     if is_dataclass(field_type):
-        return deserialize(field_type, value)
-
-    # Handle nested UIField-based class
-    if _has_ui_fields(field_type):
         return deserialize(field_type, value)
 
     return value
@@ -425,23 +344,24 @@ class Profile:
 
 
 def _deserialize_sandbox_config(data: dict, **overrides) -> SandboxConfig:
-    """Deserialize a SandboxConfig from data."""
+    """Deserialize a ``SandboxConfig`` from JSON dict data.
+
+    Accepts both the canonical on-disk wire format (``{"_vfs_group": {"_values": ...}}``)
+    and flat section keys (``{"vfs": {...}}``).
+    """
     hints = get_type_hints(SandboxConfig)
-    kwargs = {}
+    top_fields = {"command", "bound_dirs", "overlays", "drop_caps"}
+    kwargs: dict[str, Any] = {}
 
     for f in fields(SandboxConfig):
+        if f.name not in top_fields:
+            continue
         if f.name in overrides:
             kwargs[f.name] = overrides[f.name]
             continue
         if f.name not in data:
             continue
-        # Skip group fields - they'll be restored separately
-        if f.name.startswith("_") and f.name.endswith("_group"):
-            continue
-
-        value = data[f.name]
-        field_type = hints.get(f.name)
-        kwargs[f.name] = _deserialize_value(value, field_type)
+        kwargs[f.name] = _deserialize_value(data[f.name], hints.get(f.name))
 
     config = SandboxConfig(**kwargs)
     _restore_group_values(config, data)
@@ -449,33 +369,15 @@ def _deserialize_sandbox_config(data: dict, **overrides) -> SandboxConfig:
 
 
 def _restore_group_values(config: SandboxConfig, data: dict) -> None:
-    """Restore ConfigGroup values from serialized data."""
-    # Note: _system_paths_group is NOT restored - it's UI-only state
-    # Checkbox states are derived from bound_dirs when loading a profile
-    group_fields = [
-        ("_vfs_group", config._vfs_group),
-        ("_user_group", config._user_group),
-        ("_isolation_group", config._isolation_group),
-        ("_hostname_group", config._hostname_group),
-        ("_process_group", config._process_group),
-        ("_network_group", config._network_group),
-        ("_desktop_group", config._desktop_group),
-        ("_environment_group", config._environment_group),
-    ]
-
-    for field_name, group in group_fields:
-        if field_name in data and isinstance(data[field_name], dict):
-            group_data = data[field_name]
-            if "_values" in group_data:
-                for key, value in group_data["_values"].items():
-                    # Handle sets (serialized as lists)
-                    if isinstance(value, list) and key in ("keep_env_vars", "unset_env_vars"):
-                        value = set(value)
-                    # For lists, mutate in-place to preserve shared references
-                    # (UI widgets may hold the same list object)
-                    existing = group._values.get(key)
-                    if isinstance(existing, list) and isinstance(value, list):
-                        existing.clear()
-                        existing.extend(value)
-                    else:
-                        group.set(key, value)
+    """Restore typed section values from serialized profile data."""
+    for attr in _SECTION_ATTRS:
+        section: SectionBase = getattr(config, attr)
+        raw = None
+        for key in (section.wire_key, attr, section.section_name):
+            if key in data and isinstance(data[key], dict):
+                raw = data[key]
+                break
+        if raw is None:
+            continue
+        values = raw["_values"] if "_values" in raw and isinstance(raw["_values"], dict) else raw
+        section.apply_dict(values)

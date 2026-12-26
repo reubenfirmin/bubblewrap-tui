@@ -190,7 +190,7 @@ class TestDetachedLaunchLogsAndCli:
         """Regression (#169): strip ANSI/OSC from logs/process trees; redact --setenv in launch.log."""
         from bui.core.fileutils import sanitize_terminal_text
         from bui.core.process_runner import redact_command_for_log
-        from bui.core.runtime.inspector import ProcessInfo, render_process_tree
+        from bui.core.runtime import ProcessInfo, render_process_tree
 
         assert sanitize_terminal_text("ok\x1b]52;c;YmFk\x07\x1b[31mhi\x1b[0m\x00") == "okhi "
         tree = render_process_tree([
@@ -270,7 +270,6 @@ class TestDetachedLaunchLogsAndCli:
                     lambda c, fm: ["bwrap", "--", *c.command],
                     "chrome",
                     [],
-                    None,
                     detach=True,
                     log_path=log_path,
                 )

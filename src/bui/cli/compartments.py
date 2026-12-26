@@ -21,8 +21,8 @@ from bui.core.compartments import (
 from bui.core.model import BoundDirectory
 
 
-def handle_compartment_command(argv: list[str], base_dir: Path | None = None) -> None:
-    """Handle ``bui compartment <action> ...`` subcommands."""
+def _create_compartment_parser() -> argparse.ArgumentParser:
+    """Build the argument parser for ``bui compartment``."""
     parser = argparse.ArgumentParser(
         prog="bui compartment",
         description="Manage Qubes-style isolated compartments.",
@@ -57,102 +57,123 @@ def handle_compartment_command(argv: list[str], base_dir: Path | None = None) ->
     p_destroy = sub.add_parser("destroy", help="Delete a compartment and its tracked launchers")
     p_destroy.add_argument("name", help="Compartment name")
 
-    args = parser.parse_args(argv)
+    return parser
 
+
+def _cmd_create(args: argparse.Namespace, base_dir: Path | None) -> None:
+    bound_dirs = [
+        BoundDirectory(path=Path(p).expanduser().resolve(), readonly=True)
+        for p in args.bind
+    ] + [
+        BoundDirectory(path=Path(p).expanduser().resolve(), readonly=False)
+        for p in args.bind_rw
+    ]
+    env_vars: dict[str, str] = {}
+    for spec in args.bind_env:
+        if "=" not in spec:
+            print(f"Error: Invalid --bind-env value {spec!r} (expected VAR=VALUE)", file=sys.stderr)
+            sys.exit(1)
+        k, v = spec.split("=", 1)
+        env_vars[k] = v
+    comp = create_compartment(
+        args.name,
+        policy=args.policy,
+        color=args.color,
+        disposable=args.disposable,
+        bound_dirs=bound_dirs,
+        env_vars=env_vars,
+        description=args.description,
+        base_dir=base_dir,
+    )
+    mode = "disposable (tmpfs)" if comp.disposable else f"persistent ({comp.get_home_dir(base_dir)})"
+    print(f"Created compartment '{comp.name}' [policy={comp.policy}, color={comp.color}, home={mode}]")
+
+
+def _cmd_list(args: argparse.Namespace, base_dir: Path | None) -> None:
+    comps = list_compartments(base_dir=base_dir)
+    if args.as_json:
+        print(json.dumps([c.to_dict() for c in comps], indent=2))
+        return
+    if not comps:
+        print("No compartments found")
+        return
+    print("Compartments:")
+    for comp in comps:
+        kind = "disposable" if comp.disposable else "persistent"
+        print(f"  {comp.name}  [{comp.color}]  policy={comp.policy}  ({kind})")
+
+
+def _cmd_show(args: argparse.Namespace, base_dir: Path | None) -> None:
+    comp = load_compartment(args.name, base_dir=base_dir)
+    secret_keys = list_compartment_secret_keys(comp.name, base_dir=base_dir)
+    if args.as_json:
+        payload = comp.to_dict()
+        payload["secret_keys"] = secret_keys
+        print(json.dumps(payload, indent=2))
+        return
+    print(f"Compartment: {comp.name}")
+    print(f"  policy:      {comp.policy}")
+    print(f"  color:       {comp.color}")
+    print(f"  disposable:  {comp.disposable}")
+    if not comp.disposable:
+        print(f"  home:        {comp.get_home_dir(base_dir)}")
+    if comp.description:
+        print(f"  description: {comp.description}")
+    if comp.bound_dirs:
+        print("  bound_dirs:")
+        for bd in comp.bound_dirs:
+            print(f"    - {bd}")
+    if comp.env_vars:
+        print(f"  env_vars:    {', '.join(sorted(comp.env_vars))}")
+    if secret_keys:
+        print(f"  secrets:     {', '.join(secret_keys)}")
+    if comp.launchers.desktop_entries:
+        print(f"  desktop:     {', '.join(comp.launchers.desktop_entries)}")
+    if comp.launchers.shims:
+        print(f"  shims:       {', '.join(comp.launchers.shims)}")
+
+
+def _cmd_clone(args: argparse.Namespace, base_dir: Path | None) -> None:
+    comp = clone_compartment(
+        args.src,
+        args.dst,
+        copy_home=not args.no_copy_home,
+        base_dir=base_dir,
+    )
+    print(f"Cloned compartment '{args.src}' -> '{comp.name}'")
+
+
+def _cmd_reset(args: argparse.Namespace, base_dir: Path | None) -> None:
+    reset_compartment(args.name, base_dir=base_dir)
+    print(f"Reset home directory for compartment '{args.name}'")
+
+
+def _cmd_destroy(args: argparse.Namespace, base_dir: Path | None) -> None:
+    summary = destroy_compartment(args.name, base_dir=base_dir)
+    for item in (
+        summary["removed_shims"]
+        + summary["removed_desktop_entries"]
+        + summary.get("removed_icons", [])
+        + summary["removed_dir"]
+    ):
+        print(f"Removed: {item}")
+
+
+_COMPARTMENT_HANDLERS = {
+    "create": _cmd_create,
+    "list": _cmd_list,
+    "show": _cmd_show,
+    "clone": _cmd_clone,
+    "reset": _cmd_reset,
+    "destroy": _cmd_destroy,
+}
+
+
+def handle_compartment_command(argv: list[str], base_dir: Path | None = None) -> None:
+    """Handle ``bui compartment <action> ...`` subcommands."""
+    args = _create_compartment_parser().parse_args(argv)
     try:
-        if args.action == "create":
-            bound_dirs = [
-                BoundDirectory(path=Path(p).expanduser().resolve(), readonly=True)
-                for p in args.bind
-            ] + [
-                BoundDirectory(path=Path(p).expanduser().resolve(), readonly=False)
-                for p in args.bind_rw
-            ]
-            env_vars: dict[str, str] = {}
-            for spec in args.bind_env:
-                if "=" not in spec:
-                    print(f"Error: Invalid --bind-env value {spec!r} (expected VAR=VALUE)", file=sys.stderr)
-                    sys.exit(1)
-                k, v = spec.split("=", 1)
-                env_vars[k] = v
-            comp = create_compartment(
-                args.name,
-                policy=args.policy,
-                color=args.color,
-                disposable=args.disposable,
-                bound_dirs=bound_dirs,
-                env_vars=env_vars,
-                description=args.description,
-                base_dir=base_dir,
-            )
-            mode = "disposable (tmpfs)" if comp.disposable else f"persistent ({comp.get_home_dir(base_dir)})"
-            print(f"Created compartment '{comp.name}' [policy={comp.policy}, color={comp.color}, home={mode}]")
-
-        elif args.action == "list":
-            comps = list_compartments(base_dir=base_dir)
-            if args.as_json:
-                print(json.dumps([c.to_dict() for c in comps], indent=2))
-                return
-            if not comps:
-                print("No compartments found")
-                return
-            print("Compartments:")
-            for c in comps:
-                kind = "disposable" if c.disposable else "persistent"
-                print(f"  {c.name}  [{c.color}]  policy={c.policy}  ({kind})")
-
-        elif args.action == "show":
-            comp = load_compartment(args.name, base_dir=base_dir)
-            secret_keys = list_compartment_secret_keys(comp.name, base_dir=base_dir)
-            if args.as_json:
-                payload = comp.to_dict()
-                payload["secret_keys"] = secret_keys
-                print(json.dumps(payload, indent=2))
-                return
-            print(f"Compartment: {comp.name}")
-            print(f"  policy:      {comp.policy}")
-            print(f"  color:       {comp.color}")
-            print(f"  disposable:  {comp.disposable}")
-            if not comp.disposable:
-                print(f"  home:        {comp.get_home_dir(base_dir)}")
-            if comp.description:
-                print(f"  description: {comp.description}")
-            if comp.bound_dirs:
-                print("  bound_dirs:")
-                for bd in comp.bound_dirs:
-                    print(f"    - {bd}")
-            if comp.env_vars:
-                print(f"  env_vars:    {', '.join(sorted(comp.env_vars))}")
-            if secret_keys:
-                print(f"  secrets:     {', '.join(secret_keys)}")
-            if comp.launchers.desktop_entries:
-                print(f"  desktop:     {', '.join(comp.launchers.desktop_entries)}")
-            if comp.launchers.shims:
-                print(f"  shims:       {', '.join(comp.launchers.shims)}")
-
-        elif args.action == "clone":
-            comp = clone_compartment(
-                args.src,
-                args.dst,
-                copy_home=not args.no_copy_home,
-                base_dir=base_dir,
-            )
-            print(f"Cloned compartment '{args.src}' -> '{comp.name}'")
-
-        elif args.action == "reset":
-            reset_compartment(args.name, base_dir=base_dir)
-            print(f"Reset home directory for compartment '{args.name}'")
-
-        elif args.action == "destroy":
-            summary = destroy_compartment(args.name, base_dir=base_dir)
-            for item in (
-                summary["removed_shims"]
-                + summary["removed_desktop_entries"]
-                + summary.get("removed_icons", [])
-                + summary["removed_dir"]
-            ):
-                print(f"Removed: {item}")
-
+        _COMPARTMENT_HANDLERS[args.action](args, base_dir)
     except CompartmentError as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)

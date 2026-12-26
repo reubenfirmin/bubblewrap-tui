@@ -10,9 +10,10 @@ from typing import Any
 from bui.core.fileutils import utc_now_iso
 from bui.core.model.bound_directory import BoundDirectory
 from bui.core.net.utils import parse_expose_port_spec
+from bui.core.paths import get_compartments_dir
 
 # Base storage directory for compartments
-BUI_COMPARTMENTS_DIR = Path.home() / ".local" / "state" / "bui" / "compartments"
+BUI_COMPARTMENTS_DIR = get_compartments_dir()
 
 # Qubes-inspired color palette for visual identification
 COMPARTMENT_COLORS: tuple[str, ...] = (

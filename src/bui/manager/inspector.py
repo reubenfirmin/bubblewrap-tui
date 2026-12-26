@@ -1,4 +1,4 @@
-"""Compartment Inspector screen for bui-manager (T11, T13, T18).
+"""Compartment Inspector screen for the bui Compartment Manager (T11, T13, T18).
 
 Thin orchestrator composing five self-contained tab widgets from
 ``bui.manager.tabs`` and coordinating live polling, status updates, and

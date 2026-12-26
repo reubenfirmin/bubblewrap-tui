@@ -22,20 +22,7 @@ from bui.core.compartments.model import (
 )
 from bui.core.fileutils import atomic_write_json, safe_rmtree
 from bui.core.model.bound_directory import BoundDirectory
-
-_SHIM_MARKER_PREFIX = "# bui-managed-shim:"
-
-
-def _is_managed_shim_file(path: Path) -> bool:
-    """Return True if ``path`` is a text script carrying the bui shim marker."""
-    if not path.exists() or path.is_dir():
-        return False
-    try:
-        with path.open("rb") as f:
-            head = f.read(512)
-        return _SHIM_MARKER_PREFIX in head.decode("utf-8", errors="ignore")
-    except OSError:
-        return False
+from bui.core.paths import get_applications_dir, get_bin_dir, get_icons_dir
 
 
 def create_compartment(
@@ -153,17 +140,18 @@ def _stop_running_compartment_instances(
     running_dir: Path | None = None,
 ) -> None:
     """Stop any live running instances of ``name`` before destructive reset/destroy."""
-    try:
-        from bui.core.runtime.inspector import kill_instance
-        from bui.core.runtime.registry import get_running_instances_for
+    from bui.core.detection import RuntimeDirError
+    from bui.core.runtime.lifecycle import RuntimeControlError, kill_instance
+    from bui.core.runtime.registry import get_running_instances_for
 
+    try:
         matches = get_running_instances_for(name, running_dir=running_dir)
-    except Exception:
+    except (OSError, RuntimeDirError):
         return
     for inst in matches:
         try:
             kill_instance(inst, running_dir=running_dir)
-        except Exception:
+        except (RuntimeControlError, OSError):
             pass
 
 
@@ -242,26 +230,20 @@ def destroy_compartment(
     running_dir: Path | None = None,
 ) -> dict[str, list[str]]:
     """Destroy a compartment, stopping running instances and removing launchers and state."""
+    from bui.core.desktop.shims import is_bui_shim
+
     compartment = load_compartment(name, base_dir=base_dir)
     _stop_running_compartment_instances(compartment.name, running_dir=running_dir)
-    bin_root = bin_dir if bin_dir is not None else (Path.home() / ".local" / "bin")
-    apps_root = (
-        applications_dir
-        if applications_dir is not None
-        else (Path.home() / ".local" / "share" / "applications")
-    )
-    icons_root = (
-        icons_dir
-        if icons_dir is not None
-        else (Path.home() / ".local" / "share" / "icons" / "bui")
-    )
+    bin_root = bin_dir if bin_dir is not None else get_bin_dir()
+    apps_root = applications_dir if applications_dir is not None else get_applications_dir()
+    icons_root = icons_dir if icons_dir is not None else get_icons_dir()
 
     removed_shims: list[str] = []
     for shim_name in compartment.launchers.shims:
         if "/" in shim_name or "\\" in shim_name or shim_name in ("", ".", ".."):
             continue
         shim_path = bin_root / shim_name
-        if shim_path.exists() and _is_managed_shim_file(shim_path):
+        if shim_path.exists() and is_bui_shim(shim_path):
             shim_path.unlink()
             removed_shims.append(str(shim_path))
 

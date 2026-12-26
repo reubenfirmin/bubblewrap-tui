@@ -223,7 +223,7 @@ class TestRuntimeRegistry:
     def test_registry_validation_pid_starttime_and_private_fallback(self, tmp_path, monkeypatch):
         """Regression (#164): reject bad units/IDs, detect PID reuse via starttime, avoid /tmp fallback."""
         from bui.core.detection import RuntimeDirError
-        from bui.core.runtime.inspector import RuntimeControlError, kill_instance
+        from bui.core.runtime.lifecycle import RuntimeControlError, kill_instance
         from bui.core.runtime.registry import get_running_dir, read_pid_starttime
 
         # Reject invalid instance_id, non-bui systemd unit, and path traversal in sockets
@@ -315,7 +315,6 @@ class TestExecuteSandboxRuntimeIntegration:
                     lambda cfg, files: cfg.build_command(files),
                     "work",
                     [],
-                    None,
                     use_pty=False,
                 )
 
@@ -356,7 +355,6 @@ class TestExecuteSandboxRuntimeIntegration:
                     lambda cfg, files: cfg.build_command(files),
                     "chrome",
                     [],
-                    None,
                     detach=True,
                 )
 
@@ -397,7 +395,6 @@ class TestExecuteSandboxRuntimeIntegration:
                     lambda cfg, files: cfg.build_command(files),
                     "pi",
                     [],
-                    None,
                     use_pty=False,
                 )
 

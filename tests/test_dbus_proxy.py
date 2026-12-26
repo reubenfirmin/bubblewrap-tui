@@ -249,7 +249,6 @@ class TestDBusProxySessionLifecycle:
                     lambda cfg, files: cfg.build_command(files),
                     None,
                     [],
-                    None,
                 )
 
         assert exc.value.code == 0
@@ -280,7 +279,6 @@ class TestDBusProxySessionLifecycle:
                     lambda cfg, files: cfg.build_command(files),
                     None,
                     [],
-                    None,
                     detach=True,
                 )
 
@@ -305,6 +303,6 @@ class TestDBusProxySessionLifecycle:
         assert cloned.dbus_talk == ["org.mpris.MediaPlayer2.*"]
 
         apply_compartment_to_config(untrusted_config, reloaded, base_dir=tmp_path)
-        assert "org.mpris.MediaPlayer2.*" in untrusted_config._desktop_group.get("dbus_talk")
-        assert "com.example.AI" in untrusted_config._desktop_group.get("dbus_own")
-        assert "org.freedesktop.Secrets" in untrusted_config._desktop_group.get("dbus_see")
+        assert "org.mpris.MediaPlayer2.*" in untrusted_config.desktop.dbus_talk
+        assert "com.example.AI" in untrusted_config.desktop.dbus_own
+        assert "org.freedesktop.Secrets" in untrusted_config.desktop.dbus_see

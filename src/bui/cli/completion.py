@@ -131,8 +131,11 @@ def complete_words(
                     "--bind-cwd",
                     "--no-bind-cwd",
                     "--detach",
+                    "--refresh",
+                    "--install-desktop",
                     "--list-profiles",
                     "--clean",
+                    "--version",
                     "--help",
                 )
             )
@@ -187,11 +190,11 @@ def complete_words(
         if action in ("set", "list", "remove", "rm", "unset") and cword == 3:
             return _filter(_compartment_names(base_dir))
         if action in ("remove", "rm", "unset") and cword == 4:
-            from bui.core.compartments import list_compartment_secret_keys
+            from bui.core.compartments import CompartmentError, list_compartment_secret_keys
 
             try:
                 return _filter(list_compartment_secret_keys(words[3], base_dir=base_dir))
-            except Exception:
+            except (CompartmentError, OSError):
                 return []
         return []
 

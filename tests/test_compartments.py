@@ -495,9 +495,8 @@ class TestCompartmentCLI:
             )
             mock_exec.assert_called_once()
             exec_args = mock_exec.call_args[0]
-            cfg, _file_map, _build_fn, name, overlay_dirs, ephem = exec_args
+            cfg, _file_map, _build_fn, name, overlay_dirs = exec_args
             assert name == "pi"
-            assert ephem is None
             assert overlay_dirs == [tmp_path / "pi" / "home"]
             assert str(tmp_path / "pi" / "home") in cfg.build_command()
 
@@ -528,9 +527,9 @@ class TestCompartmentCLI:
             ),
             running_dir=rdir,
         )
-        with patch("bui.core.runtime.inspector.kill_instance") as mock_kill:
+        with patch("bui.core.runtime.lifecycle.kill_instance") as mock_kill:
             reset_compartment("fifo-box", base_dir=tmp_path, running_dir=rdir)
             mock_kill.assert_called_once()
-        with patch("bui.core.runtime.inspector.kill_instance") as mock_kill2:
+        with patch("bui.core.runtime.lifecycle.kill_instance") as mock_kill2:
             destroy_compartment("fifo-box", base_dir=tmp_path, running_dir=rdir)
             mock_kill2.assert_called_once()

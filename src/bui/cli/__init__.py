@@ -2,9 +2,12 @@
 
 Subcommand handlers live in focused submodules:
 - ``bui.cli.compartments``: ``bui compartment``
+- ``bui.cli.completion``: ``bui completion`` & ``bui __complete``
 - ``bui.cli.desktop``: ``bui desktop`` & ``bui shim``
-- ``bui.cli.runtime``: ``bui ps``, ``bui top``, ``bui pause|resume|kill``, ``bui shell``
 - ``bui.cli.net``: ``bui net``
+- ``bui.cli.profiles``: ``bui profile``
+- ``bui.cli.runtime``: ``bui ps``, ``bui top``, ``bui pause|resume|kill``, ``bui shell``, ``bui logs``
+- ``bui.cli.secrets``: ``bui secret``
 
 Profile & compartment execution delegates directly to ``bui.core.launch``.
 """
@@ -38,6 +41,7 @@ from bui.core.default_profiles import list_profiles
 from bui.core.fileutils import clean_temp_files
 from bui.core.launch import (
     _build_bwrap_command,
+    add_common_launch_args,
     load_profile,
     print_error_box,
     run_compartment_command,
@@ -98,6 +102,7 @@ class ParsedArgs:
     use_pty: bool = True
     quiet: bool = False
     open_manager: bool = False
+    refresh_interval: float = 2.0
 
 
 class BuiHelpFormatter(argparse.RawDescriptionHelpFormatter):
@@ -109,7 +114,8 @@ class BuiHelpFormatter(argparse.RawDescriptionHelpFormatter):
             f"Version: {BUI_VERSION}",
             "",
             "Core:",
-            "  bui                                   Open Qubes-style Compartment Manager TUI",
+            "  bui [--refresh SEC]                   Open Qubes-style Compartment Manager TUI",
+            "  bui --install-desktop                 Install desktop menu shortcut for Compartment Manager",
             "  bui shell [compartment]               Open a shell in a compartment (picker if omitted)",
             "  bui profile [name|list|show|delete]   Open Profile Editor TUI or manage profiles",
             "  bui -- <command> [args...]            Open interactive policy TUI for an ephemeral command",
@@ -202,19 +208,14 @@ def create_parser() -> argparse.ArgumentParser:
         prog="bui",
         formatter_class=BuiHelpFormatter,
         add_help=True,
+        allow_abbrev=False,
     )
 
-    parser.add_argument("--compartment", "-c", metavar="NAME", help=argparse.SUPPRESS)
-    parser.add_argument("--profile", metavar="NAME", help=argparse.SUPPRESS)
-    parser.add_argument("--bind", "--bind-dir", metavar="PATH", action="append", default=[], help=argparse.SUPPRESS)
-    parser.add_argument("--bind-rw", metavar="PATH", action="append", default=[], help=argparse.SUPPRESS)
-    parser.add_argument("--bind-cwd", action="store_true", default=None, help=argparse.SUPPRESS)
-    parser.add_argument("--no-bind-cwd", dest="bind_cwd", action="store_false", help=argparse.SUPPRESS)
-    parser.add_argument("--bind-env", metavar="VAR=VALUE", action="append", default=[], help=argparse.SUPPRESS)
-    parser.add_argument("--detach", "-d", action="store_true", help=argparse.SUPPRESS)
-    parser.add_argument("--no-pty", action="store_true", help=argparse.SUPPRESS)
-    parser.add_argument("--quiet", "-q", action="store_true", help=argparse.SUPPRESS)
+    add_common_launch_args(parser, suppress_help=True)
 
+    parser.add_argument("--version", action="version", version=f"bui {BUI_VERSION}", help=argparse.SUPPRESS)
+    parser.add_argument("--refresh", type=float, default=None, metavar="SECONDS", help=argparse.SUPPRESS)
+    parser.add_argument("--install-desktop", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--list-profiles", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--clean", action="store_true", help=argparse.SUPPRESS)
 
@@ -289,6 +290,13 @@ def parse_args() -> ParsedArgs:
 
     args = parser.parse_args(bui_args)
 
+    if args.install_desktop:
+        from bui.core.desktop import install_manager_desktop_entry
+
+        path = install_manager_desktop_entry()
+        print(f"Installed desktop entry: {path}")
+        sys.exit(0)
+
     if args.list_profiles:
         list_profiles()
         sys.exit(0)
@@ -299,6 +307,16 @@ def parse_args() -> ParsedArgs:
 
     command = command_args if command_args else args.command
     if not command:
+        if args.refresh is not None and not args.compartment and not args.profile:
+            return ParsedArgs(
+                command=[],
+                profile_path=None,
+                bind_cwd=False,
+                bind_paths=[],
+                bind_env=[],
+                open_manager=True,
+                refresh_interval=args.refresh,
+            )
         parser.print_help()
         sys.exit(0)
 
@@ -339,39 +357,37 @@ def main() -> None:
     if args.open_manager:
         from bui.manager.app import CompartmentManagerApp
 
-        CompartmentManagerApp().run()
+        CompartmentManagerApp(refresh_interval=args.refresh_interval).run()
         sys.exit(0)
 
     if args.compartment_name:
-        comp_kwargs: dict[str, object] = {
-            "compartment_name": args.compartment_name,
-            "command": args.command,
-            "profile_override": args.profile_path,
-            "bind_cwd": args.bind_cwd_explicit,
-            "bind_paths": args.bind_paths,
-            "bind_rw_paths": args.bind_rw_paths,
-            "bind_env": args.bind_env,
-            "detach": args.detach,
-            "use_pty": args.use_pty,
-            "quiet": args.quiet,
-        }
-        run_compartment_command(**comp_kwargs)  # type: ignore[arg-type]
+        run_compartment_command(
+            compartment_name=args.compartment_name,
+            command=args.command,
+            profile_override=args.profile_path,
+            bind_cwd=args.bind_cwd_explicit,
+            bind_paths=args.bind_paths,
+            bind_rw_paths=args.bind_rw_paths,
+            bind_env=args.bind_env,
+            detach=args.detach,
+            use_pty=args.use_pty,
+            quiet=args.quiet,
+        )
         return
 
     if args.profile_path:
-        prof_kwargs: dict[str, object] = {
-            "profile_path": args.profile_path,
-            "command": args.command,
-            "bind_cwd": args.bind_cwd,
-            "bind_paths": args.bind_paths,
-            "bind_rw_paths": args.bind_rw_paths,
-            "bind_env": args.bind_env,
-            "detach": args.detach,
-            "use_pty": args.use_pty,
-            "quiet": args.quiet,
-            "execute_fn": execute_sandbox,
-        }
-        run_profile_command(**prof_kwargs)  # type: ignore[arg-type]
+        run_profile_command(
+            profile_path=args.profile_path,
+            command=args.command,
+            bind_cwd=args.bind_cwd,
+            bind_paths=args.bind_paths,
+            bind_rw_paths=args.bind_rw_paths,
+            bind_env=args.bind_env,
+            detach=args.detach,
+            use_pty=args.use_pty,
+            quiet=args.quiet,
+            execute_fn=execute_sandbox,
+        )
         return
 
     # Otherwise show TUI for configuration (lazy-import textual only when needed)
@@ -393,7 +409,6 @@ def main() -> None:
             _build_bwrap_command,
             sandbox_name=None,
             overlay_dirs=[],
-            ephemeral_sandbox_dir=None,
         )
     else:
         print("Cancelled.")

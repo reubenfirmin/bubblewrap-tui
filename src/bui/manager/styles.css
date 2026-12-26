@@ -205,6 +205,14 @@ ProcessesTab, NetworkTab, AppsTab, StorageTab, SecretsTab, PolicyTab {
     height: 1fr;
 }
 
+ListeningPortsPanel {
+    height: auto;
+}
+
+DnsLogPanel {
+    height: 1fr;
+}
+
 #proc-table, #dns-log-table, #launchers-table, #mounts-table, #secrets-table {
     height: 1fr;
     border: solid $primary-darken-2;
@@ -315,10 +323,38 @@ ProcessesTab, NetworkTab, AppsTab, StorageTab, SecretsTab, PolicyTab {
 }
 
 .policy-editor-modal {
-    width: 90%;
-    height: 90%;
+    width: 92%;
+    max-width: 96%;
+    height: 92%;
+    max-height: 96%;
 }
 
-#policy-editor-scroll {
+#policy-editor-tabs {
     height: 1fr;
+}
+
+#policy-editor-status {
+    width: 1fr;
+    height: 100%;
+    content-align: left middle;
+    color: $accent;
+}
+
+/* Responsive layout adjustments (#17) */
+.narrow .modal-two-col {
+    layout: vertical;
+}
+
+.narrow .modal-col {
+    width: 100%;
+    margin-right: 0;
+}
+
+.narrow #action-bar {
+    margin: 1 1 0 1;
+}
+
+.narrow #action-bar Button {
+    min-width: 5;
+    margin-right: 0;
 }

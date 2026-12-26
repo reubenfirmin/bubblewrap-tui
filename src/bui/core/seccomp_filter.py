@@ -193,7 +193,7 @@ def build_seccomp_filter(
     if hasattr(seccomp, "Attr") and hasattr(seccomp.Attr, "ACT_BADARCH"):
         try:
             f.set_attr(seccomp.Attr.ACT_BADARCH, seccomp.KILL)
-        except Exception:
+        except (OSError, ValueError, RuntimeError):
             pass
 
     # Block specific syscalls with EPERM

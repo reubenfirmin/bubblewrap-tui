@@ -295,7 +295,7 @@ class TestRuntimeCLI:
         assert (cg_dir / "cgroup.freeze").read_text().strip() == "0"
 
         # bui kill
-        with patch("bui.core.runtime.inspector.os.kill"):
+        with patch("bui.core.runtime.lifecycle.os.kill"):
             cli.handle_lifecycle_command("kill", ["pi"], running_dir=rdir, proc_root=proc_root)
         assert "Killed pi" in capsys.readouterr().out
         assert not (rdir / "abcd.json").exists()

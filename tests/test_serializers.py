@@ -3,30 +3,39 @@
 import pytest
 
 from bui.core.model.serializers import isolation_to_args, isolation_to_summary, network_to_summary, process_to_summary
-from bui.core.model.config_group import ConfigGroup
+from bui.core.model.sections import EnvironmentConfig, IsolationConfig, NetworkConfig, ProcessConfig
 from bui.core.model.network_filter import NetworkFilter, NetworkMode, FilterMode
 
 
 class TestProcessToSummary:
     """Tests for process_to_summary function."""
 
-    def _make_process_group(self, **kwargs) -> ConfigGroup:
-        """Create a process group with given settings."""
-        group = ConfigGroup(name="process", title="Process", items=[])
-        for key, value in kwargs.items():
-            group.set(key, value)
-        return group
+    def _make_process_group(self, **kwargs) -> ProcessConfig:
+        """Create a process section with explicit overrides (other flags disabled)."""
+        defaults = {
+            "die_with_parent": False,
+            "new_session": False,
+            "as_pid_1": False,
+            "chdir": "",
+        }
+        defaults.update(kwargs)
+        return ProcessConfig(**defaults)
 
-    def _make_isolation_group(self, **kwargs) -> ConfigGroup:
-        """Create an isolation group with given settings."""
-        group = ConfigGroup(name="isolation", title="Isolation", items=[])
-        for key, value in kwargs.items():
-            group.set(key, value)
-        return group
+    def _make_isolation_group(self, **kwargs) -> IsolationConfig:
+        """Create an isolation section with explicit overrides."""
+        defaults = {
+            "unshare_pid": False,
+            "unshare_ipc": False,
+            "unshare_cgroup": False,
+            "disable_userns": False,
+            "enable_seccomp": False,
+            "seccomp_strict": False,
+        }
+        defaults.update(kwargs)
+        return IsolationConfig(**defaults)
 
-    def _make_env_group(self) -> ConfigGroup:
-        """Create a minimal environment group."""
-        return ConfigGroup(name="env", title="Environment", items=[])
+    def _make_env_group(self) -> EnvironmentConfig:
+        return EnvironmentConfig()
 
     def test_as_pid_1_shows_auto_enabled_when_unshare_pid_false(self):
         """When as_pid_1 is set and unshare_pid is not, summary should indicate auto-enabled."""
@@ -104,12 +113,8 @@ class TestProcessToSummary:
 class TestNetworkToSummary:
     """Tests for network_to_summary function."""
 
-    def _make_network_group(self, **kwargs) -> ConfigGroup:
-        """Create a network group with given settings."""
-        group = ConfigGroup(name="network", title="Network", items=[])
-        for key, value in kwargs.items():
-            group.set(key, value)
-        return group
+    def _make_network_group(self, **kwargs) -> NetworkConfig:
+        return NetworkConfig(**kwargs)
 
     def test_share_net_full_access(self):
         """share_net shows full access."""
@@ -264,21 +269,8 @@ class TestNetworkFilterSummary:
 class TestIsolationToArgs:
     """Tests for isolation_to_args — ensures seccomp flags are NOT emitted as placeholders."""
 
-    def _make_isolation_group(self, **kwargs) -> ConfigGroup:
-        """Create an isolation group with real field items."""
-        from bui.core.model.fields.isolation import (
-            unshare_pid, unshare_ipc, unshare_cgroup,
-            disable_userns, enable_seccomp, seccomp_strict,
-        )
-        group = ConfigGroup(
-            name="isolation",
-            title="Isolation",
-            items=[unshare_pid, unshare_ipc, unshare_cgroup,
-                   disable_userns, enable_seccomp, seccomp_strict],
-        )
-        for key, value in kwargs.items():
-            group.set(key, value)
-        return group
+    def _make_isolation_group(self, **kwargs) -> IsolationConfig:
+        return IsolationConfig(**kwargs)
 
     def test_seccomp_enabled_does_not_emit_seccomp_flag(self):
         """enable_seccomp should NOT produce --seccomp in serialized args (handled at exec time)."""
@@ -359,21 +351,8 @@ class TestIsolationToArgs:
 class TestIsolationToSummary:
     """Tests for isolation_to_summary — seccomp shows in summary text."""
 
-    def _make_isolation_group(self, **kwargs) -> ConfigGroup:
-        """Create an isolation group with real field items."""
-        from bui.core.model.fields.isolation import (
-            unshare_pid, unshare_ipc, unshare_cgroup,
-            disable_userns, enable_seccomp, seccomp_strict,
-        )
-        group = ConfigGroup(
-            name="isolation",
-            title="Isolation",
-            items=[unshare_pid, unshare_ipc, unshare_cgroup,
-                   disable_userns, enable_seccomp, seccomp_strict],
-        )
-        for key, value in kwargs.items():
-            group.set(key, value)
-        return group
+    def _make_isolation_group(self, **kwargs) -> IsolationConfig:
+        return IsolationConfig(**kwargs)
 
     def test_seccomp_enabled_shows_in_summary(self):
         """enable_seccomp should appear in the summary text."""

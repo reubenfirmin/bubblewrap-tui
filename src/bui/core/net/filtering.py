@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+import json
+import shlex
 import sys
+import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -11,7 +15,17 @@ if TYPE_CHECKING:
     from bui.core.net.dns_forward import DNSForwarding
 
 from bui.core.fileutils import write_file_atomic
-from bui.core.net.dns_proxy import generate_dns_proxy_script, get_dns_proxy_init_commands, needs_dns_proxy
+from bui.core.net.dns_proxy import build_dns_proxy_config, get_dns_proxy_init_commands, needs_dns_proxy
+
+
+@dataclass(frozen=True)
+class _DnsProxyFiles:
+    """File paths and shell commands created for the local DNS proxy."""
+
+    rules_path: Path | None = None
+    pid_path: Path | None = None
+    log_path: Path | None = None
+    setup_commands: str = ""
 
 
 def validate_filtering_requirements(nf: "NetworkFilter") -> tuple[str, str | None, bool]:
@@ -64,6 +78,178 @@ def validate_filtering_requirements(nf: "NetworkFilter") -> tuple[str, str | Non
     return iptables_path, ip6tables_path, is_multicall
 
 
+def _setup_dns_proxy_files(
+    nf: "NetworkFilter",
+    tmp_path: Path,
+    *,
+    enable_dns_proxy: bool,
+    iptables_path: str,
+    ip6tables_path: str | None,
+    is_multicall: bool,
+    dns_forwarding: "DNSForwarding | None",
+    control_socket_path: Path | None,
+) -> _DnsProxyFiles:
+    """Write DNS proxy config/rules/resolv.conf files and return shell init commands."""
+    dns_rules_path: Path | None = None
+    dns_pid_path: Path | None = None
+    dns_log_path: Path | None = None
+    dns_proxy_setup = ""
+
+    if enable_dns_proxy:
+        from bui.core.model.network_filter import FilterMode
+
+        dns_config_path = tmp_path / "dns_config.json"
+        upstream = dns_forwarding.servers[0][0] if dns_forwarding else None
+        blocked_cidrs = list(nf.ip_filter.cidrs) if nf.ip_filter.mode == FilterMode.BLACKLIST else []
+        if control_socket_path is not None:
+            dns_rules_path = tmp_path / "dns_rules.json"
+            dns_pid_path = tmp_path / "dns_proxy.pid"
+            dns_log_path = tmp_path / "dns_log.jsonl"
+            write_file_atomic(
+                dns_rules_path,
+                json.dumps({
+                    "mode": nf.hostname_filter.mode.value,
+                    "hosts": list(nf.hostname_filter.hosts),
+                    "deny_hosts": [],
+                    "blocked_cidrs": blocked_cidrs,
+                }),
+                0o600,
+            )
+            write_file_atomic(dns_log_path, "", 0o600)
+
+        dns_proxy_cfg = build_dns_proxy_config(
+            nf.hostname_filter,
+            upstream_dns=upstream,
+            rules_file=str(dns_rules_path) if dns_rules_path else "",
+            log_file=str(dns_log_path) if dns_log_path else "",
+            iptables_path=iptables_path,
+            ip6tables_path=ip6tables_path or "",
+            is_multicall=is_multicall,
+            blocked_cidrs=blocked_cidrs,
+        )
+        write_file_atomic(dns_config_path, json.dumps(dns_proxy_cfg), 0o600)
+        dns_proxy_setup = get_dns_proxy_init_commands(
+            str(dns_config_path),
+            pid_file=str(dns_pid_path) if dns_pid_path else None,
+        )
+
+    if dns_forwarding:
+        resolv_conf = dns_forwarding.resolv_conf(proxy=enable_dns_proxy)
+        write_file_atomic(tmp_path / "resolv.conf", resolv_conf, 0o444)
+    elif enable_dns_proxy:
+        write_file_atomic(tmp_path / "resolv.conf", "nameserver 127.0.0.1\n", 0o444)
+
+    return _DnsProxyFiles(
+        rules_path=dns_rules_path,
+        pid_path=dns_pid_path,
+        log_path=dns_log_path,
+        setup_commands=dns_proxy_setup,
+    )
+
+
+def _build_control_server_setup(
+    nf: "NetworkFilter",
+    tmp_path: Path,
+    *,
+    control_socket_path: Path | None,
+    iptables_path: str,
+    ip6tables_path: str | None,
+    is_multicall: bool,
+    dns_forwarding: "DNSForwarding | None",
+    dns_files: _DnsProxyFiles,
+) -> str:
+    """Write initial live-control state and return the shell launch snippet."""
+    if control_socket_path is None:
+        return ""
+
+    state_path = tmp_path / "net_state.json"
+    write_file_atomic(
+        state_path,
+        json.dumps({
+            "cut": False,
+            "ip_mode": nf.ip_filter.mode.value,
+            "ip_cidrs": list(nf.ip_filter.cidrs),
+            "dns_mode": nf.hostname_filter.mode.value,
+            "dns_hosts": list(nf.hostname_filter.hosts),
+            "dns_deny_hosts": [],
+            "dns_aliases": [addr for addr, _ in dns_forwarding.servers] if dns_forwarding else [],
+            "expose_ports": list(nf.port_forwarding.expose_ports),
+            "host_ports": [int(p) for p in nf.port_forwarding.host_ports],
+        }),
+        0o600,
+    )
+    server_script = Path(__file__).parent / "control_server.py"
+    ctrl_parts = [
+        shlex.quote(sys.executable),
+        shlex.quote(str(server_script)),
+        "--socket",
+        shlex.quote(str(control_socket_path)),
+        "--watch-pid",
+        "$$",
+        "--iptables",
+        shlex.quote(iptables_path),
+        "--init-state",
+        shlex.quote(str(state_path)),
+    ]
+    if ip6tables_path:
+        ctrl_parts.extend(["--ip6tables", shlex.quote(ip6tables_path)])
+    if is_multicall:
+        ctrl_parts.append("--multicall")
+    if dns_files.rules_path:
+        ctrl_parts.extend(["--rules-file", shlex.quote(str(dns_files.rules_path))])
+    if dns_files.pid_path:
+        ctrl_parts.extend(["--dns-pid-file", shlex.quote(str(dns_files.pid_path))])
+    if dns_files.log_path:
+        ctrl_parts.extend(["--dns-log", shlex.quote(str(dns_files.log_path))])
+    ctrl_parts.extend(["--cleanup-dir", shlex.quote(str(tmp_path))])
+    return f"\n# Start live network control server (outside bwrap mount namespace)\n{' '.join(ctrl_parts)} &\n"
+
+
+def _validate_bwrap_isolation(bwrap_cmd: list[str]) -> None:
+    """Enforce fail-closed nested userns + full capability drop inside pasta."""
+    bwrap_opts = bwrap_cmd[: bwrap_cmd.index("--")] if "--" in bwrap_cmd else bwrap_cmd
+    has_cap_drop_all = any(
+        bwrap_opts[i] == "--cap-drop" and bwrap_opts[i + 1] == "ALL"
+        for i in range(len(bwrap_opts) - 1)
+    )
+    if "--unshare-user" not in bwrap_opts or not has_cap_drop_all:
+        raise ValueError(
+            "Refusing to run pasta network filter without --unshare-user and --cap-drop ALL"
+        )
+
+
+def _wrap_bwrap_fds(
+    bwrap_cmd: list[str],
+    seccomp_filter_path: str | None,
+) -> tuple[list[str], str, str]:
+    """Attach FD 10 (seccomp BPF) and FD 11 (one-shot secrets) to ``bwrap_cmd``."""
+    seccomp_setup = ""
+    if seccomp_filter_path:
+        seccomp_setup = f"exec 10<{shlex.quote(seccomp_filter_path)}"
+        bwrap_cmd = [bwrap_cmd[0], "--seccomp", "10"] + bwrap_cmd[1:]
+
+    from bui.core.compartments.secrets import SANDBOX_SECRETS_PATH
+
+    secrets_setup = ""
+    sep = bwrap_cmd.index("--") if "--" in bwrap_cmd else len(bwrap_cmd)
+    for i in range(sep - 2):
+        if bwrap_cmd[i] == "--ro-bind" and bwrap_cmd[i + 2] == SANDBOX_SECRETS_PATH:
+            host_secrets_path = bwrap_cmd[i + 1]
+            secrets_setup = f"exec 11<{shlex.quote(host_secrets_path)}\n"
+            bwrap_cmd = [
+                *bwrap_cmd[:i],
+                "--perms",
+                "0600",
+                "--file",
+                "11",
+                SANDBOX_SECRETS_PATH,
+                *bwrap_cmd[i + 3 :],
+            ]
+            break
+
+    return bwrap_cmd, seccomp_setup, secrets_setup
+
+
 def create_wrapper_script(
     nf: "NetworkFilter",
     bwrap_cmd: list[str],
@@ -102,17 +288,11 @@ def create_wrapper_script(
     Returns:
         Path to the created wrapper script
     """
-    import json
-    import shlex
-    import sys as _sys
-    import tempfile
-
     from bui.core.net.iptables import generate_init_script
     from bui.core.net.pasta_args import prepare_bwrap_command
 
     if tmp_path is None:
-        tmp_dir = tempfile.mkdtemp(prefix="bui-net-")
-        tmp_path = Path(tmp_dir)
+        tmp_path = Path(tempfile.mkdtemp(prefix="bui-net-"))
 
     wrapper_script_path = tmp_path / "wrapper.sh"
 
@@ -130,148 +310,33 @@ def create_wrapper_script(
         dns_forwarding,
         force_dns_proxy=enable_dns_proxy,
     )
-
-    dns_rules_path: Path | None = None
-    dns_pid_path: Path | None = None
-    dns_log_path: Path | None = None
-    dns_proxy_setup = ""
-
-    if enable_dns_proxy:
-        from bui.core.model.network_filter import FilterMode
-
-        dns_proxy_script_path = tmp_path / "dns_proxy.py"
-        upstream = dns_forwarding.servers[0][0] if dns_forwarding else None
-        blocked_cidrs = list(nf.ip_filter.cidrs) if nf.ip_filter.mode == FilterMode.BLACKLIST else []
-        if control_socket_path is not None:
-            dns_rules_path = tmp_path / "dns_rules.json"
-            dns_pid_path = tmp_path / "dns_proxy.pid"
-            dns_log_path = tmp_path / "dns_log.jsonl"
-            write_file_atomic(
-                dns_rules_path,
-                json.dumps({
-                    "mode": nf.hostname_filter.mode.value,
-                    "hosts": list(nf.hostname_filter.hosts),
-                    "deny_hosts": [],
-                    "blocked_cidrs": blocked_cidrs,
-                }),
-                0o600,
-            )
-            write_file_atomic(dns_log_path, "", 0o600)
-
-        dns_proxy_script = generate_dns_proxy_script(
-            nf.hostname_filter,
-            upstream_dns=upstream,
-            rules_file=str(dns_rules_path) if dns_rules_path else "",
-            log_file=str(dns_log_path) if dns_log_path else "",
-            iptables_path=iptables_path,
-            ip6tables_path=ip6tables_path or "",
-            is_multicall=is_multicall,
-            blocked_cidrs=blocked_cidrs,
-        )
-        write_file_atomic(dns_proxy_script_path, dns_proxy_script, 0o755)
-        dns_proxy_setup = get_dns_proxy_init_commands(
-            str(dns_proxy_script_path),
-            pid_file=str(dns_pid_path) if dns_pid_path else None,
-        )
-
-    if dns_forwarding:
-        resolv_conf = dns_forwarding.resolv_conf(proxy=enable_dns_proxy)
-        write_file_atomic(tmp_path / "resolv.conf", resolv_conf, 0o444)
-    elif enable_dns_proxy:
-        write_file_atomic(tmp_path / "resolv.conf", "nameserver 127.0.0.1\n", 0o444)
-
-    # Start live network controller daemon in pasta's user+net namespace (outside bwrap)
-    control_setup = ""
-    if control_socket_path is not None:
-        state_path = tmp_path / "net_state.json"
-        write_file_atomic(
-            state_path,
-            json.dumps({
-                "cut": False,
-                "ip_mode": nf.ip_filter.mode.value,
-                "ip_cidrs": list(nf.ip_filter.cidrs),
-                "dns_mode": nf.hostname_filter.mode.value,
-                "dns_hosts": list(nf.hostname_filter.hosts),
-                "dns_deny_hosts": [],
-                "dns_aliases": [addr for addr, _ in dns_forwarding.servers] if dns_forwarding else [],
-                "expose_ports": list(nf.port_forwarding.expose_ports),
-                "host_ports": [int(p) for p in nf.port_forwarding.host_ports],
-            }),
-            0o600,
-        )
-        server_script = Path(__file__).parent / "control_server.py"
-        ctrl_parts = [
-            shlex.quote(_sys.executable),
-            shlex.quote(str(server_script)),
-            "--socket",
-            shlex.quote(str(control_socket_path)),
-            "--watch-pid",
-            "$$",
-            "--iptables",
-            shlex.quote(iptables_path),
-            "--init-state",
-            shlex.quote(str(state_path)),
-        ]
-        if ip6tables_path:
-            ctrl_parts.extend(["--ip6tables", shlex.quote(ip6tables_path)])
-        if is_multicall:
-            ctrl_parts.append("--multicall")
-        if dns_rules_path:
-            ctrl_parts.extend(["--rules-file", shlex.quote(str(dns_rules_path))])
-        if dns_pid_path:
-            ctrl_parts.extend(["--dns-pid-file", shlex.quote(str(dns_pid_path))])
-        if dns_log_path:
-            ctrl_parts.extend(["--dns-log", shlex.quote(str(dns_log_path))])
-        ctrl_parts.extend(["--cleanup-dir", shlex.quote(str(tmp_path))])
-        control_setup = f"\n# Start live network control server (outside bwrap mount namespace)\n{' '.join(ctrl_parts)} &\n"
+    dns_files = _setup_dns_proxy_files(
+        nf,
+        tmp_path,
+        enable_dns_proxy=enable_dns_proxy,
+        iptables_path=iptables_path,
+        ip6tables_path=ip6tables_path,
+        is_multicall=is_multicall,
+        dns_forwarding=dns_forwarding,
+        control_socket_path=control_socket_path,
+    )
+    control_setup = _build_control_server_setup(
+        nf,
+        tmp_path,
+        control_socket_path=control_socket_path,
+        iptables_path=iptables_path,
+        ip6tables_path=ip6tables_path,
+        is_multicall=is_multicall,
+        dns_forwarding=dns_forwarding,
+        dns_files=dns_files,
+    )
 
     # The resolver file must exist before prepare_bwrap_command checks for it.
     bwrap_cmd = prepare_bwrap_command(bwrap_cmd, str(tmp_path))
+    _validate_bwrap_isolation(bwrap_cmd)
+    bwrap_cmd, seccomp_setup, secrets_setup = _wrap_bwrap_fds(bwrap_cmd, seccomp_filter_path)
 
-    # Fail-closed invariant: never exec bwrap inside pasta's userns without a
-    # nested user namespace AND full capability drop.
-    bwrap_opts = bwrap_cmd[: bwrap_cmd.index("--")] if "--" in bwrap_cmd else bwrap_cmd
-    has_cap_drop_all = any(
-        bwrap_opts[i] == "--cap-drop" and bwrap_opts[i + 1] == "ALL"
-        for i in range(len(bwrap_opts) - 1)
-    )
-    if "--unshare-user" not in bwrap_opts or not has_cap_drop_all:
-        raise ValueError(
-            "Refusing to run pasta network filter without --unshare-user and --cap-drop ALL"
-        )
-
-    # Handle seccomp filter - open FD 10 in shell before exec
-    seccomp_setup = ""
-    if seccomp_filter_path:
-        # Use FD 10 for seccomp filter, insert --seccomp 10 after bwrap
-        seccomp_setup = f"exec 10<{shlex.quote(seccomp_filter_path)}"
-        # Insert --seccomp 10 after 'bwrap' in the command
-        bwrap_cmd = [bwrap_cmd[0], "--seccomp", "10"] + bwrap_cmd[1:]
-
-    # Handle one-shot compartment secrets via FD 11 + bwrap --perms 0600 --file 11
-    # so the wrapper can unlink /run/bui-secrets.env immediately before exec "$@".
-    from bui.core.compartments.secrets import SANDBOX_SECRETS_PATH
-
-    secrets_setup = ""
-    sep = bwrap_cmd.index("--") if "--" in bwrap_cmd else len(bwrap_cmd)
-    for i in range(sep - 2):
-        if bwrap_cmd[i] == "--ro-bind" and bwrap_cmd[i + 2] == SANDBOX_SECRETS_PATH:
-            host_secrets_path = bwrap_cmd[i + 1]
-            secrets_setup = f"exec 11<{shlex.quote(host_secrets_path)}\n"
-            bwrap_cmd = [
-                *bwrap_cmd[:i],
-                "--perms",
-                "0600",
-                "--file",
-                "11",
-                SANDBOX_SECRETS_PATH,
-                *bwrap_cmd[i + 3 :],
-            ]
-            break
-
-    # Build the bwrap command string
     bwrap_cmd_str = " ".join(shlex.quote(arg) for arg in bwrap_cmd)
-
     wrapper_script = f'''#!/bin/sh
 set -e
 _bui_stage="iptables"
@@ -280,7 +345,7 @@ trap '_rc=$?; if [ "$_rc" -ne 0 ]; then echo "[bui-wrapper] failed during $_bui_
 # Set up iptables rules (requires CAP_NET_ADMIN from pasta)
 {iptables_script}
 _bui_stage="dns_proxy"
-{dns_proxy_setup}_bui_stage="control_server"
+{dns_files.setup_commands}_bui_stage="control_server"
 {control_setup}
 _bui_stage="seccomp"
 {seccomp_setup}
@@ -292,7 +357,6 @@ exec {bwrap_cmd_str}
 '''
 
     write_file_atomic(wrapper_script_path, wrapper_script, 0o755)
-
     return wrapper_script_path
 
 

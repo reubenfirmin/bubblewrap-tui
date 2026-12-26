@@ -60,8 +60,6 @@ import sys
 import bui.core
 
 for info in pkgutil.walk_packages(bui.core.__path__, prefix="bui.core."):
-    if info.name.endswith(".dns_proxy_script"):
-        continue
     importlib.import_module(info.name)
 
 bad = [
@@ -96,7 +94,7 @@ class TestPackagingMetadata:
     """Verify pyproject.toml metadata, scripts, resources, and defaults."""
 
     def test_pyproject_scripts_and_version_match(self):
-        """pyproject.toml defines all 3 entrypoints and matches bui.__version__."""
+        """pyproject.toml defines both entrypoints and matches bui.__version__."""
         import bui
 
         pyproject = tomllib.loads((PROJECT_ROOT / "pyproject.toml").read_text())
@@ -104,24 +102,27 @@ class TestPackagingMetadata:
         assert bui.BUI_VERSION == bui.__version__
 
         scripts = pyproject["project"]["scripts"]
-        assert scripts["bui"] == "bui.cli:main"
-        assert scripts["bui-launch"] == "bui.core.launch:main"
-        assert scripts["bui-manager"] == "bui.manager.app:main"
+        assert scripts == {
+            "bui": "bui.cli:main",
+            "bui-launch": "bui.core.launch:main",
+        }
 
     def test_entrypoints_show_help(self):
-        """bui, bui-launch, and bui-manager --help exit 0 cleanly."""
-        for module in ("bui.cli", "bui.core.launch", "bui.manager.app"):
+        """bui and bui-launch --help exit 0 cleanly."""
+        for module in ("bui.cli", "bui.core.launch"):
             code = f"import sys; sys.argv = ['prog', '--help']; from {module} import main; main()"
             result = _run_python(code)
             assert result.returncode == 0, f"{module} --help failed:\n{result.stderr}"
             assert "usage:" in result.stdout.lower() or "bubblewrap" in result.stdout.lower()
 
     def test_package_resources_load(self):
-        """Packaged non-code assets (styles.css, dns_proxy_script.py) load cleanly."""
-        from bui.core.net.dns_proxy import DNS_PROXY_SCRIPT
+        """Packaged non-code assets (styles.css, executable dns_proxy_script.py) load cleanly."""
+        from bui.core.net.dns_proxy import DNS_PROXY_SCRIPT_PATH
+        from bui.core.net import dns_proxy_script
         from bui.tui.app import APP_CSS
 
-        assert len(DNS_PROXY_SCRIPT) > 100
+        assert DNS_PROXY_SCRIPT_PATH.is_file()
+        assert hasattr(dns_proxy_script, "DnsProxy")
         assert len(APP_CSS) > 100
 
     def test_etc_default_is_false(self):
@@ -129,3 +130,17 @@ class TestPackagingMetadata:
         from bui.core.model.fields.system_paths import bind_etc
 
         assert bind_etc.default is False
+
+    def test_importing_tui_app_has_no_filesystem_logging_side_effects(self, tmp_path):
+        """Importing bui.tui.app must not create log files or hijack root logging (T32)."""
+        state_dir = tmp_path / "xdg_state"
+        code = f"""
+import logging, os
+os.environ["XDG_STATE_HOME"] = {str(state_dir)!r}
+root_handlers_before = list(logging.getLogger().handlers)
+import bui.tui.app
+assert list(logging.getLogger().handlers) == root_handlers_before
+"""
+        result = _run_python(code)
+        assert result.returncode == 0, f"TUI import side-effect check failed:\n{result.stderr}"
+        assert not (state_dir / "bui").exists()

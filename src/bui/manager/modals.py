@@ -121,6 +121,10 @@ class NewCompartmentModal(ModalScreen[dict[str, Any] | None]):
         # Reserve space for modal border/padding (4), title (2), buttons (4), and error (2)
         available = max(6, int(self.app.size.height * 0.90) - 11)
         self.query_one("#new-comp-scroll", VerticalScroll).styles.max_height = available
+        if self.app.size.width < 72:
+            self.add_class("narrow")
+        else:
+            self.remove_class("narrow")
 
     def on_mount(self) -> None:
         self._fit_scroll_height()

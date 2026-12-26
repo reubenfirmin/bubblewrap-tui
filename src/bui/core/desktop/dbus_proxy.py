@@ -231,7 +231,7 @@ def _create_proxy_dir() -> Path:
         proxy_dir = base / f"dbus-{suffix}"
         proxy_dir.mkdir(mode=0o700)
         return proxy_dir
-    except Exception:
+    except (RuntimeDirError, OSError):
         # Fallback to private /tmp dir if XDG_RUNTIME_DIR isn't available/writable
         return Path(tempfile.mkdtemp(prefix="bui-dbus-"))
 

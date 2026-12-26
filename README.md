@@ -47,11 +47,10 @@ Organize CLI tools, AI coding agents, browsers, and untrusted apps into color-co
 uv tool install git+https://github.com/reubenfirmin/bubblewrap-tui
 ```
 
-This installs three commands into `~/.local/bin`:
+This installs two commands into `~/.local/bin`:
 
-- `bui` — Unified CLI and Compartment Manager TUI (default when invoked with no arguments)
+- `bui` — Unified CLI and Qubes-style Compartment Manager TUI (default when invoked with no arguments; `bui --install-desktop` adds a desktop menu shortcut)
 - `bui-launch` — Fast headless launcher used by `.desktop` entries and CLI shims (zero Textual import overhead)
-- `bui-manager` — Direct entry point for the Qubes-style Compartment Manager TUI (`bui-manager --install-desktop` adds a desktop menu shortcut)
 
 Upgrade to the latest version:
 
@@ -146,7 +145,7 @@ bui logs chrome
 
 What `bui desktop add chrome google-chrome.desktop` creates:
 - **File**: `~/.local/share/applications/bui-chrome-google-chrome.desktop` (copied from your existing host `/usr/share/applications/google-chrome.desktop`)
-- **Menu label & icon**: `Name=Google Chrome [chrome]` (customizable with `--name`) and a compartment-color-badged icon under `~/.local/share/icons/hicolor/`
+- **Menu label & icon**: `Name=Google Chrome [chrome]` (customizable with `--name`) and a compartment-color-badged icon under `~/.local/share/icons/bui/`
 - **Command**: rewrites `Exec=` (including right-click desktop actions like New Incognito Window) to `bui-launch chrome --detach -- /usr/bin/google-chrome-stable %U` and sets `DBusActivatable=false` so launches always go through `bui-launch`
 - **Tracked cleanup**: recorded in `chrome`'s `compartment.json`, so `bui desktop remove` or `bui compartment destroy chrome` deletes both the `.desktop` file and its badged icon.
 
@@ -209,7 +208,7 @@ bui --profile untrusted -- bash
 bui --profile untrusted --bind /path/to/data -- python analyze.py
 ```
 
-You can also edit a compartment's base profile directly from **Inspector → Policy** in `bui-manager`.
+You can also edit a compartment's base profile directly from **Inspector → Policy** in `bui`.
 
 ## Runtime Monitoring & Control
 
@@ -249,7 +248,7 @@ By default, starter profiles block loopback (`127.0.0.0/8`, `::1/128`), RFC1918 
 
 ### Live Firewall, DNS Rules & Port Forwarding
 
-Control running `pasta`-filtered compartments in real time from **Inspector → Network** in `bui-manager` or from the CLI:
+Control running `pasta`-filtered compartments in real time from **Inspector → Network** in `bui` or from the CLI:
 
 ```bash
 # Inspect live firewall, DNS status, and recent DNS queries
@@ -298,7 +297,6 @@ uv sync --dev
 # Run directly from source
 uv run bui
 uv run bui-launch --help
-uv run bui-manager --help
 
 # Editable install into ~/.local/bin (changes take effect immediately)
 uv tool install -e .
@@ -329,23 +327,23 @@ src/bui/
 │   ├── commandoutput.py        # Syntax-highlighted execution headers & notices
 │   ├── default_profiles.py     # Built-in starter profiles & 3-way default sync
 │   ├── launch.py               # Headless launcher entry point (`bui-launch`)
+│   ├── paths.py                # Centralized XDG Base Directory path resolution
 │   ├── process_runner.py       # PTY, non-PTY, detached runners & launch logging
 │   ├── profiles.py             # Profile load/save/validation
 │   ├── compartments/           # Compartment model, storage, config projection, secrets
 │   ├── desktop/                # .desktop entries, CLI shims, xdg-dbus-proxy, Wayland sec ctx
-│   ├── model/                  # SandboxConfig, ConfigGroups, UIFields, serializers
+│   ├── model/                  # SandboxConfig, typed section dataclasses, UIFields, serializers
 │   ├── net/                    # pasta args/exec, iptables, DNS proxy, live control, port forwarder
-│   └── runtime/                # systemd scopes, /proc & net/dev inspection, ports, detach holder
-├── manager/                    # Qubes-style Compartment Manager TUI (`bui-manager`)
-│   ├── app.py                  # Dashboard app (live Procs/Mem/CPU/Net ↓/Net ↑ table)
+│   └── runtime/                # systemd scopes, /proc & net/dev inspection, lifecycle, metrics, ports
+├── manager/                    # Qubes-style Compartment Manager TUI (`bui`)
+│   ├── app.py                  # Dashboard app (responsive Procs/Mem/CPU/Net ↓/Net ↑ table)
 │   ├── inspector.py            # Compartment Inspector screen
 │   ├── launch_suggest.py       # Fuzzy .desktop / compartment / PATH autosuggest
 │   ├── modals.py               # New, Launch, Confirm modals
 │   └── tabs/                   # Processes, Network, Apps, Storage, Secrets, Policy tabs
-└── tui/                        # Interactive single-sandbox policy editor TUI (`bui -- <cmd>`)
-    ├── app.py                  # Main policy TUI
-    ├── controller/             # Event handlers & UI ↔ config sync
-    └── ui/                     # Tabs, widgets, modals, styles
+└── tui/                        # Interactive Profile Editor TUI (`bui profile`, `bui -- <cmd>`)
+    ├── app.py                  # Main editor app (also embeds into Inspector -> Policy)
+    └── ui/                     # ProfileEditorTabs, self-contained tabs, field_sync, widgets, styles
 ```
 
 **Key invariants:**

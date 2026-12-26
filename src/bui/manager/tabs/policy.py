@@ -52,7 +52,7 @@ class PolicyTab(Vertical):
             yield Input(placeholder="e.g., org.mpris.MediaPlayer2.*", id="insp-dbus-talk")
         with Horizontal(classes="inspector-actions"):
             yield Button("Save Overrides", id="btn-save-policy", variant="success")
-            yield Button("Edit Base Profile (bui.tui)", id="btn-edit-base-profile", variant="primary")
+            yield Button("Edit Base Profile", id="btn-edit-base-profile", variant="primary")
 
     def populate(self, compartment: Compartment | None) -> None:
         self._compartment = compartment

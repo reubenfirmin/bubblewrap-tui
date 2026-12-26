@@ -1,11 +1,15 @@
 """Network filtering widgets: PastaStatus, FilterModeRadio, FilterList, PortList."""
 
+import logging
 from typing import Callable
 
 from textual import on
 from textual.app import ComposeResult
 from textual.containers import Container, Horizontal, VerticalScroll
+from textual.css.query import NoMatches
 from textual.widgets import Button, Input, Label, Static
+
+log = logging.getLogger(__name__)
 
 
 class PastaStatus(Container):
@@ -60,7 +64,10 @@ class FilterModeRadio(Container):
         """Handle radio selection change."""
         modes = ["off", "whitelist", "blacklist"]
         if event.pressed:
-            self._mode = modes[event.radio_set.pressed_index]
+            new_mode = modes[event.radio_set.pressed_index]
+            if new_mode == self._mode:
+                return
+            self._mode = new_mode
             if self._on_change:
                 self._on_change(self._mode)
 
@@ -70,7 +77,7 @@ class FilterModeRadio(Container):
 
     def set_mode(self, mode: str) -> None:
         """Set the mode programmatically."""
-        from textual.widgets import RadioSet
+        from textual.widgets import RadioButton, RadioSet
 
         self._mode = mode
         modes = ["off", "whitelist", "blacklist"]
@@ -78,9 +85,11 @@ class FilterModeRadio(Container):
             idx = modes.index(mode)
             try:
                 radio_set = self.query_one(RadioSet)
-                radio_set.pressed_index = idx
-            except Exception:
-                pass
+                buttons = list(radio_set.query(RadioButton))
+                if idx < len(buttons) and not buttons[idx].value:
+                    buttons[idx].value = True
+            except NoMatches:
+                log.debug("FilterModeRadio RadioSet not mounted yet")
 
     def set_value(self, value: str) -> None:
         """Common interface for config sync."""
@@ -182,8 +191,8 @@ class FilterList(Container):
             list_scroll.mount(FilterListItem(value, self._handle_remove))
 
             self._on_add(value)
-        except Exception:
-            pass
+        except NoMatches:
+            log.debug("FilterList widgets not mounted when adding item")
 
     def refresh_items(self, items: list[str]) -> None:
         """Refresh the list with new items."""
@@ -196,8 +205,8 @@ class FilterList(Container):
             # Add new items
             for value in items:
                 list_scroll.mount(FilterListItem(value, self._handle_remove))
-        except Exception:
-            pass
+        except NoMatches:
+            log.debug("FilterList scroll container not mounted during refresh")
 
     def set_value(self, value: list[str]) -> None:
         """Common interface for config sync."""
@@ -299,8 +308,8 @@ class PortList(Container):
             list_scroll.mount(PortListItem(port, self._handle_remove))
 
             self._on_add(port)
-        except Exception:
-            pass
+        except NoMatches:
+            log.debug("PortList widgets not mounted when adding port")
 
     def refresh_ports(self, ports: list[int]) -> None:
         """Refresh the list with new ports."""
@@ -313,8 +322,8 @@ class PortList(Container):
             # Add new items
             for port in ports:
                 list_scroll.mount(PortListItem(port, self._handle_remove))
-        except Exception:
-            pass
+        except NoMatches:
+            log.debug("PortList scroll container not mounted during refresh")
 
     def set_value(self, value: list[int]) -> None:
         """Common interface for config sync."""

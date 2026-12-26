@@ -1,12 +1,6 @@
 """UIField definitions for Environment group."""
 
-from bui.core.model.ui_field import UIField, Field
-
-
-def _named(name: str, field: UIField) -> UIField:
-    """Set the name attribute on a UIField and return it."""
-    field.name = name
-    return field
+from bui.core.model.ui_field import UIField
 
 
 def _validate_hostname(value: str) -> str | None:
@@ -15,20 +9,17 @@ def _validate_hostname(value: str) -> str | None:
     return validate_hostname(value)
 
 
-clear_env = _named("clear_env", UIField(
+clear_env = UIField(
     bool, True, "toggle-clear-btn",
     "Clear environment", "Start with empty environment",
+    name="clear_env",
     bwrap_flag="--clearenv",
-))
+)
 
-custom_hostname = _named("custom_hostname", UIField(
+custom_hostname = UIField(
     str, "", "opt-hostname",
     "Custom hostname", "Hostname inside the sandbox (1-63 chars, alphanumeric/hyphens)",
+    name="custom_hostname",
     bwrap_args=lambda v: ["--hostname", v] if v else [],
     value_transform=_validate_hostname,
-))
-
-# Data fields for environment
-keep_env_vars_field = Field(set, default_factory=set)
-unset_env_vars_field = Field(set, default_factory=set)
-custom_env_vars_field = Field(dict, default_factory=dict)
+)

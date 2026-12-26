@@ -1,4 +1,4 @@
-"""Desktop integration: launchers, CLI shims, D-Bus proxy, Wayland security, and folder sharing."""
+"""Desktop integration: launchers, CLI shims, D-Bus proxy, and Wayland security."""
 
 from bui.core.desktop.dbus_proxy import (
     DEFAULT_DBUS_TALK,
@@ -19,21 +19,13 @@ from bui.core.desktop.entries import (
     add_desktop_entry,
     discover_host_desktop_entries,
     find_host_desktop_entry,
+    install_manager_desktop_entry,
     list_managed_desktop_entries,
     parse_desktop_file,
     remove_desktop_entry,
     rewrite_desktop_exec,
 )
 
-from bui.core.desktop.shared_folders import (
-    DOCUMENT_PORTAL_DBUS_TALK,
-    SANDBOX_SHARED_DIR,
-    DocumentPortalStatus,
-    SharedFolderBridge,
-    SharedFolderError,
-    detect_document_portal,
-    get_document_portal_dbus_rules,
-)
 from bui.core.desktop.shims import (
     BUI_BIN_DIR,
     SHIM_MARKER_PREFIX,
@@ -63,17 +55,12 @@ __all__ = [
     "DBusProxyError",
     "DBusProxySession",
     "DEFAULT_DBUS_TALK",
-    "DOCUMENT_PORTAL_DBUS_TALK",
     "DesktopEntryError",
     "DesktopEntryInfo",
-    "DocumentPortalStatus",
     "ManagedDesktopEntry",
     "ManagedShim",
-    "SANDBOX_SHARED_DIR",
     "SECURITY_CONTEXT_INTERFACE",
     "SHIM_MARKER_PREFIX",
-    "SharedFolderBridge",
-    "SharedFolderError",
     "ShimError",
     "WaylandSecurityContextError",
     "WaylandSecurityContextSession",
@@ -81,14 +68,13 @@ __all__ = [
     "add_shim",
     "build_dbus_proxy_args",
     "check_dbus_proxy",
-    "detect_document_portal",
     "detect_wayland_security_context",
     "discover_host_desktop_entries",
     "find_dbus_proxy",
     "find_host_desktop_entry",
     "get_dbus_proxy_install_instructions",
-    "get_document_portal_dbus_rules",
     "get_host_wayland_socket",
+    "install_manager_desktop_entry",
     "is_bui_shim",
     "list_managed_desktop_entries",
     "list_shims",

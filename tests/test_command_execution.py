@@ -10,7 +10,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from bui.core.command_execution import _get_descendants, _run_with_pty, execute_sandbox
+from bui.core.command_execution import execute_sandbox
+from bui.core.process_runner import _copy_winsize, _get_descendants, _run_with_pty
 
 
 @pytest.mark.parametrize("share_net", [False, True])
@@ -23,8 +24,10 @@ from bui.core.command_execution import _get_descendants, _run_with_pty, execute_
     ("filter", {"host_ports": [18080]}, "filter"),
     ("audit", {}, "audit"),
 ])
-def test_network_launch_matches_generated_isolation(minimal_config, share_net, mode, settings, route):
+def test_network_launch_matches_generated_isolation(minimal_config, tmp_path, monkeypatch, share_net, mode, settings, route):
     """Empty filters must not reconnect an offline sandbox through pasta."""
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     config = minimal_config
     config.network.share_net = share_net
     config.network.network_mode = mode
@@ -37,10 +40,10 @@ def test_network_launch_matches_generated_isolation(minimal_config, share_net, m
     assert ("--unshare-net" in command) == (not shared)
 
     with patch("bui.core.command_execution._execute_direct", return_value=23) as direct, \
-         patch("bui.core.net.execute_with_network_filter", return_value=23) as filtered, \
+         patch("bui.core.net.execute_with_pasta", return_value=23) as filtered, \
          patch("bui.core.net.execute_with_audit", return_value=23) as audit:
         with pytest.raises(SystemExit) as exc:
-            execute_sandbox(config, None, lambda cfg, files: cfg.build_command(files), None, [], None)
+            execute_sandbox(config, None, lambda cfg, files: cfg.build_command(files), None, [])
 
     assert exc.value.code == 23
     for name, runner in {"direct": direct, "filter": filtered, "audit": audit}.items():
@@ -129,7 +132,7 @@ class TestExecuteDirect:
         mock_run_pty.return_value = 0
 
         exit_code = _execute_direct(
-            mock_config, None, mock_build_command, None, [], None
+            mock_config, None, mock_build_command, None, []
         )
 
         mock_run_pty.assert_called_once()
@@ -145,7 +148,7 @@ class TestExecuteDirect:
 
         mock_run_pty.return_value = 0
 
-        _execute_direct(mock_config, None, mock_build_command, None, [], None)
+        _execute_direct(mock_config, None, mock_build_command, None, [])
 
         # Verify the command passed to _run_with_pty
         call_args = mock_run_pty.call_args[0][0]
@@ -165,7 +168,7 @@ class TestExecuteDirect:
         mock_run_pty.return_value = 42
 
         exit_code = _execute_direct(
-            mock_config, None, mock_build_command, None, [], None
+            mock_config, None, mock_build_command, None, []
         )
 
         assert exit_code == 42
@@ -183,7 +186,7 @@ class TestExecuteDirect:
         with patch.object(sys.stdout, 'flush') as mock_stdout_flush:
             with patch.object(sys.stderr, 'flush') as mock_stderr_flush:
                 _execute_direct(
-                    mock_config, None, mock_build_command, None, [], None
+                    mock_config, None, mock_build_command, None, []
                 )
 
                 mock_stdout_flush.assert_called()
@@ -200,7 +203,7 @@ class TestExecuteDirect:
         mock_run_pty.return_value = 0
 
         _execute_direct(
-            mock_config, None, mock_build_command, "test-sandbox", [Path("/tmp/overlay")], None
+            mock_config, None, mock_build_command, "test-sandbox", [Path("/tmp/overlay")]
         )
 
         mock_print_header.assert_called_once()
@@ -233,14 +236,14 @@ class TestExecuteDirect:
              patch("bui.core.command_execution._run_without_pty", return_value=0) as mock_nopty, \
              patch("bui.core.commandoutput.print_execution_header"):
             with pytest.raises(SystemExit) as exc1:
-                execute_sandbox(cfg, None, fake_build, "box", [], None, use_pty=True, quiet=True)
+                execute_sandbox(cfg, None, fake_build, "box", [], use_pty=True, quiet=True)
             assert exc1.value.code == 0
             assert seen_new_session == [False]
             assert "--new-session" not in mock_pty.call_args[0][0]
             assert cfg.process.new_session is True  # restored cleanly
 
             with pytest.raises(SystemExit) as exc2:
-                execute_sandbox(cfg, None, fake_build, "box", [], None, use_pty=False, quiet=True)
+                execute_sandbox(cfg, None, fake_build, "box", [], use_pty=False, quiet=True)
             assert exc2.value.code == 0
             assert seen_new_session == [False, True]
             assert "--new-session" in mock_nopty.call_args[0][0]
@@ -307,39 +310,6 @@ class TestGetDescendantsIntegration:
         assert isinstance(result, list)
 
 
-class TestFixOverlayWorkdirPermissions:
-    """Tests for _fix_overlay_workdir_permissions cleanup robustness (#92)."""
-
-    def test_does_not_raise_when_walk_errors(self):
-        """If os.walk itself raises OSError, cleanup must not crash (#92).
-
-        os.walk can raise on symlink loops, mid-traversal deletions, or fs
-        errors. This runs inside a `finally`, so a crash here would skip the
-        rmtree and leave the sandbox half-cleaned.
-        """
-        from bui.core.command_execution import _fix_overlay_workdir_permissions
-
-        with patch(
-            "bui.core.command_execution.os.walk",
-            side_effect=OSError("Too many levels of symbolic links"),
-        ):
-            # Must return normally, not propagate the OSError.
-            _fix_overlay_workdir_permissions(Path("/nonexistent"))
-
-    def test_chmods_directories_missing_owner_perms(self, tmp_path):
-        """Directories lacking owner rwx get chmod'd so they can be deleted (#92)."""
-        from bui.core.command_execution import _fix_overlay_workdir_permissions
-
-        work = tmp_path / "work"
-        (work / "nested").mkdir(parents=True)
-        work.chmod(0o000)
-        try:
-            _fix_overlay_workdir_permissions(tmp_path)
-            assert work.stat().st_mode & 0o700 == 0o700
-        finally:
-            work.chmod(0o755)
-
-
 class TestCopyWinsize:
     """PTY window-size propagation - the fix for 0x0 sandbox terminals that
     collapse size-sensitive TUIs (opencode/pi)."""
@@ -349,8 +319,6 @@ class TestCopyWinsize:
         import pty
         import struct
         import termios
-
-        from bui.core.command_execution import _copy_winsize
 
         src_master, src_slave = pty.openpty()
         dst_master, dst_slave = pty.openpty()
@@ -375,8 +343,6 @@ class TestCopyWinsize:
 
     def test_noop_when_source_is_not_a_tty(self, tmp_path):
         """A non-tty source (or any ioctl failure) must be swallowed, not raised."""
-        from bui.core.command_execution import _copy_winsize
-
         p = tmp_path / "regular_file"
         p.write_text("x")
         fd = os.open(str(p), os.O_RDONLY)

@@ -1,4 +1,4 @@
-"""Qubes-style Compartment Manager TUI (`bui-manager` / default `bui`)."""
+"""Qubes-style Compartment Manager TUI (default ``bui`` dashboard)."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from rich.text import Text
-from textual import on, work
+from textual import events, on, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal
@@ -37,7 +37,6 @@ from bui.core.runtime import (
     pause_instance,
     resume_instance,
 )
-from bui.manager.cli import create_parser, install_manager_desktop_entry, main
 from bui.manager.inspector import CompartmentInspectorScreen
 from bui.manager.modals import (
     ConfirmActionModal,
@@ -52,14 +51,40 @@ from bui.manager.models import (
     status_badge as _status_badge,
 )
 
+from bui.tui.app import APP_CSS as EDITOR_CSS
+
 MANAGER_CSS = (Path(__file__).parent / "styles.css").read_text(encoding="utf-8")
+
+# Responsive breakpoints (#17)
+COMPACT_TABLE_WIDTH = 105
+NARROW_DASHBOARD_WIDTH = 90
+
+WIDE_COLUMNS: tuple[str, ...] = (
+    "",
+    "Compartment",
+    "Policy",
+    "Status",
+    "Procs",
+    "Memory",
+    "CPU",
+    "Net",
+    "Net ↓",
+    "Net ↑",
+    "Mode",
+)
+COMPACT_COLUMNS: tuple[str, ...] = (
+    "",
+    "Compartment",
+    "Status",
+    "Memory",
+    "CPU",
+    "Net ↓",
+    "Net ↑",
+)
 
 __all__ = [
     "CompartmentManagerApp",
     "CompartmentRowData",
-    "create_parser",
-    "install_manager_desktop_entry",
-    "main",
 ]
 
 
@@ -67,7 +92,7 @@ class CompartmentManagerApp(App):
     """Qubes-style Host Admin TUI for inspecting and controlling bui compartments."""
 
     TITLE = f"bui Compartment Manager v{BUI_VERSION}"
-    CSS = MANAGER_CSS
+    CSS = EDITOR_CSS + "\n" + MANAGER_CSS
     ENABLE_COMMAND_PALETTE = False
 
     BINDINGS = [
@@ -111,6 +136,7 @@ class CompartmentManagerApp(App):
         self._row_order: list[str] = []
         self._cpu_tracker = CpuRateTracker()
         self._net_tracker = NetRateTracker()
+        self._compact_table: bool = False
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -134,24 +160,35 @@ class CompartmentManagerApp(App):
         yield Static("Ready", id="status-bar")
         yield Footer()
 
-    def on_mount(self) -> None:
+    def _configure_table_columns(self, *, compact: bool) -> None:
+        self._compact_table = compact
         table = self.query_one("#compartments-table", DataTable)
-        table.add_columns(
-            "",
-            "Compartment",
-            "Policy",
-            "Status",
-            "Procs",
-            "Memory",
-            "CPU",
-            "Net",
-            "Net ↓",
-            "Net ↑",
-            "Mode",
-        )
+        table.clear(columns=True)
+        table.add_columns(*(COMPACT_COLUMNS if compact else WIDE_COLUMNS))
+
+    def _apply_responsive_layout(self, width: int | None = None) -> None:
+        w = width if width is not None else self.size.width
+        if w < NARROW_DASHBOARD_WIDTH:
+            self.screen.add_class("narrow")
+        else:
+            self.screen.remove_class("narrow")
+
+        want_compact = w < COMPACT_TABLE_WIDTH
+        if want_compact != self._compact_table:
+            self._configure_table_columns(compact=want_compact)
+            self._render_table_rows()
+
+    def on_mount(self) -> None:
+        self._configure_table_columns(compact=(self.size.width < COMPACT_TABLE_WIDTH))
+        if self.size.width < NARROW_DASHBOARD_WIDTH:
+            self.screen.add_class("narrow")
         self.refresh_compartments()
         if self.refresh_interval > 0:
             self.set_interval(self.refresh_interval, self._poll_compartments_bg)
+
+    @on(events.Resize)
+    def _on_resize(self, event: events.Resize) -> None:
+        self._apply_responsive_layout(event.size.width)
 
     def _set_status(self, message: str) -> None:
         self.query_one("#status-bar", Static).update(format_status_text(message))
@@ -218,6 +255,13 @@ class CompartmentManagerApp(App):
         prev_selected = self._get_selected_name()
         self._rows = rows
         self._row_order = row_order
+        self._render_table_rows(prev_selected=prev_selected)
+        self._update_summary_bar()
+        self._update_action_bar()
+
+    def _render_table_rows(self, *, prev_selected: str | None = None) -> None:
+        if prev_selected is None:
+            prev_selected = self._get_selected_name()
 
         table = self.query_one("#compartments-table", DataTable)
         empty = self.query_one("#empty-state", Static)
@@ -226,35 +270,54 @@ class CompartmentManagerApp(App):
         if not self._row_order:
             table.add_class("hidden")
             empty.remove_class("hidden")
-        else:
-            empty.add_class("hidden")
-            table.remove_class("hidden")
-            for name in self._row_order:
-                row = self._rows[name]
-                comp = row.compartment
-                mode = "disposable" if comp.disposable else "persistent"
-                mem = format_bytes(row.memory_bytes) if row.snapshots else "-"
-                cpu = format_cpu_percent(row.cpu_percent, pending="…") if row.snapshots else "-"
-                procs = str(row.process_count) if row.snapshots else "-"
-                net_cell: str | Text = (
-                    Text("⛔ CUT", style="bold #EF4444") if row.net_cut else row.network_mode
+            return
+
+        empty.add_class("hidden")
+        table.remove_class("hidden")
+        for name in self._row_order:
+            row = self._rows[name]
+            comp = row.compartment
+            mode = "disposable" if comp.disposable else "persistent"
+            mem = format_bytes(row.memory_bytes) if row.snapshots else "-"
+            cpu = format_cpu_percent(row.cpu_percent, pending="…") if row.snapshots else "-"
+            procs = str(row.process_count) if row.snapshots else "-"
+            net_cell: str | Text = (
+                Text("⛔ CUT", style="bold #EF4444") if row.net_cut else row.network_mode
+            )
+            if row.snapshots and row.net_rx_bytes is not None:
+                rx_str = format_byte_rate(row.net_rx_rate, pending="…")
+                tx_str = format_byte_rate(row.net_tx_rate, pending="…")
+                net_down: str | Text = (
+                    Text(rx_str, style="#22C55E")
+                    if (row.net_rx_rate is not None and row.net_rx_rate > 0)
+                    else Text(rx_str, style="dim")
                 )
-                if row.snapshots and row.net_rx_bytes is not None:
-                    rx_str = format_byte_rate(row.net_rx_rate, pending="…")
-                    tx_str = format_byte_rate(row.net_tx_rate, pending="…")
-                    net_down: str | Text = (
-                        Text(rx_str, style="#22C55E")
-                        if (row.net_rx_rate is not None and row.net_rx_rate > 0)
-                        else Text(rx_str, style="dim")
-                    )
-                    net_up: str | Text = (
-                        Text(tx_str, style="#38BDF8")
-                        if (row.net_tx_rate is not None and row.net_tx_rate > 0)
-                        else Text(tx_str, style="dim")
-                    )
-                else:
-                    net_down = "-"
-                    net_up = "-"
+                net_up: str | Text = (
+                    Text(tx_str, style="#38BDF8")
+                    if (row.net_tx_rate is not None and row.net_tx_rate > 0)
+                    else Text(tx_str, style="dim")
+                )
+            else:
+                net_down = "-"
+                net_up = "-"
+
+            if self._compact_table:
+                status_cell: str | Text = (
+                    Text("⛔ CUT", style="bold #EF4444")
+                    if row.net_cut
+                    else _status_badge(row.status)
+                )
+                table.add_row(
+                    _color_badge(comp.color),
+                    comp.name,
+                    status_cell,
+                    mem,
+                    cpu,
+                    net_down,
+                    net_up,
+                    key=comp.name,
+                )
+            else:
                 table.add_row(
                     _color_badge(comp.color),
                     comp.name,
@@ -270,13 +333,10 @@ class CompartmentManagerApp(App):
                     key=comp.name,
                 )
 
-            target_idx = 0
-            if prev_selected and prev_selected in self._row_order:
-                target_idx = self._row_order.index(prev_selected)
-            table.move_cursor(row=target_idx)
-
-        self._update_summary_bar()
-        self._update_action_bar()
+        target_idx = 0
+        if prev_selected and prev_selected in self._row_order:
+            target_idx = self._row_order.index(prev_selected)
+        table.move_cursor(row=target_idx)
 
     @work(thread=True, exclusive=True, group="dashboard-poll")
     def _poll_compartments_bg(self) -> None:
@@ -630,7 +690,3 @@ class CompartmentManagerApp(App):
             ),
             _handle_result,
         )
-
-
-if __name__ == "__main__":
-    main()

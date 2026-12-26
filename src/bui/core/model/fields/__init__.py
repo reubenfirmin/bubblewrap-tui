@@ -90,7 +90,4 @@ from bui.core.model.fields.desktop import (
 from bui.core.model.fields.environment import (
     clear_env,
     custom_hostname,
-    keep_env_vars_field,
-    unset_env_vars_field,
-    custom_env_vars_field,
 )

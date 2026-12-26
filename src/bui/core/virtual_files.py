@@ -170,8 +170,8 @@ def _add_user_files(manager: VirtualFileManager, config: "SandboxConfig") -> Non
 
 def _add_seccomp_filter(manager: VirtualFileManager, config: "SandboxConfig") -> None:
     """Add seccomp BPF filter if enabled; fail closed if libseccomp is unavailable (#168)."""
-    base_enabled = bool(config._isolation_group.get("enable_seccomp"))
-    strict_enabled = bool(config._isolation_group.get("seccomp_strict"))
+    base_enabled = bool(config.namespace.enable_seccomp)
+    strict_enabled = bool(config.namespace.seccomp_strict)
 
     if not base_enabled and not strict_enabled:
         return
@@ -195,7 +195,7 @@ def _add_seccomp_filter(manager: VirtualFileManager, config: "SandboxConfig") ->
 
     blocked: list[str] = []
     if base_enabled:
-        disable_userns = bool(config._isolation_group.get("disable_userns"))
+        disable_userns = bool(config.namespace.disable_userns)
         for sc in BLOCKED_SYSCALLS_BASE:
             # Allow chroot only when nested user namespaces are explicitly enabled
             # (required by Chromium/Electron's internal namespace renderer sandbox).

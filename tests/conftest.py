@@ -76,15 +76,15 @@ def full_config():
     # Configure hostname
     config.hostname.custom_hostname = "sandbox"
 
-    # Configure filesystem
-    config.filesystem.dev_mode = "minimal"
-    config.filesystem.mount_proc = True
-    config.filesystem.mount_tmp = True
-    config.filesystem.tmpfs_size = "100M"
-    config.filesystem.bind_usr = True
-    config.filesystem.bind_bin = True
-    config.filesystem.bind_lib = True
-    config.filesystem.bind_etc = False
+    # Configure VFS and system paths
+    config.vfs.dev_mode = "minimal"
+    config.vfs.mount_proc = True
+    config.vfs.mount_tmp = True
+    config.vfs.tmpfs_size = "100M"
+    config.system_paths.bind_usr = True
+    config.system_paths.bind_bin = True
+    config.system_paths.bind_lib = True
+    config.system_paths.bind_etc = False
 
     # Configure network
     config.network.share_net = True
@@ -92,10 +92,10 @@ def full_config():
     config.network.bind_ssl_certs = True
 
     # Configure network filtering (mode=off so it doesn't change bwrap output)
-    config._network_group.set("hostname_mode", "whitelist")
-    config._network_group.set("hostname_hosts", ["github.com", "registry.npmjs.org"])
-    config._network_group.set("expose_ports", [8080])
-    config._network_group.set("host_ports", [5432, 6379])
+    config.network.hostname_mode = "whitelist"
+    config.network.hostname_hosts = ["github.com", "registry.npmjs.org"]
+    config.network.expose_ports = [8080]
+    config.network.host_ports = [5432, 6379]
 
     # Configure desktop
     config.desktop.allow_dbus = False

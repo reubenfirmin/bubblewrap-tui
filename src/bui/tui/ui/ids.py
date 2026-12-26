@@ -16,11 +16,7 @@ def css(widget_id: str) -> str:
 # Container IDs
 HEADER_CONTAINER = "header-container"
 HEADER_TITLE = "header-title"
-MAIN_CONTENT = "main-content"
-MAIN_SWITCHER = "main-switcher"
 CONFIG_TABS = "config-tabs"
-SUMMARY_VIEW = "summary-view"
-PROFILES_VIEW = "profiles-view"
 FOOTER_BUTTONS = "footer-buttons"
 STATUS_BAR = "status-bar"
 
@@ -53,8 +49,7 @@ OVERLAY_HEADER = "overlay-header"
 ADD_OVERLAY_BTN = "add-overlay-btn"
 OVERLAY_HINT = "overlay-hint"
 
-# Filesystem tab IDs
-FILESYSTEMS_TAB_CONTENT = "filesystems-tab-content"
+# Grid container ID
 OPTIONS_GRID = "options-grid"
 
 # Sandbox tab IDs
@@ -72,17 +67,12 @@ SECURITY_WARNING = "security-warning"
 COMMAND_PREVIEW = "command-preview"
 EXPLANATION = "explanation"
 
-# Profiles tab IDs
-PROFILES_TAB_CONTENT = "profiles-tab-content"
-PROFILES_LIST = "profiles-list"
+# Profile header/modal IDs
 SAVE_PROFILE_BTN = "save-profile-btn"
 LOAD_PROFILE_BTN = "load-profile-btn"
 PROFILE_NAME_INPUT = "profile-name-input"
-LOAD_PROFILE_PATH = "load-profile-path"
 
 # Action buttons
-PROFILES_BTN = "profiles-btn"
-SUMMARY_BTN = "summary-btn"
 EXECUTE_BTN = "execute-btn"
 CANCEL_BTN = "cancel-btn"
 

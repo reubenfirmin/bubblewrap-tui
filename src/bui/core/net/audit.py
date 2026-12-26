@@ -185,6 +185,10 @@ def _parse_dns_response(data: bytes, result: AuditResult) -> None:
     """Parse DNS response to extract hostname -> IP mappings."""
     try:
         import dpkt
+    except ImportError:
+        return
+
+    try:
         dns = dpkt.dns.DNS(data)
 
         if dns.qr == dpkt.dns.DNS_R:  # Response
@@ -205,8 +209,8 @@ def _parse_dns_response(data: bytes, result: AuditResult) -> None:
                 if ips:
                     result.dns_queries[hostname] = ips
 
-    except Exception:
-        pass  # DNS parsing is best-effort
+    except (dpkt.dpkt.Error, OSError, ValueError, IndexError, KeyError, struct.error):
+        pass  # DNS parsing is best-effort on arbitrary captured packets
 
 
 def _parse_basic(pcap_path: Path) -> AuditResult:

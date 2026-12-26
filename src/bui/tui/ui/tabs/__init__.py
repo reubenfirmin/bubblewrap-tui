@@ -1,19 +1,18 @@
-"""Tab modules for the Bubblewrap TUI."""
+"""Self-contained tab widgets for ProfileEditorTabs."""
 
-from bui.tui.ui.tabs.directories import compose_directories_tab
-from bui.tui.ui.tabs.environment import compose_environment_tab
-from bui.tui.ui.tabs.network import compose_network_tab
-from bui.tui.ui.tabs.overlays import compose_overlays_tab
-from bui.tui.ui.tabs.profiles import compose_profiles_tab
-from bui.tui.ui.tabs.sandbox import compose_sandbox_tab
-from bui.tui.ui.tabs.summary import compose_summary_tab
+from bui.tui.ui.tabs.directories import DirectoriesTab
+from bui.tui.ui.tabs.environment import EnvironmentTab, env_column_count_for_width
+from bui.tui.ui.tabs.network import NetworkConfigTab
+from bui.tui.ui.tabs.overlays import OverlaysTab
+from bui.tui.ui.tabs.sandbox import SandboxTab
+from bui.tui.ui.tabs.summary import SummaryTab
 
 __all__ = [
-    "compose_directories_tab",
-    "compose_environment_tab",
-    "compose_network_tab",
-    "compose_overlays_tab",
-    "compose_profiles_tab",
-    "compose_sandbox_tab",
-    "compose_summary_tab",
+    "DirectoriesTab",
+    "EnvironmentTab",
+    "NetworkConfigTab",
+    "OverlaysTab",
+    "SandboxTab",
+    "SummaryTab",
+    "env_column_count_for_width",
 ]

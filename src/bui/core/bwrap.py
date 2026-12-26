@@ -67,10 +67,10 @@ class BubblewrapSerializer:
 
         Returns list of (content, dest_path) tuples for files to inject.
         """
-        synthetic_passwd = self.config._user_group.get("synthetic_passwd")
-        username = self.config._user_group.get("username")
-        uid = self.config._user_group.get("uid")
-        gid = self.config._user_group.get("gid")
+        synthetic_passwd = self.config.user.synthetic_passwd
+        username = self.config.user.username
+        uid = self.config.user.uid
+        gid = self.config.user.gid
 
         # Only generate when synthetic_passwd enabled and username set
         if not synthetic_passwd or not username:
@@ -119,9 +119,9 @@ class BubblewrapSerializer:
         Returns:
             bwrap args for virtual user setup
         """
-        synthetic_passwd = self.config._user_group.get("synthetic_passwd")
-        username = self.config._user_group.get("username")
-        uid = self.config._user_group.get("uid")
+        synthetic_passwd = self.config.user.synthetic_passwd
+        username = self.config.user.username
+        uid = self.config.user.uid
 
         if not synthetic_passwd or not username:
             return []
@@ -233,20 +233,20 @@ class BubblewrapSerializer:
         return args
 
     def _get_process_args(self) -> list[str]:
-        """Get process args (needs isolation group for user namespace check)."""
-        from bui.core.model.groups import _process_to_args
-        return _process_to_args(self.config._process_group, self.config._isolation_group)
+        """Get process args (needs isolation section for PID namespace check)."""
+        from bui.core.model.serializers import process_to_args
+        return process_to_args(self.config.process, self.config.namespace)
 
     def _get_network_args(self) -> list[str]:
         """Get network args (checks network filtering)."""
-        from bui.core.model.groups import _network_to_args
-        return _network_to_args(self.config._network_group, self.config.network_filter)
+        from bui.core.model.serializers import network_to_args
+        return network_to_args(self.config.network, self.config.network_filter)
 
     def _get_desktop_args(self, bindings: RuntimeBindings | None = None) -> list[str]:
         """Get desktop args (injecting filtered xdg-dbus-proxy & Wayland security sockets if started)."""
-        from bui.core.model.groups import _desktop_to_args
-        return _desktop_to_args(
-            self.config._desktop_group,
+        from bui.core.model.serializers import desktop_to_args
+        return desktop_to_args(
+            self.config.desktop,
             dbus_proxy_socket=bindings.dbus_proxy_socket if bindings else None,
             dbus_sandbox_path=bindings.dbus_sandbox_path if bindings else None,
             wayland_security_socket=bindings.wayland_security_socket if bindings else None,
@@ -332,7 +332,7 @@ class BubblewrapSerializer:
         # Add pasta command if network filtering is active
         nf = self.config.network_filter
         if nf.requires_pasta():
-            from bui.core.net.pasta import generate_pasta_args
+            from bui.core.net.pasta_args import generate_pasta_args
             color = COLORS[color_idx % len(COLORS)]
             pasta_parts = [f"[bold {color}]pasta[/]"]
             pasta_args = generate_pasta_args(nf)
@@ -424,27 +424,24 @@ class BubblewrapSummarizer:
         return "\n".join(lines)
 
     def _get_process_summary(self) -> str | None:
-        """Get process summary (needs environment and isolation groups)."""
-        from bui.core.model.groups import _process_to_summary
-        return _process_to_summary(
-            self.config._process_group,
-            self.config._environment_group,
-            self.config._isolation_group,
+        """Get process summary (needs environment and isolation sections)."""
+        from bui.core.model.serializers import process_to_summary
+        return process_to_summary(
+            self.config.process,
+            self.config.environment,
+            self.config.namespace,
         )
 
     def _get_isolation_summary(self) -> str | None:
         """Get isolation summary."""
-        from bui.core.model.groups import _isolation_to_summary
-        return _isolation_to_summary(
-            self.config._isolation_group,
-            self.config.network_filter,
-        )
+        from bui.core.model.serializers import isolation_to_summary
+        return isolation_to_summary(self.config.namespace)
 
     def _get_network_summary(self) -> str | None:
         """Get network summary (needs network_filter context)."""
-        from bui.core.model.groups import _network_to_summary
-        return _network_to_summary(
-            self.config._network_group,
+        from bui.core.model.serializers import network_to_summary
+        return network_to_summary(
+            self.config.network,
             self.config.network_filter,
         )
 

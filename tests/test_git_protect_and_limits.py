@@ -86,7 +86,7 @@ class TestGitProtection:
         monkeypatch.chdir(repo)
 
         # Enabled by default in starter profiles
-        assert untrusted_config._process_group.get("protect_git") is True
+        assert untrusted_config.process.protect_git is True
         with patch("bui.core.launch.load_profile", return_value=untrusted_config), \
              patch("bui.core.launch.validate_network_filter", return_value=True), \
              patch("bui.core.launch.execute_sandbox") as mock_exec:
@@ -97,7 +97,7 @@ class TestGitProtection:
 
         # Opting out in profile leaves .git untouched
         opt_out_cfg = SandboxConfig(command=["/bin/bash"])
-        opt_out_cfg._process_group.set("protect_git", False)
+        opt_out_cfg.process.protect_git = False
         with patch("bui.core.launch.load_profile", return_value=opt_out_cfg), \
              patch("bui.core.launch.validate_network_filter", return_value=True), \
              patch("bui.core.launch.execute_sandbox") as mock_exec2:
@@ -216,9 +216,9 @@ class TestResourceLimits:
     def test_execute_sandbox_wires_resource_limits_to_scope_and_header(self):
         cfg = SandboxConfig(command=["bash"])
         cfg.network.share_net = True
-        cfg._process_group.set("tasks_max", "512")
-        cfg._process_group.set("memory_max", "4G")
-        cfg._process_group.set("cpu_quota", "150%")
+        cfg.process.tasks_max = "512"
+        cfg.process.memory_max = "4G"
+        cfg.process.cpu_quota = "150%"
 
         assert _extract_resource_limits(cfg) == {
             "TasksMax": "512",
@@ -239,7 +239,6 @@ class TestResourceLimits:
                     lambda c, fm: ["bwrap", "--", *c.command],
                     "dev",
                     [],
-                    None,
                 )
             assert exc.value.code == 0
 
@@ -281,7 +280,7 @@ class TestResourceLimits:
             cpu_in.value = "200%"
             await pilot.pause()
 
-        assert cfg._process_group.get("protect_git") is True
-        assert cfg._process_group.get("tasks_max") == "256"
-        assert cfg._process_group.get("memory_max") == "8G"
-        assert cfg._process_group.get("cpu_quota") == "200%"
+        assert cfg.process.protect_git is True
+        assert cfg.process.tasks_max == "256"
+        assert cfg.process.memory_max == "8G"
+        assert cfg.process.cpu_quota == "200%"

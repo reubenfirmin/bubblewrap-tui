@@ -234,7 +234,7 @@ class TestSecretCliAndCompletion:
 
 
 class TestSecretsInspectorTabUI:
-    """Verify Secrets tab and SetSecretModal in bui-manager's CompartmentInspectorScreen."""
+    """Verify Secrets tab and SetSecretModal in CompartmentInspectorScreen."""
 
     @pytest.mark.asyncio
     async def test_add_import_and_remove_secrets_in_inspector_ui(self, tmp_path, monkeypatch):

@@ -5,7 +5,9 @@ from __future__ import annotations
 import base64
 from pathlib import Path
 
-BUI_ICONS_DIR = Path.home() / ".local" / "share" / "icons" / "bui"
+from bui.core.paths import get_icons_dir
+
+BUI_ICONS_DIR = get_icons_dir()
 
 # Qubes-inspired hex palette matching COMPARTMENT_COLORS
 COLOR_HEX: dict[str, str] = {

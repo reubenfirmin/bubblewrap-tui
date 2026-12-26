@@ -7,6 +7,7 @@ from textual import on
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Container, Horizontal, Vertical, VerticalScroll
+from textual.css.query import NoMatches
 from textual.screen import ModalScreen
 from textual.widgets import (
     Button,
@@ -244,7 +245,7 @@ class AddEnvDialog(ModalScreen[list[tuple[str, str]]]):
                 preview.update(f"Loaded {len(lines)} variables from {path.name}. Switch to 'Add Variables' tab to review.")
             else:
                 preview.update(f"No valid environment variables found in {path.name}.")
-        except Exception as e:
+        except (OSError, UnicodeDecodeError, NoMatches) as e:
             preview.update(f"Error reading file: {e}")
 
     @on(Button.Pressed, css(ids.ADD_BTN))

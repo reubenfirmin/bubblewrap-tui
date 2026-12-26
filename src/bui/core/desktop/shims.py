@@ -16,12 +16,13 @@ from bui.core.compartments import (
     save_compartment,
 )
 from bui.core.fileutils import write_file_atomic
+from bui.core.paths import get_bin_dir
 
-BUI_BIN_DIR = Path.home() / ".local" / "bin"
+BUI_BIN_DIR = get_bin_dir()
 SHIM_MARKER_PREFIX = "# bui-managed-shim:"
 
 _SHIM_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._+-]{0,127}$")
-_RESERVED_SHIM_NAMES = {"bui", "bui-launch", "bui-manager"}
+_RESERVED_SHIM_NAMES = {"bui", "bui-launch"}
 
 
 class ShimError(Exception):

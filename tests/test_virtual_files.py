@@ -140,8 +140,8 @@ class TestCreateVirtualFiles:
         config = SandboxConfig(command=["bash"])
         config.user.synthetic_passwd = False
         # This test isolates user files from the independent seccomp output.
-        config._isolation_group.set("enable_seccomp", False)
-        config._isolation_group.set("seccomp_strict", False)
+        config.namespace.enable_seccomp = False
+        config.namespace.seccomp_strict = False
 
         manager = create_virtual_files(config)
 
@@ -215,8 +215,8 @@ class TestCreateVirtualFiles:
         from bui.core.seccomp_filter import SeccompError
 
         config = SandboxConfig(command=["bash"])
-        config._isolation_group.set("enable_seccomp", True)
-        config._isolation_group.set("seccomp_strict", True)
+        config.namespace.enable_seccomp = True
+        config.namespace.seccomp_strict = True
 
         with patch("bui.core.seccomp_filter.check_seccomp", return_value=False):
             with pytest.raises(SeccompError, match="libseccomp"):

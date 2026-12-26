@@ -1,4 +1,4 @@
-"""View-models, badge helpers, and launcher helper for bui-manager."""
+"""View-models, badge helpers, and launcher helper for the bui Compartment Manager."""
 
 from __future__ import annotations
 

@@ -6,7 +6,6 @@ import errno
 import json
 import os
 import re
-import shutil
 import stat
 import tempfile
 import uuid
@@ -77,9 +76,9 @@ def get_private_runtime_fallback_dir(subdir: str) -> Path:
     Avoids predictable shared ``/tmp/bui-*-<uid>`` directories that another local
     user could pre-create on multi-user hosts.
     """
-    xdg_state = os.environ.get("XDG_STATE_HOME")
-    state_root = Path(xdg_state) if xdg_state else (Path.home() / ".local" / "state")
-    bui_state = ensure_private_dir(state_root / "bui")
+    from bui.core.paths import get_state_dir
+
+    bui_state = ensure_private_dir(get_state_dir())
     rt_root = ensure_private_dir(bui_state / "runtime")
     return ensure_private_dir(rt_root / subdir)
 
@@ -242,6 +241,7 @@ def _collect_active_temp_dir_names(
     """Return basenames of ``/tmp/bui-*`` directories currently used by live sandboxes."""
     active: set[str] = set()
     try:
+        from bui.core.detection import RuntimeDirError
         from bui.core.runtime.inspector import get_instance_pids
         from bui.core.runtime.registry import list_running_instances
 
@@ -250,7 +250,7 @@ def _collect_active_temp_dir_names(
             running_dir=running_dir,
             proc_root=proc_root,
         )
-    except Exception:
+    except (OSError, RuntimeDirError, ValueError):
         return active
 
     for inst in instances:
@@ -264,7 +264,7 @@ def _collect_active_temp_dir_names(
                 active.add(m.group(1))
         try:
             pids = get_instance_pids(inst, proc_root=proc_root)
-        except Exception:
+        except OSError:
             pids = [inst.root_pid]
         for pid in pids:
             try:

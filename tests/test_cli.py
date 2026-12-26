@@ -232,8 +232,8 @@ class TestLegacySandboxRemoval:
         ]
         captured: list[tuple] = []
 
-        def fake_exec(config, file_map, build_fn, sandbox_name, overlay_dirs, ephemeral_dir, **kwargs):
-            captured.append((config, sandbox_name, overlay_dirs, ephemeral_dir))
+        def fake_exec(config, file_map, build_fn, sandbox_name, overlay_dirs, **kwargs):
+            captured.append((config, sandbox_name, overlay_dirs))
 
         with patch("bui.core.launch.load_profile", return_value=cfg), \
              patch("bui.core.launch.validate_network_filter", return_value=True), \
@@ -242,9 +242,8 @@ class TestLegacySandboxRemoval:
             run_profile_command("untrusted", ["/bin/bash"], execute_fn=fake_exec)
 
         assert len(captured) == 1
-        out_cfg, out_name, out_overlays, out_ephem = captured[0]
+        out_cfg, out_name, out_overlays = captured[0]
         assert out_name is None
-        assert out_ephem is None
         assert out_cfg.overlays[0].mode == "tmpfs"
         assert out_cfg.overlays[1].mode == "overlay"
         assert out_cfg.overlays[2].mode == "persistent"
@@ -481,3 +480,47 @@ class TestProfileSubcommandAndCoreHelp:
 
             assert (profiles_dir / "my-browser.json").exists()
             assert str(app.query_one("#header-title", Label).render()) == "bui profile — my-browser"
+
+
+class TestManagerFlagsOnBui:
+    """Verify --refresh, --install-desktop, and --version folded into bui (T31)."""
+
+    def test_refresh_flag_parsed_and_forwarded_to_manager(self):
+        with patch.object(sys, "argv", ["bui", "--refresh", "1.5"]):
+            parsed = parse_args()
+        assert parsed.refresh_interval == 1.5
+        assert parsed.command == []
+
+        with patch("bui.cli.parse_args", return_value=parsed), \
+             patch("bui.manager.app.CompartmentManagerApp") as mock_app_cls:
+            from bui.cli import main
+            with pytest.raises(SystemExit) as exc:
+                main()
+            assert exc.value.code == 0
+        mock_app_cls.assert_called_once_with(refresh_interval=1.5)
+        mock_app_cls.return_value.run.assert_called_once_with()
+
+    def test_install_desktop_flag_installs_bui_desktop(self, tmp_path, capsys):
+        desktop_file = tmp_path / "bui.desktop"
+        with patch.object(sys, "argv", ["bui", "--install-desktop"]), \
+             patch("bui.core.desktop.install_manager_desktop_entry", return_value=desktop_file) as mock_install:
+            with pytest.raises(SystemExit) as exc:
+                parse_args()
+            assert exc.value.code == 0
+        mock_install.assert_called_once_with()
+        assert str(desktop_file) in capsys.readouterr().out
+
+    def test_version_flag_prints_version(self, capsys):
+        from bui import __version__
+        with patch.object(sys, "argv", ["bui", "--version"]):
+            with pytest.raises(SystemExit) as exc:
+                parse_args()
+            assert exc.value.code == 0
+        assert __version__ in capsys.readouterr().out
+
+    def test_top_level_completions_include_manager_flags(self):
+        from bui.cli.completion import complete_words
+        cands = complete_words(["bui", "--"], 1)
+        assert "--refresh" in cands
+        assert "--install-desktop" in cands
+        assert "--version" in cands

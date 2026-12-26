@@ -21,11 +21,15 @@ from bui.core.net.iptables import (
     generate_init_script,
     generate_iptables_rules,
 )
-from bui.core.net.pasta import (
-    check_pasta,
+from bui.core.net.pasta_args import (
+    generate_pasta_args,
+)
+from bui.core.net.pasta_exec import (
     execute_with_audit,
     execute_with_pasta,
-    generate_pasta_args,
+)
+from bui.core.net.pasta_install import (
+    check_pasta,
     get_install_instructions,
     get_pasta_status,
 )
@@ -58,22 +62,19 @@ from bui.core.net.port_forwarder import (
     unexpose_instance_port,
 )
 from bui.core.net.dns_proxy import (
-    generate_dns_proxy_script,
+    DNS_PROXY_SCRIPT_PATH,
+    build_dns_proxy_config,
     get_dns_proxy_init_commands,
     get_host_nameservers,
     has_host_dns,
     needs_dns_proxy,
 )
 
-# Alias for backwards compatibility
-execute_with_network_filter = execute_with_pasta
-
 __all__ = [
     # pasta
     "check_pasta",
     "execute_with_audit",
     "execute_with_pasta",
-    "execute_with_network_filter",  # backwards compat
     "generate_pasta_args",
     "get_install_instructions",
     "get_pasta_status",
@@ -101,7 +102,8 @@ __all__ = [
     "stop_instance_forwarder",
     "unexpose_instance_port",
     # dns proxy
-    "generate_dns_proxy_script",
+    "DNS_PROXY_SCRIPT_PATH",
+    "build_dns_proxy_config",
     "get_dns_proxy_init_commands",
     "get_host_nameservers",
     "has_host_dns",

@@ -90,7 +90,7 @@ def load_profile(profile_name: str, command: list[str]) -> SandboxConfig:
     except ProfileError as e:
         print(f"Profile error: {e}", file=sys.stderr)
         sys.exit(1)
-    except Exception as e:
+    except OSError as e:
         print(f"Error loading profile: {e}", file=sys.stderr)
         sys.exit(1)
 
@@ -160,7 +160,7 @@ def _bind_command_if_host_binary(config: SandboxConfig) -> None:
     cmd0 = config.command[0]
     if sandbox_home and (cmd0 == sandbox_home or cmd0.startswith(f"{sandbox_home}/")):
         return
-    allow_opt_bundle = bool(config._process_group.get("bind_opt_apps"))
+    allow_opt_bundle = bool(config.process.bind_opt_apps)
     bind_command_executable(config, allow_opt_bundle=allow_opt_bundle)
 
 
@@ -190,10 +190,10 @@ def run_profile_command(
         cwd = Path(os.getcwd())
         config.bound_dirs.append(BoundDirectory(path=cwd, readonly=False))
 
-    if config._process_group.get("protect_git"):
+    if config.process.protect_git:
         apply_git_protection(config)
 
-    if config._process_group.get("bind_host_path"):
+    if config.process.bind_host_path:
         apply_host_path_binds(config)
 
     _bind_command_if_host_binary(config)
@@ -228,7 +228,6 @@ def run_profile_command(
         _build_bwrap_command,
         None,
         overlay_dirs,
-        None,
         **exec_kwargs,
     )
 
@@ -366,7 +365,7 @@ def run_compartment_command(
     if bind_cwd is True:
         should_bind_cwd = True
     elif bind_cwd is None:
-        if config._process_group.get("bind_cwd") is not False:
+        if config.process.bind_cwd is not False:
             if _is_unsafe_auto_cwd(cwd):
                 if not quiet and not detach:
                     _print_skipped_cwd_banner(cwd)
@@ -380,10 +379,10 @@ def run_compartment_command(
             config.process.chdir = str(cwd)
 
     # Apply read-only protections AFTER RW mounts so they layer strictly RO.
-    if config._process_group.get("protect_git"):
+    if config.process.protect_git:
         apply_git_protection(config)
 
-    if config._process_group.get("bind_host_path"):
+    if config.process.bind_host_path:
         apply_host_path_binds(config)
 
     _bind_command_if_host_binary(config)
@@ -415,25 +414,93 @@ def run_compartment_command(
     vfiles = setup_virtual_files(config)
     file_map = vfiles.get_file_map()
 
-    exec_kwargs: dict[str, object] = {
-        "detach": detach,
-        "use_pty": use_pty,
-        "quiet": quiet,
-    }
-    if detach:
-        exec_kwargs["log_path"] = compartment.get_log_path(base_dir)
     secret_keys = list_compartment_secret_keys(compartment.name, base_dir=base_dir)
-    if secret_keys:
-        exec_kwargs["secrets_file"] = str(get_secrets_path(compartment.name, base_dir=base_dir))
-        exec_kwargs["secret_keys"] = secret_keys
     execute_sandbox(
         config,
         file_map if file_map else None,
         _build_bwrap_command,
         compartment.name,
         overlay_dirs,
-        None,
-        **exec_kwargs,  # type: ignore[arg-type]
+        detach=detach,
+        use_pty=use_pty,
+        quiet=quiet,
+        secrets_file=str(get_secrets_path(compartment.name, base_dir=base_dir)) if secret_keys else None,
+        secret_keys=secret_keys or None,
+        log_path=compartment.get_log_path(base_dir) if detach else None,
+    )
+
+
+def add_common_launch_args(
+    parser: argparse.ArgumentParser,
+    *,
+    suppress_help: bool = False,
+) -> None:
+    """Register the shared sandbox launch flags on ``bui`` and ``bui-launch`` parsers."""
+    def _h(text: str) -> str:
+        return argparse.SUPPRESS if suppress_help else text
+
+    parser.add_argument(
+        "--compartment",
+        "-c",
+        metavar="NAME",
+        help=_h("Named compartment to run inside (uses its policy, home, and overrides)"),
+    )
+    parser.add_argument(
+        "--profile",
+        metavar="NAME",
+        default=None,
+        help=_h("Profile name or path (default: compartment's policy, or 'untrusted' for ephemeral runs)"),
+    )
+    parser.add_argument(
+        "--bind",
+        "--bind-dir",
+        metavar="PATH",
+        action="append",
+        default=[],
+        help=_h("Bind host path read-only (repeatable)"),
+    )
+    parser.add_argument(
+        "--bind-rw",
+        metavar="PATH",
+        action="append",
+        default=[],
+        help=_h("Bind host path read-write (repeatable)"),
+    )
+    parser.add_argument(
+        "--bind-cwd",
+        action="store_true",
+        default=None,
+        help=_h("Bind current working directory read-write (default for compartments unless disabled by profile)"),
+    )
+    parser.add_argument(
+        "--no-bind-cwd",
+        dest="bind_cwd",
+        action="store_false",
+        help=_h("Do not automatically bind current working directory in a compartment"),
+    )
+    parser.add_argument(
+        "--bind-env",
+        metavar="VAR=VALUE",
+        action="append",
+        default=[],
+        help=_h("Set environment variable inside compartment (repeatable)"),
+    )
+    parser.add_argument(
+        "--detach",
+        "-d",
+        action="store_true",
+        help=_h("Launch detached in a new session without PTY (for GUI apps and .desktop entries)"),
+    )
+    parser.add_argument(
+        "--no-pty",
+        action="store_true",
+        help=_h("Run in foreground without allocating a PTY"),
+    )
+    parser.add_argument(
+        "--quiet",
+        "-q",
+        action="store_true",
+        help=_h("Suppress execution summary header"),
     )
 
 
@@ -443,6 +510,7 @@ def create_parser() -> argparse.ArgumentParser:
         prog="bui-launch",
         usage="bui-launch [compartment] [options] -- <command> [args...]",
         description="Fast headless launcher for bui compartments and profiles.",
+        allow_abbrev=False,
     )
     parser.add_argument(
         "target",
@@ -450,69 +518,7 @@ def create_parser() -> argparse.ArgumentParser:
         metavar="COMPARTMENT",
         help="Compartment name (positional shorthand for --compartment)",
     )
-    parser.add_argument(
-        "--compartment",
-        "-c",
-        metavar="NAME",
-        help="Named compartment to run inside (uses its policy, home, and overrides)",
-    )
-    parser.add_argument(
-        "--profile",
-        metavar="NAME",
-        default=None,
-        help="Profile name or path (default: compartment's policy, or 'untrusted' for ephemeral runs)",
-    )
-    parser.add_argument(
-        "--bind",
-        "--bind-dir",
-        metavar="PATH",
-        action="append",
-        default=[],
-        help="Bind host path read-only (repeatable)",
-    )
-    parser.add_argument(
-        "--bind-rw",
-        metavar="PATH",
-        action="append",
-        default=[],
-        help="Bind host path read-write (repeatable)",
-    )
-    parser.add_argument(
-        "--bind-cwd",
-        action="store_true",
-        default=None,
-        help="Bind current working directory read-write (default for compartments unless disabled by profile)",
-    )
-    parser.add_argument(
-        "--no-bind-cwd",
-        dest="bind_cwd",
-        action="store_false",
-        help="Do not automatically bind current working directory in a compartment",
-    )
-    parser.add_argument(
-        "--bind-env",
-        metavar="VAR=VALUE",
-        action="append",
-        default=[],
-        help="Set environment variable inside compartment (repeatable)",
-    )
-    parser.add_argument(
-        "--detach",
-        "-d",
-        action="store_true",
-        help="Launch detached in a new session without PTY (for GUI apps and .desktop entries)",
-    )
-    parser.add_argument(
-        "--no-pty",
-        action="store_true",
-        help="Run in foreground without allocating a PTY",
-    )
-    parser.add_argument(
-        "--quiet",
-        "-q",
-        action="store_true",
-        help="Suppress execution summary header",
-    )
+    add_common_launch_args(parser)
     return parser
 
 
@@ -558,32 +564,30 @@ def main(argv: list[str] | None = None) -> None:
     use_pty = not args.no_pty
 
     if compartment:
-        comp_kwargs: dict[str, object] = {
-            "compartment_name": compartment,
-            "command": command,
-            "profile_override": args.profile,
-            "bind_cwd": args.bind_cwd,
-            "bind_paths": bind_paths,
-            "bind_rw_paths": bind_rw_paths,
-            "bind_env": args.bind_env,
-            "detach": args.detach,
-            "use_pty": use_pty,
-            "quiet": args.quiet,
-        }
-        run_compartment_command(**comp_kwargs)  # type: ignore[arg-type]
+        run_compartment_command(
+            compartment_name=compartment,
+            command=command,
+            profile_override=args.profile,
+            bind_cwd=args.bind_cwd,
+            bind_paths=bind_paths,
+            bind_rw_paths=bind_rw_paths,
+            bind_env=args.bind_env,
+            detach=args.detach,
+            use_pty=use_pty,
+            quiet=args.quiet,
+        )
     else:
-        prof_kwargs: dict[str, object] = {
-            "profile_path": args.profile or "untrusted",
-            "command": command,
-            "bind_cwd": bool(args.bind_cwd),
-            "bind_paths": bind_paths,
-            "bind_rw_paths": bind_rw_paths,
-            "bind_env": args.bind_env,
-            "detach": args.detach,
-            "use_pty": use_pty,
-            "quiet": args.quiet,
-        }
-        run_profile_command(**prof_kwargs)  # type: ignore[arg-type]
+        run_profile_command(
+            profile_path=args.profile or "untrusted",
+            command=command,
+            bind_cwd=bool(args.bind_cwd),
+            bind_paths=bind_paths,
+            bind_rw_paths=bind_rw_paths,
+            bind_env=args.bind_env,
+            detach=args.detach,
+            use_pty=use_pty,
+            quiet=args.quiet,
+        )
 
 
 if __name__ == "__main__":

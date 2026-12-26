@@ -1,31 +1,19 @@
-"""Cgroup v2 + /proc process inspection and lifecycle control for running sandboxes."""
+"""Cgroup v2 and ``/proc`` process & network traffic inspection for running sandboxes."""
 
 from __future__ import annotations
 
 import os
-import shutil
-import signal
-import subprocess
-import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from bui.core.runtime.registry import (
     RunningInstance,
-    _is_pid_alive,
-    is_instance_alive,
-    is_valid_scope_unit,
     list_running_instances,
     read_pid_starttime,
-    unregister_running_instance,
     update_running_instance,
 )
 from bui.core.runtime.scope import find_scope_cgroup_path
-
-
-class RuntimeControlError(Exception):
-    """Raised when inspecting or controlling a running sandbox fails."""
 
 
 @dataclass
@@ -89,117 +77,6 @@ class InstanceSnapshot:
         }
 
 
-class CpuRateTracker:
-    """Computes live CPU percentage from consecutive monotonic ``cpu_usage_usec`` samples."""
-
-    def __init__(self, *, min_interval: float = 0.2) -> None:
-        self._min_interval = min_interval
-        # key -> (monotonic_sec, cpu_usec, last_percent)
-        self._samples: dict[str, tuple[float, int, float | None]] = {}
-
-    def update(
-        self,
-        key: str,
-        cpu_usec: int | None,
-        *,
-        now: float | None = None,
-    ) -> float | None:
-        if cpu_usec is None:
-            self._samples.pop(key, None)
-            return None
-        t = time.monotonic() if now is None else now
-        prev = self._samples.get(key)
-        if prev is None:
-            self._samples[key] = (t, cpu_usec, None)
-            return None
-        prev_t, prev_usec, prev_pct = prev
-        dt = t - prev_t
-        if dt < self._min_interval:
-            return prev_pct
-        dusec = max(0, cpu_usec - prev_usec)
-        pct = (dusec / (dt * 1_000_000.0)) * 100.0
-        self._samples[key] = (t, cpu_usec, pct)
-        return pct
-
-    def apply_to_snapshots(
-        self,
-        snapshots: list[InstanceSnapshot],
-        *,
-        now: float | None = None,
-        prune: bool = True,
-    ) -> None:
-        """Populate ``snap.cpu_percent`` in place for each snapshot."""
-        t = time.monotonic() if now is None else now
-        active: set[str] = set()
-        for snap in snapshots:
-            iid = snap.instance.instance_id
-            active.add(iid)
-            snap.cpu_percent = self.update(iid, snap.cpu_usage_usec, now=t)
-        if prune:
-            for k in list(self._samples):
-                if k not in active:
-                    del self._samples[k]
-
-
-class NetRateTracker:
-    """Computes live RX/TX byte rates (bytes/sec) from consecutive monotonic samples."""
-
-    def __init__(self, *, min_interval: float = 0.2) -> None:
-        self._min_interval = min_interval
-        # key -> (monotonic_sec, rx_bytes, tx_bytes, last_rx_rate, last_tx_rate)
-        self._samples: dict[str, tuple[float, int, int, float | None, float | None]] = {}
-
-    def update(
-        self,
-        key: str,
-        rx_bytes: int | None,
-        tx_bytes: int | None,
-        *,
-        now: float | None = None,
-    ) -> tuple[float | None, float | None]:
-        if rx_bytes is None or tx_bytes is None:
-            self._samples.pop(key, None)
-            return None, None
-        t = time.monotonic() if now is None else now
-        prev = self._samples.get(key)
-        if prev is None:
-            self._samples[key] = (t, rx_bytes, tx_bytes, None, None)
-            return None, None
-        prev_t, prev_rx, prev_tx, prev_rx_rate, prev_tx_rate = prev
-        dt = t - prev_t
-        if dt < self._min_interval:
-            return prev_rx_rate, prev_tx_rate
-        drx = max(0, rx_bytes - prev_rx)
-        dtx = max(0, tx_bytes - prev_tx)
-        rx_rate = drx / dt
-        tx_rate = dtx / dt
-        self._samples[key] = (t, rx_bytes, tx_bytes, rx_rate, tx_rate)
-        return rx_rate, tx_rate
-
-    def apply_to_snapshots(
-        self,
-        snapshots: list[InstanceSnapshot],
-        *,
-        now: float | None = None,
-        prune: bool = True,
-    ) -> None:
-        """Populate ``snap.net_rx_rate`` and ``snap.net_tx_rate`` in place."""
-        t = time.monotonic() if now is None else now
-        active: set[str] = set()
-        for snap in snapshots:
-            iid = snap.instance.instance_id
-            active.add(iid)
-            rx_rate, tx_rate = self.update(
-                iid, snap.net_rx_bytes, snap.net_tx_bytes, now=t
-            )
-            snap.net_rx_rate = rx_rate
-            snap.net_tx_rate = tx_rate
-        if prune:
-            for k in list(self._samples):
-                if k not in active:
-                    del self._samples[k]
-
-
 def parse_proc_net_dev(path: Path) -> tuple[int, int] | None:
     """Parse ``/proc/<pid>/net/dev`` and sum non-loopback ``(rx_bytes, tx_bytes)``.
 
@@ -236,23 +113,30 @@ def parse_proc_net_dev(path: Path) -> tuple[int, int] | None:
     return (total_rx, total_tx) if found_iface else None
 
 
-def _is_pasta_proc(proc: ProcessInfo) -> bool:
+def is_pasta_proc(proc: ProcessInfo) -> bool:
+    """Return True if ``proc`` is the host-side pasta networking helper."""
     if proc.name == "pasta":
         return True
     first = proc.cmdline.split()[0] if proc.cmdline else ""
     return Path(first).name == "pasta" if first else False
 
 
-def _is_infra_proc(proc: ProcessInfo) -> bool:
-    if _is_pasta_proc(proc) or proc.name == "bwrap":
-        return True
-    return (
-        ("dns_proxy.py" in proc.cmdline and "bui-net-" in proc.cmdline)
-        or "control_server.py" in proc.cmdline
+def is_dns_proxy_proc(proc: ProcessInfo) -> bool:
+    """Return True if ``proc`` is bui's internal DNS proxy helper."""
+    return ("dns_proxy.py" in proc.cmdline or "dns_proxy_script.py" in proc.cmdline) and (
+        "bui-net-" in proc.cmdline or "--config" in proc.cmdline
     )
 
 
-def _read_netns_link(proc_dir: Path) -> str | None:
+def is_infra_proc(proc: ProcessInfo) -> bool:
+    """Return True if ``proc`` is a bui/sandbox infrastructure helper (pasta, bwrap, DNS/control)."""
+    if is_pasta_proc(proc) or is_dns_proxy_proc(proc) or proc.name == "bwrap":
+        return True
+    return "control_server.py" in proc.cmdline
+
+
+def read_netns_link(proc_dir: Path) -> str | None:
+    """Read the ``ns/net`` symlink target for ``proc_dir`` (e.g. ``net:[4026531992]``)."""
     try:
         return os.readlink(proc_dir / "ns" / "net")
     except OSError:
@@ -275,15 +159,15 @@ def read_instance_net_bytes(
         return None, None
 
     if host_netns is None:
-        host_netns = _read_netns_link(proc_root / "self")
+        host_netns = read_netns_link(proc_root / "self")
 
     # Skip host-side pasta; prefer inner app processes, falling back to infra
-    # helpers (control_server.py / dns_proxy.py) in the same isolated netns in
-    # case an app process sets PR_SET_DUMPABLE=0.
+    # helpers (control_server.py / dns_proxy_script.py) in the same isolated
+    # netns in case an app process sets PR_SET_DUMPABLE=0.
     candidates = sorted(
-        (p for p in processes if not _is_pasta_proc(p)),
+        (p for p in processes if not is_pasta_proc(p)),
         key=lambda p: (
-            0 if not _is_infra_proc(p) else 1,
+            0 if not is_infra_proc(p) else 1,
             0 if (p.ns_pid is not None and p.ns_pid != p.pid) else 1,
             p.pid,
         ),
@@ -300,7 +184,7 @@ def read_instance_net_bytes(
         dev_path = proc_dir / "net" / "dev"
         if not dev_path.exists():
             continue
-        ns = _read_netns_link(proc_dir)
+        ns = read_netns_link(proc_dir)
         if ns is not None:
             if host_netns is not None and ns == host_netns:
                 continue
@@ -354,7 +238,6 @@ def read_process_info(pid: int, *, proc_root: Path = Path("/proc")) -> ProcessIn
         elif line.startswith("NSpid:"):
             vals = [v for v in line.split(":", 1)[1].split() if v.isdigit()]
             if len(vals) >= 2:
-                # Last entry is the PID in the innermost PID namespace
                 ns_pid = int(vals[-1])
             elif len(vals) == 1:
                 ns_pid = int(vals[0])
@@ -381,7 +264,6 @@ def read_process_info(pid: int, *, proc_root: Path = Path("/proc")) -> ProcessIn
         rparen = stat_text.rfind(")")
         if rparen != -1:
             fields = stat_text[rparen + 2 :].split()
-            # After comm: 0=state, 1=ppid, ..., 11=utime, 12=stime
             if len(fields) > 12:
                 cpu_ticks = int(fields[11]) + int(fields[12])
     except (OSError, ValueError):
@@ -487,13 +369,7 @@ def _resolve_instance_cgroup(
     proc_root: Path = Path("/proc"),
     cgroup_root: Path = Path("/sys/fs/cgroup"),
 ) -> Path | None:
-    """Resolve an instance's cgroup v2 directory, lazily recovering from spawn races.
-
-    At the instant ``pty.fork()`` returns, ``systemd-run --user --scope`` has
-    not yet created the transient scope unit, so ``instance.cgroup_path`` is
-    often ``None`` initially. Lazily resolving ``instance.systemd_unit`` here
-    recovers full cgroup v2 CPU/memory/freeze/PID tracking on the first poll.
-    """
+    """Resolve an instance's cgroup v2 directory, lazily recovering from spawn races."""
     if instance.cgroup_path:
         cg_dir = Path(instance.cgroup_path)
         if cg_dir.exists():
@@ -550,7 +426,6 @@ def build_process_tree(processes: list[ProcessInfo]) -> list[ProcessInfo]:
     """Build a parent->children tree from a flat list of ProcessInfo objects."""
     by_pid: dict[int, ProcessInfo] = {}
     for proc in processes:
-        # Clone node without stale children lists
         by_pid[proc.pid] = ProcessInfo(
             pid=proc.pid,
             ppid=proc.ppid,
@@ -694,221 +569,3 @@ def inspect_all_running(
                 pass
         snapshots.append(snap)
     return snapshots
-
-
-def pause_instance(
-    instance: RunningInstance,
-    *,
-    proc_root: Path = Path("/proc"),
-) -> str:
-    """Freeze all processes in an instance via ``cgroup.freeze`` (or ``SIGSTOP`` fallback)."""
-    cg_dir = _resolve_instance_cgroup(instance, proc_root=proc_root)
-    if cg_dir is not None:
-        freeze_file = cg_dir / "cgroup.freeze"
-        if freeze_file.exists():
-            try:
-                freeze_file.write_text("1\n")
-                return "cgroup.freeze"
-            except OSError:
-                pass
-
-    pids = get_instance_pids(instance, proc_root=proc_root)
-    if not pids:
-        raise RuntimeControlError(f"No live processes found for instance '{instance.instance_id}'")
-    for pid in pids:
-        try:
-            os.kill(pid, signal.SIGSTOP)
-        except (ProcessLookupError, PermissionError):
-            pass
-    return "sigstop"
-
-
-def resume_instance(
-    instance: RunningInstance,
-    *,
-    proc_root: Path = Path("/proc"),
-) -> str:
-    """Unfreeze all processes in an instance via ``cgroup.freeze`` (or ``SIGCONT`` fallback)."""
-    cg_dir = _resolve_instance_cgroup(instance, proc_root=proc_root)
-    if cg_dir is not None:
-        freeze_file = cg_dir / "cgroup.freeze"
-        if freeze_file.exists():
-            try:
-                freeze_file.write_text("0\n")
-                return "cgroup.freeze"
-            except OSError:
-                pass
-
-    pids = get_instance_pids(instance, proc_root=proc_root)
-    if not pids:
-        raise RuntimeControlError(f"No live processes found for instance '{instance.instance_id}'")
-    for pid in pids:
-        try:
-            os.kill(pid, signal.SIGCONT)
-        except (ProcessLookupError, PermissionError):
-            pass
-    return "sigcont"
-
-
-def kill_instance(
-    instance: RunningInstance,
-    *,
-    running_dir: Path | None = None,
-    proc_root: Path = Path("/proc"),
-    timeout: float = 2.0,
-) -> None:
-    """Terminate an entire sandbox process tree and remove its runtime record."""
-    # Unfreeze first if paused so SIGTERM can be delivered cleanly
-    if instance.cgroup_path:
-        freeze_file = Path(instance.cgroup_path) / "cgroup.freeze"
-        if freeze_file.exists():
-            try:
-                if freeze_file.read_text().strip() == "1":
-                    freeze_file.write_text("0\n")
-            except OSError:
-                pass
-
-    # Primary: ask systemd --user to stop the transient scope (only after strict unit validation)
-    if instance.systemd_unit:
-        if not is_valid_scope_unit(instance.systemd_unit):
-            raise RuntimeControlError(f"Refusing to stop invalid systemd unit: {instance.systemd_unit!r}")
-        systemctl = shutil.which("systemctl")
-        if systemctl:
-            try:
-                subprocess.run(
-                    [systemctl, "--user", "stop", instance.systemd_unit],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=5,
-                )
-            except (OSError, subprocess.SubprocessError):
-                pass
-
-    # Verify / fallback: signal any remaining processes directly (track all
-    # discovered PIDs so orphaned children are still killed if root_pid exits first).
-    remaining = get_instance_pids(instance, proc_root=proc_root)
-    if remaining:
-        tracked_pids = set(remaining)
-        for pid in reversed(remaining):
-            try:
-                os.kill(pid, signal.SIGTERM)
-            except (ProcessLookupError, PermissionError):
-                pass
-
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            tracked_pids.update(get_instance_pids(instance, proc_root=proc_root))
-            still_alive = [
-                pid for pid in sorted(tracked_pids)
-                if _is_pid_alive(pid, proc_root=proc_root)
-            ]
-            if not still_alive:
-                break
-            time.sleep(0.05)
-
-        tracked_pids.update(get_instance_pids(instance, proc_root=proc_root))
-        survivors = [
-            pid for pid in sorted(tracked_pids)
-            if _is_pid_alive(pid, proc_root=proc_root)
-        ]
-        if survivors:
-            # Try cgroup.kill (Linux 5.14+) if available
-            if instance.cgroup_path:
-                cg_kill = Path(instance.cgroup_path) / "cgroup.kill"
-                if cg_kill.exists():
-                    try:
-                        cg_kill.write_text("1\n")
-                    except OSError:
-                        pass
-            for pid in reversed(survivors):
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                except (ProcessLookupError, PermissionError):
-                    pass
-
-    unregister_running_instance(instance.instance_id, running_dir=running_dir)
-
-
-def kill_pid_in_instance(
-    instance: RunningInstance,
-    target_pid: int,
-    *,
-    sig: int = signal.SIGTERM,
-    proc_root: Path = Path("/proc"),
-) -> None:
-    """Send a signal to a single host PID verified to belong to ``instance``."""
-    pids = get_instance_pids(instance, proc_root=proc_root)
-    if target_pid not in pids:
-        raise RuntimeControlError(
-            f"PID {target_pid} does not belong to instance '{instance.instance_id}'"
-        )
-    try:
-        os.kill(target_pid, sig)
-    except ProcessLookupError as e:
-        raise RuntimeControlError(f"PID {target_pid} already exited") from e
-    except PermissionError as e:
-        raise RuntimeControlError(f"Permission denied signaling PID {target_pid}") from e
-
-
-def format_bytes(num_bytes: int) -> str:
-    """Format a byte count into human-readable units."""
-    val = float(max(0, num_bytes))
-    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
-        if val < 1024.0 or unit == "TiB":
-            return f"{val:.1f} {unit}" if unit != "B" else f"{int(val)} B"
-        val /= 1024.0
-    return f"{num_bytes} B"
-
-
-def format_byte_rate(bytes_per_sec: float | None, *, pending: str = "-") -> str:
-    """Format a live network byte rate (e.g. ``0 B/s``, ``45.2 KiB/s``, ``1.4 MiB/s``)."""
-    if bytes_per_sec is None:
-        return pending
-    val = float(max(0.0, bytes_per_sec))
-    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
-        if val < 1024.0 or unit == "TiB":
-            return f"{val:.1f} {unit}/s" if unit != "B" else f"{int(round(val))} B/s"
-        val /= 1024.0
-    return f"{int(round(bytes_per_sec))} B/s"
-
-
-def format_cpu_usec(usec: int | None) -> str:
-    """Format cgroup cumulative CPU microseconds."""
-    if usec is None:
-        return "-"
-    secs = usec / 1_000_000.0
-    if secs < 60.0:
-        return f"{secs:.2f}s"
-    mins, rem = divmod(secs, 60.0)
-    return f"{int(mins)}m{rem:04.1f}s"
-
-
-def format_cpu_percent(pct: float | None, *, pending: str = "-") -> str:
-    """Format live CPU percentage (e.g. ``14.2%``, ``185.0%``)."""
-    if pct is None:
-        return pending
-    return f"{pct:.1f}%"
-
-
-def render_process_tree(roots: list[ProcessInfo], *, indent: str = "") -> list[str]:
-    """Render a process tree with Unicode box-drawing connectors (sanitized for terminals)."""
-    from bui.core.fileutils import sanitize_terminal_text
-
-    lines: list[str] = []
-
-    def _walk(nodes: list[ProcessInfo], prefix: str) -> None:
-        for idx, node in enumerate(nodes):
-            is_last = idx == len(nodes) - 1
-            branch = "└─ " if is_last else "├─ "
-            ns_tag = f" (ns:{node.ns_pid})" if node.ns_pid is not None and node.ns_pid != node.pid else ""
-            rss_tag = format_bytes(node.rss_bytes) if node.rss_bytes else "-"
-            safe_state = sanitize_terminal_text(node.state)
-            safe_cmd = sanitize_terminal_text(node.cmdline)
-            lines.append(
-                f"{prefix}{branch}{node.pid}{ns_tag} [{safe_state}] {rss_tag}  {safe_cmd}"
-            )
-            child_prefix = prefix + ("   " if is_last else "│  ")
-            _walk(node.children, child_prefix)
-
-    _walk(roots, indent)
-    return lines

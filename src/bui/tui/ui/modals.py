@@ -14,7 +14,7 @@ from bui.core.default_profiles import (
     list_available_profile_names,
     materialize_builtin_profile,
 )
-from bui.core.profiles import Profile, BUI_PROFILES_DIR
+from bui.core.profiles import BUI_PROFILES_DIR
 
 
 class ProfileListItem(Static):
