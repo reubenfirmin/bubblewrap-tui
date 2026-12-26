@@ -24,7 +24,7 @@ from bui.core.model.fields import (
     # Isolation fields
     unshare_pid, unshare_ipc, unshare_uts, unshare_cgroup, disable_userns, enable_seccomp, seccomp_strict,
     # Process fields
-    die_with_parent, new_session, as_pid_1, chdir, bind_cwd, bind_host_path,
+    die_with_parent, new_session, as_pid_1, chdir, bind_cwd, bind_host_path, bind_opt_apps,
     protect_git, tasks_max, memory_max, cpu_quota,
     # Network fields
     share_net, bind_resolv_conf, bind_ssl_certs,
@@ -141,7 +141,7 @@ process_group = ConfigGroup(
     title="Process",
     items=[
         die_with_parent, new_session, as_pid_1, chdir,
-        bind_cwd, bind_host_path, protect_git,
+        bind_cwd, bind_host_path, bind_opt_apps, protect_git,
         tasks_max, memory_max, cpu_quota,
     ],
 )

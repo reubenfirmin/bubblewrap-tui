@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import array
 import json
+import os
 import socket
 from pathlib import Path
 from typing import Any
@@ -103,6 +105,79 @@ class NetControlClient:
     def get_dns_log(self, *, limit: int = 100, since_ts: float = 0.0) -> list[dict[str, Any]]:
         resp = self.request({"cmd": "dns.log", "limit": limit, "since_ts": since_ts})
         return list(resp.get("entries", []))
+
+    def dial_port(
+        self,
+        port: int,
+        *,
+        addr: str = "auto",
+        proto: str = "tcp",
+    ) -> socket.socket:
+        """Request a connected sandbox-netns TCP socket FD via ``SCM_RIGHTS``."""
+        if not self.socket_path.exists():
+            raise NetControlError(f"Network control socket not found: {self.socket_path}")
+
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        fds = array.array("i")
+        try:
+            sock.connect(str(self.socket_path))
+            payload = {"cmd": "port.dial", "addr": addr, "port": int(port), "proto": proto}
+            sock.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+            msg, ancdata, _flags, _addr = sock.recvmsg(
+                65536,
+                socket.CMSG_SPACE(fds.itemsize),
+            )
+            for cmsg_level, cmsg_type, cmsg_data in ancdata:
+                if cmsg_level == socket.SOL_SOCKET and cmsg_type == socket.SCM_RIGHTS:
+                    usable = len(cmsg_data) - (len(cmsg_data) % fds.itemsize)
+                    fds.frombytes(cmsg_data[:usable])
+        except OSError as e:
+            for fd in fds:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            raise NetControlError(f"Failed to dial sandbox port via {self.socket_path}: {e}") from e
+        finally:
+            sock.close()
+
+        line = msg.split(b"\n", 1)[0].decode("utf-8", errors="replace").strip()
+        if not line:
+            for fd in fds:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            raise NetControlError("Empty response from network control server")
+        try:
+            resp = json.loads(line)
+        except json.JSONDecodeError as e:
+            for fd in fds:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            raise NetControlError(f"Invalid JSON response: {e}") from e
+
+        if not resp.get("ok"):
+            for fd in fds:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            raise NetControlError(resp.get("error") or "Sandbox port dial failed")
+
+        if not fds:
+            raise NetControlError("Network control server did not return a socket FD")
+
+        fd = fds[0]
+        for extra_fd in fds[1:]:
+            try:
+                os.close(extra_fd)
+            except OSError:
+                pass
+        return socket.socket(fileno=fd)
 
 
 def connect_instance_net_control(instance: RunningInstance) -> NetControlClient:

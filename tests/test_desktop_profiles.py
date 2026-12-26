@@ -77,7 +77,8 @@ class TestGranularDesktopAndHardwareToggles:
         cfg.desktop.allow_audio = True
         args = BubblewrapSerializer(cfg).serialize()
         triples = list(zip(args, args[1:], args[2:]))
-        assert ("--ro-bind", str(runtime_dir / "pipewire-0"), str(runtime_dir / "pipewire-0")) in triples
+        assert ("--bind", str(runtime_dir / "pipewire-0"), str(runtime_dir / "pipewire-0")) in triples
+        assert ("--bind", str(runtime_dir / "pulse" / "native"), str(runtime_dir / "pulse" / "native")) in triples
         assert ("--setenv", "PULSE_SERVER", f"unix:{runtime_dir / 'pulse' / 'native'}") in triples
 
     @patch("bui.core.detection.find_font_paths", return_value=["/usr/share/fonts", "/etc/fonts"])
@@ -115,6 +116,9 @@ class TestGranularDesktopAndHardwareToggles:
             summary = BubblewrapSummarizer(cfg).summarize()
 
         assert "/run/user/1000/wayland-0" in args
+        assert ("--bind", "/run/user/1000/wayland-0", "/run/user/1000/wayland-0") in list(
+            zip(args, args[1:], args[2:])
+        )
         assert "/tmp/.X11-unix" not in args
         assert "DISPLAY" not in args
         triples = list(zip(args, args[1:], args[2:]))
@@ -129,6 +133,38 @@ class TestGranularDesktopAndHardwareToggles:
             summary_both = BubblewrapSummarizer(cfg).summarize()
         assert "/tmp/.X11-unix" in args_both
         assert "WARNING" in summary_both
+
+    def test_clearenv_precedes_desktop_env_vars_in_bwrap_args(self, monkeypatch):
+        """--clearenv must appear BEFORE desktop --setenv args so GUI/D-Bus/Audio vars survive."""
+        monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+        monkeypatch.setenv("XDG_RUNTIME_DIR", "/run/user/1000")
+        monkeypatch.setenv("XDG_SESSION_TYPE", "wayland")
+        monkeypatch.setenv("XDG_CURRENT_DESKTOP", "sway:wlroots")
+
+        cfg = SandboxConfig(command=["google-chrome"])
+        cfg.environment.clear_env = True
+        cfg.desktop.allow_dbus = True
+        cfg.desktop.allow_display = True
+        cfg.desktop.allow_audio = True
+
+        with patch("bui.core.detection.detect_display_server", return_value=DisplayServerInfo(
+                 type="wayland",
+                 paths=["/run/user/1000/wayland-0"],
+                 env_vars=["WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "XDG_SESSION_TYPE", "XDG_CURRENT_DESKTOP"],
+             )), \
+             patch("bui.core.detection.detect_dbus_session", return_value=["/run/user/1000/bus"]), \
+             patch("bui.core.detection.detect_audio_server", return_value=AudioServerInfo(
+                 type="pipewire",
+                 paths=["/run/user/1000/pipewire-0"],
+                 env_vars={"PULSE_SERVER": "unix:/run/user/1000/pulse/native"},
+             )):
+            args = BubblewrapSerializer(cfg).serialize()
+
+        clearenv_idx = args.index("--clearenv")
+        for var in ("DBUS_SESSION_BUS_ADDRESS", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "XDG_SESSION_TYPE", "PULSE_SERVER"):
+            idxs = [i for i, a in enumerate(args) if a == "--setenv" and i + 1 < len(args) and args[i + 1] == var]
+            assert idxs, f"Expected --setenv {var} in args"
+            assert all(i > clearenv_idx for i in idxs), f"--setenv {var} came BEFORE --clearenv!"
 
     def test_profile_serialization_roundtrip_preserves_new_fields(self):
         cfg = SandboxConfig(command=["app"])

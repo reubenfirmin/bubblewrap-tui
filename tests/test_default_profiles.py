@@ -191,3 +191,36 @@ def test_untrusted_filter_survives_profile_save_and_reload(untrusted_config):
     restored = deserialize(SandboxConfig, serialize(untrusted_config))
     assert restored.network_filter == untrusted_config.network_filter
     assert restored.network_filter.requires_pasta()
+
+
+def test_list_available_profile_names_includes_builtins_when_dir_preexisted(tmp_path):
+    from bui.core.default_profiles import (
+        list_available_profile_names,
+        materialize_builtin_profile,
+    )
+    from bui.core.launch import load_profile
+    from unittest.mock import patch
+
+    profiles_dir = tmp_path / "profiles"
+    profiles_dir.mkdir()
+    # Pre-existing profiles dir without .defaults/, containing only ai-cli + one custom profile
+    (profiles_dir / "ai-cli.json").write_text('{"custom_marker": true}')
+    (profiles_dir / "my-dev.json").write_text("{}")
+
+    names = list_available_profile_names(profiles_dir)
+    assert names == ["ai-cli", "ai-gui-electron", "browser", "my-dev", "untrusted"]
+    # Existing user file untouched
+    assert json.loads((profiles_dir / "ai-cli.json").read_text()) == {"custom_marker": True}
+
+    # Loading a built-in profile not yet on disk works via built-in fallback
+    with patch("bui.core.launch.BUI_PROFILES_DIR", profiles_dir):
+        cfg = load_profile("browser", ["firefox"])
+        assert cfg.desktop.allow_display is True
+        assert cfg.desktop.allow_dbus is True
+
+    # Materializing creates missing built-in without clobbering existing ones
+    browser_path = materialize_builtin_profile("browser", profiles_dir)
+    assert browser_path == profiles_dir / "browser.json"
+    assert browser_path.exists()
+    materialize_builtin_profile("ai-cli", profiles_dir)
+    assert json.loads((profiles_dir / "ai-cli.json").read_text()) == {"custom_marker": True}

@@ -180,6 +180,8 @@ def create_wrapper_script(
                 "dns_mode": nf.hostname_filter.mode.value,
                 "dns_hosts": list(nf.hostname_filter.hosts),
                 "dns_aliases": [addr for addr, _ in dns_forwarding.servers] if dns_forwarding else [],
+                "expose_ports": list(nf.port_forwarding.expose_ports),
+                "host_ports": [int(p) for p in nf.port_forwarding.host_ports],
             }),
             0o600,
         )
@@ -225,11 +227,17 @@ def create_wrapper_script(
 
     wrapper_script = f'''#!/bin/sh
 set -e
+_bui_stage="iptables"
+trap '_rc=$?; if [ "$_rc" -ne 0 ]; then echo "[bui-wrapper] failed during $_bui_stage (exit $_rc)" >&2; fi' EXIT
 
 # Set up iptables rules (requires CAP_NET_ADMIN from pasta)
 {iptables_script}
-{dns_proxy_setup}{control_setup}
+_bui_stage="dns_proxy"
+{dns_proxy_setup}_bui_stage="control_server"
+{control_setup}
+_bui_stage="seccomp"
 {seccomp_setup}
+_bui_stage="bwrap"
 # Execute bwrap with full namespace isolation
 # --unshare-user creates nested user namespace
 # --disable-userns blocks further namespace creation (prevents escapes)

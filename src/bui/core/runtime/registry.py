@@ -126,6 +126,14 @@ def unregister_running_instance(
     if "/" in instance_id or "\\" in instance_id or not instance_id:
         return
     rdir = get_running_dir(running_dir)
+    fwd_sock = rdir / f"{instance_id}.fwd.sock"
+    if fwd_sock.exists():
+        try:
+            from bui.core.net.port_forwarder import stop_instance_forwarder
+
+            stop_instance_forwarder(instance_id, running_dir=rdir)
+        except Exception:
+            fwd_sock.unlink(missing_ok=True)
     (rdir / f"{instance_id}.json").unlink(missing_ok=True)
     (rdir / f"{instance_id}.net.sock").unlink(missing_ok=True)
     shutil.rmtree(rdir / f"{instance_id}.join.d", ignore_errors=True)

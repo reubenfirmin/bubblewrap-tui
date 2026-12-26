@@ -51,6 +51,7 @@ from bui.core.model.fields.process import (
     chdir,
     bind_cwd,
     bind_host_path,
+    bind_opt_apps,
     protect_git,
     tasks_max,
     memory_max,

@@ -11,7 +11,6 @@ import argparse
 import os
 import shlex
 import sys
-import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable
 
@@ -24,19 +23,22 @@ from bui.core.compartments import (
     list_compartment_secret_keys,
     load_compartment,
 )
-from bui.core.default_profiles import ensure_profiles_initialized
+from bui.core.default_profiles import (
+    ensure_profiles_initialized,
+    get_builtin_profile_data,
+)
 from bui.core.detection import bind_command_executable
 from bui.core.git_protect import apply_git_protection
 from bui.core.host_path import apply_host_path_binds
 from bui.core.model import BoundDirectory
 from bui.core.net import check_pasta, get_install_instructions
-from bui.core.profiles import BUI_PROFILES_DIR, Profile, ProfileError, ProfileValidationError
-from bui.core.sandbox import (
-    cleanup_orphaned_sandboxes,
-    get_overlay_write_dir,
-    get_sandbox_dir,
-    get_sandbox_work_dir,
-    register_sandbox,
+from bui.core.profiles import (
+    BUI_PROFILES_DIR,
+    Profile,
+    ProfileError,
+    ProfileValidationError,
+    deserialize,
+    validate_config,
 )
 
 if TYPE_CHECKING:
@@ -53,13 +55,27 @@ def load_profile(profile_name: str, command: list[str]) -> SandboxConfig:
     is_bare_name = "/" not in profile_name and "\\" not in profile_name
     if is_bare_name:
         ensure_profiles_initialized(BUI_PROFILES_DIR)
-        if not profile_name.endswith(".json"):
-            profile_name = f"{profile_name}.json"
-        path = BUI_PROFILES_DIR / profile_name
+        bare_stem = profile_name[:-5] if profile_name.endswith(".json") else profile_name
+        path = BUI_PROFILES_DIR / f"{bare_stem}.json"
     else:
+        bare_stem = ""
         path = Path(profile_name).expanduser().resolve()
 
     if not path.exists():
+        if is_bare_name and not (BUI_PROFILES_DIR / ".defaults" / f"{bare_stem}.json").exists():
+            builtin_data = get_builtin_profile_data(bare_stem)
+            if builtin_data is not None:
+                from bui.core.model import SandboxConfig
+
+                try:
+                    config = deserialize(SandboxConfig, builtin_data, command=command)
+                    warnings = validate_config(config, profile_name=bare_stem)
+                    for warning in warnings:
+                        print(f"Warning: {warning}", file=sys.stderr)
+                    return config
+                except ProfileValidationError as e:
+                    print(f"Profile validation error: {e}", file=sys.stderr)
+                    sys.exit(1)
         print(f"Error: Profile not found: {path}", file=sys.stderr)
         sys.exit(1)
 
@@ -96,39 +112,19 @@ def setup_virtual_files(config: SandboxConfig) -> VirtualFileManager:
     return create_virtual_files(config)
 
 
-def apply_sandbox_to_overlays(config: SandboxConfig, sandbox_name: str) -> list[Path]:
-    """Apply sandbox name to persistent overlay write directories."""
-    overlay_dirs: list[Path] = []
-    shared_work_dir = get_sandbox_work_dir(sandbox_name)
+def _convert_unbacked_overlays_ephemeral(config: SandboxConfig) -> None:
+    """Convert unbacked persistent overlays to in-memory mounts for ad-hoc profile runs.
 
+    Starter profiles mark ``/home/sandbox`` as ``persistent`` with an empty
+    ``write_dir`` so compartments can bind ``<compartment>/home`` there. For
+    ephemeral ``bui --profile <name> -- <cmd>`` launches (without a compartment),
+    converting unbacked entries to ``tmpfs`` (empty source) or ``overlay``
+    (in-memory upper layer) avoids creating disk state or orphaned directories.
+    """
     for overlay in config.overlays:
-        if overlay.mode == "persistent":
-            write_dir = get_overlay_write_dir(sandbox_name, overlay.dest)
-            try:
-                write_dir.mkdir(parents=True, exist_ok=True)
-            except PermissionError:
-                print(f"Error: Cannot create overlay directory: {write_dir}", file=sys.stderr)
-                print("Check permissions on ~/.local/state/bui/", file=sys.stderr)
-                sys.exit(1)
-            except OSError as e:
-                print(f"Error: Failed to create overlay directory: {e}", file=sys.stderr)
-                sys.exit(1)
-            overlay.write_dir = str(write_dir)
-            overlay.work_dir = str(shared_work_dir)
-            overlay_dirs.append(write_dir)
-
-    if overlay_dirs:
-        try:
-            shared_work_dir.mkdir(parents=True, exist_ok=True)
-        except PermissionError:
-            print(f"Error: Cannot create work directory: {shared_work_dir}", file=sys.stderr)
-            print("Check permissions on ~/.local/state/bui/", file=sys.stderr)
-            sys.exit(1)
-        except OSError as e:
-            print(f"Error: Failed to create work directory: {e}", file=sys.stderr)
-            sys.exit(1)
-
-    return overlay_dirs
+        if overlay.mode == "persistent" and not overlay.write_dir:
+            overlay.mode = "tmpfs" if not overlay.source else "overlay"
+            overlay.work_dir = ""
 
 
 def validate_network_filter(config: SandboxConfig) -> bool:
@@ -166,13 +162,13 @@ def _bind_command_if_host_binary(config: SandboxConfig) -> None:
     cmd0 = config.command[0]
     if sandbox_home and (cmd0 == sandbox_home or cmd0.startswith(f"{sandbox_home}/")):
         return
-    bind_command_executable(config)
+    allow_opt_bundle = bool(config._process_group.get("bind_opt_apps"))
+    bind_command_executable(config, allow_opt_bundle=allow_opt_bundle)
 
 
 def run_profile_command(
     profile_path: str,
     command: list[str],
-    sandbox_name: str | None = None,
     bind_cwd: bool = False,
     bind_paths: list[Path] | None = None,
     bind_rw_paths: list[Path] | None = None,
@@ -184,7 +180,7 @@ def run_profile_command(
     enable_join: bool = False,
     execute_fn: Callable | None = None,
 ) -> None:
-    """Load a profile, apply CLI overrides, and execute the sandboxed command."""
+    """Load a profile, apply CLI overrides, and execute an ephemeral sandboxed command."""
     config = load_profile(profile_path, command)
 
     for path in bind_paths or []:
@@ -210,18 +206,10 @@ def run_profile_command(
             var, value = env_spec.split("=", 1)
             config.environment.custom_env_vars[var] = value
 
-    overlay_dirs: list[Path] = []
-    user_provided_sandbox = sandbox_name is not None
-    ephemeral_sandbox_dir = None
-    if config.overlays:
-        if sandbox_name is None:
-            sandbox_name = str(uuid.uuid4())[:8]
-            ephemeral_sandbox_dir = get_sandbox_dir(sandbox_name)
-        overlay_dirs = apply_sandbox_to_overlays(config, sandbox_name)
-
-    if user_provided_sandbox:
-        bind_paths_str = [str(p) for p in bind_paths] if bind_paths else None
-        register_sandbox(sandbox_name, profile_path, bind_paths_str, bind_env)
+    _convert_unbacked_overlays_ephemeral(config)
+    overlay_dirs: list[Path] = [
+        Path(ov.write_dir) for ov in config.overlays if ov.mode == "persistent" and ov.write_dir
+    ]
 
     if not validate_network_filter(config):
         sys.exit(1)
@@ -243,9 +231,9 @@ def run_profile_command(
         config,
         file_map if file_map else None,
         _build_bwrap_command,
-        sandbox_name,
+        None,
         overlay_dirs,
-        ephemeral_sandbox_dir,
+        None,
         **exec_kwargs,
     )
 
@@ -371,6 +359,8 @@ def run_compartment_command(
         "use_pty": use_pty,
         "quiet": quiet,
     }
+    if detach:
+        exec_kwargs["log_path"] = compartment.get_log_path(base_dir)
     if enable_join:
         exec_kwargs["enable_join"] = True
     secret_keys = list_compartment_secret_keys(compartment.name, base_dir=base_dir)
@@ -411,12 +401,7 @@ def create_parser() -> argparse.ArgumentParser:
         "--profile",
         metavar="NAME",
         default=None,
-        help="Profile name or path (default: compartment's policy, or 'untrusted')",
-    )
-    parser.add_argument(
-        "--sandbox",
-        metavar="NAME",
-        help="Named persistent sandbox for overlay storage (legacy; prefer compartment)",
+        help="Profile name or path (default: compartment's policy, or 'untrusted' for ephemeral runs)",
     )
     parser.add_argument(
         "--bind",
@@ -520,8 +505,6 @@ def main(argv: list[str] | None = None) -> None:
         else:
             command = ["/bin/bash", "-c", shlex.join(command)]
 
-    cleanup_orphaned_sandboxes()
-
     bind_paths = [Path(p).expanduser().resolve() for p in args.bind]
     bind_rw_paths = [Path(p).expanduser().resolve() for p in args.bind_rw]
     use_pty = not args.no_pty
@@ -546,7 +529,6 @@ def main(argv: list[str] | None = None) -> None:
         prof_kwargs: dict[str, object] = {
             "profile_path": args.profile or "untrusted",
             "command": command,
-            "sandbox_name": args.sandbox,
             "bind_cwd": bool(args.bind_cwd),
             "bind_paths": bind_paths,
             "bind_rw_paths": bind_rw_paths,

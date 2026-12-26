@@ -30,9 +30,12 @@ from bui.core.net.pasta import (
     get_pasta_status,
 )
 from bui.core.net.utils import (
+    ExposePortSpec,
     HostnameResolutionError,
+    PORT_FORWARD_MARK,
     get_www_variant,
     is_ipv6,
+    parse_expose_port_spec,
     resolve_hostname,
     validate_cidr,
     validate_port,
@@ -43,6 +46,16 @@ from bui.core.net.control import (
     NetControlError,
     connect_instance_net_control,
     get_net_control_socket_path,
+)
+from bui.core.net.port_forwarder import (
+    PortForwardClient,
+    PortForwardError,
+    ensure_port_forwarder,
+    expose_instance_port,
+    get_port_forward_socket_path,
+    list_instance_forwards,
+    stop_instance_forwarder,
+    unexpose_instance_port,
 )
 from bui.core.net.dns_proxy import (
     generate_dns_proxy_script,
@@ -78,6 +91,15 @@ __all__ = [
     "NetControlError",
     "connect_instance_net_control",
     "get_net_control_socket_path",
+    # live port forwarder
+    "PortForwardClient",
+    "PortForwardError",
+    "ensure_port_forwarder",
+    "expose_instance_port",
+    "get_port_forward_socket_path",
+    "list_instance_forwards",
+    "stop_instance_forwarder",
+    "unexpose_instance_port",
     # dns proxy
     "generate_dns_proxy_script",
     "get_dns_proxy_init_commands",
@@ -86,9 +108,12 @@ __all__ = [
     "needs_dns_proxy",
     "uses_dns_proxy",
     # utils
+    "ExposePortSpec",
     "HostnameResolutionError",
+    "PORT_FORWARD_MARK",
     "get_www_variant",
     "is_ipv6",
+    "parse_expose_port_spec",
     "resolve_hostname",
     "validate_cidr",
     "validate_port",

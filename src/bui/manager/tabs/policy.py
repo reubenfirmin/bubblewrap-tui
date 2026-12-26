@@ -16,8 +16,11 @@ from bui.core.compartments import (
     CompartmentError,
     save_compartment,
 )
-from bui.core.default_profiles import ensure_profiles_initialized
-from bui.core.profiles import Profile, ProfileError, ProfileValidationError
+from bui.core.default_profiles import (
+    list_available_profile_names,
+    materialize_builtin_profile,
+)
+from bui.core.profiles import ProfileError, ProfileValidationError
 from bui.manager.inspector_modals import PolicyEditorModal
 from bui.manager.tabs.messages import CompartmentUpdated, InspectorStatus, RestartRequired
 
@@ -55,8 +58,7 @@ class PolicyTab(Vertical):
         self._compartment = compartment
         if compartment is None:
             return
-        ensure_profiles_initialized(self.manager_app.profiles_dir)
-        policies = [p.name for p in Profile.list_profiles(self.manager_app.profiles_dir)]
+        policies = list_available_profile_names(self.manager_app.profiles_dir)
         if compartment.policy not in policies:
             policies.insert(0, compartment.policy)
 
@@ -107,13 +109,16 @@ class PolicyTab(Vertical):
     def _on_edit_base_profile(self) -> None:
         if self._compartment is None:
             return
-        ensure_profiles_initialized(self.manager_app.profiles_dir)
         profile_name = self._compartment.policy
         profile_path = (
             Path(profile_name).expanduser()
             if "/" in profile_name
             else self.manager_app.profiles_dir / f"{profile_name}.json"
         )
+        if not profile_path.exists() and "/" not in profile_name:
+            materialized = materialize_builtin_profile(profile_name, self.manager_app.profiles_dir)
+            if materialized is not None:
+                profile_path = materialized
         if not profile_path.exists():
             self.post_message(InspectorStatus(f"Profile file not found: {profile_path}"))
             return

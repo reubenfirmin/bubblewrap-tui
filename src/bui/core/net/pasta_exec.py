@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import logging
+import shlex
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Callable, Sequence
 
 if TYPE_CHECKING:
     from bui.core.model.network_filter import NetworkFilter
@@ -30,18 +31,22 @@ def _check_port_availability(nf: "NetworkFilter") -> None:
     import socket
     import sys
 
+    from bui.core.net.utils import parse_expose_port_spec
+
     # Only check expose_ports (-t): pasta needs to bind a new listener on the host.
     # host_ports (-T) forward existing host services into the sandbox,
     # so those ports SHOULD already be in use.
-    for port in nf.port_forwarding.expose_ports:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    for entry in nf.port_forwarding.expose_ports:
+        spec = parse_expose_port_spec(entry)
+        family = socket.AF_INET6 if spec.is_ipv6 else socket.AF_INET
+        sock = socket.socket(family, socket.SOCK_STREAM)
         try:
-            sock.bind(("", port))
+            sock.bind((spec.bind_addr, spec.host_port))
         except OSError as e:
             if e.errno == errno.EADDRINUSE:
-                print(f"Error: Port {port} is already in use", file=sys.stderr)
+                print(f"Error: Port {spec.host_label()} is already in use", file=sys.stderr)
                 print("", file=sys.stderr)
-                print(f"Another process is listening on port {port}.", file=sys.stderr)
+                print(f"Another process is listening on {spec.host_label()}.", file=sys.stderr)
                 print("pasta cannot forward this port while it is in use.", file=sys.stderr)
                 print("Stop the other process or choose a different port.", file=sys.stderr)
                 sys.exit(1)
@@ -65,6 +70,11 @@ def execute_with_pasta(
     secret_keys: list[str] | None = None,
     on_spawn: Callable[[int], None] | None = None,
     net_control_socket: Path | None = None,
+    log_path: Path | None = None,
+    log_header: str | None = None,
+    log_details: Sequence[str] | None = None,
+    crash_check_seconds: float = 0.0,
+    cleanup_paths: tuple[str, ...] = (),
 ) -> int:
     """Execute bwrap with network filtering via pasta spawn mode.
 
@@ -189,6 +199,19 @@ def execute_with_pasta(
     sys.stdout.flush()
     sys.stderr.flush()
     if detach:
+        if log_path is not None:
+            run_kwargs["log_path"] = log_path
+            details = list(log_details or ())
+            details.append(f"[bui] bwrap: {shlex.join(bwrap_cmd)}")
+            details.append(f"[bui] pasta: {shlex.join(full_cmd)}")
+            run_kwargs["log_details"] = details
+        if log_header is not None:
+            run_kwargs["log_header"] = log_header
+        if crash_check_seconds > 0:
+            run_kwargs["crash_check_seconds"] = crash_check_seconds
+        all_cleanup = tuple(dict.fromkeys([*cleanup_paths, tmp_dir]))
+        if all_cleanup:
+            run_kwargs["cleanup_paths"] = all_cleanup
         return _run_detached(full_cmd, **run_kwargs)
     try:
         if not use_pty:
@@ -214,6 +237,11 @@ def execute_with_audit(
     resource_limits: dict[str, str] | None = None,
     on_spawn: Callable[[int], None] | None = None,
     net_control_socket: Path | None = None,
+    log_path: Path | None = None,
+    log_header: str | None = None,
+    log_details: Sequence[str] | None = None,
+    crash_check_seconds: float = 0.0,
+    cleanup_paths: tuple[str, ...] = (),
 ) -> int:
     """Execute bwrap with network auditing via pasta.
 
@@ -282,12 +310,24 @@ def execute_with_audit(
         )
 
     if detach:
-        det_kwargs = {}
+        det_kwargs: dict[str, object] = {}
         if extra_pass_fds:
             det_kwargs["extra_pass_fds"] = extra_pass_fds
         if on_spawn is not None:
             det_kwargs["on_spawn"] = on_spawn
-        return _run_detached(full_cmd, seccomp_fd, **det_kwargs)
+        if log_path is not None:
+            det_kwargs["log_path"] = log_path
+            details = list(log_details or ())
+            details.append(f"[bui] pasta: {shlex.join(full_cmd)}")
+            det_kwargs["log_details"] = details
+        if log_header is not None:
+            det_kwargs["log_header"] = log_header
+        if crash_check_seconds > 0:
+            det_kwargs["crash_check_seconds"] = crash_check_seconds
+        all_cleanup = tuple(dict.fromkeys([*cleanup_paths, tmp_dir]))
+        if all_cleanup:
+            det_kwargs["cleanup_paths"] = all_cleanup
+        return _run_detached(full_cmd, seccomp_fd, **det_kwargs)  # type: ignore[arg-type]
 
     # Execute with subprocess so we can post-process
     # pass_fds ensures seccomp FD is inherited by subprocess

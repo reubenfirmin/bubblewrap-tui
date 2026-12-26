@@ -9,10 +9,11 @@ from textual import on
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
-from textual.widgets import Button, Checkbox, DataTable, Input, Label, Static
+from textual.widgets import Button, Checkbox, DataTable, Input, Label, Select, Static
 
 from bui.core.desktop import DesktopEntryInfo, discover_host_desktop_entries
 from bui.core.model.bound_directory import BoundDirectory
+from bui.core.net import ExposePortSpec, validate_port
 from bui.core.profiles import Profile, ProfileError
 from bui.tui.controller.sync import ConfigSyncManager
 from bui.tui.ui.tabs.sandbox import compose_sandbox_tab
@@ -306,3 +307,118 @@ class PolicyEditorModal(ModalScreen[bool]):
             self.dismiss(True)
         except ProfileError as e:
             self.query_one("#policy-editor-error", Static).update(str(e))
+
+
+class ExposePortModal(ModalScreen[dict[str, Any] | None]):
+    """Modal for exposing a sandbox TCP port to the host (live and/or persisted)."""
+
+    BINDINGS = [("escape", "cancel", "Cancel")]
+
+    def __init__(
+        self,
+        *,
+        sandbox_port: int | None = None,
+        host_port: int | None = None,
+        sandbox_addr: str = "auto",
+        default_bind: str = "127.0.0.1",
+        default_persist: bool = False,
+        process_hint: str = "",
+    ) -> None:
+        super().__init__()
+        self._sandbox_port = sandbox_port
+        self._host_port = host_port if host_port is not None else sandbox_port
+        self._sandbox_addr = sandbox_addr
+        self._default_bind = default_bind if default_bind in ("127.0.0.1", "::1", "0.0.0.0") else "127.0.0.1"
+        self._default_persist = default_persist
+        self._process_hint = process_hint
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="manager-modal", id="expose-port-modal"):
+            yield Label("Expose Sandbox Port to Host", classes="modal-title")
+            if self._process_hint:
+                yield Static(f"Target listener: {self._process_hint}", classes="modal-label")
+            yield Label("Sandbox TCP port (1-65535):", classes="modal-label")
+            yield Input(
+                value=str(self._sandbox_port) if self._sandbox_port is not None else "",
+                placeholder="e.g., 5173",
+                id="expose-sandbox-port-input",
+            )
+            yield Label("Host TCP port (change to avoid port collision):", classes="modal-label")
+            yield Input(
+                value=str(self._host_port) if self._host_port is not None else "",
+                placeholder="Defaults to same as sandbox port",
+                id="expose-host-port-input",
+            )
+            yield Label("Host bind interface:", classes="modal-label")
+            yield Select(
+                [
+                    ("Localhost only (127.0.0.1)", "127.0.0.1"),
+                    ("Localhost IPv6 ([::1])", "::1"),
+                    ("All interfaces / LAN (0.0.0.0)", "0.0.0.0"),
+                ],
+                value=self._default_bind,
+                allow_blank=False,
+                id="expose-bind-select",
+            )
+            yield Checkbox(
+                "Persist to compartment (keep exposed on future launches)",
+                value=self._default_persist,
+                id="expose-persist-checkbox",
+            )
+            yield Static("", classes="modal-error", id="expose-port-error")
+            with Horizontal(classes="modal-buttons"):
+                yield Button("Cancel", id="expose-port-cancel-btn", variant="default")
+                yield Button("Expose Port", id="expose-port-ok-btn", variant="success")
+
+    def on_mount(self) -> None:
+        if self._sandbox_port is not None:
+            self.query_one("#expose-host-port-input", Input).focus()
+        else:
+            self.query_one("#expose-sandbox-port-input", Input).focus()
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+    @on(Button.Pressed, "#expose-port-cancel-btn")
+    def on_cancel(self) -> None:
+        self.dismiss(None)
+
+    def _submit(self) -> None:
+        raw_sport = self.query_one("#expose-sandbox-port-input", Input).value.strip()
+        raw_hport = self.query_one("#expose-host-port-input", Input).value.strip() or raw_sport
+        bind_addr = str(self.query_one("#expose-bind-select", Select).value)
+        persist = bool(self.query_one("#expose-persist-checkbox", Checkbox).value)
+
+        if not validate_port(raw_sport):
+            self.query_one("#expose-port-error", Static).update("Enter a valid sandbox port (1-65535).")
+            return
+        if not validate_port(raw_hport):
+            self.query_one("#expose-port-error", Static).update("Enter a valid host port (1-65535).")
+            return
+
+        sandbox_port = int(raw_sport)
+        host_port = int(raw_hport)
+        try:
+            ExposePortSpec(sandbox_port=sandbox_port, host_port=host_port, bind_addr=bind_addr)
+        except ValueError as e:
+            self.query_one("#expose-port-error", Static).update(str(e))
+            return
+
+        # If user changed sandbox_port manually, switch sandbox_addr to 'auto'
+        saddr = self._sandbox_addr if sandbox_port == self._sandbox_port else "auto"
+        self.dismiss({
+            "sandbox_port": sandbox_port,
+            "host_port": host_port,
+            "host_addr": bind_addr,
+            "sandbox_addr": saddr,
+            "persist": persist,
+        })
+
+    @on(Button.Pressed, "#expose-port-ok-btn")
+    def on_ok(self) -> None:
+        self._submit()
+
+    @on(Input.Submitted, "#expose-sandbox-port-input")
+    @on(Input.Submitted, "#expose-host-port-input")
+    def on_submitted(self) -> None:
+        self._submit()

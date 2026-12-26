@@ -70,7 +70,6 @@ def executable_command(request, executable_files):
 @pytest.fixture
 def isolated_cli(tmp_path, monkeypatch):
     # Exercise parsing/loading/launch while keeping real installation state intact.
-    monkeypatch.setattr(cli, "cleanup_orphaned_sandboxes", lambda: None)
     monkeypatch.setattr("bui.core.virtual_files.tempfile.tempdir", str(tmp_path))
 
 

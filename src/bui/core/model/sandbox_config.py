@@ -265,7 +265,12 @@ class SandboxConfig:
         ]
 
     def get_all_groups(self) -> list[ConfigGroup]:
-        """Get all groups in serialization order."""
+        """Get all groups in serialization order.
+
+        ``_environment_group`` MUST precede ``_desktop_group`` so ``--clearenv``
+        never wipes ``WAYLAND_DISPLAY``, ``XDG_RUNTIME_DIR``,
+        ``DBUS_SESSION_BUS_ADDRESS``, or ``PULSE_SERVER`` set by desktop setup.
+        """
         return [
             self._vfs_group,
             self._system_paths_group,
@@ -274,8 +279,8 @@ class SandboxConfig:
             self._hostname_group,
             self._process_group,
             self._network_group,
-            self._desktop_group,
             self._environment_group,
+            self._desktop_group,
         ]
 
     def build_command(

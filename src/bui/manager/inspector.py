@@ -32,17 +32,21 @@ from bui.core.runtime import (
 from bui.manager.inspector_modals import (
     AddMountModal,
     AddShimModal,
+    ExposePortModal,
     PolicyEditorModal,
     SandboxAppPickerModal,
     SetSecretModal,
 )
+from bui.manager.models import format_status_text
 from bui.manager.tabs import (
     AppsTab,
     CompartmentUpdated,
     InspectorStatus,
     LivePollRequested,
+    NetworkPollData,
     NetworkTab,
     PolicyTab,
+    PortRow,
     ProcessesTab,
     RefreshRequested,
     RestartRequired,
@@ -60,6 +64,7 @@ __all__ = [
     "AddMountModal",
     "AddShimModal",
     "CompartmentInspectorScreen",
+    "ExposePortModal",
     "PolicyEditorModal",
     "SandboxAppPickerModal",
     "SetSecretModal",
@@ -77,6 +82,7 @@ class CompartmentInspectorScreen(Screen):
         Binding("b", "back", "Back", show=False),
         Binding("a", "net_allow_selected", "Allow Domain", show=True),
         Binding("x", "net_block_selected", "Block Domain", show=True),
+        Binding("e", "net_expose_port", "Expose Port", show=True),
         Binding("w", "net_toggle_cut", "Cut/Restore Net", show=True),
         Binding("r", "refresh_inspector", "Refresh", show=True),
     ]
@@ -99,6 +105,10 @@ class CompartmentInspectorScreen(Screen):
     @property
     def _dns_log_rows(self) -> list[tuple[InstanceSnapshot, dict[str, Any]]]:
         return self.query_one("#network-tab-widget", NetworkTab).dns_log_rows
+
+    @property
+    def _port_rows(self) -> list[PortRow]:
+        return self.query_one("#network-tab-widget", NetworkTab).port_rows
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -133,7 +143,7 @@ class CompartmentInspectorScreen(Screen):
             self.set_interval(self.manager_app.refresh_interval, self._poll_live_views_bg)
 
     def _set_status(self, message: str) -> None:
-        self.query_one("#inspector-status", Static).update(message)
+        self.query_one("#inspector-status", Static).update(format_status_text(message))
 
     def _update_restart_banner(self) -> None:
         banner = self.query_one("#restart-banner", Horizontal)
@@ -173,6 +183,7 @@ class CompartmentInspectorScreen(Screen):
             proc_root=self.manager_app.proc_root,
         )
         self.manager_app._cpu_tracker.apply_to_snapshots(all_snaps)
+        self.manager_app._net_tracker.apply_to_snapshots(all_snaps)
         self._snapshots = [s for s in all_snaps if s.instance.compartment == self.compartment_name]
         if not self._snapshots:
             self._restart_required = False
@@ -199,11 +210,20 @@ class CompartmentInspectorScreen(Screen):
         else:
             cpu_str = "-"
 
+        rx_vals = [s.net_rx_bytes for s in self._snapshots if s.net_rx_bytes is not None]
+        tx_vals = [s.net_tx_bytes for s in self._snapshots if s.net_tx_bytes is not None]
+        net_str = (
+            f"   |   Net: ↓{format_bytes(sum(rx_vals))} ↑{format_bytes(sum(tx_vals))}"
+            if rx_vals and tx_vals
+            else ""
+        )
+
         header = Text()
         header.append(f"● {comp.name}", style=f"bold {hex_col}")
         header.append(
             f"   |   Policy: {comp.policy}   |   Status: {status_text}   |   "
             f"Procs: {total_procs}   |   Mem: {format_bytes(total_mem)}   |   CPU: {cpu_str}"
+            f"{net_str}"
         )
         self.query_one("#inspector-header", Static).update(header)
 
@@ -222,17 +242,19 @@ class CompartmentInspectorScreen(Screen):
             proc_root=self.manager_app.proc_root,
         )
         self.manager_app._cpu_tracker.apply_to_snapshots(all_snaps)
+        self.manager_app._net_tracker.apply_to_snapshots(all_snaps)
         snaps = [s for s in all_snaps if s.instance.compartment == self.compartment_name]
-        net_data = poll_network_data(snaps)
+        net_data = poll_network_data(
+            snaps,
+            proc_root=self.manager_app.proc_root,
+            running_dir=self.manager_app.running_dir,
+        )
         self.app.call_from_thread(self._apply_live_poll, snaps, net_data)
 
     def _apply_live_poll(
         self,
         snaps: list[InstanceSnapshot],
-        net_data: tuple[
-            list[tuple[InstanceSnapshot, dict[str, Any]]],
-            list[tuple[InstanceSnapshot, dict[str, Any]]],
-        ],
+        net_data: NetworkPollData,
     ) -> None:
         if not self.is_mounted:
             return
@@ -315,6 +337,9 @@ class CompartmentInspectorScreen(Screen):
 
     def action_net_block_selected(self) -> None:
         self.query_one("#network-tab-widget", NetworkTab).apply_dns_action("block")
+
+    def action_net_expose_port(self) -> None:
+        self.query_one("#network-tab-widget", NetworkTab).open_expose_port_modal()
 
     def action_net_toggle_cut(self) -> None:
         self.query_one("#network-tab-widget", NetworkTab).toggle_cut()

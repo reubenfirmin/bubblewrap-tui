@@ -42,8 +42,9 @@ class PortForwarding:
     """Bidirectional port forwarding between host and sandbox."""
 
     # Ports to expose from sandbox to host (-t)
-    # Server in sandbox on port 8080 → accessible at host:8080
-    expose_ports: list[int] = field(default_factory=list)
+    # Plain int (8080 -> 127.0.0.1:8080 -> sandbox:8080) or spec string
+    # ("18080:8080", "0.0.0.0:8080:8080", "[::1]:8080:8080")
+    expose_ports: list[int | str] = field(default_factory=list)
 
     # Ports to forward from host into sandbox (-T)
     # Host service on port 5432 → accessible in sandbox at localhost:5432

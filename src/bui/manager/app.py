@@ -16,20 +16,20 @@ from textual.widgets import Button, DataTable, Footer, Header, Static
 from bui import BUI_VERSION
 from bui.core.compartments import (
     CompartmentError,
-    clone_compartment,
     create_compartment,
     destroy_compartment,
     list_compartments,
-    reset_compartment,
 )
 from bui.core.model.bound_directory import BoundDirectory
 from bui.core.net import NetControlError, connect_instance_net_control
-from bui.core.default_profiles import ensure_profiles_initialized
-from bui.core.profiles import BUI_PROFILES_DIR, Profile
+from bui.core.default_profiles import list_available_profile_names
+from bui.core.profiles import BUI_PROFILES_DIR
 from bui.core.runtime import (
     CpuRateTracker,
     InstanceSnapshot,
+    NetRateTracker,
     RuntimeControlError,
+    format_byte_rate,
     format_bytes,
     format_cpu_percent,
     inspect_all_running,
@@ -40,7 +40,6 @@ from bui.core.runtime import (
 from bui.manager.cli import create_parser, install_manager_desktop_entry, main
 from bui.manager.inspector import CompartmentInspectorScreen
 from bui.manager.modals import (
-    CloneCompartmentModal,
     ConfirmActionModal,
     LaunchCommandModal,
     NewCompartmentModal,
@@ -48,6 +47,7 @@ from bui.manager.modals import (
 from bui.manager.models import (
     CompartmentRowData,
     color_badge as _color_badge,
+    format_status_text,
     spawn_compartment_launcher,
     status_badge as _status_badge,
 )
@@ -72,14 +72,12 @@ class CompartmentManagerApp(App):
 
     BINDINGS = [
         Binding("i", "inspect_compartment", "Inspect", show=True),
-        Binding("n", "new_compartment", "New", show=True),
         Binding("l", "launch_app", "Launch", show=True),
-        Binding("s", "open_shell", "Shell", show=True),
+        Binding("n", "new_compartment", "New", show=True),
         Binding("p", "toggle_pause", "Pause/Resume", show=True),
         Binding("w", "toggle_network_cut", "Cut/Restore Net", show=True),
-        Binding("k", "kill_compartment", "Kill", show=True),
-        Binding("c", "clone_compartment", "Clone", show=True),
-        Binding("x", "reset_compartment", "Reset", show=True),
+        Binding("s", "stop_compartment", "Stop", show=True),
+        Binding("k", "stop_compartment", "Stop", show=False),
         Binding("d", "destroy_compartment", "Destroy", show=True),
         Binding("r", "refresh", "Refresh", show=True),
         Binding("q", "quit", "Quit", show=True),
@@ -112,6 +110,7 @@ class CompartmentManagerApp(App):
         self._rows: dict[str, CompartmentRowData] = {}
         self._row_order: list[str] = []
         self._cpu_tracker = CpuRateTracker()
+        self._net_tracker = NetRateTracker()
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -122,25 +121,23 @@ class CompartmentManagerApp(App):
             id="empty-state",
             classes="hidden",
         )
-        yield Static("", id="selected-details")
         with Horizontal(id="action-bar"):
             yield Button("Inspect", id="btn-inspect", variant="primary")
-            yield Button("New", id="btn-new", variant="success")
             yield Button("Launch", id="btn-launch", variant="primary")
-            yield Button("Shell", id="btn-shell", variant="default")
-            yield Button("Pause/Resume", id="btn-pause", variant="warning")
-            yield Button("Net Cut", id="btn-net-cut", variant="error")
-            yield Button("Kill", id="btn-kill", variant="error")
-            yield Button("Clone", id="btn-clone", variant="default")
-            yield Button("Reset", id="btn-reset", variant="warning")
-            yield Button("Destroy", id="btn-destroy", variant="error")
+            yield Button("New", id="btn-new", variant="success")
+            yield Static("", id="action-spacer")
+            yield Button("Pause", id="btn-pause", variant="warning", disabled=True)
+            yield Button("Cut Net", id="btn-net-cut", variant="error", disabled=True)
+            yield Button("Stop", id="btn-stop", variant="error", disabled=True)
+            yield Static("│", id="action-divider")
+            yield Button("Destroy", id="btn-destroy", variant="error", disabled=True)
         yield Static("Ready", id="status-bar")
         yield Footer()
 
     def on_mount(self) -> None:
         table = self.query_one("#compartments-table", DataTable)
         table.add_columns(
-            "Tag",
+            "",
             "Compartment",
             "Policy",
             "Status",
@@ -148,6 +145,8 @@ class CompartmentManagerApp(App):
             "Memory",
             "CPU",
             "Net",
+            "Net ↓",
+            "Net ↑",
             "Mode",
         )
         self.refresh_compartments()
@@ -155,7 +154,7 @@ class CompartmentManagerApp(App):
             self.set_interval(self.refresh_interval, self._poll_compartments_bg)
 
     def _set_status(self, message: str) -> None:
-        self.query_one("#status-bar", Static).update(message)
+        self.query_one("#status-bar", Static).update(format_status_text(message))
 
     def _get_selected_name(self) -> str | None:
         if not self._row_order:
@@ -179,6 +178,7 @@ class CompartmentManagerApp(App):
             proc_root=self.proc_root,
         )
         self._cpu_tracker.apply_to_snapshots(snapshots)
+        self._net_tracker.apply_to_snapshots(snapshots)
 
         by_comp: dict[str, list[InstanceSnapshot]] = {}
         for snap in snapshots:
@@ -239,6 +239,22 @@ class CompartmentManagerApp(App):
                 net_cell: str | Text = (
                     Text("⛔ CUT", style="bold #EF4444") if row.net_cut else row.network_mode
                 )
+                if row.snapshots and row.net_rx_bytes is not None:
+                    rx_str = format_byte_rate(row.net_rx_rate, pending="…")
+                    tx_str = format_byte_rate(row.net_tx_rate, pending="…")
+                    net_down: str | Text = (
+                        Text(rx_str, style="#22C55E")
+                        if (row.net_rx_rate is not None and row.net_rx_rate > 0)
+                        else Text(rx_str, style="dim")
+                    )
+                    net_up: str | Text = (
+                        Text(tx_str, style="#38BDF8")
+                        if (row.net_tx_rate is not None and row.net_tx_rate > 0)
+                        else Text(tx_str, style="dim")
+                    )
+                else:
+                    net_down = "-"
+                    net_up = "-"
                 table.add_row(
                     _color_badge(comp.color),
                     comp.name,
@@ -248,6 +264,8 @@ class CompartmentManagerApp(App):
                     mem,
                     cpu,
                     net_cell,
+                    net_down,
+                    net_up,
                     mode,
                     key=comp.name,
                 )
@@ -258,7 +276,7 @@ class CompartmentManagerApp(App):
             table.move_cursor(row=target_idx)
 
         self._update_summary_bar()
-        self._update_selected_details()
+        self._update_action_bar()
 
     @work(thread=True, exclusive=True, group="dashboard-poll")
     def _poll_compartments_bg(self) -> None:
@@ -283,29 +301,67 @@ class CompartmentManagerApp(App):
         )
         self.query_one("#summary-bar", Static).update(summary)
 
-    def _update_selected_details(self) -> None:
-        details = self.query_one("#selected-details", Static)
+    def _update_action_bar(self) -> None:
+        """Synchronize dynamic labels and enabled/disabled states with the selected row."""
         row = self._get_selected_row()
+        inspect_btn = self.query_one("#btn-inspect", Button)
+        launch_btn = self.query_one("#btn-launch", Button)
+        pause_btn = self.query_one("#btn-pause", Button)
+        net_btn = self.query_one("#btn-net-cut", Button)
+        stop_btn = self.query_one("#btn-stop", Button)
+        destroy_btn = self.query_one("#btn-destroy", Button)
+
         if row is None:
-            details.update("Select a compartment to inspect or control.")
+            inspect_btn.disabled = True
+            launch_btn.disabled = True
+            pause_btn.label = "Pause"
+            pause_btn.variant = "warning"
+            pause_btn.disabled = True
+            net_btn.label = "Cut Net"
+            net_btn.variant = "error"
+            net_btn.disabled = True
+            stop_btn.disabled = True
+            destroy_btn.disabled = True
             return
 
-        comp = row.compartment
-        home_str = "tmpfs (disposable)" if comp.disposable else str(comp.get_home_dir(self.base_dir))
-        launchers_count = len(comp.launchers.desktop_entries) + len(comp.launchers.shims)
-        lines = [
-            f"[bold]{comp.name}[/bold]  (policy={comp.policy}, home={home_str}, mounts={len(comp.bound_dirs)}, launchers={launchers_count})"
-        ]
-        if comp.description:
-            lines.append(f"Description: {comp.description}")
-        if row.snapshots:
-            active_cmds = ", ".join(" ".join(s.instance.command) for s in row.snapshots[:3])
-            lines.append(f"Active ({len(row.snapshots)} instance(s)): {active_cmds}")
-        details.update("\n".join(lines))
+        inspect_btn.disabled = False
+        launch_btn.disabled = False
+        destroy_btn.disabled = False
+
+        # Dynamic Pause / Resume state
+        if row.status == "paused":
+            pause_btn.label = "Resume"
+            pause_btn.variant = "success"
+            pause_btn.disabled = False
+        elif row.status == "running":
+            pause_btn.label = "Pause"
+            pause_btn.variant = "warning"
+            pause_btn.disabled = False
+        else:
+            pause_btn.label = "Pause"
+            pause_btn.variant = "warning"
+            pause_btn.disabled = True
+
+        # Dynamic Cut Net / Restore Net state
+        if row.has_net_control:
+            net_btn.disabled = False
+            if row.net_cut:
+                net_btn.label = "Restore Net"
+                net_btn.variant = "success"
+            else:
+                net_btn.label = "Cut Net"
+                net_btn.variant = "error"
+        else:
+            net_btn.label = "Cut Net"
+            net_btn.variant = "error"
+            net_btn.disabled = True
+
+        # Stop only enabled when compartment has active instances
+        stop_btn.disabled = not bool(row.snapshots)
 
     @on(DataTable.RowHighlighted, "#compartments-table")
     def on_row_highlighted(self, _event: DataTable.RowHighlighted) -> None:
-        self._update_selected_details()
+        self._update_action_bar()
 
     @on(DataTable.RowSelected, "#compartments-table")
     def on_row_selected(self, _event: DataTable.RowSelected) -> None:
@@ -326,10 +382,6 @@ class CompartmentManagerApp(App):
     def _on_btn_launch(self) -> None:
         self.action_launch_app()
 
-    @on(Button.Pressed, "#btn-shell")
-    def _on_btn_shell(self) -> None:
-        self.action_open_shell()
-
     @on(Button.Pressed, "#btn-pause")
     def _on_btn_pause(self) -> None:
         self.action_toggle_pause()
@@ -338,17 +390,9 @@ class CompartmentManagerApp(App):
     def _on_btn_net_cut(self) -> None:
         self.action_toggle_network_cut()
 
-    @on(Button.Pressed, "#btn-kill")
-    def _on_btn_kill(self) -> None:
-        self.action_kill_compartment()
-
-    @on(Button.Pressed, "#btn-clone")
-    def _on_btn_clone(self) -> None:
-        self.action_clone_compartment()
-
-    @on(Button.Pressed, "#btn-reset")
-    def _on_btn_reset(self) -> None:
-        self.action_reset_compartment()
+    @on(Button.Pressed, "#btn-stop")
+    def _on_btn_stop(self) -> None:
+        self.action_stop_compartment()
 
     @on(Button.Pressed, "#btn-destroy")
     def _on_btn_destroy(self) -> None:
@@ -369,8 +413,7 @@ class CompartmentManagerApp(App):
         self._set_status("Refreshed")
 
     def action_new_compartment(self) -> None:
-        ensure_profiles_initialized(self.profiles_dir)
-        available = [p.name for p in Profile.list_profiles(self.profiles_dir)]
+        available = list_available_profile_names(self.profiles_dir)
 
         def _handle_result(result: dict[str, Any] | None) -> None:
             if not result:
@@ -394,30 +437,6 @@ class CompartmentManagerApp(App):
                 self._set_status(f"Error: {e}")
 
         self.push_screen(NewCompartmentModal(available), _handle_result)
-
-    def action_clone_compartment(self) -> None:
-        row = self._get_selected_row()
-        if row is None:
-            self._set_status("No compartment selected")
-            return
-        src_name = row.compartment.name
-
-        def _handle_result(result: dict[str, Any] | None) -> None:
-            if not result:
-                return
-            try:
-                cloned = clone_compartment(
-                    src_name,
-                    result["dst"],
-                    copy_home=result["copy_home"],
-                    base_dir=self.base_dir,
-                )
-                self.refresh_compartments()
-                self._set_status(f"Cloned '{src_name}' -> '{cloned.name}'")
-            except CompartmentError as e:
-                self._set_status(f"Error: {e}")
-
-        self.push_screen(CloneCompartmentModal(src_name), _handle_result)
 
     def action_toggle_pause(self) -> None:
         row = self._get_selected_row()
@@ -477,7 +496,7 @@ class CompartmentManagerApp(App):
         else:
             self._set_status(f"Restored network for '{name}'")
 
-    def action_kill_compartment(self) -> None:
+    def action_stop_compartment(self) -> None:
         row = self._get_selected_row()
         if row is None:
             self._set_status("No compartment selected")
@@ -499,42 +518,14 @@ class CompartmentManagerApp(App):
                     proc_root=self.proc_root,
                 )
             self.refresh_compartments()
-            self._set_status(f"Killed '{name}' ({len(snapshots)} instance(s))")
+            self._set_status(f"Stopped '{name}' ({len(snapshots)} instance(s))")
 
         self.push_screen(
             ConfirmActionModal(
-                f"Kill '{name}'?",
-                f"Terminate all {row.process_count} process(es) across {len(snapshots)} running instance(s)?",
-                confirm_label="Kill",
+                f"Stop '{name}'?",
+                f"Stop all {row.process_count} process(es) across {len(snapshots)} running instance(s)?",
+                confirm_label="Stop",
                 confirm_variant="error",
-            ),
-            _on_confirm,
-        )
-
-    def action_reset_compartment(self) -> None:
-        row = self._get_selected_row()
-        if row is None:
-            self._set_status("No compartment selected")
-            return
-        name = row.compartment.name
-
-        def _on_confirm(confirmed: bool) -> None:
-            if not confirmed:
-                return
-            try:
-                reset_compartment(name, base_dir=self.base_dir)
-                self.refresh_compartments()
-                self._set_status(f"Reset home directory for '{name}'")
-            except CompartmentError as e:
-                self._set_status(f"Error: {e}")
-
-        self.push_screen(
-            ConfirmActionModal(
-                f"Reset home for '{name}'?",
-                "This permanently wipes all files inside the compartment's persistent home directory "
-                "(installed tools, configs, browser state). Compartment policy and launchers are kept.",
-                confirm_label="Reset Home",
-                confirm_variant="warning",
             ),
             _on_confirm,
         )
@@ -604,13 +595,6 @@ class CompartmentManagerApp(App):
         self.refresh_compartments()
         self._set_status(msg)
 
-    def action_open_shell(self) -> None:
-        row = self._get_selected_row()
-        if row is None:
-            self._set_status("No compartment selected")
-            return
-        self._spawn_launcher(row.compartment.name, ["/bin/bash"], detach=False)
-
     def action_launch_app(self) -> None:
         row = self._get_selected_row()
         if row is None:
@@ -635,7 +619,17 @@ class CompartmentManagerApp(App):
                 bind_cwd=result["bind_cwd"],
             )
 
-        self.push_screen(LaunchCommandModal(name), _handle_result)
+        self.push_screen(
+            LaunchCommandModal(
+                name,
+                compartment=row.compartment,
+                base_dir=self.base_dir,
+                applications_dir=self.applications_dir,
+                bin_dir=self.bin_dir,
+                host_desktop_dirs=self.host_desktop_dirs,
+            ),
+            _handle_result,
+        )
 
 
 if __name__ == "__main__":

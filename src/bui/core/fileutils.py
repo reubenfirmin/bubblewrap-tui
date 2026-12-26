@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import tempfile
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -89,3 +90,39 @@ def safe_rmtree(path: Path) -> None:
         dirs[:] = [d for d in dirs if not (root_path / d).is_symlink()]
 
     shutil.rmtree(path)
+
+
+def clean_temp_files() -> None:
+    """Remove temporary bui runtime directories from /tmp."""
+    removed = 0
+    errors = 0
+
+    tmp_dir = Path(tempfile.gettempdir())
+    for pattern in ("bui-net-*", "bui-audit-*", "bui-vfiles-*", "bui-dbus-*"):
+        for item in tmp_dir.glob(pattern):
+            if item.is_dir():
+                try:
+                    shutil.rmtree(item)
+                    print(f"  Removed: {item}")
+                    removed += 1
+                except OSError as e:
+                    print(f"  Error removing {item}: {e}")
+                    errors += 1
+
+    if removed == 0 and errors == 0:
+        print("No temporary files found.")
+    else:
+        print(f"\nCleaned up {removed} temporary director{'y' if removed == 1 else 'ies'}.")
+        if errors:
+            print(f"Failed to remove {errors} director{'y' if errors == 1 else 'ies'}.")
+
+    # Non-destructive migration hint if legacy pre-2.0 sandbox state still exists
+    legacy_state = Path.home() / ".local" / "state" / "bui"
+    legacy_paths = [
+        p for p in (legacy_state / "sandboxes", legacy_state / "installed.json") if p.exists()
+    ]
+    if legacy_paths:
+        print("\nNote: Legacy pre-2.0 sandbox data was left untouched:")
+        for p in legacy_paths:
+            print(f"  {p}")
+        print("Remove manually once migrated to compartments (`bui compartment` / `bui shim`).")

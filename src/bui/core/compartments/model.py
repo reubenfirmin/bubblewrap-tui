@@ -9,6 +9,7 @@ from typing import Any
 
 from bui.core.fileutils import utc_now_iso
 from bui.core.model.bound_directory import BoundDirectory
+from bui.core.net.utils import parse_expose_port_spec
 
 # Base storage directory for compartments
 BUI_COMPARTMENTS_DIR = Path.home() / ".local" / "state" / "bui" / "compartments"
@@ -85,6 +86,11 @@ def get_compartment_dir(name: str, base_dir: Path | None = None) -> Path:
     return resolve_base_dir(base_dir) / name
 
 
+def get_compartment_log_path(name: str, base_dir: Path | None = None) -> Path:
+    """Return path to a compartment's detached ``launch.log``."""
+    return get_compartment_dir(name, base_dir) / "launch.log"
+
+
 @dataclass
 class NetworkOverrides:
     """Per-compartment overrides applied on top of the base policy's network config."""
@@ -95,7 +101,7 @@ class NetworkOverrides:
     extra_hosts: list[str] = field(default_factory=list)
     ip_mode: str | None = None  # "off", "whitelist", "blacklist"
     extra_cidrs: list[str] = field(default_factory=list)
-    expose_ports: list[int] = field(default_factory=list)
+    expose_ports: list[int | str] = field(default_factory=list)
     host_ports: list[int] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -133,6 +139,13 @@ class NetworkOverrides:
         if share_net is not None and not isinstance(share_net, bool):
             raise CompartmentValidationError("network.share_net must be a boolean or null")
 
+        expose_ports: list[int | str] = []
+        for raw_port in data.get("expose_ports", []):
+            try:
+                expose_ports.append(parse_expose_port_spec(raw_port).to_config_value())
+            except ValueError as e:
+                raise CompartmentValidationError(f"Invalid expose_ports entry {raw_port!r}: {e}") from e
+
         return cls(
             share_net=share_net,
             network_mode=network_mode,
@@ -140,7 +153,7 @@ class NetworkOverrides:
             extra_hosts=[str(h) for h in data.get("extra_hosts", [])],
             ip_mode=ip_mode,
             extra_cidrs=[str(c) for c in data.get("extra_cidrs", [])],
-            expose_ports=[int(p) for p in data.get("expose_ports", [])],
+            expose_ports=expose_ports,
             host_ports=[int(p) for p in data.get("host_ports", [])],
         )
 
@@ -207,6 +220,10 @@ class Compartment:
     def get_metadata_path(self, base_dir: Path | None = None) -> Path:
         """Return path to ``compartment.json``."""
         return self.get_dir(base_dir) / "compartment.json"
+
+    def get_log_path(self, base_dir: Path | None = None) -> Path:
+        """Return path to this compartment's detached ``launch.log``."""
+        return self.get_dir(base_dir) / "launch.log"
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize compartment metadata to a JSON-compatible dict."""

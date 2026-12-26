@@ -389,8 +389,8 @@ def print_execution_header(
         print(legend)
 
     if sandbox_name and overlay_dirs:
-        print(f"\n{_style('Sandbox:', _BOLD, color)} {_style(sandbox_name, _BOLD_CYAN, color)}")
-        print(_style("Overlay writes:", _DIM, color))
+        print(f"\n{_style('Compartment:', _BOLD, color)} {_style(sandbox_name, _BOLD_CYAN, color)}")
+        print(_style("Persistent storage:", _DIM, color))
         for d in overlay_dirs:
             print(f"  {_style(f'{d}/', _YELLOW, color)}")
 
@@ -429,8 +429,8 @@ def print_audit_header(
         print(legend)
 
     if sandbox_name and overlay_dirs:
-        print(f"\n{_style('Sandbox:', _BOLD, color)} {_style(sandbox_name, _BOLD_CYAN, color)}")
-        print(_style("Overlay writes:", _DIM, color))
+        print(f"\n{_style('Compartment:', _BOLD, color)} {_style(sandbox_name, _BOLD_CYAN, color)}")
+        print(_style("Persistent storage:", _DIM, color))
         for d in overlay_dirs:
             print(f"  {_style(f'{d}/', _YELLOW, color)}")
 

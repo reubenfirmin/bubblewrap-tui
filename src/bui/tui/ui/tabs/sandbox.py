@@ -115,6 +115,7 @@ def compose_sandbox_tab(on_dev_mode_change: Callable[[str], None]) -> ComposeRes
                     yield OptionCard(groups.as_pid_1)
                     yield OptionCard(groups.bind_cwd)
                     yield OptionCard(groups.bind_host_path)
+                    yield OptionCard(groups.bind_opt_apps)
                     yield OptionCard(groups.protect_git)
                     yield Label("Working dir:")
                     yield Input(value=groups.chdir.default, placeholder="sandbox directory (optional)", id="opt-chdir")

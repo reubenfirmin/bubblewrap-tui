@@ -20,7 +20,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from bui.core.profiles import BUI_PROFILES_DIR
+from bui.core.profiles import BUI_PROFILES_DIR, Profile
 
 
 def _default_system_bound_dirs() -> list[dict]:
@@ -105,6 +105,7 @@ def _make_base_profile(bound_dirs: list[dict]) -> dict:
                 "chdir": "",
                 "bind_cwd": True,
                 "bind_host_path": False,
+                "bind_opt_apps": False,
                 "protect_git": True,
                 "tasks_max": "512",
                 "memory_max": "",
@@ -177,6 +178,7 @@ def build_starter_profiles() -> dict[str, dict]:
     ai_gui_electron = _make_base_profile(bound_dirs)
     ai_gui_electron["_vfs_group"]["_values"]["mount_shm"] = True
     ai_gui_electron["_isolation_group"]["_values"]["disable_userns"] = False
+    ai_gui_electron["_process_group"]["_values"]["bind_opt_apps"] = True
     ai_gui_electron["_process_group"]["_values"]["tasks_max"] = "1024"
     ai_gui_electron["_desktop_group"]["_values"].update({
         "allow_dbus": True,
@@ -197,6 +199,7 @@ def build_starter_profiles() -> dict[str, dict]:
     browser["_vfs_group"]["_values"]["mount_shm"] = True
     browser["_isolation_group"]["_values"]["disable_userns"] = False
     browser["_process_group"]["_values"]["bind_cwd"] = False
+    browser["_process_group"]["_values"]["bind_opt_apps"] = True
     browser["_process_group"]["_values"]["tasks_max"] = "1024"
     browser["_desktop_group"]["_values"].update({
         "allow_dbus": True,
@@ -306,13 +309,76 @@ def ensure_profiles_initialized(profiles_dir: Path | None = None) -> bool:
         pass
 
     for name, profile_data in starters.items():
-        _sync_single_profile(
-            target_dir / f"{name}.json",
-            defaults_dir / f"{name}.json",
-            profile_data,
-        )
+        profile_path = target_dir / f"{name}.json"
+        baseline_path = defaults_dir / f"{name}.json"
+        if not profile_path.exists() and not baseline_path.exists():
+            # Newly added built-in starter in an upgrade (never existed before): seed it.
+            text = json.dumps(profile_data, indent=2)
+            profile_path.write_text(text)
+            baseline_path.write_text(text)
+        else:
+            _sync_single_profile(profile_path, baseline_path, profile_data)
     try:
         stamp_path.write_text(digest)
     except OSError:
         pass
     return False
+
+
+def get_builtin_profile_data(name: str) -> dict[str, Any] | None:
+    """Return a copy of the built-in starter profile dict for ``name``, or None."""
+    stem = name[:-5] if name.endswith(".json") else name
+    starters = build_starter_profiles()
+    return starters.get(stem)
+
+
+def list_available_profile_names(profiles_dir: Path | None = None) -> list[str]:
+    """Return sorted profile names combining on-disk profiles and non-deleted built-ins.
+
+    Guarantees out-of-the-box profiles (``ai-cli``, ``ai-gui-electron``,
+    ``browser``, ``untrusted``) are selectable when ``profiles_dir`` pre-existed
+    without ``.defaults/``, while still respecting explicit user deletions of
+    previously seeded starter profiles.
+    """
+    target_dir = profiles_dir if profiles_dir is not None else BUI_PROFILES_DIR
+    ensure_profiles_initialized(target_dir)
+    defaults_dir = target_dir / ".defaults"
+    names = {p.name for p in Profile.list_profiles(target_dir)}
+    for starter_name in build_starter_profiles():
+        if starter_name in names:
+            continue
+        # Only skip if this starter was previously seeded (baseline exists) and explicitly deleted
+        if (defaults_dir / f"{starter_name}.json").exists():
+            continue
+        names.add(starter_name)
+    return sorted(names)
+
+
+def materialize_builtin_profile(name: str, profiles_dir: Path | None = None) -> Path | None:
+    """Ensure a built-in starter profile exists as a JSON file on disk (without clobbering)."""
+    stem = name[:-5] if name.endswith(".json") else name
+    data = get_builtin_profile_data(stem)
+    if data is None:
+        return None
+    target_dir = profiles_dir if profiles_dir is not None else BUI_PROFILES_DIR
+    target_path = target_dir / f"{stem}.json"
+    if not target_path.exists():
+        target_dir.mkdir(parents=True, exist_ok=True)
+        target_path.write_text(json.dumps(data, indent=2))
+    return target_path
+
+
+def list_profiles(profiles_dir: Path | None = None) -> None:
+    """Print available profiles (built-in starters + user-saved profiles)."""
+    target_dir = profiles_dir if profiles_dir is not None else BUI_PROFILES_DIR
+    names = list_available_profile_names(target_dir)
+
+    if not names:
+        print("No profiles found")
+        print(f"(profiles are stored in {target_dir})")
+        return
+
+    print("Profiles:")
+    for name in names:
+        print(f"  {name}")
+    print(f"\nProfile directory: {target_dir}")

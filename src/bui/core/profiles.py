@@ -65,8 +65,9 @@ def validate_config(config: SandboxConfig, profile_name: str | None = None) -> l
             warnings.append(f"Overlay {i}: unknown mode '{overlay.mode}', using 'tmpfs'")
             overlay.mode = "tmpfs"
         # Validate write_dir doesn't conflict with source/dest (would cause issues)
-        # Note: persistent overlays without write_dir are valid - write_dir is computed
-        # at runtime from --sandbox name in apply_sandbox_to_overlays()
+        # Note: persistent overlays without write_dir are valid - compartments bind
+        # their persistent home/overlay dir there at runtime, while ad-hoc profile
+        # runs convert unbacked overlays to in-memory tmpfs/overlay mounts.
         if overlay.mode == "persistent" and overlay.write_dir:
             src = Path(overlay.source).resolve() if overlay.source else None
             dest = Path(overlay.dest).resolve() if overlay.dest else None

@@ -7,11 +7,14 @@ Low-level process runners (PTY, non-PTY, detached, seccomp FD) live in
 from __future__ import annotations
 
 import os
+import shlex
 import shutil
 import sys
 import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
+
+from bui.core.fileutils import utc_now_iso
 
 from bui.core.process_runner import (
     _controlling_tty_fd,
@@ -93,6 +96,7 @@ def execute_sandbox(
     enable_join: bool = False,
     secrets_file: str | None = None,
     secret_keys: list[str] | None = None,
+    log_path: Path | None = None,
 ) -> None:
     """Execute a sandboxed command, manage helper daemons, and handle cleanup."""
     from bui.core.net import execute_with_audit, execute_with_network_filter
@@ -248,6 +252,43 @@ def execute_sandbox(
         extra_kwargs["secret_keys"] = list(secret_keys)
     if detach:
         extra_kwargs["detach"] = True
+        detach_cleanup: list[str] = []
+        if dbus_session is not None:
+            detach_cleanup.append(str(dbus_session.proxy_dir))
+        if wayland_sec_session is not None:
+            detach_cleanup.append(str(wayland_sec_session.socket_path))
+        if file_map:
+            for src in file_map.values():
+                parent = Path(src).parent
+                if parent.name.startswith("bui-vfiles-"):
+                    detach_cleanup.append(str(parent))
+        if ephemeral_sandbox_dir is not None:
+            detach_cleanup.append(str(ephemeral_sandbox_dir))
+        if detach_cleanup:
+            extra_kwargs["cleanup_paths"] = tuple(dict.fromkeys(detach_cleanup))
+        if log_path is not None:
+            display_state = (
+                "wayland-sec"
+                if wayland_sec_session is not None
+                else ("enabled" if config.desktop.allow_display else "off")
+            )
+            dbus_state = (
+                "raw"
+                if (config.desktop.allow_dbus and config.desktop.dbus_raw)
+                else ("proxy" if dbus_session is not None else "off")
+            )
+            extra_kwargs["log_path"] = log_path
+            extra_kwargs["log_header"] = (
+                f"[{utc_now_iso()}] launch (id={instance_id}): {shlex.join(config.command)}"
+            )
+            extra_kwargs["log_details"] = [
+                f"[bui] compartment={sandbox_name or '-'} net={effective_net_mode} "
+                f"display={display_state} dbus={dbus_state} "
+                f"opt_apps={'on' if config._process_group.get('bind_opt_apps') else 'off'} "
+                f"disable_userns={'on' if config.isolation.disable_userns else 'off'} "
+                f"scope={scope_unit or 'none'}"
+            ]
+            extra_kwargs["crash_check_seconds"] = 0.5
     if not use_pty:
         extra_kwargs["use_pty"] = False
     if quiet:
@@ -273,7 +314,19 @@ def execute_sandbox(
             audit_kwargs = {
                 k: v
                 for k, v in extra_kwargs.items()
-                if k in ("detach", "quiet", "extra_pass_fds", "scope_unit", "resource_limits", "on_spawn")
+                if k in (
+                    "detach",
+                    "quiet",
+                    "extra_pass_fds",
+                    "scope_unit",
+                    "resource_limits",
+                    "on_spawn",
+                    "log_path",
+                    "log_header",
+                    "log_details",
+                    "crash_check_seconds",
+                    "cleanup_paths",
+                )
             }
             exit_code = execute_with_audit(
                 config,
@@ -312,7 +365,7 @@ def execute_sandbox(
     finally:
         config.process.new_session = prev_new_session
         config.runtime_bindings = prev_bindings
-        if not detach and registered_instance is not None:
+        if (not detach or exit_code != 0) and registered_instance is not None:
             try:
                 unregister_running_instance(instance_id)
             except OSError:
@@ -354,6 +407,11 @@ def _execute_direct(
     on_spawn: Callable[[int], None] | None = None,
     use_info_fd: bool = False,
     on_info: Callable[[dict[str, Any]], None] | None = None,
+    log_path: Path | None = None,
+    log_header: str | None = None,
+    log_details: list[str] | tuple[str, ...] | None = None,
+    crash_check_seconds: float = 0.0,
+    cleanup_paths: tuple[str, ...] = (),
 ) -> int:
     """Execute directly without pasta (PTY, non-PTY, or detached)."""
     from bui.core.commandoutput import print_execution_header
@@ -364,10 +422,15 @@ def _execute_direct(
 
     info_r_fd: int | None = None
     info_w_fd: int | None = None
+    child_pass_fds: tuple[int, ...] = ()
     if use_info_fd and not scope_unit:
         cmd, info_r_fd, info_w_fd = prepare_info_fd(cmd)
         if info_w_fd is not None:
-            extra_pass_fds = (*extra_pass_fds, info_w_fd)
+            if detach:
+                # Pass --info-fd directly to bwrap, NOT to detach_holder (which would hold it open)
+                child_pass_fds = (info_w_fd,)
+            else:
+                extra_pass_fds = (*extra_pass_fds, info_w_fd)
 
     if scope_unit:
         cmd = wrap_with_systemd_scope(cmd, scope_unit, resource_limits=resource_limits)
@@ -404,6 +467,18 @@ def _execute_direct(
 
     try:
         if detach:
+            if child_pass_fds:
+                run_kwargs["child_pass_fds"] = child_pass_fds
+            if log_path is not None:
+                run_kwargs["log_path"] = log_path
+            if log_header is not None:
+                run_kwargs["log_header"] = log_header
+            if log_details:
+                run_kwargs["log_details"] = list(log_details)
+            if crash_check_seconds > 0:
+                run_kwargs["crash_check_seconds"] = crash_check_seconds
+            if cleanup_paths:
+                run_kwargs["cleanup_paths"] = cleanup_paths
             return _run_detached(cmd, seccomp_fd, **run_kwargs)
         if not use_pty:
             return _run_without_pty(cmd, seccomp_fd, **run_kwargs)

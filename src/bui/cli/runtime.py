@@ -313,3 +313,67 @@ def handle_shell_command(
         bind_env=[*shell_env_specs, *args.bind_env],
         base_dir=base_dir,
     )
+
+
+def handle_logs_command(
+    argv: list[str],
+    *,
+    base_dir: Path | None = None,
+) -> None:
+    """Handle ``bui logs <compartment> [-n LINES] [-f] [--path] [--clear]``."""
+    from bui.core.compartments import CompartmentError, load_compartment
+
+    parser = argparse.ArgumentParser(
+        prog="bui logs",
+        description="View detached launch logs for a compartment.",
+    )
+    parser.add_argument("compartment", help="Compartment name")
+    parser.add_argument("-n", "--lines", type=int, default=50, help="Lines to show (0 = all, default: 50)")
+    parser.add_argument("-f", "--follow", action="store_true", help="Follow new log output")
+    parser.add_argument("--path", action="store_true", help="Print the log file path and exit")
+    parser.add_argument("--clear", action="store_true", help="Clear the compartment's launch log")
+    args = parser.parse_args(argv)
+
+    try:
+        comp = load_compartment(args.compartment, base_dir=base_dir)
+    except CompartmentError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    log_path = comp.get_log_path(base_dir)
+    if args.path:
+        print(log_path)
+        return
+
+    if args.clear:
+        if log_path.exists():
+            log_path.write_text("", encoding="utf-8")
+        print(f"Cleared launch log for '{comp.name}'")
+        return
+
+    if not log_path.exists() or log_path.stat().st_size == 0:
+        if not args.follow:
+            print(f"No detached launch logs yet for '{comp.name}' ({log_path})")
+            return
+        log_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        log_path.touch(mode=0o600, exist_ok=True)
+
+    text = log_path.read_text(encoding="utf-8", errors="replace")
+    lines = text.splitlines()
+    shown = lines if args.lines <= 0 else lines[-args.lines :]
+    if shown:
+        print("\n".join(shown))
+
+    if args.follow:
+        try:
+            with log_path.open("r", encoding="utf-8", errors="replace") as f:
+                f.seek(0, 2)
+                while True:
+                    line = f.readline()
+                    if line:
+                        sys.stdout.write(line)
+                        sys.stdout.flush()
+                    else:
+                        time.sleep(0.2)
+        except KeyboardInterrupt:
+            pass

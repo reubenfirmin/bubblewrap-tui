@@ -12,6 +12,7 @@ from bui.core.compartments.model import (
     NetworkOverrides,
     TrackedLaunchers,
     get_compartment_dir,
+    get_compartment_log_path,
     validate_compartment_color,
     validate_compartment_name,
 )
@@ -60,6 +61,7 @@ __all__ = [
     "create_compartment",
     "destroy_compartment",
     "get_compartment_dir",
+    "get_compartment_log_path",
     "get_secrets_path",
     "list_compartment_secret_keys",
     "list_compartments",

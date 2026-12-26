@@ -1,8 +1,8 @@
-# bui - Bubblewrap TUI
+# bui — Qubes-Style Compartment Manager & Bubblewrap Sandbox TUI
 
-A terminal user interface for configuring and launching [bubblewrap](https://github.com/containers/bubblewrap) sandboxes, with optional network filtering via [pasta](https://passt.top/) and a lightweight DNS proxy.
+A Linux sandbox and compartment manager built on [bubblewrap](https://github.com/containers/bubblewrap), [pasta](https://passt.top/), `systemd` user scopes, filtered `xdg-dbus-proxy`, and Wayland `wp_security_context_v1`.
 
-Instead of memorizing dozens of `bwrap` flags, visually configure your sandbox and see the generated command before execution. For untrusted code, add network controls: whitelist specific IPs or hostnames, block access to localhost and private networks, or audit all network traffic.
+Organize CLI tools, AI coding agents, browsers, and untrusted apps into color-coded **compartments** with isolated persistent (or disposable) home directories, per-compartment secrets, `.desktop` launchers, `~/.local/bin` shims, live process/memory/CPU/network monitoring, live DNS allow/block rules, a live network kill switch, and on-demand host port forwarding.
 
 ## Contents
 
@@ -10,347 +10,250 @@ Instead of memorizing dozens of `bwrap` flags, visually configure your sandbox a
 - [Requirements](#requirements)
 - [Installation](#installation)
 - [Quick Start](#quick-start)
+- [Compartments](#compartments)
+  - [Sandboxing CLI Tools & AI Agents](#sandboxing-cli-tools--ai-agents)
+  - [Sandboxing Desktop Apps & Browsers](#sandboxing-desktop-apps--browsers)
+  - [Per-Compartment Secrets](#per-compartment-secrets)
 - [Profiles](#profiles)
-- [Managed Sandboxes](#managed-sandboxes)
-  - [Safe curl | bash - Installing Deno](#safe-curl--bash---installing-deno)
-  - [Constraining Agents - Sandboxing Claude Code](#constraining-agents---sandboxing-claude-code)
-- [Network Filtering](#network-filtering)
+- [Runtime Monitoring & Control](#runtime-monitoring--control)
+- [Network Filtering & Live Controls](#network-filtering--live-controls)
   - [Why pasta?](#why-pasta)
-  - [How filtering works](#how-filtering-works)
-  - [Hostname filtering](#hostname-filtering)
-  - [Audit mode](#audit-mode)
-  - [Requirements](#requirements-1)
+  - [Live Firewall, DNS Rules & Port Forwarding](#live-firewall-dns-rules--port-forwarding)
+  - [Audit Mode](#audit-mode)
+- [Shell Completion](#shell-completion)
 - [Development](#development)
 - [License](#license)
 
 ## Status
 
-- Beta quality, moderately tested. That said it does not modify your system (with the exception of ~/.local install and state management of its own files, and creation of files in /tmp when needed to support various combinations of filtering). Do your own diligence before trusting the security of critical data to it, and also review bubblewrap CVEs / known issues.
-- PRs and bug reports welcome. Feature requests will be considered.
+- Active development / beta quality. `bui` does not require root privileges and manages its own state under `~/.config/bui`, `~/.local/state/bui`, `~/.local/bin` (shims), and `~/.local/share/applications` (sandboxed `.desktop` launchers), plus temporary runtime directories in `/tmp` and `$XDG_RUNTIME_DIR/bui`.
+- Do your own diligence before trusting critical data to it, and review Bubblewrap / kernel user-namespace security advisories.
+- Intended for modern Linux distributions (does not support macOS).
 
 ## Requirements
 
-- [uv](https://github.com/astral-sh/uv) - see [installation docs](https://docs.astral.sh/uv/getting-started/installation/)
-- [bubblewrap](https://github.com/containers/bubblewrap)
+- [uv](https://github.com/astral-sh/uv) (for installation and upgrades)
+- [bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`)
+- For network filtering (enabled by default in starter profiles):
+  - `pasta` (from the `passt` package)
+  - `iptables` (and `ip6tables` for IPv6 filtering)
+- For filtered D-Bus in GUI compartments (`browser`, `ai-gui-electron`):
+  - `xdg-dbus-proxy`
+- Optional: `systemd --user` (transient scope cgroup v2 resource limits & freeze/kill control; falls back cleanly when unavailable).
 
 ## Installation
 
 ```bash
 uv tool install git+https://github.com/reubenfirmin/bubblewrap-tui
-bui --install
 ```
 
-This installs `bui`, `bui-launch`, and `bui-manager` into `~/.local/bin`, and `bui --install` creates or refreshes the built-in default profiles.
+This installs three commands into `~/.local/bin`:
 
-Update to latest: `bui --update` (or `uv tool upgrade bubblewrap-tui && bui --install`)
+- `bui` — Unified CLI and Compartment Manager TUI (default when invoked with no arguments)
+- `bui-launch` — Fast headless launcher used by `.desktop` entries and CLI shims (zero Textual import overhead)
+- `bui-manager` — Direct entry point for the Qubes-style Compartment Manager TUI (`bui-manager --install-desktop` adds a desktop menu shortcut)
 
-When upgrading from v0.6.6, use the download and `./bui --install` commands above
-once to preserve profile edits. That release's updater overwrites the profile
-using its old installer before the new code runs.
+Upgrade to the latest version:
 
-Updates apply new defaults and bug fixes to unchanged settings in the built-in
-`untrusted` profile. Your edits take precedence, including edited lists of rules
-or directory grants. When customizations remain, the new defaults are also saved
-to `~/.config/bui/profiles/untrusted.json.new` for review.
+```bash
+uv tool upgrade bubblewrap-tui
+```
 
-For older profiles without saved default history, updates preserve the entire
-profile and save the new defaults to that `.new` file. Review and merge the
-changes you want, or replace the profile with the new defaults to adopt them.
-
-### Compatibility
-- Intended to work on all modern Linux distros. Please file tickets with any issues
-- Will not work on OSX, which doesn't have Bubblewrap or equivalents (your best options would be something like Sandbox.app or Docker Desktop)
+Starter profiles are seeded automatically on first run into `~/.config/bui/profiles/`. On upgrades, `bui` silently 3-way merges updated defaults into untouched fields of starter profiles while preserving all user edits and respecting deleted starter profiles.
 
 ## Quick Start
 
-Launch the TUI to configure a sandbox interactively:
+Open the Qubes-style Compartment Manager dashboard:
+
+```bash
+bui
+```
+
+From the dashboard you can create compartments (`n`), inspect processes/network/apps/storage/secrets/policy (`i` or `Enter`), launch apps with fuzzy `.desktop` & binary autosuggest (`l`), pause/resume (`p`), toggle the live network kill switch (`w`), stop (`s`), or destroy (`d`), while watching live process count, memory, CPU, and per-compartment `Net ↓` / `Net ↑` throughput.
+
+Or open the interactive single-sandbox policy TUI for a one-off command:
 
 ```bash
 bui -- /bin/bash
+bui -- python script.py arg1 arg2
 ```
 
-The TUI lets you:
-- Toggle filesystem access (read-only system paths, /tmp, /etc, etc.)
-- Add bound directories (read-only or read-write)
-- Configure overlays for persistent changes
-- Set environment variables
-- Enable/disable network access
-- Save configurations as reusable profiles
+## Compartments
 
-Press `Enter` to execute or `Esc` to quit.
-
-The TUI does not grant access to your current directory automatically. Select
-the directories your program needs before executing it.
-
-## Profiles
-
-Profiles are saved sandbox configurations. Once you have a profile, you can skip the TUI and run commands directly:
+A **compartment** pairs a base security policy (profile) with:
+- Its own persistent home directory at `~/.local/state/bui/compartments/<name>/home` (or an in-memory `tmpfs` home if created with `--disposable`)
+- A Qubes-style color tag (`blue`, `green`, `yellow`, `orange`, `red`, `purple`, `gray`, `black`)
+- Per-compartment bind mounts, environment variables, network overrides, and D-Bus overrides
+- Masked `0600` per-compartment secrets
+- Tracked `~/.local/bin` CLI shims and `~/.local/share/applications` `.desktop` launchers
+- Detached launch logs (`~/.local/state/bui/compartments/<name>/launch.log`, viewable via `bui logs <name>`)
 
 ```bash
-bui --profile <name> -- <command>
+bui compartment create <name> [--policy ai-cli|browser|ai-gui-electron|untrusted] [--color blue] [--disposable]
+bui compartment list [--json]
+bui compartment show <name> [--json]
+bui compartment clone <src> <dst> [--no-copy-home]
+bui compartment reset <name>
+bui compartment destroy <name>
 ```
 
-This is useful for:
-- Scripting and automation
-- Running the same sandbox configuration repeatedly
-- Sharing configurations with others
+### Sandboxing CLI Tools & AI Agents
 
-Launching a host executable automatically grants read-only access to the resolved
-executable file. Its parent directory and neighboring files are not added.
-Programs that need adjacent resources require an explicit directory grant, for example:
+Run AI coding assistants (Claude Code, Codex, `pi`, etc.) or untrusted CLI tools without exposing `~/.ssh`, `~/.aws`, `~/.gnupg`, or browser profiles:
 
 ```bash
-bui --profile untrusted --bind /path/to/app -- /path/to/app/program
-```
+# 1. Create a persistent compartment using the ai-cli policy
+bui compartment create work-ai --policy ai-cli --color purple
 
-Existing profile grants still apply, including the default system directories.
-With a profile, `--bind-cwd` explicitly grants read-write access to your current
-directory. Previously saved directory grants remain in effect until you remove them.
+# 2. Open a shell inside the compartment (e.g., to install a tool into /home/sandbox)
+bui shell work-ai
 
-### The `untrusted` Profile
+# 3. Create a ~/.local/bin shim for a host or sandbox-installed binary
+bui shim add work-ai claude
+# Or wrap a binary installed inside the compartment's persistent home:
+bui shim add work-ai /home/sandbox/.deno/bin/deno --as deno
 
-Running `bui --install` creates a built-in `untrusted` profile designed for running untrusted code safely:
-
-- Isolated home directory (your real home is not accessible unless explicitly bound)
-- Read-only system paths (`/usr`, `/bin`, `/lib`, etc.)
-- Internet access enabled (for downloads), with loopback, private, and link-local destinations blocked
-- DNS forwarded through pasta to the host's configured resolver, including local DNS stubs
-- Strong isolation (new session, PID namespace, dropped capabilities)
-
-This profile requires `pasta`, `iptables`, and `ip6tables`. Running
-`bui --update` or `bui --install` updates it while preserving your edits as
-described above; existing sandboxes using `untrusted` pick up the updated rules
-on their next launch. DNS uses the first configured host resolver of each
-address family, without substituting a public DNS provider. Only UDP/TCP
-port 53 on the sandbox's dedicated DNS addresses is exempted from the IP rules.
-
-### Custom Profiles
-
-Create your own profiles:
-
-1. Run `bui -- /bin/bash`
-2. Configure settings in the TUI
-3. Click "Save" to save with a name (e.g., `my-profile`)
-
-Profiles are stored in `~/.config/bui/profiles/`.
-
-## Managed Sandboxes
-
-For applications you want to install and run repeatedly in isolation, bui provides managed sandboxes. This is useful for:
-
-- Running `curl | bash` install scripts safely
-- Isolating development tools from your system
-- Running AI coding assistants with restricted access
-
-### Safe curl | bash - Installing Deno
-
-Install Deno in an isolated sandbox:
-
-```bash
-# Run the install script in a sandbox named "deno"
-bui --profile untrusted --sandbox deno -- 'curl -fsSL https://deno.land/install.sh | sh'
-```
-
-This runs the install script with:
-- Isolated home directory (`~/.local/state/bui/overlays/deno/`) - your real home is not accessible
-- Read-only access to system paths
-- Network access for downloads
-
-After installation, create a wrapper script so you can use `deno` normally:
-
-```bash
-bui --sandbox deno --install
-```
-
-```
-Executables in sandbox 'deno':
-  1. .deno/bin/deno
-
-Select binary (number): 1
-Installed: /home/user/.local/bin/deno
-```
-
-Now use Deno from any directory - `--bind-cwd` is automatic:
-
-```bash
-cd ~/projects/myapp
-deno run server.ts
-deno compile main.ts
-```
-
-### Constraining Agents - Sandboxing Claude Code
-
-AI coding assistants like Claude Code can execute arbitrary shell commands and modify files. Running them in a sandbox provides defense in depth - even if the AI makes a mistake or is manipulated, it can only affect files you explicitly allow.
-
-**What the sandbox provides:**
-- Claude cannot read `~/.ssh`, `~/.aws`, `~/.gnupg`, browser data, or other sensitive dotfiles
-- Claude cannot modify system files or install packages globally on your system
-- Each project directory is explicitly granted access via `--bind-cwd`
-- All of Claude's installed files and config live in an isolated overlay
-
-#### Installation
-
-Claude Code now uses a native installer (no npm required). Install it in a sandbox with:
-
-```bash
-# Install Claude Code in a sandbox
-bui --profile untrusted --sandbox claude -- 'curl -fsSL https://claude.ai/install.sh | bash'
-```
-
-Create a wrapper script so you can run `claude` from anywhere:
-
-```bash
-bui --sandbox claude --install
-# Select: claude
-```
-
-#### Usage
-
-```bash
+# 4. Run normally from any project directory (CWD is bound RW automatically, .git protected RO)
 cd ~/projects/myapp
 claude
 ```
 
-The wrapper script automatically:
-- Runs Claude in the sandbox with your saved profile
-- Binds your current directory read-write (`--bind-cwd`)
-- Passes through the bind paths and environment from installation
+When running in a compartment, `bui` automatically refuses to auto-mount `$HOME` or `/` as CWD unless `--bind-cwd` is passed explicitly.
 
-Because the wrapper uses `--bind-cwd`, Claude can read and write files in your current directory, including its dotfiles and subdirectories. Running the wrapper from your home directory therefore exposes your home; otherwise, additional host directories require explicit grants.
-
-### Managing Sandboxes
-
-List installed sandboxes:
+### Sandboxing Desktop Apps & Browsers
 
 ```bash
-bui --list-sandboxes
+# Create a browser compartment (Wayland security context, GPU, PipeWire/PulseAudio, filtered D-Bus)
+bui compartment create chrome --policy browser --color orange
+
+# Discover installed host .desktop entries and add a sandboxed launcher
+bui desktop list-host --search chrome
+bui desktop add chrome google-chrome.desktop
+
+# Or launch directly from the CLI (detached, with logging to launch.log)
+bui-launch chrome --detach -- /usr/bin/google-chrome-stable
+bui logs chrome
 ```
 
-```
-Sandboxes:
-  deno
-    profile: untrusted
-    scripts: deno
-  claude
-    profile: untrusted
-    scripts: claude
-```
+GUI policies (`browser`, `ai-gui-electron`) enable:
+- Compositor-enforced `wp_security_context_v1` Wayland isolation when supported (e.g., Sway/wlroots)
+- Filtered D-Bus via `xdg-dbus-proxy` (blocking host `systemd1` escape paths)
+- Selective `/dev/dri` GPU access, PipeWire/PulseAudio sockets, and read-only system fonts
+- Opt-in read-only `/opt/<app>` bundle auto-binding (`bind_opt_apps`, toggleable per profile in the Sandbox policy tab)
 
-List overlay directories (including orphaned ones):
+### Per-Compartment Secrets
+
+Store API keys or tokens scoped strictly to a single compartment (mode `0600`, masked in UI, never written into CLI args):
 
 ```bash
-bui --list-overlays
+bui secret set work-ai ANTHROPIC_API_KEY
+bui secret list work-ai
+bui secret remove work-ai ANTHROPIC_API_KEY
 ```
 
-```
-Overlays:
-  /home/user/.local/state/bui/overlays/deno/
-    files: 127
-    To remove: bui --sandbox deno --uninstall
-  /home/user/.local/state/bui/overlays/abc123/
-    files: 8
-    No sandbox installed (safe to delete)
-```
+## Profiles
 
-Uninstall a sandbox:
+Profiles are reusable JSON sandbox policies stored in `~/.config/bui/profiles/`. Four starter profiles ship out of the box:
+
+| Profile | Intended Use | Key Defaults |
+| --- | --- | --- |
+| `untrusted` | General untrusted CLI tools | Isolated home, loopback/LAN blocked, `disable_userns`, strict seccomp, `.git` protection |
+| `ai-cli` | CLI/TUI coding agents | `untrusted` + host PATH binary dirs RO, `TERM`/`COLORTERM`/`LANG` preserved |
+| `ai-gui-electron` | Electron / Chromium apps | Wayland, GPU, audio, fonts, filtered D-Bus, `/dev/shm`, `/opt` app bundles, `TasksMax=1024` |
+| `browser` | Chrome / Firefox / Brave | Same desktop stack as `ai-gui-electron`, no auto-CWD bind, `MOZ_ENABLE_WAYLAND=1` |
+
+List available profiles:
 
 ```bash
-bui --sandbox deno --uninstall
+bui --list-profiles
 ```
 
-```
-Removed: /home/user/.local/bin/deno
-Removed: /home/user/.local/state/bui/overlays/deno/
-```
-
-### Tips
-
-**Terminal colors**: If the terminal looks basic (no colors), pass through TERM:
+Run an ephemeral one-off command using any profile (unbacked persistent overlays automatically run in memory without leaving directories on disk):
 
 ```bash
-bui --sandbox myapp --bind-env "TERM=$TERM" -- myapp
+bui --profile untrusted -- bash
+bui --profile untrusted --bind /path/to/data -- python analyze.py
 ```
 
-## Network Filtering
+Create or edit custom profiles visually via `bui -- /bin/bash` (press `Save`) or from a compartment's **Inspector → Policy** tab in `bui-manager`.
 
-Network filtering uses [pasta](https://passt.top/) (part of passt) to create an isolated network namespace, then applies iptables rules inside that namespace.
+## Runtime Monitoring & Control
+
+```bash
+# List running sandboxes (or process trees / JSON)
+bui ps [--tree] [--json]
+
+# Live top-style resource monitor
+bui top [--interval 1] [--once]
+
+# Freeze, resume, or terminate a running compartment or instance ID
+bui pause <compartment|id>
+bui resume <compartment|id>
+bui kill <compartment|id> [--pid PID]
+
+# Open a shell inside a compartment (interactive picker if omitted; --join enters live namespaces)
+bui shell [compartment] [--join]
+
+# View or follow detached launch logs
+bui logs <compartment> [-n 50] [-f] [--path] [--clear]
+
+# Clean stale temporary runtime directories in /tmp
+bui --clean
+```
+
+## Network Filtering & Live Controls
 
 ### Why pasta?
 
-Creating a network namespace normally requires root privileges. Pasta provides user-space networking without requiring `CAP_SYS_ADMIN` or root access. In spawn mode, pasta creates the namespace and runs your command inside it with full network connectivity.
+Creating an isolated network namespace normally requires root privileges. `pasta` provides rootless user-space networking:
 
-### How filtering works
+1. `pasta` creates an isolated user + network namespace with explicit `-t/-u/-T/-U none` defaults (nothing auto-forwarded).
+2. A setup wrapper applies `iptables`/`ip6tables` rules with `CAP_NET_ADMIN`, starts the local DNS proxy and live control daemon outside `bwrap`'s mount namespace, then `exec`s `bwrap --unshare-user`.
+3. Sandboxed processes run unprivileged and cannot modify firewall rules, bypass the DNS proxy (`SO_MARK 0x53`), or access the host control socket.
 
-1. Pasta creates an isolated user+network namespace
-2. A wrapper script applies iptables rules with `CAP_NET_ADMIN`
-3. The wrapper execs bwrap with `--unshare-user --disable-userns` for full namespace isolation
-4. Your command runs unprivileged and cannot modify the firewall rules or create nested sandboxes
+By default, starter profiles block loopback (`127.0.0.0/8`, `::1/128`), RFC1918 private LANs, link-local, and IPv6 ULA ranges while forwarding DNS strictly to the host's configured resolver(s).
 
-This ensures filtering decisions made at launch cannot be bypassed by the sandboxed application.
+### Live Firewall, DNS Rules & Port Forwarding
 
-### Hostname filtering
-
-Hostname filtering uses a lightweight DNS proxy inside the sandbox to intercept DNS queries:
-
-- **Blacklisted hostnames** return NXDOMAIN (name not found)
-- **Whitelisted hostnames** are forwarded to the host's configured DNS servers
-- **Wildcards** are supported: `*.example.com` matches subdomains only; `example.com` matches the domain and all subdomains
-
-**How it works:**
-
-1. A ~180 line Python DNS proxy is generated and written to the sandbox temp directory
-2. The proxy starts inside the sandbox on `127.0.0.1:53`
-3. The sandbox's `/etc/resolv.conf` points to the local proxy
-4. DNS queries are intercepted and filtered before forwarding to the host's upstream DNS
-5. The proxy runs with no external dependencies (pure Python stdlib)
-
-**Inspecting the proxy:**
-
-When hostname filtering is active, the execution output shows the temp directory path (e.g., `/tmp/bui-net-abc123/`). You can inspect the generated proxy:
+Control running `pasta`-filtered compartments in real time from **Inspector → Network** in `bui-manager` or from the CLI:
 
 ```bash
-# View the generated DNS proxy script
-cat /tmp/bui-net-*/dns_proxy.py
+# Inspect live firewall, DNS status, and recent DNS queries
+bui net status <target> [--json]
+bui net log <target> [-n 50] [--json]
 
-# The script contains your configured hosts list and mode (whitelist/blacklist)
-# It's plain Python - read it to understand exactly what filtering is applied
+# Instant network kill switch
+bui net cut <target>
+bui net restore <target>
+
+# Update DNS allow/block rules without restarting the compartment
+bui net allow-host <target> api.github.com
+bui net block-host <target> telemetry.example.com
+
+# Discover open ports inside a compartment and expose/unexpose them on host loopback
+bui net ports <target> [--json]
+bui net expose <target> 3000 [--host-port 8080] [--bind 127.0.0.1] [--persist]
+bui net unexpose <target> 3000 [--persist]
 ```
 
-**Security:**
+### Audit Mode
 
-The proxy is protected against tampering by sandboxed processes:
+Audit mode captures all network traffic from a sandbox to a pcap file without filtering, then prints a summary of contacted hosts, IPs, and byte counts on exit.
 
-- `/etc/resolv.conf` is ro-bind mounted from outside the sandbox, making it completely immutable
-- The DNS proxy script is ro-bind mounted, preventing modification or replacement
-- The proxy binds to port 53 before `CAP_NET_ADMIN` is dropped, so sandboxed processes cannot bind their own DNS server
+## Shell Completion
 
-A malicious process could kill the proxy, but this would break its own DNS resolution (self-defeating).
+Enable tab completion for `bui` and `bui-launch` (compartments, running targets, subcommands, secrets, and flags):
 
-**Limitations:**
+```bash
+# Bash
+eval "$(bui completion bash)"
 
-- DNS-over-HTTPS (DoH) bypasses the proxy - block known DoH IPs via IP filtering if needed
-- Only UDP DNS is intercepted (covers 99% of queries; TCP DNS fallback is rare)
-- Applications that hardcode DNS servers bypass the proxy (rare, but possible)
+# Zsh
+eval "$(bui completion zsh)"
 
-### Audit mode
-
-Audit mode captures all network traffic to a pcap file without filtering. After the sandbox exits, a summary shows:
-
-- Unique destinations contacted
-- Bytes sent/received per destination
-- Hostname mappings (from observed DNS responses)
-
-The pcap file can be opened in Wireshark for detailed analysis.
-
-### Requirements
-
-Network filtering requires:
-- `pasta` (install the `passt` package)
-- `iptables` (for rule application)
-- `ip6tables` (only if filtering IPv6 traffic)
-- `setpriv` or `capsh` (for dropping capabilities)
-
-The TUI shows installation commands if dependencies are missing.
+# Fish
+bui completion fish | source
+```
 
 ## Development
 
@@ -359,55 +262,60 @@ The TUI shows installation commands if dependencies are missing.
 uv sync --dev
 
 # Run directly from source
-uv run bui -- bash
+uv run bui
 uv run bui-launch --help
 uv run bui-manager --help
 
 # Editable install into ~/.local/bin (changes take effect immediately)
 uv tool install -e .
 
-# Run tests
-uv run pytest tests/ -v
-
-# With coverage
-uv run pytest tests/ --cov=bui --cov-report=term-missing
+# Run full test suite
+uv run pytest tests/ -q
 
 # Optional live isolation/DNS/firewall tests (rootless; use controlled listeners)
 BUI_TEST_NETWORK=1 uv run pytest tests/test_live_dns.py tests/test_live_network.py tests/test_executable_binding.py -v
-
-# Also exercise the real host resolver and a public HTTPS connection
-BUI_TEST_NETWORK=1 BUI_TEST_HOST_DNS=1 uv run pytest tests/test_live_dns.py -v
 ```
 
 ### Code Layout
 
 ```
 src/bui/
-├── cli.py                  # Unified CLI entry point (`bui`)
-├── core/                   # Pure sandboxing engine (no Textual/UI deps)
-│   ├── bwrap.py            # bwrap command generation
-│   ├── command_execution.py# Sandbox execution & cleanup
-│   ├── installer.py        # Built-in profiles & updates
-│   ├── launch.py           # Headless launcher entry point (`bui-launch`)
-│   ├── profiles.py         # Profile save/load/validation
-│   ├── sandbox.py          # Sandbox/overlay management
-│   ├── validators.py       # Input validation helpers
-│   ├── net/                # Network filtering (pasta, iptables, DNS proxy, audit)
-│   └── model/              # Data models, fields, serializers
-├── tui/                    # Single-sandbox policy editor TUI (Textual)
-│   ├── app.py              # Main TUI app (composes UI, orchestrates mixins)
-│   ├── profile_manager.py  # TUI profile list/load/save glue
-│   ├── controller/         # Event handlers & UI ↔ config sync
-│   └── ui/                 # Tabs, widgets, modals, IDs, CSS
-└── manager/                # Compartment Manager TUI (`bui-manager`)
-    └── app.py              # Entry point (dashboard implemented in bui 2.0)
+├── cli/                        # Unified `bui` CLI & subcommands
+│   ├── __init__.py             # Main argument parser, help formatter, dispatch
+│   ├── compartments.py         # `bui compartment`
+│   ├── completion.py           # `bui completion` & fast `__complete` helper
+│   ├── desktop.py              # `bui desktop` & `bui shim`
+│   ├── net.py                  # `bui net` (kill switch, DNS rules, port exposure)
+│   ├── runtime.py              # `bui ps`, `top`, `pause|resume|kill`, `shell`, `logs`
+│   └── secrets.py              # `bui secret`
+├── core/                       # Pure sandboxing engine (no Textual/UI imports)
+│   ├── bwrap.py                # bwrap command builder
+│   ├── command_execution.py    # Sandbox orchestration, helper daemons, cleanup
+│   ├── commandoutput.py        # Syntax-highlighted execution headers & notices
+│   ├── default_profiles.py     # Built-in starter profiles & 3-way default sync
+│   ├── launch.py               # Headless launcher entry point (`bui-launch`)
+│   ├── process_runner.py       # PTY, non-PTY, detached runners & launch logging
+│   ├── profiles.py             # Profile load/save/validation
+│   ├── compartments/           # Compartment model, storage, config projection, secrets
+│   ├── desktop/                # .desktop entries, CLI shims, xdg-dbus-proxy, Wayland sec ctx
+│   ├── model/                  # SandboxConfig, ConfigGroups, UIFields, serializers
+│   ├── net/                    # pasta args/exec, iptables, DNS proxy, live control, port forwarder
+│   └── runtime/                # systemd scopes, /proc & net/dev inspection, ports, detach holder
+├── manager/                    # Qubes-style Compartment Manager TUI (`bui-manager`)
+│   ├── app.py                  # Dashboard app (live Procs/Mem/CPU/Net ↓/Net ↑ table)
+│   ├── inspector.py            # Compartment Inspector screen
+│   ├── launch_suggest.py       # Fuzzy .desktop / compartment / PATH autosuggest
+│   ├── modals.py               # New, Launch, Confirm modals
+│   └── tabs/                   # Processes, Network, Apps, Storage, Secrets, Policy tabs
+└── tui/                        # Interactive single-sandbox policy editor TUI (`bui -- <cmd>`)
+    ├── app.py                  # Main policy TUI
+    ├── controller/             # Event handlers & UI ↔ config sync
+    └── ui/                     # Tabs, widgets, modals, styles
 ```
 
-**Key patterns:**
-- `bui.core` never imports `textual`, `bui.tui`, or `bui.manager` (enforced by tests)
-- `core/model/` defines data structures, `tui/controller/` handles events, `tui/ui/` renders
-- Each tab has a composition function in `tui/ui/tabs/` and event handlers in `tui/controller/`
-- `tui/app.py` inherits from controller mixins and composes the full UI
+**Key invariants:**
+- `bui.core` never imports `textual`, `bui.tui`, or `bui.manager` (enforced by tests).
+- `bui-launch` and `bui __complete` stay strictly in `bui.core` for millisecond startup.
 
 ## License
 

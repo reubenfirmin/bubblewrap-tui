@@ -24,6 +24,7 @@ TOP_LEVEL_SUBCOMMANDS: tuple[str, ...] = (
     "pause",
     "resume",
     "kill",
+    "logs",
     "net",
     "completion",
 )
@@ -33,7 +34,7 @@ SUBCOMMAND_ACTIONS: dict[str, tuple[str, ...]] = {
     "secret": ("set", "list", "remove"),
     "desktop": ("list-host", "add", "list", "remove"),
     "shim": ("add", "list", "remove"),
-    "net": ("status", "cut", "restore", "allow-host", "block-host", "log"),
+    "net": ("status", "cut", "restore", "allow-host", "block-host", "log", "ports", "expose", "unexpose"),
     "completion": ("bash", "zsh", "fish"),
 }
 
@@ -115,7 +116,18 @@ def complete_words(
     # `bui ...`
     if cword <= 1:
         if cur.startswith("-"):
-            return _filter(("--compartment", "--profile", "--bind-cwd", "--no-bind-cwd", "--detach", "--help"))
+            return _filter(
+                (
+                    "--compartment",
+                    "--profile",
+                    "--bind-cwd",
+                    "--no-bind-cwd",
+                    "--detach",
+                    "--list-profiles",
+                    "--clean",
+                    "--help",
+                )
+            )
         return _filter(TOP_LEVEL_SUBCOMMANDS)
 
     sub = words[1]
@@ -131,6 +143,11 @@ def complete_words(
         if cur.startswith("-"):
             return _filter(("--pid", "--force") if sub == "kill" else ())
         return _filter(_running_targets(running_dir))
+
+    if sub == "logs":
+        if cur.startswith("-"):
+            return _filter(("--lines", "--follow", "--path", "--clear"))
+        return _filter(_compartment_names(base_dir))
 
     if sub == "net":
         if cword == 2:

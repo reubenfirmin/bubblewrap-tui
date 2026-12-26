@@ -6,6 +6,8 @@ import logging
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from bui.core.net.utils import parse_expose_port_spec
+
 if TYPE_CHECKING:
     from bui.core.model.network_filter import NetworkFilter
     from bui.core.net.dns_forward import DNSForwarding
@@ -22,6 +24,12 @@ def generate_pasta_args(
     In spawn mode, pasta creates a new user+network namespace and runs
     the given command inside. This is simpler than attach mode and
     doesn't require special privileges.
+
+    Security: ``pasta`` defaults ``-t``, ``-u``, ``-T``, and ``-U`` to ``auto``
+    (auto-forwarding every port bound in the namespace or on the host). We
+    explicitly pass ``none`` whenever a direction/protocol has no configured
+    forwards so nothing is ever exposed silently, and bind exposed ports to
+    loopback (``127.0.0.1``) by default unless an explicit bind address is set.
 
     Args:
         nf: NetworkFilter configuration
@@ -42,25 +50,36 @@ def generate_pasta_args(
         for address, upstream in dns_forwarding.servers:
             args.extend(["--dns-forward", address, "--dns-host", upstream])
 
-    # Audit mode: capture traffic to pcap file
-    if nf.is_audit_mode() and pcap_path:
+    # Audit mode: capture traffic to pcap file (--no-splice conflicts with --host-lo-to-ns-lo)
+    is_audit = nf.is_audit_mode() and pcap_path is not None
+    if is_audit:
         args.append("--no-splice")  # Force traffic through tap for capture
         args.extend(["--pcap", str(pcap_path)])
-
-    # Expose sandbox ports to host (for servers running in sandbox)
-    # -t makes sandbox port accessible on host (host:8080 → sandbox:8080)
-    # --host-lo-to-ns-lo ensures forwarded connections reach services bound to
-    # loopback (127.0.0.1/::1) — without this, pasta routes via the TAP interface
-    # and services on localhost are unreachable
-    if nf.has_port_forwards():
+    else:
+        # Always enable loopback translation in non-audit mode so host->sandbox
+        # forwards reach services bound to 127.0.0.1/::1 inside the namespace.
         args.append("--host-lo-to-ns-lo")
-    for port in nf.port_forwarding.expose_ports:
-        args.extend(["-t", str(port)])
 
-    # Forward host ports into sandbox (for accessing host services)
-    # -T makes host port accessible in sandbox (sandbox:5432 → host:5432)
-    for port in nf.port_forwarding.host_ports:
-        args.extend(["-T", str(port)])
+    # Inbound TCP (sandbox -> host): explicit list or 'none' (override pasta's 'auto' default)
+    if nf.port_forwarding.expose_ports:
+        for entry in nf.port_forwarding.expose_ports:
+            spec = parse_expose_port_spec(entry)
+            args.extend(["-t", spec.to_pasta_spec()])
+    else:
+        args.extend(["-t", "none"])
+
+    # Inbound UDP (sandbox -> host): disable pasta's 'auto' default
+    args.extend(["-u", "none"])
+
+    # Outbound TCP (host -> sandbox): explicit list or 'none' (override pasta's 'auto' default)
+    if nf.port_forwarding.host_ports:
+        for port in nf.port_forwarding.host_ports:
+            args.extend(["-T", str(port)])
+    else:
+        args.extend(["-T", "none"])
+
+    # Outbound UDP (host -> sandbox): disable pasta's 'auto' default
+    args.extend(["-U", "none"])
 
     # The "--" separator and command will be added by caller
     return args

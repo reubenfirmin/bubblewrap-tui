@@ -177,9 +177,14 @@ def generate_iptables_rules(
     # 5. Whitelist ACCEPT rules
     # 6. Final DROP all (if whitelist mode)
 
-    # 1. Always allow loopback INPUT (for responses)
+    # 1. Always allow loopback INPUT and replies to established connections.
+    # Allowing ESTABLISHED,RELATED on OUTPUT ensures replies from exposed
+    # sandbox servers (SYN-ACK / response traffic) survive loopback and
+    # RFC1918 blacklists while NEW sandbox-initiated connections stay blocked.
     v4_rules.append("iptables -A INPUT -i lo -j ACCEPT")
     v6_rules.append("ip6tables -A INPUT -i lo -j ACCEPT")
+    v4_rules.append("iptables -A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT")
+    v6_rules.append("ip6tables -A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT")
 
     # Pasta translates just these DNS destinations to host resolvers. Permit
     # UDP and TCP DNS before the blacklist, and reserve every other port on
@@ -195,7 +200,13 @@ def generate_iptables_rules(
                 rules.append(f"{tool} -A OUTPUT -d {address} -p {protocol} --dport 53{mark_clause} -j ACCEPT")
             rules.append(f"{tool} -A OUTPUT -d {address} -j DROP")
 
-    # 2. If DNS proxy is active, allow DNS traffic to loopback before any blocks
+    # 2. Allow trusted live port-forwarder connections dialed by control_server.py
+    # (SO_MARK 0x54 requires CAP_NET_ADMIN in pasta's userns and cannot be forged
+    # by sandboxed processes inside bwrap --unshare-user).
+    v4_rules.append("iptables -A OUTPUT -m mark --mark 0x54 -j ACCEPT")
+    v6_rules.append("ip6tables -A OUTPUT -m mark --mark 0x54 -j ACCEPT")
+
+    # 2b. If DNS proxy is active, allow DNS traffic to loopback before any blocks
     if dns_proxy_active:
         v4_rules.append("iptables -A OUTPUT -o lo -p udp --dport 53 -j ACCEPT")
         v4_rules.append("iptables -A OUTPUT -o lo -p tcp --dport 53 -j ACCEPT")
@@ -208,6 +219,13 @@ def generate_iptables_rules(
                     f"{tool} -A OUTPUT -o lo -p {protocol} --sport 53 "
                     "-m conntrack --ctstate ESTABLISHED -j ACCEPT"
                 )
+
+    # 2c. Allow explicitly configured host->sandbox forwarded ports (-T) on loopback
+    # even when 127.0.0.0/8 / ::1 are blacklisted.
+    for hport in nf.port_forwarding.host_ports:
+        if isinstance(hport, int) and 1 <= hport <= 65535:
+            v4_rules.append(f"iptables -A OUTPUT -o lo -p tcp --dport {hport} -j ACCEPT")
+            v6_rules.append(f"ip6tables -A OUTPUT -o lo -p tcp --dport {hport} -j ACCEPT")
 
     # 3. Blacklist DROP rules - MUST come before general loopback accept
     for ip in v4_block:

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 import sys
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 
+from rich.style import Style
 from rich.text import Text
 
 from bui.core.compartments import Compartment
@@ -51,6 +53,26 @@ class CompartmentRowData:
         return sum(vals) if vals else None
 
     @property
+    def net_rx_bytes(self) -> int | None:
+        vals = [s.net_rx_bytes for s in self.snapshots if s.net_rx_bytes is not None]
+        return sum(vals) if vals else None
+
+    @property
+    def net_tx_bytes(self) -> int | None:
+        vals = [s.net_tx_bytes for s in self.snapshots if s.net_tx_bytes is not None]
+        return sum(vals) if vals else None
+
+    @property
+    def net_rx_rate(self) -> float | None:
+        vals = [s.net_rx_rate for s in self.snapshots if s.net_rx_rate is not None]
+        return sum(vals) if vals else None
+
+    @property
+    def net_tx_rate(self) -> float | None:
+        vals = [s.net_tx_rate for s in self.snapshots if s.net_tx_rate is not None]
+        return sum(vals) if vals else None
+
+    @property
     def network_mode(self) -> str:
         if self.snapshots:
             return self.snapshots[0].instance.network_mode
@@ -72,9 +94,27 @@ def status_badge(status: str) -> Text:
 
 
 def color_badge(color: str) -> Text:
-    """Render a Qubes-style color dot + name."""
+    """Render a Qubes-style colored dot indicator."""
     hex_col = COLOR_HEX.get(color, "#3B82F6")
-    return Text(f"● {color}", style=f"bold {hex_col}")
+    return Text("●", style=f"bold {hex_col}")
+
+
+_FILE_URI_RE = re.compile(r"file://[^\s)\]>'\"]+")
+
+
+def format_status_text(message: str) -> Text:
+    """Build Rich ``Text`` for status bars, turning ``file://`` URIs into OSC 8 links."""
+    text = Text()
+    pos = 0
+    for match in _FILE_URI_RE.finditer(message):
+        if match.start() > pos:
+            text.append(message[pos : match.start()])
+        uri = match.group(0)
+        text.append(uri, style=Style(link=uri, underline=True))
+        pos = match.end()
+    if pos < len(message):
+        text.append(message[pos:])
+    return text
 
 
 def spawn_compartment_launcher(
@@ -101,11 +141,25 @@ def spawn_compartment_launcher(
     if detach:
         res = subprocess.run(full_cmd, capture_output=True, text=True)
         if res.returncode != 0:
-            err = res.stderr.strip() or f"exit code {res.returncode}"
-            return False, f"Launch failed: {err}"
+            lines = [line.strip() for line in res.stderr.splitlines() if line.strip()]
+            if not lines:
+                return False, f"Launch failed: exit code {res.returncode}"
+            if len(lines) == 1 and lines[0].startswith("(See log:"):
+                return False, f"Launch failed (exit {res.returncode}): {lines[0]}"
+            if len(lines) > 3 and lines[-1].startswith("(See log:"):
+                lines = [*lines[-3:-1], lines[-1]]
+            joined = "\n".join(lines)
+            return False, f"Launch failed: {joined}"
         return True, f"Launched in '{compartment}': {' '.join(command)}"
 
     ctx = suspend_ctx if suspend_ctx is not None else nullcontext()
     with ctx:
-        subprocess.run(full_cmd)
+        res = subprocess.run(full_cmd)
+        if res.returncode != 0 and sys.stdin.isatty():
+            try:
+                input(f"\n[bui] Command exited with code {res.returncode}. Press Enter to return...")
+            except EOFError:
+                pass
+    if res.returncode != 0:
+        return False, f"Command exited with code {res.returncode} in '{compartment}'"
     return True, f"Session exited in '{compartment}'"

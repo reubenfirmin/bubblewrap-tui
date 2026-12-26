@@ -185,6 +185,7 @@ class WaylandSecurityContextSession:
     sandbox_socket_path: str
     sandbox_display_name: str
     close_write_fd: int | None = None
+    _handed_over: bool = False
 
     @classmethod
     def start(
@@ -329,10 +330,14 @@ class WaylandSecurityContextSession:
         fd = self.close_write_fd
         os.set_inheritable(fd, True)
         self.close_write_fd = None
+        self._handed_over = True
         return fd
 
     def stop(self) -> None:
         """Close the lifecycle pipe (telling the compositor to tear down the listener)."""
+        if self._handed_over:
+            # Detached lifecycle holder now owns close_write_fd and socket cleanup.
+            return
         if self.close_write_fd is not None:
             try:
                 os.close(self.close_write_fd)

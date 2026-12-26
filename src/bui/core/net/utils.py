@@ -2,10 +2,116 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import ipaddress
 import shutil
 import socket
 from pathlib import Path
+
+# Kernel-enforced SO_MARK (requires CAP_NET_ADMIN in pasta's userns) used by
+# control_server.py when dialing sandbox listeners for live host port forwards.
+PORT_FORWARD_MARK = 0x54
+
+
+@dataclass(frozen=True)
+class ExposePortSpec:
+    """Normalized specification for exposing a sandbox port to the host."""
+
+    sandbox_port: int
+    host_port: int
+    bind_addr: str = "127.0.0.1"
+
+    def __post_init__(self) -> None:
+        if not validate_port(self.sandbox_port):
+            raise ValueError(f"Invalid sandbox port: {self.sandbox_port!r}")
+        if not validate_port(self.host_port):
+            raise ValueError(f"Invalid host port: {self.host_port!r}")
+        ipaddress.ip_address(self.bind_addr)
+
+    @property
+    def is_ipv6(self) -> bool:
+        return ":" in self.bind_addr
+
+    def to_config_value(self) -> int | str:
+        """Serialize compactly while staying backward-compatible with ``list[int]``."""
+        if self.bind_addr == "127.0.0.1" and self.host_port == self.sandbox_port:
+            return self.sandbox_port
+        if self.bind_addr == "127.0.0.1":
+            return f"{self.host_port}:{self.sandbox_port}"
+        if self.is_ipv6:
+            return f"[{self.bind_addr}]:{self.host_port}:{self.sandbox_port}"
+        return f"{self.bind_addr}:{self.host_port}:{self.sandbox_port}"
+
+    def to_pasta_spec(self) -> str:
+        """Format as a ``pasta -t`` argument (``ADDR/HOST_PORT[:NS_PORT]``)."""
+        if self.host_port == self.sandbox_port:
+            return f"{self.bind_addr}/{self.host_port}"
+        return f"{self.bind_addr}/{self.host_port}:{self.sandbox_port}"
+
+    def host_label(self) -> str:
+        """Human-readable ``host:port`` display string."""
+        if self.is_ipv6:
+            return f"[{self.bind_addr}]:{self.host_port}"
+        return f"{self.bind_addr}:{self.host_port}"
+
+
+def parse_expose_port_spec(raw: int | str | ExposePortSpec) -> ExposePortSpec:
+    """Parse an exposed-port spec into an :class:`ExposePortSpec`.
+
+    Supported formats:
+    - ``8080`` or ``"8080"`` -> ``127.0.0.1:8080 -> sandbox:8080``
+    - ``"18080:8080"`` -> ``127.0.0.1:18080 -> sandbox:8080``
+    - ``"0.0.0.0:8080"`` -> ``0.0.0.0:8080 -> sandbox:8080``
+    - ``"0.0.0.0:18080:8080"`` -> ``0.0.0.0:18080 -> sandbox:8080``
+    - ``"[::1]:8080"`` or ``"[::1]:18080:8080"`` -> IPv6 host bind
+    """
+    if isinstance(raw, ExposePortSpec):
+        return raw
+    if isinstance(raw, bool):
+        raise ValueError(f"Invalid port spec: {raw!r}")
+    if isinstance(raw, int):
+        return ExposePortSpec(sandbox_port=raw, host_port=raw, bind_addr="127.0.0.1")
+    if not isinstance(raw, str):
+        raise ValueError(f"Invalid port spec: {raw!r}")
+
+    text = raw.strip()
+    if not text:
+        raise ValueError("Empty port spec")
+
+    bind_addr = "127.0.0.1"
+    rest = text
+
+    if text.startswith("["):
+        end_bracket = text.find("]")
+        if end_bracket == -1 or end_bracket + 1 >= len(text) or text[end_bracket + 1] != ":":
+            raise ValueError(f"Invalid IPv6 port spec: {raw!r}")
+        bind_addr = str(ipaddress.ip_address(text[1:end_bracket]))
+        rest = text[end_bracket + 2 :]
+        parts = rest.split(":")
+    else:
+        parts = text.split(":")
+        if len(parts) >= 2:
+            try:
+                bind_addr = str(ipaddress.ip_address(parts[0]))
+                parts = parts[1:]
+            except ValueError:
+                pass
+
+    if len(parts) == 1:
+        if not validate_port(parts[0]):
+            raise ValueError(f"Invalid port in spec: {raw!r}")
+        p = int(parts[0])
+        return ExposePortSpec(sandbox_port=p, host_port=p, bind_addr=bind_addr)
+    if len(parts) == 2:
+        if not validate_port(parts[0]) or not validate_port(parts[1]):
+            raise ValueError(f"Invalid port mapping in spec: {raw!r}")
+        return ExposePortSpec(
+            sandbox_port=int(parts[1]),
+            host_port=int(parts[0]),
+            bind_addr=bind_addr,
+        )
+
+    raise ValueError(f"Invalid port spec: {raw!r}")
 
 
 class HostnameResolutionError(Exception):

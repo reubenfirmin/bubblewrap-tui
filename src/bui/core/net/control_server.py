@@ -13,6 +13,7 @@ the pasta wrapper script.
 from __future__ import annotations
 
 import argparse
+import array
 import ipaddress
 import json
 import os
@@ -26,6 +27,9 @@ import threading
 from collections import deque
 from pathlib import Path
 from typing import Any
+
+SO_MARK = 36  # Linux SOL_SOCKET SO_MARK (requires CAP_NET_ADMIN in netns)
+PORT_FORWARD_MARK = 0x54  # Kernel-enforced mark for trusted host port-forwarder dials
 
 
 def _validate_cidr(cidr: str) -> str:
@@ -55,6 +59,28 @@ def _validate_host(host: str) -> str:
     if not cleaned or any(c.isspace() for c in cleaned) or "/" in cleaned:
         raise ValueError(f"Invalid hostname: {host!r}")
     return cleaned
+
+
+def _is_local_netns_address(addr: str) -> bool:
+    """Kernel-verified check that ``addr`` belongs to this network namespace.
+
+    Binding a temporary UDP socket without ``IP_FREEBIND`` succeeds only for
+    loopback or addresses configured on a local interface inside this netns,
+    preventing ``port.dial`` (which carries ``SO_MARK 0x54``) from ever being
+    used to reach external IPs.
+    """
+    ip = ipaddress.ip_address(addr)
+    if ip.is_loopback:
+        return True
+    family = socket.AF_INET6 if ip.version == 6 else socket.AF_INET
+    probe = socket.socket(family, socket.SOCK_DGRAM)
+    try:
+        probe.bind((str(ip), 0))
+        return True
+    except OSError:
+        return False
+    finally:
+        probe.close()
 
 
 class LiveNetController:
@@ -90,6 +116,8 @@ class LiveNetController:
         self.ip_cidrs: list[str] = [str(c) for c in state.get("ip_cidrs", [])]
         self.dns_mode: str = str(state.get("dns_mode", "off"))
         self.dns_hosts: list[str] = [str(h) for h in state.get("dns_hosts", [])]
+        self.host_ports: list[int] = [int(p) for p in state.get("host_ports", []) if 1 <= int(p) <= 65535]
+        self.static_expose_ports: list[int | str] = list(state.get("expose_ports", []))
 
     def _ipt_cmd(self, ipv6: bool, args: list[str]) -> list[str] | None:
         if ipv6:
@@ -152,7 +180,7 @@ class LiveNetController:
             if ipv6 and not self.ip6tables_path:
                 continue
             self._run_ipt(ipv6, ["-F", "OUTPUT"])
-            self._run_ipt(ipv6, ["-A", "OUTPUT", "-m", "state", "--state", "ESTABLISHED,RELATED", "-j", "ACCEPT"])
+            self._run_ipt(ipv6, ["-A", "OUTPUT", "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"])
 
             mark_args = ["-m", "mark", "--mark", "0x53"] if self.dns_rules_file is not None else []
             for addr in self.dns_aliases:
@@ -165,6 +193,8 @@ class LiveNetController:
                     )
                 self._run_ipt(ipv6, ["-A", "OUTPUT", "-d", addr, "-j", "DROP"])
 
+            self._run_ipt(ipv6, ["-A", "OUTPUT", "-m", "mark", "--mark", "0x54", "-j", "ACCEPT"])
+
             if self.dns_rules_file is not None:
                 for proto in ("udp", "tcp"):
                     self._run_ipt(ipv6, ["-A", "OUTPUT", "-o", "lo", "-p", proto, "--dport", "53", "-j", "ACCEPT"])
@@ -175,6 +205,9 @@ class LiveNetController:
                             "-m", "conntrack", "--ctstate", "ESTABLISHED", "-j", "ACCEPT",
                         ],
                     )
+
+            for hport in self.host_ports:
+                self._run_ipt(ipv6, ["-A", "OUTPUT", "-o", "lo", "-p", "tcp", "--dport", str(hport), "-j", "ACCEPT"])
 
             family_cidrs = [c for c in self.ip_cidrs if _is_ipv6(c) == ipv6]
             blocks_loopback = self.ip_mode == "blacklist" and any(
@@ -254,6 +287,10 @@ class LiveNetController:
                 "mode": self.dns_mode,
                 "hosts": list(self.dns_hosts),
                 "has_proxy": self.dns_rules_file is not None,
+            },
+            "ports": {
+                "static_expose_ports": list(self.static_expose_ports),
+                "host_ports": list(self.host_ports),
             },
             "log_count": self._count_dns_log_lines(),
         }
@@ -343,6 +380,54 @@ class LiveNetController:
         except Exception as e:
             return {"ok": False, "error": str(e)}
 
+    def dial_local_port(self, req: dict[str, Any]) -> socket.socket:
+        """Open a TCP connection to a local sandbox listener inside this netns.
+
+        Tags the socket with ``SO_MARK 0x54`` (allowed by iptables before any
+        loopback/LAN blacklist, unforgeable by sandboxed processes) so live
+        host port forwarding works even when loopback egress is blacklisted.
+        """
+        proto = str(req.get("proto", "tcp")).lower()
+        if proto != "tcp":
+            raise ValueError(f"Unsupported dial protocol: {proto!r}")
+
+        raw_port = req.get("port")
+        if isinstance(raw_port, bool):
+            raise ValueError(f"Invalid port: {raw_port!r}")
+        port = int(raw_port)
+        if not (1 <= port <= 65535):
+            raise ValueError(f"Port out of range: {port}")
+
+        raw_addr = str(req.get("addr", "auto")).strip()
+        if raw_addr in ("", "auto", "0.0.0.0"):
+            candidates = ["127.0.0.1", "::1"]
+        elif raw_addr == "::":
+            candidates = ["::1", "127.0.0.1"]
+        else:
+            normalized = str(ipaddress.ip_address(raw_addr))
+            if not _is_local_netns_address(normalized):
+                raise ValueError(f"Refusing to dial non-local address: {normalized}")
+            candidates = [normalized]
+
+        last_err: OSError | None = None
+        for target_addr in candidates:
+            family = socket.AF_INET6 if ":" in target_addr else socket.AF_INET
+            sock = socket.socket(family, socket.SOCK_STREAM)
+            try:
+                try:
+                    sock.setsockopt(socket.SOL_SOCKET, SO_MARK, PORT_FORWARD_MARK)
+                except OSError:
+                    pass
+                sock.settimeout(1.5)
+                sock.connect((target_addr, port))
+                sock.settimeout(None)
+                return sock
+            except OSError as e:
+                sock.close()
+                last_err = e
+
+        raise OSError(f"Failed to connect to sandbox port {port}: {last_err}")
+
 
 def _pid_alive(pid: int) -> bool:
     if pid <= 0:
@@ -354,6 +439,31 @@ def _pid_alive(pid: int) -> bool:
         return False
     except PermissionError:
         return True
+
+
+def _handle_dial_connection(conn: socket.socket, controller: LiveNetController, req: dict[str, Any]) -> None:
+    """Handle a ``port.dial`` request off the main accept loop and pass the FD via SCM_RIGHTS."""
+    backend: socket.socket | None = None
+    try:
+        backend = controller.dial_local_port(req)
+        payload = (json.dumps({"ok": True}) + "\n").encode("utf-8")
+        ancdata = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [backend.fileno()]))]
+        conn.sendmsg([payload], ancdata)
+    except Exception as e:
+        try:
+            conn.sendall((json.dumps({"ok": False, "error": str(e)}) + "\n").encode("utf-8"))
+        except OSError:
+            pass
+    finally:
+        if backend is not None:
+            try:
+                backend.close()
+            except OSError:
+                pass
+        try:
+            conn.close()
+        except OSError:
+            pass
 
 
 def serve_control_socket(
@@ -372,7 +482,7 @@ def serve_control_socket(
     try:
         srv.bind(str(socket_path))
         os.chmod(socket_path, 0o600)
-        srv.listen(16)
+        srv.listen(64)
     finally:
         os.umask(old_umask)
 
@@ -400,7 +510,9 @@ def serve_control_socket(
                 conn, _ = srv.accept()
             except OSError:
                 continue
-            with conn:
+
+            close_conn = True
+            try:
                 conn.settimeout(2.0)
                 data = b""
                 while b"\n" not in data and len(data) < 65536:
@@ -413,13 +525,34 @@ def serve_control_socket(
                     continue
                 try:
                     req = json.loads(line)
-                    resp = controller.handle_request(req if isinstance(req, dict) else {})
                 except json.JSONDecodeError as e:
                     resp = {"ok": False, "error": f"Invalid JSON: {e}"}
+                    conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+                    continue
+
+                if isinstance(req, dict) and req.get("cmd") == "port.dial":
+                    # Offload connect + SCM_RIGHTS handoff so slow dials never stall control ops
+                    close_conn = False
+                    threading.Thread(
+                        target=_handle_dial_connection,
+                        args=(conn, controller, req),
+                        daemon=True,
+                    ).start()
+                    continue
+
+                resp = controller.handle_request(req if isinstance(req, dict) else {})
                 try:
                     conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
                 except OSError:
                     pass
+            except OSError:
+                pass
+            finally:
+                if close_conn:
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
     finally:
         srv.close()
         socket_path.unlink(missing_ok=True)

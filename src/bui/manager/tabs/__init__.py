@@ -8,7 +8,7 @@ from bui.manager.tabs.messages import (
     RefreshRequested,
     RestartRequired,
 )
-from bui.manager.tabs.network import NetworkTab, poll_network_data
+from bui.manager.tabs.network import NetworkPollData, NetworkTab, PortRow, poll_network_data
 from bui.manager.tabs.policy import PolicyTab
 from bui.manager.tabs.processes import ProcessesTab, flatten_process_tree
 from bui.manager.tabs.secrets import SecretsTab
@@ -19,8 +19,10 @@ __all__ = [
     "CompartmentUpdated",
     "InspectorStatus",
     "LivePollRequested",
+    "NetworkPollData",
     "NetworkTab",
     "PolicyTab",
+    "PortRow",
     "ProcessesTab",
     "RefreshRequested",
     "RestartRequired",

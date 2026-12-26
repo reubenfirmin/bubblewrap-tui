@@ -229,12 +229,14 @@ def desktop_to_args(
                 ):
                     continue
                 if display_path not in bound_paths:
-                    args.extend(["--ro-bind", display_path, display_path])
+                    flag = "--ro-bind" if display_path.endswith((".Xauthority", ".lock")) else "--bind"
+                    args.extend([flag, display_path, display_path])
                     bound_paths.add(display_path)
         else:
             for display_path in display_info.paths:
                 if display_path not in bound_paths:
-                    args.extend(["--ro-bind", display_path, display_path])
+                    flag = "--ro-bind" if display_path.endswith((".Xauthority", ".lock")) else "--bind"
+                    args.extend([flag, display_path, display_path])
                     bound_paths.add(display_path)
         for env_var in display_info.env_vars:
             if env_var in os.environ and env_var not in set_env_vars:
@@ -256,7 +258,7 @@ def desktop_to_args(
         audio_info = detect_audio_server()
         for audio_path in audio_info.paths:
             if audio_path not in bound_paths:
-                args.extend(["--ro-bind", audio_path, audio_path])
+                args.extend(["--bind", audio_path, audio_path])
                 bound_paths.add(audio_path)
         for env_var, env_val in audio_info.env_vars.items():
             if env_var not in set_env_vars:

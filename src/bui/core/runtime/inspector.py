@@ -65,6 +65,10 @@ class InstanceSnapshot:
     memory_bytes: int
     cpu_usage_usec: int | None = None
     cpu_percent: float | None = None
+    net_rx_bytes: int | None = None
+    net_tx_bytes: int | None = None
+    net_rx_rate: float | None = None
+    net_tx_rate: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -74,6 +78,10 @@ class InstanceSnapshot:
             "memory_bytes": self.memory_bytes,
             "cpu_usage_usec": self.cpu_usage_usec,
             "cpu_percent": self.cpu_percent,
+            "net_rx_bytes": self.net_rx_bytes,
+            "net_tx_bytes": self.net_tx_bytes,
+            "net_rx_rate": self.net_rx_rate,
+            "net_tx_rate": self.net_tx_rate,
             "processes": [p.to_dict() for p in self.processes],
             "process_tree": [p.to_dict() for p in self.process_tree],
         }
@@ -129,6 +137,191 @@ class CpuRateTracker:
             for k in list(self._samples):
                 if k not in active:
                     del self._samples[k]
+
+
+class NetRateTracker:
+    """Computes live RX/TX byte rates (bytes/sec) from consecutive monotonic samples."""
+
+    def __init__(self, *, min_interval: float = 0.2) -> None:
+        self._min_interval = min_interval
+        # key -> (monotonic_sec, rx_bytes, tx_bytes, last_rx_rate, last_tx_rate)
+        self._samples: dict[str, tuple[float, int, int, float | None, float | None]] = {}
+
+    def update(
+        self,
+        key: str,
+        rx_bytes: int | None,
+        tx_bytes: int | None,
+        *,
+        now: float | None = None,
+    ) -> tuple[float | None, float | None]:
+        if rx_bytes is None or tx_bytes is None:
+            self._samples.pop(key, None)
+            return None, None
+        t = time.monotonic() if now is None else now
+        prev = self._samples.get(key)
+        if prev is None:
+            self._samples[key] = (t, rx_bytes, tx_bytes, None, None)
+            return None, None
+        prev_t, prev_rx, prev_tx, prev_rx_rate, prev_tx_rate = prev
+        dt = t - prev_t
+        if dt < self._min_interval:
+            return prev_rx_rate, prev_tx_rate
+        drx = max(0, rx_bytes - prev_rx)
+        dtx = max(0, tx_bytes - prev_tx)
+        rx_rate = drx / dt
+        tx_rate = dtx / dt
+        self._samples[key] = (t, rx_bytes, tx_bytes, rx_rate, tx_rate)
+        return rx_rate, tx_rate
+
+    def apply_to_snapshots(
+        self,
+        snapshots: list[InstanceSnapshot],
+        *,
+        now: float | None = None,
+        prune: bool = True,
+    ) -> None:
+        """Populate ``snap.net_rx_rate`` and ``snap.net_tx_rate`` in place."""
+        t = time.monotonic() if now is None else now
+        active: set[str] = set()
+        for snap in snapshots:
+            iid = snap.instance.instance_id
+            active.add(iid)
+            rx_rate, tx_rate = self.update(
+                iid, snap.net_rx_bytes, snap.net_tx_bytes, now=t
+            )
+            snap.net_rx_rate = rx_rate
+            snap.net_tx_rate = tx_rate
+        if prune:
+            for k in list(self._samples):
+                if k not in active:
+                    del self._samples[k]
+
+
+def parse_proc_net_dev(path: Path) -> tuple[int, int] | None:
+    """Parse ``/proc/<pid>/net/dev`` and sum non-loopback ``(rx_bytes, tx_bytes)``.
+
+    Returns ``None`` if the file cannot be read or contains no non-``lo``
+    interfaces (e.g., an ``--unshare-net`` offline sandbox).
+    """
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+    total_rx = 0
+    total_tx = 0
+    found_iface = False
+    for line in text.splitlines()[2:]:
+        if ":" not in line:
+            continue
+        iface, rest = line.split(":", 1)
+        iface = iface.strip()
+        if not iface or iface == "lo":
+            continue
+        cols = rest.split()
+        if len(cols) < 9:
+            continue
+        try:
+            rx = int(cols[0])
+            tx = int(cols[8])
+        except ValueError:
+            continue
+        total_rx += rx
+        total_tx += tx
+        found_iface = True
+
+    return (total_rx, total_tx) if found_iface else None
+
+
+def _is_pasta_proc(proc: ProcessInfo) -> bool:
+    if proc.name == "pasta":
+        return True
+    first = proc.cmdline.split()[0] if proc.cmdline else ""
+    return Path(first).name == "pasta" if first else False
+
+
+def _is_infra_proc(proc: ProcessInfo) -> bool:
+    if _is_pasta_proc(proc) or proc.name == "bwrap":
+        return True
+    return (
+        ("dns_proxy.py" in proc.cmdline and "bui-net-" in proc.cmdline)
+        or "control_server.py" in proc.cmdline
+        or "join_helper.py" in proc.cmdline
+    )
+
+
+def _read_netns_link(proc_dir: Path) -> str | None:
+    try:
+        return os.readlink(proc_dir / "ns" / "net")
+    except OSError:
+        return None
+
+
+def read_instance_net_bytes(
+    instance: RunningInstance,
+    processes: list[ProcessInfo],
+    *,
+    proc_root: Path = Path("/proc"),
+    host_netns: str | None = None,
+) -> tuple[int | None, int | None]:
+    """Read cumulative non-loopback ``(rx_bytes, tx_bytes)`` for an isolated instance.
+
+    Returns ``(None, None)`` for shared-host ``full`` mode (to avoid reporting
+    host-wide traffic as per-compartment traffic) and ``offline`` mode.
+    """
+    if instance.network_mode in ("full", "offline") or not processes:
+        return None, None
+
+    if host_netns is None:
+        host_netns = _read_netns_link(proc_root / "self")
+
+    # Skip host-side pasta; prefer inner app processes, falling back to infra
+    # helpers (control_server.py / dns_proxy.py) in the same isolated netns in
+    # case an app process sets PR_SET_DUMPABLE=0.
+    candidates = sorted(
+        (p for p in processes if not _is_pasta_proc(p)),
+        key=lambda p: (
+            0 if not _is_infra_proc(p) else 1,
+            0 if (p.ns_pid is not None and p.ns_pid != p.pid) else 1,
+            p.pid,
+        ),
+    )
+
+    seen_ns: set[str] = set()
+    total_rx = 0
+    total_tx = 0
+    found_any = False
+    fallback_candidates: list[Path] = []
+
+    for proc in candidates:
+        proc_dir = proc_root / str(proc.pid)
+        dev_path = proc_dir / "net" / "dev"
+        if not dev_path.exists():
+            continue
+        ns = _read_netns_link(proc_dir)
+        if ns is not None:
+            if host_netns is not None and ns == host_netns:
+                continue
+            if ns in seen_ns:
+                continue
+            parsed = parse_proc_net_dev(dev_path)
+            if parsed is not None:
+                seen_ns.add(ns)
+                total_rx += parsed[0]
+                total_tx += parsed[1]
+                found_any = True
+        else:
+            fallback_candidates.append(dev_path)
+
+    if not found_any:
+        for dev_path in fallback_candidates:
+            parsed = parse_proc_net_dev(dev_path)
+            if parsed is not None:
+                return parsed[0], parsed[1]
+        return None, None
+
+    return total_rx, total_tx
 
 
 def read_process_info(pid: int, *, proc_root: Path = Path("/proc")) -> ProcessInfo | None:
@@ -448,6 +641,12 @@ def inspect_instance(
     else:
         status = "running"
 
+    net_rx_bytes, net_tx_bytes = read_instance_net_bytes(
+        instance,
+        processes,
+        proc_root=proc_root,
+    )
+
     return InstanceSnapshot(
         instance=instance,
         status=status,
@@ -455,6 +654,8 @@ def inspect_instance(
         process_tree=tree,
         memory_bytes=memory_bytes,
         cpu_usage_usec=cpu_usage_usec,
+        net_rx_bytes=net_rx_bytes,
+        net_tx_bytes=net_tx_bytes,
     )
 
 
@@ -644,6 +845,18 @@ def format_bytes(num_bytes: int) -> str:
             return f"{val:.1f} {unit}" if unit != "B" else f"{int(val)} B"
         val /= 1024.0
     return f"{num_bytes} B"
+
+
+def format_byte_rate(bytes_per_sec: float | None, *, pending: str = "-") -> str:
+    """Format a live network byte rate (e.g. ``0 B/s``, ``45.2 KiB/s``, ``1.4 MiB/s``)."""
+    if bytes_per_sec is None:
+        return pending
+    val = float(max(0.0, bytes_per_sec))
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if val < 1024.0 or unit == "TiB":
+            return f"{val:.1f} {unit}/s" if unit != "B" else f"{int(round(val))} B/s"
+        val /= 1024.0
+    return f"{int(round(bytes_per_sec))} B/s"
 
 
 def format_cpu_usec(usec: int | None) -> str:

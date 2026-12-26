@@ -124,7 +124,7 @@ class TestCompartmentManagerDashboard:
             assert app._rows["alpha"].status == "stopped"
 
     @pytest.mark.asyncio
-    async def test_new_and_clone_modals_create_compartments(self, tmp_path):
+    async def test_new_modal_and_streamlined_action_bar(self, tmp_path):
         comp_root = tmp_path / "compartments"
         app = CompartmentManagerApp(
             base_dir=comp_root,
@@ -133,8 +133,19 @@ class TestCompartmentManagerDashboard:
             profiles_dir=tmp_path / "profiles",
             refresh_interval=0,
         )
-        async with app.run_test() as pilot:
+        async with app.run_test(size=(120, 32)) as pilot:
             await pilot.pause()
+
+            # Removed clutter buttons must not exist on main action bar
+            for removed_id in ("#btn-shell", "#btn-clone", "#btn-reset", "#btn-kill"):
+                assert app.query(removed_id).first() is None if len(app.query(removed_id)) else True
+                assert len(app.query(removed_id)) == 0
+
+            # With zero compartments, selection-dependent controls are disabled
+            assert app.query_one("#btn-pause", Button).disabled is True
+            assert app.query_one("#btn-net-cut", Button).disabled is True
+            assert app.query_one("#btn-stop", Button).disabled is True
+            assert app.query_one("#btn-destroy", Button).disabled is True
 
             # Press 'n' to open NewCompartmentModal
             await pilot.press("n")
@@ -150,22 +161,16 @@ class TestCompartmentManagerDashboard:
             assert loaded.color == "purple"
             assert app.query_one("#compartments-table", DataTable).row_count == 1
 
-            # Seed a file in home, then press 'c' to clone
-            (loaded.get_home_dir(comp_root) / "state.txt").write_text("persisted")
-            await pilot.press("c")
-            await pilot.pause()
-            app.screen.query_one("#clone-dst-name", Input).value = "antigravity-2"
-            await pilot.click("#clone-ok-btn")
-            await pilot.pause()
-
-            assert [c.name for c in list_compartments(base_dir=comp_root)] == [
-                "antigravity",
-                "antigravity-2",
-            ]
-            assert (comp_root / "antigravity-2" / "home" / "state.txt").read_text() == "persisted"
+            # Stopped compartment: Inspect/Launch/Destroy enabled; Pause/Cut Net/Stop disabled
+            assert app.query_one("#btn-inspect", Button).disabled is False
+            assert app.query_one("#btn-launch", Button).disabled is False
+            assert app.query_one("#btn-destroy", Button).disabled is False
+            assert app.query_one("#btn-pause", Button).disabled is True
+            assert app.query_one("#btn-net-cut", Button).disabled is True
+            assert app.query_one("#btn-stop", Button).disabled is True
 
     @pytest.mark.asyncio
-    async def test_pause_resume_kill_reset_and_destroy_with_confirmations(self, tmp_path):
+    async def test_pause_resume_stop_and_destroy_with_dynamic_labels_and_confirmations(self, tmp_path):
         comp_root = tmp_path / "compartments"
         running_dir = tmp_path / "running"
         proc_root = tmp_path / "proc"
@@ -192,44 +197,50 @@ class TestCompartmentManagerDashboard:
             icons_dir=tmp_path / "icons",
             refresh_interval=0,
         )
-        async with app.run_test() as pilot:
+        async with app.run_test(size=(120, 32)) as pilot:
             await pilot.pause()
             assert app._rows["work"].status == "running"
 
-            # Pause via 'p'
+            pause_btn = app.query_one("#btn-pause", Button)
+            stop_btn = app.query_one("#btn-stop", Button)
+            assert str(pause_btn.label) == "Pause"
+            assert pause_btn.variant == "warning"
+            assert pause_btn.disabled is False
+            assert str(stop_btn.label) == "Stop"
+            assert stop_btn.disabled is False
+
+            # Pause via 'p' -> button flips dynamically to Resume (success)
             await pilot.press("p")
             await pilot.pause()
             assert (cg_dir / "cgroup.freeze").read_text().strip() == "1"
             assert app._rows["work"].status == "paused"
+            assert str(pause_btn.label) == "Resume"
+            assert pause_btn.variant == "success"
 
-            # Resume via 'p'
+            # Resume via 'p' -> button flips back to Pause (warning)
             await pilot.press("p")
             await pilot.pause()
             assert (cg_dir / "cgroup.freeze").read_text().strip() == "0"
             assert app._rows["work"].status == "running"
+            assert str(pause_btn.label) == "Pause"
+            assert pause_btn.variant == "warning"
 
-            # Kill via 'k' -> Cancel first (must stay running)
-            await pilot.press("k")
+            # Stop via 's' -> Cancel first (must stay running)
+            await pilot.press("s")
             await pilot.pause()
             await pilot.click("#confirm-cancel-btn")
             await pilot.pause()
             assert app._rows["work"].status == "running"
 
-            # Kill via 'k' -> Confirm
+            # Stop via 's' -> Confirm stops compartment and disables Pause/Stop
             with patch("bui.core.runtime.inspector.os.kill"):
-                await pilot.press("k")
+                await pilot.press("s")
                 await pilot.pause()
                 await pilot.click("#confirm-ok-btn")
                 await pilot.pause()
             assert app._rows["work"].status == "stopped"
-
-            # Reset Home via 'x' -> Confirm wipes home/file.txt
-            await pilot.press("x")
-            await pilot.pause()
-            await pilot.click("#confirm-ok-btn")
-            await pilot.pause()
-            assert not (comp.get_home_dir(comp_root) / "file.txt").exists()
-            assert comp.get_home_dir(comp_root).is_dir()
+            assert pause_btn.disabled is True
+            assert stop_btn.disabled is True
 
             # Destroy via 'd' -> Confirm deletes compartment completely
             await pilot.press("d")
@@ -237,6 +248,36 @@ class TestCompartmentManagerDashboard:
             await pilot.click("#confirm-ok-btn")
             await pilot.pause()
             assert list_compartments(base_dir=comp_root) == []
+
+    @pytest.mark.asyncio
+    async def test_new_modal_lists_builtin_and_custom_profiles_even_when_dir_preexisted(self, tmp_path):
+        comp_root = tmp_path / "compartments"
+        profiles_dir = tmp_path / "profiles"
+        profiles_dir.mkdir()
+        # Simulate pre-existing profiles dir without .defaults/ having only ai-cli + custom profile
+        (profiles_dir / "ai-cli.json").write_text("{}")
+        (profiles_dir / "my-custom.json").write_text("{}")
+
+        app = CompartmentManagerApp(
+            base_dir=comp_root,
+            running_dir=tmp_path / "running",
+            proc_root=tmp_path / "proc",
+            profiles_dir=profiles_dir,
+            refresh_interval=0,
+        )
+        async with app.run_test(size=(120, 32)) as pilot:
+            await pilot.pause()
+            await pilot.press("n")
+            await pilot.pause()
+            sel = app.screen.query_one("#new-comp-policy", Select)
+            option_values = [val for _label, val in sel._options if val != Select.NULL]
+            assert option_values == [
+                "ai-cli",
+                "ai-gui-electron",
+                "browser",
+                "my-custom",
+                "untrusted",
+            ]
 
     @pytest.mark.asyncio
     async def test_launch_modal_invokes_launcher(self, tmp_path):
@@ -250,7 +291,7 @@ class TestCompartmentManagerDashboard:
             profiles_dir=tmp_path / "profiles",
             refresh_interval=0,
         )
-        async with app.run_test() as pilot:
+        async with app.run_test(size=(120, 36)) as pilot:
             await pilot.pause()
             with patch.object(app, "_spawn_launcher") as mock_spawn:
                 await pilot.press("l")
@@ -266,6 +307,157 @@ class TestCompartmentManagerDashboard:
                     detach=True,
                     bind_cwd=True,
                 )
+
+
+def _write_fake_net_dev(proc_root: Path, pid: int, *, rx_bytes: int, tx_bytes: int, iface: str = "tap0", lo_bytes: int = 999999) -> None:
+    net_dir = proc_root / str(pid) / "net"
+    net_dir.mkdir(parents=True, exist_ok=True)
+    (net_dir / "dev").write_text(
+        "Inter-|   Receive                                                |  Transmit\n"
+        " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n"
+        f"    lo: {lo_bytes} 100 0 0 0 0 0 0 {lo_bytes} 100 0 0 0 0 0 0\n"
+        f"  {iface}: {rx_bytes} 42 0 0 0 0 0 0 {tx_bytes} 24 0 0 0 0 0 0\n"
+    )
+
+
+def test_net_dev_parsing_rate_tracker_and_formatting(tmp_path):
+    from bui.core.runtime import (
+        InstanceSnapshot,
+        NetRateTracker,
+        ProcessInfo,
+        format_byte_rate,
+        parse_proc_net_dev,
+        read_instance_net_bytes,
+    )
+
+    proc_root = tmp_path / "proc"
+    _write_fake_net_dev(proc_root, 5001, rx_bytes=1024 * 100, tx_bytes=1024 * 25, lo_bytes=5_000_000)
+
+    # Loopback is excluded; only tap0 non-lo bytes are returned
+    assert parse_proc_net_dev(proc_root / "5001" / "net" / "dev") == (102400, 25600)
+
+    # Offline / lo-only returns None
+    lo_only = tmp_path / "lo_only"
+    lo_only.write_text(
+        "Inter-| Receive | Transmit\n"
+        " face | bytes ... | bytes ...\n"
+        "    lo: 1234 1 0 0 0 0 0 0 5678 1 0 0 0 0 0 0\n"
+    )
+    assert parse_proc_net_dev(lo_only) is None
+
+    # Full mode never reports host-wide net/dev traffic
+    full_inst = RunningInstance(instance_id="f1", compartment="c", command=["sh"], root_pid=5001, network_mode="full")
+    proc_info = ProcessInfo(pid=5001, ppid=1, name="sh", state="S", cmdline="sh", ns_pid=1)
+    assert read_instance_net_bytes(full_inst, [proc_info], proc_root=proc_root) == (None, None)
+
+    # Isolated filter mode reads tap0 bytes and ignores host-side pasta process
+    pasta_info = ProcessInfo(pid=5000, ppid=1, name="pasta", state="S", cmdline="pasta --config-net", ns_pid=5000)
+    _write_fake_net_dev(proc_root, 5000, rx_bytes=999_999_999, tx_bytes=888_888_888, iface="enp0s3")
+    filt_inst = RunningInstance(instance_id="p1", compartment="c", command=["sh"], root_pid=5000, network_mode="filter")
+    assert read_instance_net_bytes(filt_inst, [pasta_info, proc_info], proc_root=proc_root) == (102400, 25600)
+
+    # Rate tracker computes live B/s across monotonic ticks and formats cleanly
+    tracker = NetRateTracker(min_interval=0.1)
+    s1 = InstanceSnapshot(
+        instance=filt_inst, status="running", processes=[proc_info], process_tree=[],
+        memory_bytes=0, net_rx_bytes=102400, net_tx_bytes=25600,
+    )
+    tracker.apply_to_snapshots([s1], now=10.0)
+    assert s1.net_rx_rate is None and s1.net_tx_rate is None
+
+    s2 = InstanceSnapshot(
+        instance=filt_inst, status="running", processes=[proc_info], process_tree=[],
+        memory_bytes=0, net_rx_bytes=102400 + 2 * 1024 * 1024, net_tx_bytes=25600 + 512 * 1024,
+    )
+    tracker.apply_to_snapshots([s2], now=12.0)
+    assert s2.net_rx_rate == pytest.approx(1024 * 1024.0)
+    assert s2.net_tx_rate == pytest.approx(256 * 1024.0)
+    assert format_byte_rate(s2.net_rx_rate) == "1.0 MiB/s"
+    assert format_byte_rate(s2.net_tx_rate) == "256.0 KiB/s"
+    assert format_byte_rate(0.0) == "0 B/s"
+    assert format_byte_rate(None, pending="…") == "…"
+
+
+@pytest.mark.asyncio
+async def test_dashboard_live_net_columns_and_inspector_cumulative_details(tmp_path):
+    comp_root = tmp_path / "compartments"
+    running_dir = tmp_path / "running"
+    proc_root = tmp_path / "proc"
+
+    create_compartment("browser-a", policy="browser", color="orange", base_dir=comp_root)
+    create_compartment("idle-b", policy="ai-cli", color="blue", base_dir=comp_root)
+
+    _make_running_scope(
+        tmp_path,
+        running_dir=running_dir,
+        proc_root=proc_root,
+        instance_id="net1",
+        compartment="browser-a",
+        pid=6001,
+        command=["chrome"],
+    )
+    _write_fake_net_dev(proc_root, 6001, rx_bytes=1024 * 1024, tx_bytes=256 * 1024)
+
+    t_now = [100.0]
+
+    app = CompartmentManagerApp(
+        base_dir=comp_root,
+        running_dir=running_dir,
+        proc_root=proc_root,
+        profiles_dir=tmp_path / "profiles",
+        refresh_interval=0,
+    )
+    orig_apply = app._net_tracker.apply_to_snapshots
+
+    def _apply_with_clock(snaps, **kwargs):
+        return orig_apply(snaps, now=t_now[0], **kwargs)
+
+    with patch.object(app._net_tracker, "apply_to_snapshots", side_effect=_apply_with_clock):
+        async with app.run_test(size=(140, 34)) as pilot:
+            await pilot.pause()
+            table = app.query_one("#compartments-table", DataTable)
+            col_labels = [str(col.label) for col in table.columns.values()]
+            assert "Net ↓" in col_labels
+            assert "Net ↑" in col_labels
+            down_idx = col_labels.index("Net ↓")
+            up_idx = col_labels.index("Net ↑")
+
+            # First sample shows pending "…" for running isolated compartment, "-" for stopped
+            row0 = table.get_row_at(0)
+            row1 = table.get_row_at(1)
+            assert str(row0[down_idx]) == "…"
+            assert str(row0[up_idx]) == "…"
+            assert str(row1[down_idx]) == "-"
+            assert str(row1[up_idx]) == "-"
+
+            # Advance counters (+2 MiB RX, +512 KiB TX over 2.0s -> 1.0 MiB/s down, 256.0 KiB/s up)
+            t_now[0] = 102.0
+            _write_fake_net_dev(
+                proc_root,
+                6001,
+                rx_bytes=3 * 1024 * 1024,
+                tx_bytes=768 * 1024,
+            )
+            app.refresh_compartments()
+            await pilot.pause()
+
+            row0 = table.get_row_at(0)
+            assert str(row0[down_idx]) == "1.0 MiB/s"
+            assert str(row0[up_idx]) == "256.0 KiB/s"
+
+            # Open Inspector details: header shows cumulative totals, Network tab shows live + cumulative
+            await pilot.press("i")
+            await pilot.pause()
+            header_text = str(app.screen.query_one("#inspector-header", Static).render())
+            assert "↓3.0 MiB" in header_text
+            assert "↑768.0 KiB" in header_text
+
+            net_summary = str(app.screen.query_one("#net-summary", Static).render())
+            assert "Traffic:" in net_summary
+            assert "1.0 MiB/s" in net_summary
+            assert "total 3.0 MiB" in net_summary
+            assert "256.0 KiB/s" in net_summary
+            assert "total 768.0 KiB" in net_summary
 
 
 def test_install_manager_desktop_entry_validates(tmp_path):

@@ -67,6 +67,12 @@ bind_host_path = _named("bind_host_path", UIField(
     "Expose user-space host $PATH tool directories read-only (e.g. ~/.local/bin, ~/.npm-global/bin)",
 ))
 
+bind_opt_apps = _named("bind_opt_apps", UIField(
+    bool, False, "opt-bind-opt-apps",
+    "Bind /opt app bundles (RO)",
+    "Auto-bind root-owned /opt/<app> directory read-only when launching /opt executables (e.g. Chrome)",
+))
+
 protect_git = _named("protect_git", UIField(
     bool, False, "opt-protect-git",
     "Protect .git/config & hooks",

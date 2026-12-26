@@ -27,15 +27,17 @@ from bui.cli.net import handle_net_command
 from bui.cli.runtime import (
     _print_ps_table,
     handle_lifecycle_command,
+    handle_logs_command,
     handle_ps_command,
     handle_shell_command,
     handle_top_command,
 )
 from bui.cli.secrets import handle_secret_command
 from bui.core.command_execution import execute_sandbox
+from bui.core.default_profiles import list_profiles
+from bui.core.fileutils import clean_temp_files
 from bui.core.launch import (
     _build_bwrap_command,
-    apply_sandbox_to_overlays,
     load_profile,
     needs_shell_wrap,
     print_error_box,
@@ -43,16 +45,6 @@ from bui.core.launch import (
     run_profile_command,
     setup_virtual_files,
     validate_network_filter,
-)
-from bui.core.sandbox import (
-    clean_temp_files,
-    cleanup_orphaned_sandboxes,
-    get_overlay_write_dir,
-    install_sandbox_binary,
-    list_overlays,
-    list_profiles,
-    list_sandboxes,
-    uninstall_sandbox,
 )
 
 if TYPE_CHECKING:
@@ -63,21 +55,22 @@ __all__ = [
     "ParsedArgs",
     "_build_bwrap_command",
     "_print_ps_table",
-    "apply_sandbox_to_overlays",
+    "clean_temp_files",
     "create_parser",
     "execute_bwrap",
-    "get_overlay_write_dir",
     "handle_compartment_command",
     "handle_complete_internal",
     "handle_completion_command",
     "handle_desktop_command",
     "handle_lifecycle_command",
+    "handle_logs_command",
     "handle_net_command",
     "handle_ps_command",
     "handle_secret_command",
     "handle_shell_command",
     "handle_shim_command",
     "handle_top_command",
+    "list_profiles",
     "load_profile",
     "main",
     "needs_shell_wrap",
@@ -96,7 +89,6 @@ class ParsedArgs:
 
     command: list[str]
     profile_path: str | None
-    sandbox_name: str | None
     bind_cwd: bool
     bind_paths: list[Path]
     bind_env: list[str]
@@ -115,25 +107,25 @@ class BuiHelpFormatter(argparse.RawDescriptionHelpFormatter):
 
     def format_help(self) -> str:
         lines = [
-            "Bubblewrap TUI - A visual interface for configuring bubblewrap sandboxes.",
+            "bui - Qubes-style Compartment Manager & Bubblewrap Sandbox TUI.",
             f"Version: {BUI_VERSION}",
             "",
             "Core:",
             "  bui                                   Open Qubes-style Compartment Manager TUI",
-            "  bui -- <command> [args...]            Configure and run a sandboxed command",
+            "  bui -- <command> [args...]            Open interactive policy TUI for a one-off command",
             "",
-            "Profile & Compartment Options:",
+            "Compartment & Profile Execution:",
             "  bui --compartment <name> -- <cmd>     Run command inside a named compartment",
-            "  bui --profile <name> -- <command>     Load profile and run command",
-            "  bui --sandbox <name>                  Name for overlay storage (legacy; use --profile)",
-            "  bui --bind[-dir] <path>               Bind path read-only (repeatable)",
-            "  bui --bind-rw <path>                  Bind path read-write (repeatable)",
+            "  bui --profile <name> -- <command>     Run ephemeral sandbox using a saved/built-in profile",
+            "  bui --bind[-dir] <path>               Bind host path read-only (repeatable)",
+            "  bui --bind-rw <path>                  Bind host path read-write (repeatable)",
             "  bui --bind-cwd                        Bind CWD read-write (default for compartments)",
             "  bui --no-bind-cwd                     Disable automatic CWD bind in compartments",
             "  bui --bind-env <VAR=VALUE>            Set env var in sandbox (repeatable)",
             "  bui --detach, -d                      Launch detached without PTY (for GUI apps)",
             "  bui --no-pty                          Run foreground without allocating a PTY",
             "  bui --list-profiles                   List available profiles",
+            "  bui --clean                           Remove temporary runtime files in /tmp",
             "",
             "Compartment Management:",
             "  bui compartment create <name>         Create a compartment (--policy, --color, --disposable)",
@@ -162,40 +154,37 @@ class BuiHelpFormatter(argparse.RawDescriptionHelpFormatter):
             "  bui resume <compartment|id>           Unfreeze a paused sandbox",
             "  bui kill <compartment|id> [--pid PID] Terminate a sandbox (or single PID inside it)",
             "  bui shell [compartment] [--join]      Open a shell (shows picker if no compartment given)",
+            "  bui logs <compartment> [-n N] [-f]    View detached launch logs for a compartment",
             "  bui completion bash|zsh|fish          Output shell tab-completion script",
             "  bui net cut|restore <target>          Live network kill switch for a running sandbox",
             "  bui net allow-host|block-host <t> <h> Live DNS rule update for a running sandbox",
             "  bui net log|status <target> [--json]  Inspect live DNS queries & firewall state",
+            "  bui net ports <target> [--json]       List open sandbox ports & active host forwards",
+            "  bui net expose|unexpose <t> <port>    Live host port forwarding (--host-port, --bind, --persist)",
             "",
-            "Legacy Sandbox Management:",
-            "  bui --sandbox <name> --install [--profile <p>]",
-            "                                        Create wrapper script in ~/.local/bin",
-            "                                        (uses 'untrusted' profile by default)",
-            "  bui --sandbox <name> --uninstall      Remove sandbox and wrapper scripts",
-            "  bui --list-sandboxes                  List installed sandboxes",
-            "  bui --list-overlays                   List overlay directories",
-            "  bui --clean                           Remove temporary network filter files",
+            "Built-in Starter Profiles:",
+            "  untrusted         Safe CLI sandbox blocking localhost/private networks",
+            "  ai-cli            Coding agents (host PATH bins, terminal colors, .git protection)",
+            "  ai-gui-electron   Electron/Chromium desktop apps (Wayland, GPU, audio, filtered D-Bus)",
+            "  browser           Sandboxed web browsers (Wayland, GPU, audio, filtered D-Bus, /opt apps)",
             "",
             "Examples:",
+            "  # Open the Compartment Manager dashboard",
+            "  bui",
             "",
-            "  # Launch TUI to configure a sandbox interactively",
+            "  # Create a persistent compartment for an AI CLI tool and expose a shim",
+            "  bui compartment create work-ai --policy ai-cli --color purple",
+            "  bui shim add work-ai claude",
+            "",
+            "  # Create a browser compartment and add a sandboxed desktop launcher",
+            "  bui compartment create chrome --policy browser --color orange",
+            "  bui desktop add chrome google-chrome.desktop",
+            "",
+            "  # Run a quick ephemeral command with a profile (in-memory home)",
+            "  bui --profile untrusted -- bash",
+            "",
+            "  # Open the interactive policy TUI for a one-off command",
             "  bui -- /bin/bash",
-            "  bui -- python script.py arg1 arg2",
-            "",
-            "  # Install Claude Code in a sandbox",
-            "  bui --profile untrusted --sandbox claude -- 'curl -fsSL https://claude.ai/install.sh | bash'",
-            "  bui --sandbox claude --install",
-            "",
-            "  # Install Vercel CLI in a sandbox (npm pattern for nvm users)",
-            "  bui --profile untrusted --sandbox vercel --bind $(dirname $(which npm)) \\",
-            "       --bind-env NPM_CONFIG_PREFIX=/home/sandbox/.npm-global \\",
-            "       -- npm install -g vercel",
-            "  bui --sandbox vercel --install",
-            "",
-            "Built-in Profiles:",
-            "  untrusted             Safe sandbox blocking localhost/private networks",
-            "",
-            "  Example: bui --profile untrusted --sandbox myapp -- bash",
         ]
         return "\n".join(lines) + "\n"
 
@@ -208,11 +197,8 @@ def create_parser() -> argparse.ArgumentParser:
         add_help=True,
     )
 
-    parser.add_argument("--install", action="store_true", help=argparse.SUPPRESS)
-
     parser.add_argument("--compartment", "-c", metavar="NAME", help=argparse.SUPPRESS)
     parser.add_argument("--profile", metavar="NAME", help=argparse.SUPPRESS)
-    parser.add_argument("--sandbox", metavar="NAME", help=argparse.SUPPRESS)
     parser.add_argument("--bind", "--bind-dir", metavar="PATH", action="append", default=[], help=argparse.SUPPRESS)
     parser.add_argument("--bind-rw", metavar="PATH", action="append", default=[], help=argparse.SUPPRESS)
     parser.add_argument("--bind-cwd", action="store_true", default=None, help=argparse.SUPPRESS)
@@ -223,9 +209,6 @@ def create_parser() -> argparse.ArgumentParser:
     parser.add_argument("--quiet", "-q", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--enable-join", action="store_true", help=argparse.SUPPRESS)
 
-    parser.add_argument("--uninstall", action="store_true", help=argparse.SUPPRESS)
-    parser.add_argument("--list-sandboxes", action="store_true", help=argparse.SUPPRESS)
-    parser.add_argument("--list-overlays", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--list-profiles", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--clean", action="store_true", help=argparse.SUPPRESS)
 
@@ -242,7 +225,6 @@ def parse_args() -> ParsedArgs:
         return ParsedArgs(
             command=[],
             profile_path=None,
-            sandbox_name=None,
             bind_cwd=False,
             bind_paths=[],
             bind_env=[],
@@ -280,6 +262,9 @@ def parse_args() -> ParsedArgs:
         if subcmd == "shell":
             handle_shell_command(bui_args[1:], command_args)
             sys.exit(0)
+        if subcmd == "logs":
+            handle_logs_command(bui_args[1:])
+            sys.exit(0)
         if subcmd == "net":
             handle_net_command(bui_args[1:])
             sys.exit(0)
@@ -295,41 +280,12 @@ def parse_args() -> ParsedArgs:
 
     args = parser.parse_args(bui_args)
 
-    if args.install and not args.sandbox:
-        print(
-            "Error: --install requires --sandbox <name> (install/update bui itself via uv tool).",
-            file=sys.stderr,
-        )
-        sys.exit(1)
-
-    if args.list_sandboxes:
-        list_sandboxes()
-        sys.exit(0)
-
-    if args.list_overlays:
-        list_overlays()
-        sys.exit(0)
-
     if args.list_profiles:
         list_profiles()
         sys.exit(0)
 
     if args.clean:
         clean_temp_files()
-        sys.exit(0)
-
-    if args.install and args.sandbox:
-        profile = args.profile if args.profile else "untrusted"
-        bind_paths = [str(Path(p).expanduser().resolve()) for p in args.bind] if args.bind else None
-        bind_env = args.bind_env if args.bind_env else None
-        install_sandbox_binary(args.sandbox, profile, bind_paths, bind_env)
-        sys.exit(0)
-
-    if args.uninstall:
-        if not args.sandbox:
-            print("Error: --uninstall requires --sandbox <name>", file=sys.stderr)
-            sys.exit(1)
-        uninstall_sandbox(args.sandbox)
         sys.exit(0)
 
     command = command_args if command_args else args.command
@@ -349,7 +305,6 @@ def parse_args() -> ParsedArgs:
     return ParsedArgs(
         command=command,
         profile_path=args.profile,
-        sandbox_name=args.sandbox,
         bind_cwd=bool(args.bind_cwd),
         bind_paths=bind_paths,
         bind_env=args.bind_env,
@@ -379,8 +334,6 @@ def main() -> None:
     """Main entry point for ``bui``."""
     args = parse_args()
 
-    cleanup_orphaned_sandboxes()
-
     if args.open_manager:
         from bui.manager.app import CompartmentManagerApp
 
@@ -409,7 +362,6 @@ def main() -> None:
         prof_kwargs: dict[str, object] = {
             "profile_path": args.profile_path,
             "command": args.command,
-            "sandbox_name": args.sandbox_name,
             "bind_cwd": args.bind_cwd,
             "bind_paths": args.bind_paths,
             "bind_rw_paths": args.bind_rw_paths,
