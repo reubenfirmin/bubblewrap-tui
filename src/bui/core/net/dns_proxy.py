@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import shlex
+import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -105,6 +107,11 @@ def generate_dns_proxy_script(
     *,
     rules_file: str = "",
     log_file: str = "",
+    deny_hosts: list[str] | None = None,
+    iptables_path: str = "",
+    ip6tables_path: str = "",
+    is_multicall: bool = False,
+    blocked_cidrs: list[str] | None = None,
 ) -> str:
     """Generate a DNS proxy script configured for the given hostname filter.
 
@@ -114,6 +121,11 @@ def generate_dns_proxy_script(
         upstream_port: Upstream DNS port (default: 53)
         rules_file: Optional host JSON file path for SIGHUP live rule reloading
         log_file: Optional host JSONL file path for live DNS query logging
+        deny_hosts: Optional explicit deny patterns evaluated before allowlist
+        iptables_path: Path to iptables binary for dynamic BUI_DNS_ALLOW updates
+        ip6tables_path: Path to ip6tables binary for dynamic BUI_DNS_ALLOW updates
+        is_multicall: Whether iptables is a multicall binary (xtables-nft-multi)
+        blocked_cidrs: Blacklisted IP CIDRs never added to BUI_DNS_ALLOW (anti-rebinding)
 
     Returns:
         Complete Python script as a string, ready to be written to a file
@@ -129,7 +141,7 @@ def generate_dns_proxy_script(
         mode = "blacklist"
     else:
         mode = "off"
-    hosts = hostname_filter.hosts
+    hosts = list(hostname_filter.hosts)
 
     # Use host's DNS if not specified
     if upstream_dns is None:
@@ -149,8 +161,13 @@ def generate_dns_proxy_script(
         upstream_port=upstream_port,
         mode=mode,
         hosts=repr(hosts),
+        deny_hosts=repr(list(deny_hosts or [])),
         rules_file=json.dumps(rules_file),
         log_file=json.dumps(log_file),
+        iptables_path=json.dumps(iptables_path or ""),
+        ip6tables_path=json.dumps(ip6tables_path or ""),
+        is_multicall=repr(bool(is_multicall)),
+        blocked_cidrs=repr(list(blocked_cidrs or [])),
     )
 
 
@@ -176,13 +193,15 @@ def get_dns_proxy_init_commands(
     Returns:
         Shell commands as a string to embed in init.sh
     """
-    pid_record = f'\necho "$DNS_PROXY_PID" > {pid_file}' if pid_file else ""
+    quoted_py = shlex.quote(sys.executable)
+    quoted_script = shlex.quote(proxy_script_path)
+    pid_record = f'\necho "$DNS_PROXY_PID" > {shlex.quote(pid_file)}' if pid_file else ""
     return f'''
 # DNS Proxy Setup
 # Note: /etc/resolv.conf is ro-bind mounted by bwrap pointing to 127.0.0.1
 
 # Start DNS proxy in background
-python3 {proxy_script_path} &
+{quoted_py} {quoted_script} &
 DNS_PROXY_PID=$!{pid_record}
 
 # Give proxy time to bind (port 53 binding is fast)

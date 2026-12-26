@@ -37,9 +37,9 @@ def compose_sandbox_tab(on_dev_mode_change: Callable[[str], None]) -> ComposeRes
                     yield OptionCard(groups.unshare_user)
                     with Container(id="uid-gid-options", classes="hidden"):
                         yield Label("UID:")
-                        yield Input(value="0", id="opt-uid")
+                        yield Input(value="1000", id="opt-uid")
                         yield Label("GID:")
-                        yield Input(value="0", id="opt-gid")
+                        yield Input(value="1000", id="opt-gid")
                     with Container(id="username-options", classes="hidden"):
                         yield Label("Username:")
                         yield Input(value="", id="opt-username", placeholder="e.g., appuser")
@@ -69,16 +69,18 @@ def compose_sandbox_tab(on_dev_mode_change: Callable[[str], None]) -> ComposeRes
                         display_desc = "No display detected"
                     yield OptionCard(groups.allow_display, explanation=display_desc)
                     yield OptionCard(groups.prefer_wayland)
+                    yield OptionCard(groups.require_wayland_security_context)
                     gpu_devs, _ = find_gpu_paths()
                     gpu_desc = groups.allow_gpu.explanation if gpu_devs else "No /dev/dri detected"
                     yield OptionCard(groups.allow_gpu, explanation=gpu_desc)
                     audio_info = detect_audio_server()
                     audio_desc = (
-                        f"Detected: {audio_info.type}"
+                        f"Detected: {audio_info.type} (pulse/native)"
                         if audio_info.type
-                        else "No PipeWire/PulseAudio socket detected"
+                        else "No PulseAudio socket detected"
                     )
                     yield OptionCard(groups.allow_audio, explanation=audio_desc)
+                    yield OptionCard(groups.allow_pipewire_raw)
                     yield OptionCard(groups.bind_fonts)
                 with Container(classes="options-section"):
                     yield Label(groups.vfs_group.title, classes="section-label")

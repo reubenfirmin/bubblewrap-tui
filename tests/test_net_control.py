@@ -38,20 +38,22 @@ class TestLiveNetController:
         st1 = ctrl.handle_request({"cmd": "network.cut"})
         assert st1["ok"] is True
         assert st1["cut"] is True
-        assert ["/sbin/iptables", "-I", "OUTPUT", "1", "-j", "DROP"] in ctrl.applied_commands
-        assert ["/sbin/ip6tables", "-I", "OUTPUT", "1", "-j", "DROP"] in ctrl.applied_commands
+        assert ["/sbin/iptables", "-A", "BUI_KILLSWITCH", "-j", "DROP"] in ctrl.applied_commands
+        assert ["/sbin/ip6tables", "-A", "BUI_KILLSWITCH", "-j", "DROP"] in ctrl.applied_commands
 
         # Second cut is a no-op
         count_before = len(ctrl.applied_commands)
         ctrl.handle_request({"cmd": "network.cut"})
         assert len(ctrl.applied_commands) == count_before
 
+        # Restore flushes ONLY BUI_KILLSWITCH — never deletes OUTPUT -j DROP (#170)
         st2 = ctrl.handle_request({"cmd": "network.restore"})
         assert st2["cut"] is False
-        assert ["/sbin/iptables", "-D", "OUTPUT", "-j", "DROP"] in ctrl.applied_commands
-        assert ["/sbin/ip6tables", "-D", "OUTPUT", "-j", "DROP"] in ctrl.applied_commands
+        assert ["/sbin/iptables", "-F", "BUI_KILLSWITCH"] in ctrl.applied_commands
+        assert ["/sbin/ip6tables", "-F", "BUI_KILLSWITCH"] in ctrl.applied_commands
+        assert ["/sbin/iptables", "-D", "OUTPUT", "-j", "DROP"] not in ctrl.applied_commands
 
-    def test_firewall_reload_validates_cidrs_and_preserves_cut(self):
+    def test_firewall_reload_validates_cidrs_and_preserves_cut_atomically(self):
         ctrl = LiveNetController(
             iptables_path="/sbin/iptables",
             ip6tables_path="/sbin/ip6tables",
@@ -60,6 +62,7 @@ class TestLiveNetController:
         )
         ctrl.handle_request({"cmd": "network.cut"})
         ctrl.applied_commands.clear()
+        ctrl.applied_restore_rules.clear()
 
         # Invalid CIDR rejected cleanly
         bad = ctrl.handle_request({
@@ -76,10 +79,17 @@ class TestLiveNetController:
         })
         assert ok["ok"] is True
         assert ok["firewall"]["ip_mode"] == "blacklist"
-        assert ["/sbin/iptables", "-A", "OUTPUT", "-d", "10.0.0.0/8", "-j", "DROP"] in ctrl.applied_commands
-        assert ["/sbin/ip6tables", "-A", "OUTPUT", "-d", "fc00::/7", "-j", "DROP"] in ctrl.applied_commands
-        # Kill switch re-inserted on top after flush
-        assert ctrl.applied_commands[-1] == ["/sbin/ip6tables", "-I", "OUTPUT", "1", "-j", "DROP"]
+        # Atomic iptables-restore / ip6tables-restore payloads include BUI_KILLSWITCH DROP
+        assert len(ctrl.applied_restore_rules) == 2
+        v4_ruleset = ctrl.applied_restore_rules[0][1]
+        v6_ruleset = ctrl.applied_restore_rules[1][1]
+        assert "-A BUI_KILLSWITCH -j DROP" in v4_ruleset
+        assert "-A OUTPUT -j BUI_KILLSWITCH" in v4_ruleset
+        assert "-A OUTPUT -d 10.0.0.0/8 -j DROP" in v4_ruleset
+        assert "-A OUTPUT -p udp --dport 53 -m mark ! --mark 0x53 -j DROP" in v4_ruleset
+        assert "-A OUTPUT -p tcp --dport 853 -j DROP" in v4_ruleset
+        assert "-A BUI_KILLSWITCH -j DROP" in v6_ruleset
+        assert "-A OUTPUT -d fc00::/7 -j DROP" in v6_ruleset
 
     def test_firewall_reload_respects_loopback_blacklist_while_allowing_dns_proxy(self, tmp_path):
         ctrl = LiveNetController(
@@ -95,17 +105,14 @@ class TestLiveNetController:
             "ip_cidrs": ["127.0.0.0/8", "::1/128"],
         })
         assert ok["ok"] is True
-        # Loopback port-53 proxy rules must precede 127.0.0.0/8 DROP, and general -o lo ACCEPT must be omitted
-        v4_cmds = [c for c in ctrl.applied_commands if c[0] == "/sbin/iptables"]
+        v4_lines = ctrl.applied_restore_rules[0][1].splitlines()
         # Direct DNS alias access must require SO_MARK 0x53 when DNS proxy is active
-        assert [
-            "/sbin/iptables", "-A", "OUTPUT", "-d", "169.254.53.53",
-            "-p", "udp", "--dport", "53", "-m", "mark", "--mark", "0x53", "-j", "ACCEPT",
-        ] in v4_cmds
-        dns_lo_idx = v4_cmds.index(["/sbin/iptables", "-A", "OUTPUT", "-o", "lo", "-p", "udp", "--dport", "53", "-j", "ACCEPT"])
-        drop_lo_idx = v4_cmds.index(["/sbin/iptables", "-A", "OUTPUT", "-d", "127.0.0.0/8", "-j", "DROP"])
-        assert dns_lo_idx < drop_lo_idx
-        assert ["/sbin/iptables", "-A", "OUTPUT", "-o", "lo", "-j", "ACCEPT"] not in v4_cmds
+        assert "-A OUTPUT -d 169.254.53.53 -p udp --dport 53 -m mark --mark 0x53 -j ACCEPT" in v4_lines
+        dns_lo_idx = v4_lines.index("-A OUTPUT -o lo -p udp --dport 53 -j ACCEPT")
+        ext_dns_drop_idx = v4_lines.index("-A OUTPUT -p udp --dport 53 -m mark ! --mark 0x53 -j DROP")
+        drop_lo_idx = v4_lines.index("-A OUTPUT -d 127.0.0.0/8 -j DROP")
+        assert dns_lo_idx < ext_dns_drop_idx < drop_lo_idx
+        assert "-A OUTPUT -o lo -j ACCEPT" not in v4_lines
 
         # Status returns cached line count without JSON-parsing every entry;
         # status(include_log=True) fetches both in a single request
@@ -143,15 +150,19 @@ class TestLiveNetController:
             st2 = ctrl.handle_request({"cmd": "dns.allow", "host": "evil.com"})
             assert st2["dns"]["hosts"] == []
 
-            # Whitelist mode adds/removes cleanly
-            ctrl.handle_request({"cmd": "dns.reload", "mode": "whitelist", "hosts": ["api.openai.com"]})
-            st3 = ctrl.handle_request({"cmd": "dns.allow", "host": "github.com"})
-            assert st3["dns"]["hosts"] == ["api.openai.com", "github.com"]
-            st4 = ctrl.handle_request({"cmd": "dns.block", "host": "github.com"})
-            assert st4["dns"]["hosts"] == ["api.openai.com"]
+            # Whitelist mode adds/removes cleanly AND blocks subdomains via deny_hosts (#167)
+            ctrl.handle_request({"cmd": "dns.reload", "mode": "whitelist", "hosts": ["api.openai.com", "github.com"]})
+            st3 = ctrl.handle_request({"cmd": "dns.allow", "host": "pypi.org"})
+            assert st3["dns"]["hosts"] == ["api.openai.com", "github.com", "pypi.org"]
+            st4 = ctrl.handle_request({"cmd": "dns.block", "host": "pypi.org"})
+            assert st4["dns"]["hosts"] == ["api.openai.com", "github.com"]
+            st5 = ctrl.handle_request({"cmd": "dns.block", "host": "gist.github.com"})
+            assert st5["dns"]["deny_hosts"] == ["gist.github.com"]
 
             saved = json.loads(rules_file.read_text())
-            assert saved == {"mode": "whitelist", "hosts": ["api.openai.com"]}
+            assert saved["mode"] == "whitelist"
+            assert saved["hosts"] == ["api.openai.com", "github.com"]
+            assert saved["deny_hosts"] == ["gist.github.com"]
 
 
 class TestReloadableDnsProxyScript:
@@ -359,3 +370,41 @@ class TestUnixControlSocketAndSecurity:
         with patch.object(sys, "argv", ["bui", "--", "net"]):
             parsed = cli.parse_args()
             assert parsed.command == ["net"]
+
+    def test_dns_proxy_marked_upstream_allowed_and_pure_ip_no_alias_does_not_drop_53(self, tmp_path):
+        from bui.core.net.iptables import generate_iptables_rules
+
+        # 1. Hostname whitelist with DNS proxy and NO dns_forwarding aliases must accept
+        # SO_MARK 0x53 upstream queries BEFORE final DROP so proxy reaches direct resolvers.
+        nf_wl = NetworkFilter(
+            mode=NetworkMode.FILTER,
+            hostname_filter=HostnameFilter(mode=FilterMode.WHITELIST, hosts=["example.com"]),
+        )
+        v4, v6 = generate_iptables_rules(nf_wl, dns_forwarding=None)
+        mark_accept = "iptables -A OUTPUT -p udp --dport 53 -m mark --mark 0x53 -j ACCEPT"
+        ext_drop = "iptables -A OUTPUT -p udp --dport 53 -m mark ! --mark 0x53 -j DROP"
+        final_drop = "iptables -A OUTPUT -j DROP"
+        assert mark_accept in v4
+        assert v4.index(mark_accept) < v4.index(ext_drop) < v4.index(final_drop)
+        assert "ip6tables -A OUTPUT -p udp --dport 53 -m mark --mark 0x53 -j ACCEPT" in v6
+
+        # 2. Pure IP blacklist with NO DNS proxy and NO DNS forwarding aliases must not
+        # silently drop unmarked port 53 traffic.
+        nf_ip = NetworkFilter(
+            mode=NetworkMode.FILTER,
+            ip_filter=IPFilter(mode=FilterMode.BLACKLIST, cidrs=["10.0.0.0/8"]),
+            hostname_filter=HostnameFilter(mode=FilterMode.OFF, hosts=[]),
+        )
+        v4_ip, _ = generate_iptables_rules(nf_ip, dns_forwarding=None)
+        assert ext_drop not in v4_ip
+
+    def test_dns_proxy_sighup_handler_is_async_signal_safe(self, tmp_path):
+        rules_file = tmp_path / "rules.json"
+        rules_file.write_text(json.dumps({"mode": "off", "hosts": []}))
+        hf = HostnameFilter(mode=FilterMode.OFF, hosts=[])
+        code = generate_dns_proxy_script(hf, upstream_dns="1.1.1.1", rules_file=str(rules_file))
+        ns: dict = {}
+        exec(compile(code, "<dns_proxy>", "exec"), ns)
+        assert ns["_RELOAD_EVENT"].is_set() is False
+        ns["_handle_sighup"](signal.SIGHUP, None)
+        assert ns["_RELOAD_EVENT"].is_set() is True

@@ -220,6 +220,66 @@ class TestRuntimeRegistry:
         assert len(get_running_instances_for("live0001", running_dir=rdir)) == 1
         assert get_running_instances_for("nonexistent", running_dir=rdir) == []
 
+    def test_registry_validation_pid_starttime_and_private_fallback(self, tmp_path, monkeypatch):
+        """Regression (#164): reject bad units/IDs, detect PID reuse via starttime, avoid /tmp fallback."""
+        from bui.core.detection import RuntimeDirError
+        from bui.core.runtime.inspector import RuntimeControlError, kill_instance
+        from bui.core.runtime.registry import get_running_dir, read_pid_starttime
+
+        # Reject invalid instance_id, non-bui systemd unit, and path traversal in sockets
+        with pytest.raises(ValueError, match="instance_id"):
+            RunningInstance(instance_id="../evil", compartment="a", command=["sh"], root_pid=1)
+        with pytest.raises(ValueError, match="systemd scope unit"):
+            RunningInstance(
+                instance_id="ok1",
+                compartment="a",
+                command=["sh"],
+                root_pid=1,
+                systemd_unit="dbus.service",
+            )
+        with pytest.raises(ValueError, match="Path traversal"):
+            RunningInstance(
+                instance_id="ok2",
+                compartment="a",
+                command=["sh"],
+                root_pid=1,
+                net_control_socket="/tmp/../../etc/passwd",
+            )
+
+        # PID starttime mismatch detects PID reuse
+        real_start = read_pid_starttime(os.getpid())
+        assert real_start is not None
+        live = RunningInstance(
+            instance_id="st1",
+            compartment="a",
+            command=["sh"],
+            root_pid=os.getpid(),
+            root_pid_starttime=real_start,
+        )
+        assert is_instance_alive(live) is True
+        reused = RunningInstance(
+            instance_id="st2",
+            compartment="a",
+            command=["sh"],
+            root_pid=os.getpid(),
+            root_pid_starttime=real_start + 99999,
+        )
+        assert is_instance_alive(reused) is False
+
+        # Fallback running dir uses XDG_STATE_HOME/bui/runtime/running, NOT /tmp/bui-running-<uid>
+        state_home = tmp_path / "state"
+        monkeypatch.setenv("XDG_STATE_HOME", str(state_home))
+        with patch("bui.core.runtime.registry.get_runtime_dir", side_effect=RuntimeDirError("missing")):
+            fb = get_running_dir()
+        assert fb == state_home / "bui" / "runtime" / "running"
+        assert stat.S_IMODE(fb.stat().st_mode) == 0o700
+
+        # kill_instance refuses mutated invalid systemd_unit
+        bad_inst = RunningInstance(instance_id="k1", compartment="a", command=["sh"], root_pid=99999999)
+        bad_inst.systemd_unit = "ssh-agent.service"
+        with pytest.raises(RuntimeControlError, match="invalid systemd unit"):
+            kill_instance(bad_inst, running_dir=tmp_path / "r")
+
 
 class TestExecuteSandboxRuntimeIntegration:
     """Verify execute_sandbox wires both systemd-scope and --info-fd fallback paths."""

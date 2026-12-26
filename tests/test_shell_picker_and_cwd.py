@@ -59,6 +59,36 @@ class TestDefaultCompartmentBindCwd:
         cfg = mock_exec.call_args[0][0]
         assert all(bd.path != project_dir for bd in cfg.bound_dirs)
 
+    def test_unsafe_auto_cwd_blocks_sensitive_dirs_but_allows_project_subdirs(self, tmp_path, monkeypatch):
+        fake_home = tmp_path / "userhome"
+        (fake_home / ".ssh").mkdir(parents=True)
+        (fake_home / ".config" / "app").mkdir(parents=True)
+        (fake_home / ".local" / "state" / "bui" / "compartments").mkdir(parents=True)
+        project = fake_home / "code" / "myapp"
+        project.mkdir(parents=True)
+        monkeypatch.setenv("HOME", str(fake_home))
+
+        for unsafe in (
+            Path("/"),
+            Path("/tmp"),
+            Path("/etc"),
+            Path("/etc/ssh"),
+            Path("/var"),
+            Path("/run"),
+            fake_home,
+            fake_home / ".ssh",
+            fake_home / ".config",
+            fake_home / ".config" / "app",
+            fake_home / ".local",
+            fake_home / ".local" / "state",
+            fake_home / ".local" / "state" / "bui",
+            fake_home / ".local" / "state" / "bui" / "compartments",
+        ):
+            assert launch._is_unsafe_auto_cwd(unsafe) is True, f"Expected unsafe: {unsafe}"
+
+        assert launch._is_unsafe_auto_cwd(project) is False
+        assert launch._is_unsafe_auto_cwd(tmp_path / "work") is False
+
     def test_safety_guard_shows_banner_for_home_and_allows_explicit_override(
         self, tmp_path, untrusted_config, monkeypatch, capsys
     ):
@@ -103,6 +133,36 @@ class TestDefaultCompartmentBindCwd:
 
         cfg = mock_exec.call_args[0][0]
         assert all(bd.path != project_dir for bd in cfg.bound_dirs)
+
+    def test_unsafe_auto_cwd_blocks_sensitive_dirs_but_allows_project_subdirs(self, tmp_path, monkeypatch):
+        fake_home = tmp_path / "userhome"
+        (fake_home / ".ssh").mkdir(parents=True)
+        (fake_home / ".config" / "app").mkdir(parents=True)
+        (fake_home / ".local" / "state" / "bui" / "compartments").mkdir(parents=True)
+        project = fake_home / "code" / "myapp"
+        project.mkdir(parents=True)
+        monkeypatch.setenv("HOME", str(fake_home))
+
+        for unsafe in (
+            Path("/"),
+            Path("/tmp"),
+            Path("/etc"),
+            Path("/etc/ssh"),
+            Path("/var"),
+            Path("/run"),
+            fake_home,
+            fake_home / ".ssh",
+            fake_home / ".config",
+            fake_home / ".config" / "app",
+            fake_home / ".local",
+            fake_home / ".local" / "state",
+            fake_home / ".local" / "state" / "bui",
+            fake_home / ".local" / "state" / "bui" / "compartments",
+        ):
+            assert launch._is_unsafe_auto_cwd(unsafe) is True, f"Expected unsafe: {unsafe}"
+
+        assert launch._is_unsafe_auto_cwd(project) is False
+        assert launch._is_unsafe_auto_cwd(tmp_path / "work") is False
 
 
 class TestCompartmentPickerAndShellMenu:
@@ -204,8 +264,8 @@ class TestShellCompletion:
         assert complete_words(["bui", "shell", "tu"], 2, base_dir=comp_root, running_dir=rdir) == ["tuneconsole"]
         assert "--no-bind-cwd" in complete_words(["bui", "shell", "--"], 2, base_dir=comp_root, running_dir=rdir)
 
-        # `bui shell --join <Tab>` and `bui net cut <Tab>` -> running targets only
-        assert complete_words(["bui", "shell", "--join", ""], 3, base_dir=comp_root, running_dir=rdir) == ["tuneconsole", "run1"]
+        # `bui net cut <Tab>` -> running targets only (--join removed)
+        assert "--join" not in complete_words(["bui", "shell", "--"], 2, base_dir=comp_root, running_dir=rdir)
         assert complete_words(["bui", "net", "cut", ""], 3, base_dir=comp_root, running_dir=rdir) == ["tuneconsole", "run1"]
 
         # `bui-launch <Tab>` -> compartment names
@@ -331,6 +391,10 @@ class TestHostPathBinding:
         ssh_dir.mkdir()
         cfg_bin = home / ".config" / "bin"
         cfg_bin.mkdir(parents=True)
+        claude_dir = home / ".claude"
+        claude_dir.mkdir()
+        mozilla_dir = home / ".mozilla"
+        mozilla_dir.mkdir()
         sock_dir = home / "sockbin"
         sock_dir.mkdir()
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -344,8 +408,12 @@ class TestHostPathBinding:
                 "/tmp",
                 "/etc",
                 str(home),
+                str(home / ".local" / "share"),
+                str(home / ".gemini"),
                 str(ssh_dir),
                 str(cfg_bin),
+                str(claude_dir),
+                str(mozilla_dir),
                 str(sock_dir),
                 str(local_bin),
                 str(ag_bin),
@@ -362,7 +430,11 @@ class TestHostPathBinding:
         assert str(npm_bin) in path_entries
 
         # Dangerous dirs excluded from both binds and PATH
-        for forbidden in (Path("/"), Path("/tmp"), Path("/etc"), home, ssh_dir, cfg_bin, sock_dir, ag_root):
+        for forbidden in (
+            Path("/"), Path("/tmp"), Path("/etc"), home,
+            home / ".local" / "share", home / ".gemini",
+            ssh_dir, cfg_bin, claude_dir, mozilla_dir, sock_dir, ag_root,
+        ):
             assert forbidden not in ro_binds
             assert str(forbidden) not in path_entries
 

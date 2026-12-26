@@ -14,10 +14,12 @@ from __future__ import annotations
 
 import argparse
 import array
+from concurrent.futures import ThreadPoolExecutor
 import ipaddress
 import json
 import os
 import select
+import shutil
 import signal
 import socket
 import subprocess
@@ -30,6 +32,10 @@ from typing import Any
 
 SO_MARK = 36  # Linux SOL_SOCKET SO_MARK (requires CAP_NET_ADMIN in netns)
 PORT_FORWARD_MARK = 0x54  # Kernel-enforced mark for trusted host port-forwarder dials
+KILLSWITCH_CHAIN = "BUI_KILLSWITCH"
+DNS_ALLOW_CHAIN = "BUI_DNS_ALLOW"
+MAX_DIAL_WORKERS = 16
+MAX_PENDING_DIALS = 32
 
 
 def _validate_cidr(cidr: str) -> str:
@@ -59,6 +65,16 @@ def _validate_host(host: str) -> str:
     if not cleaned or any(c.isspace() for c in cleaned) or "/" in cleaned:
         raise ValueError(f"Invalid hostname: {host!r}")
     return cleaned
+
+
+def _host_matches_pattern(hostname: str, pattern: str) -> bool:
+    pattern = pattern.lower().rstrip(".")
+    if not pattern:
+        return False
+    if pattern.startswith("*."):
+        suffix = pattern[1:]
+        return hostname.endswith(suffix) and hostname != suffix[1:]
+    return hostname == pattern or hostname.endswith("." + pattern)
 
 
 def _is_local_netns_address(addr: str) -> bool:
@@ -108,6 +124,7 @@ class LiveNetController:
         self.dns_aliases = dns_aliases or []
         self.dry_run = dry_run
         self.applied_commands: list[list[str]] = []
+        self.applied_restore_rules: list[tuple[list[str], str]] = []
         self._log_count_cache: tuple[int, int, int] | None = None  # (mtime_ns, size, count)
 
         state = initial_state or {}
@@ -116,6 +133,7 @@ class LiveNetController:
         self.ip_cidrs: list[str] = [str(c) for c in state.get("ip_cidrs", [])]
         self.dns_mode: str = str(state.get("dns_mode", "off"))
         self.dns_hosts: list[str] = [str(h) for h in state.get("dns_hosts", [])]
+        self.dns_deny_hosts: list[str] = [str(h) for h in state.get("dns_deny_hosts", [])]
         self.host_ports: list[int] = [int(p) for p in state.get("host_ports", []) if 1 <= int(p) <= 65535]
         self.static_expose_ports: list[int | str] = list(state.get("expose_ports", []))
 
@@ -130,6 +148,27 @@ class LiveNetController:
             base = [self.iptables_path, "iptables"] if self.is_multicall else [self.iptables_path]
         return [*base, *args]
 
+    def _ipt_restore_cmd(self, ipv6: bool) -> list[str] | None:
+        if ipv6:
+            if not self.ip6tables_path:
+                return None
+            if self.is_multicall:
+                return [self.ip6tables_path, "ip6tables-restore"]
+            sibling = Path(self.ip6tables_path).with_name("ip6tables-restore")
+            if sibling.exists():
+                return [str(sibling)]
+            found = shutil.which("ip6tables-restore")
+            return [found] if found else None
+        if not self.iptables_path:
+            return None
+        if self.is_multicall:
+            return [self.iptables_path, "iptables-restore"]
+        sibling = Path(self.iptables_path).with_name("iptables-restore")
+        if sibling.exists():
+            return [str(sibling)]
+        found = shutil.which("iptables-restore")
+        return [found] if found else None
+
     def _run_ipt(self, ipv6: bool, args: list[str], *, check: bool = True) -> None:
         cmd = self._ipt_cmd(ipv6, args)
         if cmd is None:
@@ -139,13 +178,45 @@ class LiveNetController:
             return
         subprocess.run(cmd, check=check, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 
+    def _run_ipt_restore(self, ipv6: bool, ruleset: str) -> bool:
+        cmd = self._ipt_restore_cmd(ipv6)
+        if cmd is None:
+            return False
+        self.applied_restore_rules.append((cmd, ruleset))
+        self.applied_commands.append(cmd)
+        if self.dry_run:
+            return True
+        subprocess.run(
+            cmd,
+            input=ruleset.encode("utf-8"),
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        return True
+
+    def _signal_dns_proxy_reload(self) -> None:
+        if self.dns_pid_file is not None and self.dns_pid_file.exists():
+            try:
+                pid = int(self.dns_pid_file.read_text().strip())
+                if pid > 0:
+                    os.kill(pid, signal.SIGHUP)
+            except (OSError, ValueError):
+                pass
+
     def _write_dns_rules_and_reload(self) -> None:
         if self.dns_rules_file is not None:
             self.dns_rules_file.parent.mkdir(parents=True, exist_ok=True)
+            blocked_cidrs = list(self.ip_cidrs) if self.ip_mode == "blacklist" else []
             fd, tmp = tempfile.mkstemp(dir=str(self.dns_rules_file.parent), prefix=".dns-rules-")
             try:
                 os.fchmod(fd, 0o600)
-                payload = json.dumps({"mode": self.dns_mode, "hosts": self.dns_hosts}).encode()
+                payload = json.dumps({
+                    "mode": self.dns_mode,
+                    "hosts": self.dns_hosts,
+                    "deny_hosts": self.dns_deny_hosts,
+                    "blocked_cidrs": blocked_cidrs,
+                }).encode()
                 os.write(fd, payload)
                 os.close(fd)
                 os.replace(tmp, self.dns_rules_file)
@@ -157,77 +228,125 @@ class LiveNetController:
                 Path(tmp).unlink(missing_ok=True)
                 raise
 
-        if self.dns_pid_file is not None and self.dns_pid_file.exists():
-            try:
-                pid = int(self.dns_pid_file.read_text().strip())
-                if pid > 0:
-                    os.kill(pid, signal.SIGHUP)
-            except (OSError, ValueError):
-                pass
+        self._signal_dns_proxy_reload()
+
+    def _build_family_rules(self, ipv6: bool) -> list[list[str]]:
+        """Build ordered filter-table rule argument lists matching ``iptables.py``."""
+        rules: list[list[str]] = []
+        rules.append(["-A", "INPUT", "-i", "lo", "-j", "ACCEPT"])
+        if self.cut:
+            rules.append(["-A", KILLSWITCH_CHAIN, "-j", "DROP"])
+        rules.append(["-A", "OUTPUT", "-j", KILLSWITCH_CHAIN])
+        rules.append(["-A", "OUTPUT", "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"])
+
+        dns_proxy_active = self.dns_rules_file is not None
+        mark_args = ["-m", "mark", "--mark", "0x53"] if dns_proxy_active else []
+        for addr in self.dns_aliases:
+            if _is_ipv6(addr) != ipv6:
+                continue
+            for proto in ("udp", "tcp"):
+                rules.append(
+                    ["-A", "OUTPUT", "-d", addr, "-p", proto, "--dport", "53", *mark_args, "-j", "ACCEPT"]
+                )
+            rules.append(["-A", "OUTPUT", "-d", addr, "-j", "DROP"])
+
+        rules.append(["-A", "OUTPUT", "-m", "mark", "--mark", "0x54", "-j", "ACCEPT"])
+
+        if dns_proxy_active:
+            for proto in ("udp", "tcp"):
+                rules.append(["-A", "OUTPUT", "-o", "lo", "-p", proto, "--dport", "53", "-j", "ACCEPT"])
+                rules.append([
+                    "-A", "OUTPUT", "-o", "lo", "-p", proto, "--sport", "53",
+                    "-m", "conntrack", "--ctstate", "ESTABLISHED", "-j", "ACCEPT",
+                ])
+            for proto in ("udp", "tcp"):
+                rules.append(["-A", "OUTPUT", "-p", proto, "--dport", "53", "-m", "mark", "--mark", "0x53", "-j", "ACCEPT"])
+
+        # Block direct external DNS (:53 without SO_MARK 0x53) and DoT/DoQ (:853)
+        # whenever a local DNS proxy, pasta DNS alias, or hostname filter is active.
+        if dns_proxy_active or bool(self.dns_aliases) or self.dns_mode != "off":
+            for proto in ("udp", "tcp"):
+                rules.append(["-A", "OUTPUT", "-p", proto, "--dport", "53", "-m", "mark", "!", "--mark", "0x53", "-j", "DROP"])
+            for proto in ("tcp", "udp"):
+                rules.append(["-A", "OUTPUT", "-p", proto, "--dport", "853", "-j", "DROP"])
+
+        for hport in self.host_ports:
+            rules.append(["-A", "OUTPUT", "-o", "lo", "-p", "tcp", "--dport", str(hport), "-j", "ACCEPT"])
+
+        family_cidrs = [c for c in self.ip_cidrs if _is_ipv6(c) == ipv6]
+        blocks_loopback = self.ip_mode == "blacklist" and any(
+            _overlaps_loopback(c, ipv6) for c in family_cidrs
+        )
+
+        if self.ip_mode == "blacklist":
+            for cidr in family_cidrs:
+                rules.append(["-A", "OUTPUT", "-d", cidr, "-j", "DROP"])
+
+        if not blocks_loopback:
+            rules.append(["-A", "OUTPUT", "-o", "lo", "-j", "ACCEPT"])
+
+        if self.ip_mode == "whitelist":
+            for cidr in family_cidrs:
+                rules.append(["-A", "OUTPUT", "-d", cidr, "-j", "ACCEPT"])
+
+        if self.dns_mode == "whitelist" and dns_proxy_active:
+            rules.append(["-A", "OUTPUT", "-j", DNS_ALLOW_CHAIN])
+
+        if self.ip_mode == "whitelist" or self.dns_mode == "whitelist":
+            rules.append(["-A", "OUTPUT", "-j", "DROP"])
+
+        return rules
+
+    def _build_restore_ruleset(self, ipv6: bool) -> str:
+        """Render an atomic ``iptables-restore`` / ``ip6tables-restore`` payload."""
+        lines = [
+            "*filter",
+            ":INPUT ACCEPT [0:0]",
+            ":FORWARD ACCEPT [0:0]",
+            ":OUTPUT ACCEPT [0:0]",
+            f":{KILLSWITCH_CHAIN} - [0:0]",
+            f":{DNS_ALLOW_CHAIN} - [0:0]",
+        ]
+        for rule_args in self._build_family_rules(ipv6):
+            lines.append(" ".join(rule_args))
+        lines.append("COMMIT")
+        return "\n".join(lines) + "\n"
 
     def _apply_firewall(self) -> None:
-        """Flush OUTPUT and re-apply base + IP/CIDR rules (+ kill switch if cut).
+        """Atomically replace filter-table rules with zero fail-open window.
 
-        Matches ``iptables.py`` rule ordering:
-        1. DNS forwarding aliases (port 53 ACCEPT, other ports DROP)
-        2. Local DNS proxy on loopback (port 53 ACCEPT before any loopback blacklist)
-        3. Blacklist DROP rules (including loopback if blacklisted)
-        4. Remaining loopback OUTPUT ACCEPT (only when loopback is not blacklisted)
-        5. Whitelist ACCEPT rules + final DROP
-        6. Kill switch (-I OUTPUT 1 -j DROP) if network is cut
+        Uses ``iptables-restore`` / ``ip6tables-restore`` when available so
+        all chains (including ``BUI_KILLSWITCH`` and ``BUI_DNS_ALLOW``) commit
+        in a single kernel transaction. If the restore binary is unavailable,
+        temporarily sets ``OUTPUT`` policy to ``DROP`` while rebuilding so no
+        packets can leak mid-reload.
         """
         for ipv6 in (False, True):
             if ipv6 and not self.ip6tables_path:
                 continue
-            self._run_ipt(ipv6, ["-F", "OUTPUT"])
-            self._run_ipt(ipv6, ["-A", "OUTPUT", "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"])
+            if not ipv6 and not self.iptables_path:
+                continue
+            ruleset = self._build_restore_ruleset(ipv6)
+            if self._run_ipt_restore(ipv6, ruleset):
+                continue
 
-            mark_args = ["-m", "mark", "--mark", "0x53"] if self.dns_rules_file is not None else []
-            for addr in self.dns_aliases:
-                if _is_ipv6(addr) != ipv6:
-                    continue
-                for proto in ("udp", "tcp"):
-                    self._run_ipt(
-                        ipv6,
-                        ["-A", "OUTPUT", "-d", addr, "-p", proto, "--dport", "53", *mark_args, "-j", "ACCEPT"],
-                    )
-                self._run_ipt(ipv6, ["-A", "OUTPUT", "-d", addr, "-j", "DROP"])
+            # Fail-closed fallback when iptables-restore is unavailable
+            self._run_ipt(ipv6, ["-P", "OUTPUT", "DROP"])
+            try:
+                self._run_ipt(ipv6, ["-N", KILLSWITCH_CHAIN], check=False)
+                self._run_ipt(ipv6, ["-F", KILLSWITCH_CHAIN])
+                self._run_ipt(ipv6, ["-N", DNS_ALLOW_CHAIN], check=False)
+                self._run_ipt(ipv6, ["-F", DNS_ALLOW_CHAIN])
+                self._run_ipt(ipv6, ["-F", "INPUT"])
+                self._run_ipt(ipv6, ["-F", "OUTPUT"])
+                for rule_args in self._build_family_rules(ipv6):
+                    self._run_ipt(ipv6, rule_args)
+            finally:
+                self._run_ipt(ipv6, ["-P", "OUTPUT", "ACCEPT"])
 
-            self._run_ipt(ipv6, ["-A", "OUTPUT", "-m", "mark", "--mark", "0x54", "-j", "ACCEPT"])
-
-            if self.dns_rules_file is not None:
-                for proto in ("udp", "tcp"):
-                    self._run_ipt(ipv6, ["-A", "OUTPUT", "-o", "lo", "-p", proto, "--dport", "53", "-j", "ACCEPT"])
-                    self._run_ipt(
-                        ipv6,
-                        [
-                            "-A", "OUTPUT", "-o", "lo", "-p", proto, "--sport", "53",
-                            "-m", "conntrack", "--ctstate", "ESTABLISHED", "-j", "ACCEPT",
-                        ],
-                    )
-
-            for hport in self.host_ports:
-                self._run_ipt(ipv6, ["-A", "OUTPUT", "-o", "lo", "-p", "tcp", "--dport", str(hport), "-j", "ACCEPT"])
-
-            family_cidrs = [c for c in self.ip_cidrs if _is_ipv6(c) == ipv6]
-            blocks_loopback = self.ip_mode == "blacklist" and any(
-                _overlaps_loopback(c, ipv6) for c in family_cidrs
-            )
-
-            if self.ip_mode == "blacklist":
-                for cidr in family_cidrs:
-                    self._run_ipt(ipv6, ["-A", "OUTPUT", "-d", cidr, "-j", "DROP"])
-
-            if not blocks_loopback:
-                self._run_ipt(ipv6, ["-A", "OUTPUT", "-o", "lo", "-j", "ACCEPT"])
-
-            if self.ip_mode == "whitelist":
-                for cidr in family_cidrs:
-                    self._run_ipt(ipv6, ["-A", "OUTPUT", "-d", cidr, "-j", "ACCEPT"])
-                self._run_ipt(ipv6, ["-A", "OUTPUT", "-j", "DROP"])
-
-            if self.cut:
-                self._run_ipt(ipv6, ["-I", "OUTPUT", "1", "-j", "DROP"])
+        # Keep dns_proxy's blocked_cidrs and in-memory BUI_DNS_ALLOW cache synced
+        if self.dns_rules_file is not None:
+            self._write_dns_rules_and_reload()
 
     def _read_dns_log(self, *, limit: int = 100, since_ts: float = 0.0) -> list[dict[str, Any]]:
         if self.dns_log_file is None or not self.dns_log_file.exists():
@@ -286,6 +405,7 @@ class LiveNetController:
             "dns": {
                 "mode": self.dns_mode,
                 "hosts": list(self.dns_hosts),
+                "deny_hosts": list(self.dns_deny_hosts),
                 "has_proxy": self.dns_rules_file is not None,
             },
             "ports": {
@@ -308,17 +428,21 @@ class LiveNetController:
 
             if cmd == "network.cut":
                 if not self.cut:
-                    self._run_ipt(False, ["-I", "OUTPUT", "1", "-j", "DROP"])
+                    self._run_ipt(False, ["-F", KILLSWITCH_CHAIN])
+                    self._run_ipt(False, ["-A", KILLSWITCH_CHAIN, "-j", "DROP"])
                     if self.ip6tables_path:
-                        self._run_ipt(True, ["-I", "OUTPUT", "1", "-j", "DROP"])
+                        self._run_ipt(True, ["-F", KILLSWITCH_CHAIN])
+                        self._run_ipt(True, ["-A", KILLSWITCH_CHAIN, "-j", "DROP"])
                     self.cut = True
                 return self.status_dict()
 
             if cmd == "network.restore":
                 if self.cut:
-                    self._run_ipt(False, ["-D", "OUTPUT", "-j", "DROP"], check=False)
+                    # Only flush BUI_KILLSWITCH — never touch OUTPUT directly so a
+                    # whitelist's catch-all `-A OUTPUT -j DROP` can never be removed.
+                    self._run_ipt(False, ["-F", KILLSWITCH_CHAIN], check=False)
                     if self.ip6tables_path:
-                        self._run_ipt(True, ["-D", "OUTPUT", "-j", "DROP"], check=False)
+                        self._run_ipt(True, ["-F", KILLSWITCH_CHAIN], check=False)
                     self.cut = False
                 return self.status_dict()
 
@@ -342,13 +466,22 @@ class LiveNetController:
                 raw_hosts = req.get("hosts", [])
                 if not isinstance(raw_hosts, list):
                     return {"ok": False, "error": "hosts must be a list"}
+                raw_deny = req.get("deny_hosts", [])
+                if not isinstance(raw_deny, list):
+                    return {"ok": False, "error": "deny_hosts must be a list"}
+                prev_mode = self.dns_mode
                 self.dns_mode = mode
                 self.dns_hosts = [_validate_host(str(h)) for h in raw_hosts]
-                self._write_dns_rules_and_reload()
+                self.dns_deny_hosts = [_validate_host(str(h)) for h in raw_deny]
+                if (prev_mode == "whitelist") != (self.dns_mode == "whitelist"):
+                    self._apply_firewall()
+                else:
+                    self._write_dns_rules_and_reload()
                 return self.status_dict()
 
             if cmd == "dns.allow":
                 host = _validate_host(str(req.get("host", "")))
+                self.dns_deny_hosts = [h for h in self.dns_deny_hosts if h != host]
                 if self.dns_mode == "whitelist":
                     if host not in self.dns_hosts:
                         self.dns_hosts.append(host)
@@ -367,6 +500,11 @@ class LiveNetController:
                         self.dns_hosts.append(host)
                 elif self.dns_mode == "whitelist":
                     self.dns_hosts = [h for h in self.dns_hosts if h != host]
+                    # If a parent domain or wildcard in dns_hosts still matches `host`,
+                    # add an explicit deny override so blocking a subdomain actually takes effect.
+                    if any(_host_matches_pattern(host, p) for p in self.dns_hosts):
+                        if host not in self.dns_deny_hosts:
+                            self.dns_deny_hosts.append(host)
                 self._write_dns_rules_and_reload()
                 return self.status_dict()
 
@@ -441,7 +579,12 @@ def _pid_alive(pid: int) -> bool:
         return True
 
 
-def _handle_dial_connection(conn: socket.socket, controller: LiveNetController, req: dict[str, Any]) -> None:
+def _handle_dial_connection(
+    conn: socket.socket,
+    controller: LiveNetController,
+    req: dict[str, Any],
+    sem: threading.Semaphore | None = None,
+) -> None:
     """Handle a ``port.dial`` request off the main accept loop and pass the FD via SCM_RIGHTS."""
     backend: socket.socket | None = None
     try:
@@ -464,6 +607,8 @@ def _handle_dial_connection(conn: socket.socket, controller: LiveNetController, 
             conn.close()
         except OSError:
             pass
+        if sem is not None:
+            sem.release()
 
 
 def serve_control_socket(
@@ -472,6 +617,8 @@ def serve_control_socket(
     *,
     watch_pid: int = 0,
     cleanup_dir: Path | None = None,
+    max_dial_workers: int = MAX_DIAL_WORKERS,
+    max_pending_dials: int = MAX_PENDING_DIALS,
 ) -> None:
     """Bind ``socket_path`` (mode 0600) and serve JSON-line requests until ``watch_pid`` exits."""
     socket_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -495,6 +642,9 @@ def serve_control_socket(
     if threading.current_thread() is threading.main_thread():
         signal.signal(signal.SIGTERM, _stop)
         signal.signal(signal.SIGINT, _stop)
+
+    dial_sem = threading.Semaphore(max(1, max_pending_dials))
+    dial_pool = ThreadPoolExecutor(max_workers=max(1, max_dial_workers))
 
     try:
         while running:
@@ -531,13 +681,20 @@ def serve_control_socket(
                     continue
 
                 if isinstance(req, dict) and req.get("cmd") == "port.dial":
-                    # Offload connect + SCM_RIGHTS handoff so slow dials never stall control ops
+                    # Bounded thread pool prevents TasksMax exhaustion during connection floods
+                    if not dial_sem.acquire(blocking=False):
+                        err_resp = {"ok": False, "error": "Too many concurrent port dial requests"}
+                        try:
+                            conn.sendall((json.dumps(err_resp) + "\n").encode("utf-8"))
+                        except OSError:
+                            pass
+                        continue
                     close_conn = False
-                    threading.Thread(
-                        target=_handle_dial_connection,
-                        args=(conn, controller, req),
-                        daemon=True,
-                    ).start()
+                    try:
+                        dial_pool.submit(_handle_dial_connection, conn, controller, req, dial_sem)
+                    except Exception:
+                        dial_sem.release()
+                        close_conn = True
                     continue
 
                 resp = controller.handle_request(req if isinstance(req, dict) else {})
@@ -554,6 +711,7 @@ def serve_control_socket(
                     except OSError:
                         pass
     finally:
+        dial_pool.shutdown(wait=False, cancel_futures=True)
         srv.close()
         socket_path.unlink(missing_ok=True)
         # Clean up DNS proxy child if we know its PID

@@ -145,6 +145,9 @@ class _ForwardEntry:
         }
 
 
+MAX_FORWARDER_CONNECTIONS = 128
+
+
 class HostPortForwarderServer:
     """Async host TCP listener manager controlled over a mode-0600 Unix socket."""
 
@@ -155,11 +158,13 @@ class HostPortForwarderServer:
         net_socket: Path,
         watch_pid: int = 0,
         exit_when_empty: bool = True,
+        max_connections: int = MAX_FORWARDER_CONNECTIONS,
     ) -> None:
         self.control_socket = control_socket
         self.net_socket = net_socket
         self.watch_pid = watch_pid
         self.exit_when_empty = exit_when_empty
+        self.max_connections = max(1, int(max_connections))
         self._forwards: dict[tuple[str, int], _ForwardEntry] = {}
         self._stop_event = asyncio.Event()
 
@@ -228,12 +233,21 @@ class HostPortForwarderServer:
                     except OSError:
                         pass
 
+    def _total_active_connections(self) -> int:
+        return sum(len(e.active_tasks) for e in self._forwards.values())
+
     def _on_client_connected(
         self,
         entry: _ForwardEntry,
         client_reader: asyncio.StreamReader,
         client_writer: asyncio.StreamWriter,
     ) -> None:
+        if self._total_active_connections() >= self.max_connections:
+            try:
+                client_writer.close()
+            except OSError:
+                pass
+            return
         entry.total_connections += 1
         task = asyncio.create_task(self._relay_connection(entry, client_reader, client_writer))
         entry.active_tasks.add(task)

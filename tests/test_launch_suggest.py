@@ -115,6 +115,26 @@ class TestLaunchSuggestionHelpers:
         assert py_matches[0].label == "python3"
         assert py_matches[0].source == "path"
 
+    def test_compartment_home_suggestions_skip_escaping_symlinks_and_icon_traversal(self, tmp_path):
+        """Regression (#164): symlinked .local/bin outside home is skipped; icon traversal rejected."""
+        from bui.core.desktop.icons import resolve_icon_file
+
+        comp_root = tmp_path / "compartments"
+        comp = create_compartment("untrusted-box", policy="ai-cli", base_dir=comp_root)
+        outside_dir = tmp_path / "host-secret-bin"
+        _make_exec(outside_dir / "host-secret-tool")
+
+        home_local = comp.get_home_dir(comp_root) / ".local"
+        home_local.mkdir(parents=True)
+        (home_local / "bin").symlink_to(outside_dir)
+
+        items = collect_compartment_suggestions(comp, base_dir=comp_root)
+        assert not any(i.label == "host-secret-tool" for i in items)
+
+        # Relative icon traversal rejected
+        assert resolve_icon_file("../../../../etc/passwd") is None
+        assert resolve_icon_file("subdir/evil") is None
+
 
 class TestLaunchCommandModalUI:
     @pytest.mark.asyncio

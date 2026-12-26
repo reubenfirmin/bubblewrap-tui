@@ -500,3 +500,37 @@ class TestCompartmentCLI:
             assert ephem is None
             assert overlay_dirs == [tmp_path / "pi" / "home"]
             assert str(tmp_path / "pi" / "home") in cfg.build_command()
+
+    def test_clone_skips_fifo_without_hanging_and_reset_stops_running_instances(self, tmp_path):
+        """Regression (#164): clone skips FIFOs; reset/destroy stop live instances first."""
+        from bui.core.compartments import clone_compartment, destroy_compartment, reset_compartment
+        from bui.core.runtime import RunningInstance, register_running_instance
+
+        comp = create_compartment("fifo-box", base_dir=tmp_path)
+        home = comp.get_home_dir(tmp_path)
+        (home / "normal.txt").write_text("ok")
+        os.mkfifo(home / "trap.fifo")
+
+        cloned = clone_compartment("fifo-box", "fifo-clone", base_dir=tmp_path)
+        cloned_home = cloned.get_home_dir(tmp_path)
+        assert (cloned_home / "normal.txt").read_text() == "ok"
+        assert not (cloned_home / "trap.fifo").exists()
+
+        # Verify reset_compartment calls kill_instance for running instances
+        rdir = tmp_path / "running"
+        rdir.mkdir(mode=0o700)
+        register_running_instance(
+            RunningInstance(
+                instance_id="runbox1",
+                compartment="fifo-box",
+                command=["bash"],
+                root_pid=os.getpid(),
+            ),
+            running_dir=rdir,
+        )
+        with patch("bui.core.runtime.inspector.kill_instance") as mock_kill:
+            reset_compartment("fifo-box", base_dir=tmp_path, running_dir=rdir)
+            mock_kill.assert_called_once()
+        with patch("bui.core.runtime.inspector.kill_instance") as mock_kill2:
+            destroy_compartment("fifo-box", base_dir=tmp_path, running_dir=rdir)
+            mock_kill2.assert_called_once()

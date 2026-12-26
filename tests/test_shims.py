@@ -134,7 +134,6 @@ class TestShimExecutionCollisionAndCleanup:
         recorded = json.loads(argv_out.read_text())
         assert recorded == [
             "dev",
-            "--bind-cwd",
             "--bind",
             str(tmp_path / "extra"),
             "--bind-env",
@@ -145,6 +144,42 @@ class TestShimExecutionCollisionAndCleanup:
             "hello world; $(echo nope)",
             "arg 2",
         ]
+
+    def test_shim_from_home_does_not_bypass_auto_cwd_guard(self, tmp_path, untrusted_config, monkeypatch):
+        """Regression (#172): default shim must NOT pass --bind-cwd and must refuse $HOME auto-mount."""
+        from bui.core import launch
+
+        comp_root = tmp_path / "compartments"
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        fake_home = tmp_path / "home"
+        fake_home.mkdir()
+        create_compartment("dev", base_dir=comp_root)
+
+        host_bin = tmp_path / "my-tool"
+        host_bin.write_text("#!/bin/sh\n")
+        host_bin.chmod(0o755)
+
+        shim = add_shim("dev", str(host_bin), bind_cwd=True, base_dir=comp_root, bin_dir=bin_dir)
+        text = shim.path.read_text()
+        assert "--bind-cwd" not in text
+        assert "--no-bind-cwd" not in text
+
+        # Simulate executing the shim's args via bui-launch from $HOME
+        monkeypatch.setenv("HOME", str(fake_home))
+        monkeypatch.chdir(fake_home)
+        args, cmd, comp = launch.parse_launch_args(["dev", "--", str(host_bin.resolve())])
+        assert args.bind_cwd is None
+        with patch("bui.core.launch.load_profile", return_value=untrusted_config), \
+             patch("bui.core.launch.validate_network_filter", return_value=True), \
+             patch("bui.core.launch.execute_sandbox") as mock_exec:
+            launch.run_compartment_command(comp, cmd, bind_cwd=args.bind_cwd, base_dir=comp_root)
+        cfg = mock_exec.call_args[0][0]
+        assert all(bd.path != fake_home for bd in cfg.bound_dirs)
+
+        # bind_cwd=False emits explicit --no-bind-cwd
+        shim_no_cwd = add_shim("dev", str(host_bin), shim_name="no-cwd-tool", bind_cwd=False, base_dir=comp_root, bin_dir=bin_dir)
+        assert "--no-bind-cwd" in shim_no_cwd.path.read_text()
 
     def test_collision_protection_and_force_override(self, tmp_path):
         comp_root = tmp_path / "compartments"
@@ -169,7 +204,7 @@ class TestShimExecutionCollisionAndCleanup:
         add_shim("dev", str(host_bin), force=True, base_dir=comp_root, bin_dir=bin_dir)
         assert is_bui_shim(existing)
         add_shim("dev", str(host_bin), bind_cwd=False, base_dir=comp_root, bin_dir=bin_dir)
-        assert "--bind-cwd" not in existing.read_text()
+        assert "--no-bind-cwd" in existing.read_text()
 
     def test_remove_and_destroy_refuse_to_delete_non_bui_binaries(self, tmp_path):
         comp_root = tmp_path / "compartments"

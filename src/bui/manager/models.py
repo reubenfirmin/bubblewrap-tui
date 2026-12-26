@@ -99,21 +99,25 @@ def color_badge(color: str) -> Text:
     return Text("●", style=f"bold {hex_col}")
 
 
-_FILE_URI_RE = re.compile(r"file://[^\s)\]>'\"]+")
+_TRUSTED_LOG_URI_RE = re.compile(r"\(See log: (file://[^\s)\]>'\"]+)\)")
 
 
 def format_status_text(message: str) -> Text:
-    """Build Rich ``Text`` for status bars, turning ``file://`` URIs into OSC 8 links."""
+    """Build Rich ``Text`` for status bars, linkifying only trusted ``(See log: file://...)`` URIs."""
+    from bui.core.fileutils import sanitize_terminal_text
+
+    safe_msg = sanitize_terminal_text(message, preserve_newlines=True)
     text = Text()
     pos = 0
-    for match in _FILE_URI_RE.finditer(message):
-        if match.start() > pos:
-            text.append(message[pos : match.start()])
-        uri = match.group(0)
+    for match in _TRUSTED_LOG_URI_RE.finditer(safe_msg):
+        uri_start, uri_end = match.span(1)
+        if uri_start > pos:
+            text.append(safe_msg[pos:uri_start])
+        uri = match.group(1)
         text.append(uri, style=Style(link=uri, underline=True))
-        pos = match.end()
-    if pos < len(message):
-        text.append(message[pos:])
+        pos = uri_end
+    if pos < len(safe_msg):
+        text.append(safe_msg[pos:])
     return text
 
 

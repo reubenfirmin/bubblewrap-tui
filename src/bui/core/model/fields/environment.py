@@ -16,7 +16,7 @@ def _validate_hostname(value: str) -> str | None:
 
 
 clear_env = _named("clear_env", UIField(
-    bool, False, "toggle-clear-btn",
+    bool, True, "toggle-clear-btn",
     "Clear environment", "Start with empty environment",
     bwrap_flag="--clearenv",
 ))

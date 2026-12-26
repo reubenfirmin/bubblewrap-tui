@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import ipaddress
-import shutil
 import socket
 from pathlib import Path
 
@@ -230,30 +229,6 @@ def validate_port(port: int | str) -> bool:
         return 1 <= port_int <= 65535
     except (ValueError, TypeError):
         return False
-
-
-def find_cap_drop_tool() -> tuple[str | None, str]:
-    """Find a tool to drop capabilities (setpriv or capsh).
-
-    Returns:
-        Tuple of (tool_path, shell_command_template).
-        shell_command_template contains {command} placeholder for the user command.
-        Returns (None, "") if no suitable tool is found.
-    """
-    # Prefer setpriv (from util-linux, more common)
-    setpriv_path = shutil.which("setpriv")
-    if setpriv_path:
-        # setpriv expects capability names without "cap_" prefix
-        # setpriv --bounding-set=-net_admin -- command args
-        return (setpriv_path, 'exec setpriv --bounding-set=-net_admin -- {command}')
-
-    # Fall back to capsh (from libcap)
-    capsh_path = shutil.which("capsh")
-    if capsh_path:
-        # capsh --drop=cap_net_admin -- -c 'exec "$@"' -- command args
-        return (capsh_path, 'exec capsh --drop=cap_net_admin -- -c \'exec "$@"\' -- {command}')
-
-    return (None, "")
 
 
 def validate_ip_for_shell(ip: str) -> str | None:

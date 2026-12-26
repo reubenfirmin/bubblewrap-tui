@@ -149,6 +149,57 @@ class TestControlServerPortDial:
         st = client.status()
         assert st["ports"]["static_expose_ports"] == [9090]
 
+    def test_port_dial_rejects_when_concurrency_limit_reached(self, tmp_path):
+        """Regression (#170): bounded ThreadPoolExecutor/Semaphore prevents unbounded dial thread spawns."""
+        sock_path = tmp_path / "bounded.net.sock"
+        gate = threading.Event()
+        entered = threading.Event()
+
+        class _SlowCtrl(LiveNetController):
+            def dial_local_port(self, req):
+                entered.set()
+                gate.wait(timeout=3.0)
+                raise OSError("closed")
+
+        ctrl = _SlowCtrl(dry_run=True)
+        stopper = subprocess.Popen(["/bin/sleep", "30"])
+        srv_t = threading.Thread(
+            target=serve_control_socket,
+            args=(sock_path, ctrl),
+            kwargs={"watch_pid": stopper.pid, "max_dial_workers": 1, "max_pending_dials": 1},
+            daemon=True,
+        )
+        srv_t.start()
+        try:
+            deadline = time.monotonic() + 3.0
+            while not sock_path.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+
+            # Hold the single allowed dial slot open
+            t1 = threading.Thread(
+                target=lambda: _safe_dial(sock_path, 8080),
+                daemon=True,
+            )
+            t1.start()
+            assert entered.wait(timeout=2.0)
+
+            # Second concurrent dial must be rejected immediately
+            client = NetControlClient(sock_path)
+            with pytest.raises(NetControlError, match="Too many concurrent"):
+                client.dial_port(8080, addr="127.0.0.1")
+        finally:
+            gate.set()
+            stopper.terminate()
+            stopper.wait(timeout=3)
+            srv_t.join(timeout=3)
+
+
+def _safe_dial(sock_path: Path, port: int) -> None:
+    try:
+        NetControlClient(sock_path).dial_port(port, addr="127.0.0.1")
+    except NetControlError:
+        pass
+
 
 class TestHostPortForwarderDaemon:
     """Verify end-to-end TCP relay, remapping, conflict errors, unexpose, and auto-cleanup."""

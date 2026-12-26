@@ -212,19 +212,36 @@ class TestValidateFilteringRequirements:
         assert result[2] is False
 
     @patch("bui.core.net.iptables.find_iptables")
-    def test_allows_missing_ip6tables_for_ipv4_only(self, mock_find_iptables):
-        """Doesn't require ip6tables for IPv4-only filters."""
+    def test_requires_ip6tables_for_ipv4_only_and_empty_ip_whitelist(self, mock_find_iptables):
+        """Regression (#120 / #170): IPv4-only and empty IP whitelists fail closed when ip6tables is missing."""
         mock_find_iptables.return_value = ("/usr/bin/iptables", None, False)
 
-        # IPv4 only filter
+        for cidrs in (["10.0.0.0/8"], []):
+            nf = NetworkFilter(
+                mode=NetworkMode.FILTER,
+                ip_filter=IPFilter(mode=FilterMode.WHITELIST, cidrs=cidrs),
+            )
+            with pytest.raises(SystemExit) as exc_info:
+                validate_filtering_requirements(nf)
+            assert exc_info.value.code == 1
+
+    @patch("bui.core.net.iptables.find_iptables")
+    def test_allows_missing_ip6tables_for_ipv4_only_blacklist_and_disables_ipv6_in_pasta(self, mock_find_iptables):
+        """IPv4-only blacklist permits missing ip6tables and pasta passes --ipv4-only (#170)."""
+        from bui.core.net.pasta_args import generate_pasta_args
+
+        mock_find_iptables.return_value = ("/usr/bin/iptables", None, False)
+
         nf = NetworkFilter(
             mode=NetworkMode.FILTER,
-            ip_filter=IPFilter(mode=FilterMode.WHITELIST, cidrs=["10.0.0.0/8"]),
+            ip_filter=IPFilter(mode=FilterMode.BLACKLIST, cidrs=["10.0.0.0/8"]),
         )
-
         result = validate_filtering_requirements(nf)
         assert result[0] == "/usr/bin/iptables"
-        assert result[1] is None  # ip6tables not required
+        assert result[1] is None
+
+        pasta_args = generate_pasta_args(nf, ipv4_only=True)
+        assert "--ipv4-only" in pasta_args
 
 
 class TestPrepareBwrapCommand:
@@ -250,6 +267,17 @@ class TestPrepareBwrapCommand:
         assert str(tmp_path) not in result_with_resolv
         idx = result_with_resolv.index(str(resolv))
         assert result_with_resolv[idx - 1 : idx + 2] == ["--ro-bind", str(resolv), "/etc/resolv.conf"]
+
+    def test_enforces_unshare_user_and_cap_drop_all(self):
+        """Regression (#163): pasta mode always enforces --unshare-user and --cap-drop ALL."""
+        cmd = ["bwrap", "--unshare-net", "--ro-bind", "/usr", "/usr", "--", "bash"]
+        result = prepare_bwrap_command(cmd, "/tmp/test")
+        sep = result.index("--")
+        opts = result[:sep]
+        assert "--unshare-user" in opts
+        assert "--uid" in opts and "--gid" in opts
+        cap_pairs = [(opts[i], opts[i + 1]) for i in range(len(opts) - 1) if opts[i] == "--cap-drop"]
+        assert ("--cap-drop", "ALL") in cap_pairs
 
     def test_keeps_unshare_user(self):
         """Keeps --unshare-user in command (needed for --disable-userns)."""
@@ -653,6 +681,50 @@ class TestExecuteWithAudit:
         exit_code = execute_with_audit(audit_config, None, mock_build_command)
 
         assert exit_code == 1
+
+    @patch("bui.core.net.audit.print_audit_summary")
+    @patch("bui.core.net.audit.parse_pcap")
+    @patch("subprocess.run")
+    @patch("bui.core.commandoutput.print_audit_header")
+    def test_audit_seccomp_uses_wrapper_script_inside_pasta(
+        self,
+        mock_print_header,
+        mock_run,
+        mock_parse_pcap,
+        mock_print_summary,
+        audit_config,
+        mock_build_command,
+        tmp_path,
+    ):
+        """Regression (#171): seccomp in audit mode uses a wrapper script so pasta close_range doesn't drop FD."""
+        seccomp_file = tmp_path / "seccomp.bpf"
+        seccomp_file.write_bytes(b"bpf")
+        captured_script = []
+
+        def fake_run(cmd, **kwargs):
+            # wrapper script should exist while pasta runs
+            assert "pass_fds" not in kwargs
+            assert cmd[-2] == "/bin/sh"
+            script_path = Path(cmd[-1])
+            captured_script.append(script_path.read_text())
+            return MagicMock(returncode=0)
+
+        mock_run.side_effect = fake_run
+        mock_parse_pcap.return_value = MagicMock(dest_ips={})
+
+        from bui.core.net.pasta_exec import execute_with_audit
+
+        rc = execute_with_audit(
+            audit_config,
+            {"/seccomp.bpf": str(seccomp_file)},
+            mock_build_command,
+        )
+        assert rc == 0
+        assert captured_script
+        assert "exec 10<" in captured_script[0]
+        assert "--seccomp 10" in captured_script[0]
+        assert "--unshare-user" in captured_script[0]
+        assert "--cap-drop ALL" in captured_script[0]
 
 
 class TestFindIptables:

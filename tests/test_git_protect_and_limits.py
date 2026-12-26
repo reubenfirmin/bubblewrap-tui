@@ -105,6 +105,75 @@ class TestGitProtection:
         cfg2 = mock_exec2.call_args[0][0]
         assert all(bd.path != repo / ".git" / "config" for bd in cfg2.bound_dirs)
 
+    def test_hardened_git_protection_anchors_dir_missing_hooks_worktree_nested_and_overlay_order(self, tmp_path):
+        """Regression (#166): anchor .git RW mountpoint, protect missing hooks, config.worktree, nested repos, and post-overlay order."""
+        from bui.core.bwrap import BubblewrapSerializer
+        from bui.core.model import OverlayConfig
+
+        ws = tmp_path / "workspace"
+        # Repo without .git/hooks and with worktreeConfig enabled
+        (ws / ".git").mkdir(parents=True)
+        (ws / ".git" / "config").write_text("[extensions]\n\tworktreeConfig = true\n")
+        wt_dir = ws / ".git" / "worktrees" / "feat"
+        wt_dir.mkdir(parents=True)
+        (wt_dir / "gitdir").write_text(str(tmp_path / "feat" / ".git") + "\n")
+
+        # Nested repo inside workspace
+        nested = ws / "packages" / "subrepo"
+        (nested / ".git").mkdir(parents=True)
+        (nested / ".git" / "config").write_text("[core]\n")
+
+        # Symlink trap inside .git/hooks of another repo must be skipped safely
+        sym_repo = ws / "symrepo"
+        (sym_repo / ".git").mkdir(parents=True)
+        (sym_repo / ".git" / "config").write_text("[core]\n")
+        (sym_repo / ".git" / "hooks").symlink_to(tmp_path)
+
+        cfg = SandboxConfig(command=["bash"])
+        cfg.bound_dirs.append(BoundDirectory(path=ws, readonly=False))
+        cfg.overlays.append(OverlayConfig(source=str(ws), dest=str(ws), mode="overlay"))
+
+        added = apply_git_protection(cfg)
+        assert ws / ".git" / "config" in added
+        assert ws / ".git" / "hooks" in added
+        assert ws / ".git" / "config.worktree" in added
+        assert wt_dir / "gitdir" in added
+        assert wt_dir / "config.worktree" in added
+        assert nested / ".git" / "config" in added
+        assert nested / ".git" / "hooks" in added
+        # Symlink hooks must not be bound
+        assert sym_repo / ".git" / "hooks" not in added
+
+        args = BubblewrapSerializer(cfg).serialize()
+
+        # Overlay must appear BEFORE the post-overlay .git mountpoint anchor and RO children
+        overlay_idx = args.index("--tmp-overlay")
+        git_anchor_pairs = [
+            i for i in range(len(args) - 2)
+            if args[i] == "--bind" and args[i + 1] == str(ws / ".git") and args[i + 2] == str(ws / ".git")
+        ]
+        assert git_anchor_pairs, "Expected .git RW mountpoint anchor"
+        anchor_idx = git_anchor_pairs[0]
+        assert anchor_idx > overlay_idx
+
+        # Missing .git/hooks must be protected with empty RO tmpfs AFTER .git anchor
+        hooks_tmpfs = [
+            i for i in range(len(args) - 3)
+            if args[i : i + 4] == ["--tmpfs", str(ws / ".git" / "hooks"), "--remount-ro", str(ws / ".git" / "hooks")]
+        ]
+        assert hooks_tmpfs and hooks_tmpfs[0] > anchor_idx
+
+        # Missing .git/config.worktree (with worktreeConfig enabled) must be bound to /dev/null RO
+        wt_null = [
+            i for i in range(len(args) - 2)
+            if args[i : i + 3] == ["--ro-bind", "/dev/null", str(ws / ".git" / "config.worktree")]
+        ]
+        assert wt_null and wt_null[0] > anchor_idx
+
+        # Colored TUI preview must preserve the same post-overlay ordering as serialize()
+        colored = BubblewrapSerializer(cfg).serialize_colored()
+        assert colored.index("--tmp-overlay") < colored.index(str(ws / ".git"))
+
 
 class TestResourceLimits:
     """Verify cgroup v2 resource limit validators, scope wrapping, and starter defaults."""

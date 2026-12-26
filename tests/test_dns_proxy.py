@@ -210,9 +210,13 @@ class TestGetDnsProxyInitCommands:
         assert "127.0.0.1" in commands
 
     def test_starts_proxy_in_background(self):
-        """Init commands start proxy in background."""
-        commands = get_dns_proxy_init_commands("/tmp/dns_proxy.py")
-        assert "python3 /tmp/dns_proxy.py &" in commands
+        """Init commands start proxy in background using quoted sys.executable and script path (#167)."""
+        import shlex
+        import sys
+
+        commands = get_dns_proxy_init_commands("/tmp/dir with space/dns_proxy.py", pid_file="/tmp/my pid.pid")
+        assert f"{shlex.quote(sys.executable)} '/tmp/dir with space/dns_proxy.py' &" in commands
+        assert "> '/tmp/my pid.pid'" in commands
 
     def test_stores_pid(self):
         """Init commands store proxy PID."""
@@ -620,3 +624,67 @@ class TestDnsProxyIntegration:
 
         # Should still compile
         compile(script, "<test>", "exec")
+
+    def test_hardened_dns_proxy_rejects_malformed_queries_and_populates_bui_dns_allow(self):
+        """Regression (#167): malformed/multi-question/cyclic queries fail closed; A/AAAA allowlist skips blacklisted CIDRs."""
+        import socket as _socket
+        from unittest.mock import patch as _patch
+
+        hf = HostnameFilter(mode=FilterMode.WHITELIST, hosts=["github.com"])
+        code = generate_dns_proxy_script(
+            hf,
+            upstream_dns="169.254.53.53",
+            deny_hosts=["gist.github.com"],
+            iptables_path="/sbin/iptables",
+            ip6tables_path="/sbin/ip6tables",
+            blocked_cidrs=["127.0.0.0/8", "169.254.0.0/16", "fc00::/7"],
+        )
+        ns: dict = {}
+        exec(compile(code, "<dns_proxy>", "exec"), ns)
+
+        # Empty hostname ALWAYS fails closed, even in blacklist or off mode
+        assert ns["should_block"]("") is True
+        # Deny override blocks subdomain even when parent domain is whitelisted
+        assert ns["should_block"]("api.github.com") is False
+        assert ns["should_block"]("gist.github.com") is True
+
+        # Multi-question query (QDCOUNT=2) is rejected fail-closed
+        multi_q = (
+            b"\x12\x34\x01\x00\x00\x02\x00\x00\x00\x00\x00\x00"
+            b"\x06github\x03com\x00\x00\x01\x00\x01"
+            b"\x04evil\x03com\x00\x00\x01\x00\x01"
+        )
+        assert ns["parse_query"](multi_q) == ("", False)
+
+        # Cyclic compression pointer is rejected fail-closed
+        cyclic = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\xc0\x0c\x00\x01\x00\x01"
+        assert ns["parse_query"](cyclic) == ("", False)
+
+        # Reserved label bits (0x40) rejected fail-closed
+        bad_bits = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x41a\x00\x00\x01\x00\x01"
+        assert ns["parse_query"](bad_bits) == ("", False)
+
+        # Control characters in label rejected fail-closed
+        ctrl_label = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x04a\x1b[c\x00\x00\x01\x00\x01"
+        assert ns["parse_query"](ctrl_label) == ("", False)
+
+        # Valid A + AAAA DNS response extracts IPs and populates BUI_DNS_ALLOW (skipping blacklisted CIDRs!)
+        q = build_dns_query("github.com")
+        # Build DNS response with 3 answers: public IPv4 140.82.121.4, blacklisted 127.0.0.1, public IPv6 2606:50c0:8000::153
+        resp_hdr = struct.pack("!HHHHHH", 0x1234, 0x8180, 1, 3, 0, 0)
+        question = q[12:]
+        ans1 = b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 60, 4) + _socket.inet_aton("140.82.121.4")
+        ans2 = b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 60, 4) + _socket.inet_aton("127.0.0.1")
+        ans3 = b"\xc0\x0c" + struct.pack("!HHIH", 28, 1, 60, 16) + _socket.inet_pton(_socket.AF_INET6, "2606:50c0:8000::153")
+        ipv4s, ipv6s = ns["extract_response_ips"](resp_hdr + question + ans1 + ans2 + ans3)
+        assert ipv4s == ["140.82.121.4", "127.0.0.1"]
+        assert ipv6s == ["2606:50c0:8000::153"]
+
+        calls = []
+        with _patch.object(ns["subprocess"], "run", side_effect=lambda cmd, **kw: calls.append(cmd)):
+            ns["allow_resolved_ips"](ipv4s, ipv6s)
+
+        assert ["/sbin/iptables", "-A", "BUI_DNS_ALLOW", "-d", "140.82.121.4/32", "-j", "ACCEPT"] in calls
+        assert ["/sbin/ip6tables", "-A", "BUI_DNS_ALLOW", "-d", "2606:50c0:8000::153/128", "-j", "ACCEPT"] in calls
+        # Blacklisted 127.0.0.1 must NEVER be added to BUI_DNS_ALLOW (anti-rebinding)
+        assert not any("127.0.0.1" in arg for cmd in calls for arg in cmd)

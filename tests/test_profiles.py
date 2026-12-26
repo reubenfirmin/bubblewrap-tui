@@ -531,3 +531,84 @@ class TestProfile:
         finally:
             # Restore permissions for cleanup
             readonly_dir.chmod(0o755)
+
+
+class TestProfileSecurityValidation:
+    """Regression tests for #169: JSON profile field validation and profile-name path traversal."""
+
+    @pytest.mark.parametrize("bad_name", ["", "../escape", "a/b", ".hidden", "foo..bar", "-bad"])
+    def test_validate_profile_name_rejects_traversal(self, bad_name):
+        from bui.core.profiles import validate_profile_name
+
+        with pytest.raises(ProfileValidationError):
+            validate_profile_name(bad_name)
+
+    def test_profile_delete_cli_and_manager_save_block_traversal(self, tmp_path):
+        from bui.cli.profiles import handle_profile_command
+        from bui.tui.profile_manager import ProfileManager
+
+        victim = tmp_path / "victim.json"
+        victim.write_text('{"keep": true}')
+        profiles_dir = tmp_path / "profiles"
+        profiles_dir.mkdir()
+
+        with pytest.raises(SystemExit) as exc:
+            handle_profile_command(["delete", "../victim"], profiles_dir=profiles_dir)
+        assert exc.value.code == 1
+        assert victim.exists()
+
+        statuses: list[str] = []
+        pm = ProfileManager(
+            app=None,  # type: ignore[arg-type]
+            get_config=lambda: SandboxConfig(command=["bash"]),
+            set_config=lambda _c: None,
+            on_status=statuses.append,
+            on_config_loaded=lambda: None,
+            profiles_dir=profiles_dir,
+        )
+        pm.save_profile("../pwn", lambda: None)
+        assert not (tmp_path / "pwn.json").exists()
+        assert any("Invalid profile name" in s for s in statuses)
+
+    def test_validate_config_rejects_crafted_profile_fields(self):
+        from bui.core.profiles import validate_config
+
+        # /etc/passwd newline injection / traversal in username
+        cfg_user = SandboxConfig(command=["bash"])
+        cfg_user._user_group.set("username", "bob:x:0:0::/root:/bin/sh\nevil")
+        with pytest.raises(ProfileValidationError, match="Invalid username"):
+            validate_config(cfg_user)
+
+        cfg_user2 = SandboxConfig(command=["bash"])
+        cfg_user2._user_group.set("username", "../etc")
+        with pytest.raises(ProfileValidationError, match="Invalid username"):
+            validate_config(cfg_user2)
+
+        # Invalid hostname
+        cfg_host = SandboxConfig(command=["bash"])
+        cfg_host._hostname_group.set("custom_hostname", "bad host;id")
+        with pytest.raises(ProfileValidationError, match="Invalid hostname"):
+            validate_config(cfg_host)
+
+        # Invalid tmpfs_size
+        cfg_tmp = SandboxConfig(command=["bash"])
+        cfg_tmp._vfs_group.set("tmpfs_size", "100M;rm -rf /")
+        with pytest.raises(ProfileValidationError, match="Invalid tmpfs_size"):
+            validate_config(cfg_tmp)
+
+        # Invalid tasks_max
+        cfg_tasks = SandboxConfig(command=["bash"])
+        cfg_tasks._process_group.set("tasks_max", "512\nExecStart=/bin/sh")
+        with pytest.raises(ProfileValidationError, match="Invalid tasks_max"):
+            validate_config(cfg_tasks)
+
+        # Invalid D-Bus talk / call rules
+        cfg_dbus = SandboxConfig(command=["bash"])
+        cfg_dbus._desktop_group.set("dbus_talk", ["--talk=org.freedesktop.systemd1"])
+        with pytest.raises(ProfileValidationError, match="Invalid D-Bus"):
+            validate_config(cfg_dbus)
+
+        cfg_call = SandboxConfig(command=["bash"])
+        cfg_call._desktop_group.set("dbus_call", ["not-a-valid-call"])
+        with pytest.raises(ProfileValidationError, match="Invalid D-Bus call"):
+            validate_config(cfg_call)

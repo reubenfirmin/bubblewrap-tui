@@ -173,8 +173,15 @@ def test_seeded_untrusted_activates_network_filtering(untrusted_config):
     assert nf.ip_filter.mode == FilterMode.BLACKLIST
     assert nf.requires_pasta()
     assert set(nf.ip_filter.cidrs) == {
-        "127.0.0.0/8", "::1/128", "10.0.0.0/8", "172.16.0.0/12",
-        "192.168.0.0/16", "169.254.0.0/16", "fe80::/10", "fc00::/7",
+        "127.0.0.0/8", "::1/128",
+        "0.0.0.0/8", "::/128",
+        "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+        "100.64.0.0/10",
+        "169.254.0.0/16", "fe80::/10",
+        "fc00::/7",
+        "224.0.0.0/4", "255.255.255.255/32", "ff00::/8",
+        "64:ff9b::/96", "64:ff9b:1::/48", "::ffff:0.0.0.0/96",
+        "192.0.0.0/24", "198.18.0.0/15", "240.0.0.0/4",
     }
     args = network_to_args(untrusted_config._network_group, nf)
     assert "--unshare-net" in args

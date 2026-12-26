@@ -15,7 +15,9 @@ from bui.core.runtime.registry import (
     RunningInstance,
     _is_pid_alive,
     is_instance_alive,
+    is_valid_scope_unit,
     list_running_instances,
+    read_pid_starttime,
     unregister_running_instance,
     update_running_instance,
 )
@@ -247,7 +249,6 @@ def _is_infra_proc(proc: ProcessInfo) -> bool:
     return (
         ("dns_proxy.py" in proc.cmdline and "bui-net-" in proc.cmdline)
         or "control_server.py" in proc.cmdline
-        or "join_helper.py" in proc.cmdline
     )
 
 
@@ -529,9 +530,19 @@ def get_instance_pids(
         except OSError:
             pass
 
-    seeds = [instance.root_pid]
+    seeds: list[int] = []
+    if instance.root_pid > 0:
+        if (
+            instance.root_pid_starttime is None
+            or read_pid_starttime(instance.root_pid, proc_root=proc_root) == instance.root_pid_starttime
+        ):
+            seeds.append(instance.root_pid)
     if instance.child_pid is not None and instance.child_pid not in seeds:
-        seeds.append(instance.child_pid)
+        if (
+            instance.child_pid_starttime is None
+            or read_pid_starttime(instance.child_pid, proc_root=proc_root) == instance.child_pid_starttime
+        ):
+            seeds.append(instance.child_pid)
     return sorted(_collect_descendant_pids(seeds, proc_root=proc_root))
 
 
@@ -757,8 +768,10 @@ def kill_instance(
             except OSError:
                 pass
 
-    # Primary: ask systemd --user to stop the transient scope
+    # Primary: ask systemd --user to stop the transient scope (only after strict unit validation)
     if instance.systemd_unit:
+        if not is_valid_scope_unit(instance.systemd_unit):
+            raise RuntimeControlError(f"Refusing to stop invalid systemd unit: {instance.systemd_unit!r}")
         systemctl = shutil.which("systemctl")
         if systemctl:
             try:
@@ -878,7 +891,9 @@ def format_cpu_percent(pct: float | None, *, pending: str = "-") -> str:
 
 
 def render_process_tree(roots: list[ProcessInfo], *, indent: str = "") -> list[str]:
-    """Render a process tree with Unicode box-drawing connectors."""
+    """Render a process tree with Unicode box-drawing connectors (sanitized for terminals)."""
+    from bui.core.fileutils import sanitize_terminal_text
+
     lines: list[str] = []
 
     def _walk(nodes: list[ProcessInfo], prefix: str) -> None:
@@ -887,8 +902,10 @@ def render_process_tree(roots: list[ProcessInfo], *, indent: str = "") -> list[s
             branch = "└─ " if is_last else "├─ "
             ns_tag = f" (ns:{node.ns_pid})" if node.ns_pid is not None and node.ns_pid != node.pid else ""
             rss_tag = format_bytes(node.rss_bytes) if node.rss_bytes else "-"
+            safe_state = sanitize_terminal_text(node.state)
+            safe_cmd = sanitize_terminal_text(node.cmdline)
             lines.append(
-                f"{prefix}{branch}{node.pid}{ns_tag} [{node.state}] {rss_tag}  {node.cmdline}"
+                f"{prefix}{branch}{node.pid}{ns_tag} [{safe_state}] {rss_tag}  {safe_cmd}"
             )
             child_prefix = prefix + ("   " if is_last else "│  ")
             _walk(node.children, child_prefix)

@@ -284,3 +284,48 @@ assert not bad, f"Unexpected UI imports: {bad}"
 """
         res = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
         assert res.returncode == 0, res.stderr
+
+    def test_execute_direct_closes_fds_on_runner_error(self, tmp_path):
+        from bui.core.command_execution import _execute_direct
+
+        seccomp_file = tmp_path / "seccomp.bpf"
+        seccomp_file.write_bytes(b"bpf")
+        secrets_file = tmp_path / "secrets.env"
+        secrets_file.write_text("TOKEN='abc'\n")
+
+        cfg = SandboxConfig(command=["/bin/true"])
+        opened_fds: list[int] = []
+
+        def fake_build(_cfg, _fm):
+            return [
+                "bwrap",
+                "--ro-bind",
+                str(secrets_file),
+                "/run/bui-secrets.env",
+                "--",
+                "/bin/true",
+            ]
+
+        def failing_runner(cmd, seccomp_fd=None, extra_pass_fds=(), on_spawn=None):
+            if seccomp_fd is not None:
+                opened_fds.append(seccomp_fd)
+            opened_fds.extend(extra_pass_fds)
+            raise RuntimeError("boom")
+
+        with patch("bui.core.command_execution._run_with_pty", side_effect=failing_runner):
+            with pytest.raises(RuntimeError, match="boom"):
+                _execute_direct(
+                    cfg,
+                    {"/seccomp.bpf": str(seccomp_file)},
+                    fake_build,
+                    None,
+                    [],
+                    None,
+                    quiet=True,
+                    use_info_fd=True,
+                )
+
+        assert len(opened_fds) >= 3  # seccomp_fd, secrets_fd, info_w_fd
+        for fd in opened_fds:
+            with pytest.raises(OSError):
+                os.fstat(fd)

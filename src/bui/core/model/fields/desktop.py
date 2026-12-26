@@ -35,6 +35,13 @@ prefer_wayland = _named("prefer_wayland", UIField(
     # bwrap_args handled by group's custom to_args
 ))
 
+require_wayland_security_context = _named("require_wayland_security_context", UIField(
+    bool, False, "opt-require-wayland-sec",
+    "Require Wayland security-context",
+    "Fail closed instead of falling back to raw host Wayland socket when wp_security_context_v1 is unavailable",
+    # enforced in command_execution.py at launch time
+))
+
 allow_gpu = _named("allow_gpu", UIField(
     bool, False, "opt-gpu",
     "GPU (/dev/dri)", "Selective GPU access without exposing full /dev",
@@ -43,7 +50,14 @@ allow_gpu = _named("allow_gpu", UIField(
 
 allow_audio = _named("allow_audio", UIField(
     bool, False, "opt-audio",
-    "Audio (PipeWire/Pulse)", "Sound access via PipeWire or PulseAudio socket",
+    "Audio (PulseAudio)", "Sound access via pulse/native socket (safe PipeWire compat)",
+    # bwrap_args handled by group's custom to_args
+))
+
+allow_pipewire_raw = _named("allow_pipewire_raw", UIField(
+    bool, False, "opt-pipewire-raw",
+    "Raw PipeWire socket (UNSAFE)",
+    "WARNING: Exposes raw pipewire-0 graph/mic/webcam control; PulseAudio socket is usually sufficient",
     # bwrap_args handled by group's custom to_args
 ))
 

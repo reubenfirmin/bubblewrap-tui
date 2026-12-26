@@ -12,6 +12,7 @@ from bui.core.profiles import (
     Profile,
     ProfileError,
     ProfileValidationError,
+    validate_profile_name,
 )
 
 if TYPE_CHECKING:
@@ -119,12 +120,17 @@ class ProfileManager:
         if not name:
             self._on_status("Enter a profile name")
             return
+        try:
+            safe_name = validate_profile_name(name)
+        except ProfileValidationError as e:
+            self._on_status(f"Invalid profile name: {e}")
+            return
         # Sync config from UI first
         sync_config()
         # Save to file
         try:
-            profile = Profile(self.profiles_dir / f"{name}.json")
+            profile = Profile(self.profiles_dir / f"{safe_name}.json")
             profile.save(self._get_config())
-            self._on_status(f"Saved profile: {name}")
+            self._on_status(f"Saved profile: {safe_name}")
         except ProfileError as e:
             self._on_status(f"Error saving profile: {e}")

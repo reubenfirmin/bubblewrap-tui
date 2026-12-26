@@ -18,6 +18,8 @@ logger = logging.getLogger(__name__)
 def generate_pasta_args(
     nf: "NetworkFilter", pcap_path: Path | None = None,
     dns_forwarding: "DNSForwarding | None" = None,
+    *,
+    ipv4_only: bool = False,
 ) -> list[str]:
     """Generate pasta command arguments for spawn mode.
 
@@ -35,6 +37,7 @@ def generate_pasta_args(
         nf: NetworkFilter configuration
         pcap_path: Path for pcap capture (audit mode only)
         dns_forwarding: Namespace DNS addresses and their host resolvers
+        ipv4_only: Disable IPv6 in pasta (defense-in-depth when ip6tables unavailable)
 
     Returns:
         Command arguments for pasta (without the command to run).
@@ -45,6 +48,8 @@ def generate_pasta_args(
         "--foreground",  # Stay in foreground (default backgrounds, breaking terminal)
         "--quiet",  # Suppress output
     ]
+    if ipv4_only:
+        args.append("--ipv4-only")
 
     if dns_forwarding:
         for address, upstream in dns_forwarding.servers:
@@ -85,32 +90,56 @@ def generate_pasta_args(
     return args
 
 
+def _has_cap_drop_all(bwrap_opts: list[str]) -> bool:
+    """Return True if ``--cap-drop ALL`` appears in ``bwrap_opts``."""
+    for i in range(len(bwrap_opts) - 1):
+        if bwrap_opts[i] == "--cap-drop" and bwrap_opts[i + 1] == "ALL":
+            return True
+    return False
+
+
 def prepare_bwrap_command(cmd: list[str], tmp_dir: str) -> list[str]:
     """Prepare bwrap command for pasta execution.
 
     Modifies the command to:
-    - Remove ``--unshare-net`` (pasta provides the network namespace)
+    - Remove ``--unshare-net`` from bwrap options (pasta provides the network namespace)
+    - Enforce nested user-namespace isolation (``--unshare-user``) and ``--cap-drop ALL``
+      so the sandbox NEVER inherits ``pasta``'s UID 0 / ``CAP_NET_ADMIN`` / ``CAP_SYS_ADMIN``
     - Add ``--ro-bind`` for ``resolv.conf`` if generated inside ``tmp_dir``
 
     Security: ``tmp_dir`` itself is NEVER bind-mounted into ``bwrap``. It holds
     host-trusted wrapper/control files (``wrapper.sh``, ``dns_proxy.pid``,
     ``dns_rules.json``, ``dns_log.jsonl``, ``net_state.json``) that must stay
     inaccessible to the sandboxed process.
-
-    Note: We KEEP ``--unshare-user`` and ``--disable-userns`` for namespace isolation.
     """
-    # Remove --unshare-net since pasta provides the network namespace
-    cmd = [arg for arg in cmd if arg != "--unshare-net"]
+    if "--" in cmd:
+        sep_idx = cmd.index("--")
+        bwrap_opts = [arg for arg in cmd[:sep_idx] if arg != "--unshare-net"]
+        tail = list(cmd[sep_idx:])
+    else:
+        bwrap_opts = [arg for arg in cmd if arg != "--unshare-net"]
+        tail = []
+
+    # Enforce --unshare-user and --cap-drop ALL inside pasta's userns so the
+    # sandbox cannot flush iptables, forge SO_MARK, or retain CAP_SYS_ADMIN.
+    injected: list[str] = []
+    if "--unshare-user" not in bwrap_opts:
+        injected.append("--unshare-user")
+        if "--uid" not in bwrap_opts:
+            injected.extend(["--uid", "1000"])
+        if "--gid" not in bwrap_opts:
+            injected.extend(["--gid", "1000"])
+    if not _has_cap_drop_all(bwrap_opts):
+        injected.extend(["--cap-drop", "ALL"])
+
+    if injected and bwrap_opts:
+        bwrap_opts = [bwrap_opts[0], *injected, *bwrap_opts[1:]]
+    elif injected:
+        bwrap_opts = [*injected, *bwrap_opts]
 
     # If a generated resolv.conf exists in tmp_dir, ro-bind ONLY that single file
     resolv_conf_path = Path(tmp_dir) / "resolv.conf"
     if resolv_conf_path.exists():
-        try:
-            separator_idx = cmd.index("--")
-            cmd.insert(separator_idx, "--ro-bind")
-            cmd.insert(separator_idx + 1, str(resolv_conf_path))
-            cmd.insert(separator_idx + 2, "/etc/resolv.conf")
-        except ValueError:
-            cmd.extend(["--ro-bind", str(resolv_conf_path), "/etc/resolv.conf"])
+        bwrap_opts.extend(["--ro-bind", str(resolv_conf_path), "/etc/resolv.conf"])
 
-    return cmd
+    return bwrap_opts + tail

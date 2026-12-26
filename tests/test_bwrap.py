@@ -404,12 +404,40 @@ class TestOverlays:
 class TestCapabilities:
     """Test capability drop arguments."""
 
+    def test_always_drops_all_capabilities_by_default(self, minimal_config):
+        """Regression (#163): --cap-drop ALL is always emitted."""
+        args = BubblewrapSerializer(minimal_config).serialize()
+        cap_drop_indices = [i for i, x in enumerate(args) if x == "--cap-drop"]
+        dropped_caps = {args[i + 1] for i in cap_drop_indices}
+        assert "ALL" in dropped_caps
+
+    def test_sandbox_config_and_tui_safe_defaults(self, monkeypatch):
+        """Regression (#163): SandboxConfig and BubblewrapTUI start with safe isolation defaults."""
+        from bui.tui.app import BubblewrapTUI
+
+        monkeypatch.setenv("BUI_TEST_SECRET_TOKEN", "super-secret")
+        monkeypatch.setenv("TERM", "xterm-256color")
+
+        cfg = SandboxConfig(command=["bash"])
+        assert cfg.user.unshare_user is True
+        assert cfg.user.uid == 1000
+        assert cfg.user.gid == 1000
+        assert cfg.namespace.disable_userns is True
+        assert cfg._isolation_group.get("seccomp_strict") is True
+        assert cfg.environment.clear_env is True
+        assert cfg._process_group.get("protect_git") is True
+
+        app = BubblewrapTUI(command=["bash"])
+        assert "BUI_TEST_SECRET_TOKEN" not in app.config.environment.keep_env_vars
+        assert "TERM" in app.config.environment.keep_env_vars
+
     def test_drop_caps(self):
         """Dropping capabilities produces --cap-drop."""
         config = make_config(drop_caps={"CAP_NET_RAW", "CAP_SYS_ADMIN"})
         args = BubblewrapSerializer(config).serialize()
         cap_drop_indices = [i for i, x in enumerate(args) if x == "--cap-drop"]
         dropped_caps = {args[i + 1] for i in cap_drop_indices}
+        assert "ALL" in dropped_caps
         assert "CAP_NET_RAW" in dropped_caps
         assert "CAP_SYS_ADMIN" in dropped_caps
 

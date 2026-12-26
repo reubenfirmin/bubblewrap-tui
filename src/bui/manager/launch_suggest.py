@@ -139,19 +139,34 @@ def collect_compartment_suggestions(
         )
 
     # 2. Executables installed inside the compartment's persistent $HOME
+    # Never follow symlinks escaping the compartment's home directory.
     if not compartment.disposable:
         home_dir = compartment.get_home_dir(base_dir)
-        if home_dir.is_dir():
+        if not home_dir.is_symlink() and home_dir.is_dir():
+            home_resolved = home_dir.resolve()
             for rel in _HOME_BIN_RELDIRS:
-                cand_dir = home_dir / rel
-                if not cand_dir.is_dir():
+                # Reject any symlink component along the relative path
+                cur = home_dir
+                symlinked = False
+                for part in Path(rel).parts:
+                    cur = cur / part
+                    if cur.is_symlink():
+                        symlinked = True
+                        break
+                if symlinked or not cur.is_dir():
                     continue
                 try:
-                    children = sorted(cand_dir.iterdir(), key=lambda p: p.name.lower())
+                    if not cur.resolve().is_relative_to(home_resolved):
+                        continue
+                    children = sorted(cur.iterdir(), key=lambda p: p.name.lower())
                 except OSError:
                     continue
                 for child in children:
                     try:
+                        if child.is_symlink():
+                            resolved_child = child.resolve()
+                            if not resolved_child.is_relative_to(home_resolved):
+                                continue
                         if child.is_dir() or not os.access(child, os.X_OK):
                             continue
                     except OSError:

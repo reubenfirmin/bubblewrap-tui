@@ -24,7 +24,7 @@ def install_manager_desktop_entry(
         "Version=1.0\n"
         "Type=Application\n"
         "Name=bui Compartment Manager\n"
-        "Comment=Qubes-style sandbox and compartment manager for Bubblewrap\n"
+        "Comment=Qubes-style compartment manager built on Bubblewrap\n"
         f"Exec={exec_cmd}\n"
         "Terminal=true\n"
         "Categories=System;Security;Utility;\n"

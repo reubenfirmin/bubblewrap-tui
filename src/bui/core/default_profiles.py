@@ -33,20 +33,37 @@ def _default_system_bound_dirs() -> list[dict]:
 
 
 def _private_network_cidrs() -> list[str]:
-    """CIDRs blocked by default to prevent loopback/LAN exfiltration."""
+    """CIDRs blocked by default to prevent loopback/LAN/VPN/metadata exfiltration."""
     return [
         # Loopback
         "127.0.0.0/8",
         "::1/128",
-        # Private networks
+        # Unspecified / "this network"
+        "0.0.0.0/8",
+        "::/128",
+        # RFC1918 private networks
         "10.0.0.0/8",
         "172.16.0.0/12",
         "192.168.0.0/16",
-        # Link-local
+        # CGNAT / Tailscale / Shared Address Space (RFC 6598)
+        "100.64.0.0/10",
+        # Link-local / cloud metadata (169.254.169.254)
         "169.254.0.0/16",
         "fe80::/10",
-        # IPv6 unique local
+        # IPv6 unique local (ULA)
         "fc00::/7",
+        # Multicast & limited broadcast
+        "224.0.0.0/4",
+        "255.255.255.255/32",
+        "ff00::/8",
+        # NAT64 & IPv4-mapped IPv6
+        "64:ff9b::/96",
+        "64:ff9b:1::/48",
+        "::ffff:0.0.0.0/96",
+        # IETF protocol assignments / benchmarking / reserved
+        "192.0.0.0/24",
+        "198.18.0.0/15",
+        "240.0.0.0/4",
     ]
 
 

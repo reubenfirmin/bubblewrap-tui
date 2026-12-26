@@ -181,7 +181,12 @@ def execute_with_pasta(
     # Build pasta command: pasta [args] -- /bin/sh wrapper.sh
     # We use /bin/sh to execute the script rather than directly because
     # SELinux prevents pasta from executing scripts directly in some contexts
-    pasta_args = generate_pasta_args(nf, dns_forwarding=dns_forwarding)
+    # Disable IPv6 in pasta whenever ip6tables is unavailable so IPv6 cannot bypass IPv4 rules.
+    pasta_args = generate_pasta_args(
+        nf,
+        dns_forwarding=dns_forwarding,
+        ipv4_only=(ip6tables_path is None),
+    )
     full_cmd = pasta_args + ["--", "/bin/sh", str(wrapper_script_path)]
 
     if scope_unit:
@@ -200,10 +205,12 @@ def execute_with_pasta(
     sys.stderr.flush()
     if detach:
         if log_path is not None:
+            from bui.core.process_runner import redact_command_for_log
+
             run_kwargs["log_path"] = log_path
             details = list(log_details or ())
-            details.append(f"[bui] bwrap: {shlex.join(bwrap_cmd)}")
-            details.append(f"[bui] pasta: {shlex.join(full_cmd)}")
+            details.append(f"[bui] bwrap: {shlex.join(redact_command_for_log(bwrap_cmd))}")
+            details.append(f"[bui] pasta: {shlex.join(redact_command_for_log(full_cmd))}")
             run_kwargs["log_details"] = details
         if log_header is not None:
             run_kwargs["log_header"] = log_header
@@ -279,15 +286,48 @@ def execute_with_audit(
 
     pcap_path = nf.audit.pcap_path or (tmp_path / "audit.pcap")
 
-    # Build bwrap command
+    # Build bwrap command and enforce pasta userns / cap-drop invariants
     cmd = build_command_fn(config, file_map)
+    cmd = prepare_bwrap_command(cmd, tmp_dir)
 
-    # Remove --unshare-net since pasta provides the network namespace
-    cmd = [arg for arg in cmd if arg != "--unshare-net"]
+    # Handle seccomp filter and one-shot secrets via an audit wrapper script
+    # executed inside pasta (pasta calls close_range() on startup).
+    from bui.core.compartments.secrets import SANDBOX_SECRETS_PATH
 
-    # Handle seccomp filter - need to open FD before subprocess.run
-    from bui.core.command_execution import prepare_seccomp_fd
-    cmd, seccomp_fd = prepare_seccomp_fd(cmd, file_map)
+    seccomp_filter_path = file_map.get("/seccomp.bpf") if file_map else None
+    host_secrets_path: str | None = None
+    sep = cmd.index("--") if "--" in cmd else len(cmd)
+    for i in range(sep - 2):
+        if cmd[i] == "--ro-bind" and cmd[i + 2] == SANDBOX_SECRETS_PATH:
+            host_secrets_path = cmd[i + 1]
+            cmd = [
+                *cmd[:i],
+                "--perms",
+                "0600",
+                "--file",
+                "11",
+                SANDBOX_SECRETS_PATH,
+                *cmd[i + 3 :],
+            ]
+            break
+
+    audit_child_cmd: list[str]
+    if seccomp_filter_path or host_secrets_path:
+        from bui.core.fileutils import write_file_atomic
+
+        wrapped_bwrap = list(cmd)
+        fd_lines = ["#!/bin/sh", "set -e"]
+        if seccomp_filter_path:
+            fd_lines.append(f"exec 10<{shlex.quote(seccomp_filter_path)}")
+            wrapped_bwrap = [wrapped_bwrap[0], "--seccomp", "10", *wrapped_bwrap[1:]]
+        if host_secrets_path:
+            fd_lines.append(f"exec 11<{shlex.quote(host_secrets_path)}")
+        fd_lines.append(f"exec {shlex.join(wrapped_bwrap)}")
+        wrapper_path = tmp_path / "audit-wrapper.sh"
+        write_file_atomic(wrapper_path, "\n".join(fd_lines) + "\n", 0o700)
+        audit_child_cmd = ["/bin/sh", str(wrapper_path)]
+    else:
+        audit_child_cmd = cmd
 
     # Print header
     if not quiet and not detach:
@@ -301,7 +341,7 @@ def execute_with_audit(
 
     # Build pasta command with audit options
     pasta_args = generate_pasta_args(nf, pcap_path)
-    full_cmd = pasta_args + ["--"] + cmd
+    full_cmd = pasta_args + ["--"] + audit_child_cmd
 
     if scope_unit:
         from bui.core.runtime.scope import wrap_with_systemd_scope
@@ -316,9 +356,11 @@ def execute_with_audit(
         if on_spawn is not None:
             det_kwargs["on_spawn"] = on_spawn
         if log_path is not None:
+            from bui.core.process_runner import redact_command_for_log
+
             det_kwargs["log_path"] = log_path
             details = list(log_details or ())
-            details.append(f"[bui] pasta: {shlex.join(full_cmd)}")
+            details.append(f"[bui] pasta: {shlex.join(redact_command_for_log(full_cmd))}")
             det_kwargs["log_details"] = details
         if log_header is not None:
             det_kwargs["log_header"] = log_header
@@ -327,13 +369,11 @@ def execute_with_audit(
         all_cleanup = tuple(dict.fromkeys([*cleanup_paths, tmp_dir]))
         if all_cleanup:
             det_kwargs["cleanup_paths"] = all_cleanup
-        return _run_detached(full_cmd, seccomp_fd, **det_kwargs)  # type: ignore[arg-type]
+        return _run_detached(full_cmd, None, **det_kwargs)  # type: ignore[arg-type]
 
     # Execute with subprocess so we can post-process
-    # pass_fds ensures seccomp FD is inherited by subprocess
     try:
-        pass_fds = (seccomp_fd,) if seccomp_fd is not None else ()
-        result = subprocess.run(full_cmd, pass_fds=pass_fds)
+        result = subprocess.run(full_cmd)
         exit_code = result.returncode
     except KeyboardInterrupt:
         print("\nInterrupted by user")
@@ -344,14 +384,6 @@ def execute_with_audit(
     except OSError as e:
         print(f"Error: Failed to run command: {e}", file=sys.stderr)
         exit_code = 1
-    finally:
-        # Close seccomp FD in parent
-        if seccomp_fd is not None:
-            try:
-                import os
-                os.close(seccomp_fd)
-            except OSError:
-                pass
 
     # Parse and display audit results
     if pcap_path.exists():

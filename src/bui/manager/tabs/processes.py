@@ -10,6 +10,7 @@ from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical
 from textual.widgets import Button, DataTable, Static
 
+from bui.core.fileutils import sanitize_terminal_text
 from bui.core.runtime import InstanceSnapshot, ProcessInfo, RuntimeControlError, format_bytes
 from bui.manager.modals import ConfirmActionModal
 from bui.manager.tabs.messages import InspectorStatus, LivePollRequested, RefreshRequested
@@ -71,10 +72,10 @@ class ProcessesTab(Vertical):
                 table.add_row(
                     tree_label,
                     ns_str,
-                    proc.state,
+                    sanitize_terminal_text(proc.state),
                     rss_str,
                     snap.instance.instance_id,
-                    proc.cmdline,
+                    sanitize_terminal_text(proc.cmdline),
                 )
 
         if self.proc_rows:
@@ -116,10 +117,11 @@ class ProcessesTab(Vertical):
                 self.post_message(InspectorStatus(f"Error: {e}"))
             self.post_message(LivePollRequested())
 
+        safe_cmd = sanitize_terminal_text(proc.cmdline)
         self.app.push_screen(
             ConfirmActionModal(
                 f"Kill PID {proc.pid}?",
-                f"Send SIGTERM to process {proc.pid} ({proc.cmdline})?",
+                f"Send SIGTERM to process {proc.pid} ({safe_cmd})?",
                 confirm_label="Kill PID",
                 confirm_variant="error",
             ),

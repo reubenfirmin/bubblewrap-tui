@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import argparse
 import os
-import shlex
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -24,6 +23,7 @@ from bui.cli.compartments import handle_compartment_command
 from bui.cli.completion import handle_complete_internal, handle_completion_command
 from bui.cli.desktop import handle_desktop_command, handle_shim_command
 from bui.cli.net import handle_net_command
+from bui.cli.profiles import handle_profile_command
 from bui.cli.runtime import (
     _print_ps_table,
     handle_lifecycle_command,
@@ -39,7 +39,6 @@ from bui.core.fileutils import clean_temp_files
 from bui.core.launch import (
     _build_bwrap_command,
     load_profile,
-    needs_shell_wrap,
     print_error_box,
     run_compartment_command,
     run_profile_command,
@@ -65,6 +64,7 @@ __all__ = [
     "handle_lifecycle_command",
     "handle_logs_command",
     "handle_net_command",
+    "handle_profile_command",
     "handle_ps_command",
     "handle_secret_command",
     "handle_shell_command",
@@ -73,7 +73,6 @@ __all__ = [
     "list_profiles",
     "load_profile",
     "main",
-    "needs_shell_wrap",
     "parse_args",
     "print_error_box",
     "run_compartment_command",
@@ -98,7 +97,6 @@ class ParsedArgs:
     detach: bool = False
     use_pty: bool = True
     quiet: bool = False
-    enable_join: bool = False
     open_manager: bool = False
 
 
@@ -107,24 +105,26 @@ class BuiHelpFormatter(argparse.RawDescriptionHelpFormatter):
 
     def format_help(self) -> str:
         lines = [
-            "bui - Qubes-style Compartment Manager & Bubblewrap Sandbox TUI.",
+            "bui - Qubes-style Compartment Manager built on Bubblewrap.",
             f"Version: {BUI_VERSION}",
             "",
             "Core:",
             "  bui                                   Open Qubes-style Compartment Manager TUI",
-            "  bui -- <command> [args...]            Open interactive policy TUI for a one-off command",
+            "  bui shell [compartment]               Open a shell in a compartment (picker if omitted)",
+            "  bui profile [name|list|show|delete]   Open Profile Editor TUI or manage profiles",
+            "  bui -- <command> [args...]            Open interactive policy TUI for an ephemeral command",
             "",
             "Compartment & Profile Execution:",
             "  bui --compartment <name> -- <cmd>     Run command inside a named compartment",
-            "  bui --profile <name> -- <command>     Run ephemeral sandbox using a saved/built-in profile",
+            "  bui --profile <name> -- <command>     Run ephemeral command using a saved/built-in profile",
             "  bui --bind[-dir] <path>               Bind host path read-only (repeatable)",
             "  bui --bind-rw <path>                  Bind host path read-write (repeatable)",
             "  bui --bind-cwd                        Bind CWD read-write (default for compartments)",
             "  bui --no-bind-cwd                     Disable automatic CWD bind in compartments",
-            "  bui --bind-env <VAR=VALUE>            Set env var in sandbox (repeatable)",
+            "  bui --bind-env <VAR=VALUE>            Set env var inside compartment (repeatable)",
             "  bui --detach, -d                      Launch detached without PTY (for GUI apps)",
             "  bui --no-pty                          Run foreground without allocating a PTY",
-            "  bui --list-profiles                   List available profiles",
+            "  bui --list-profiles                   List available profiles (alias for `bui profile list`)",
             "  bui --clean                           Remove temporary runtime files in /tmp",
             "",
             "Compartment Management:",
@@ -140,51 +140,58 @@ class BuiHelpFormatter(argparse.RawDescriptionHelpFormatter):
             "",
             "Desktop Launchers (.desktop) & CLI Shims:",
             "  bui desktop list-host [--search Q]    List installed host desktop applications",
-            "  bui desktop add <comp> <app>          Create sandboxed .desktop launcher for app",
-            "  bui desktop list [compartment]        List managed sandboxed .desktop launchers",
+            "  bui desktop add <comp> <app>          Create .desktop launcher running app in compartment",
+            "  bui desktop list [compartment]        List managed compartment .desktop launchers",
             "  bui desktop remove <id>               Remove a managed .desktop launcher",
-            "  bui shim add <comp> <binary> [--as N] Wrap host/sandbox binary in ~/.local/bin",
+            "  bui shim add <comp> <binary> [--as N] Create ~/.local/bin wrapper running binary in compartment",
             "  bui shim list [compartment] [--json]  List managed CLI shims",
             "  bui shim remove <name>                Remove a managed CLI shim",
             "",
             "Runtime Inspection & Control:",
-            "  bui ps [--tree] [--json]              List running sandboxes & process trees",
-            "  bui top [--interval N] [--once]       Live resource monitor for running sandboxes",
-            "  bui pause <compartment|id>            Freeze all processes in a sandbox",
-            "  bui resume <compartment|id>           Unfreeze a paused sandbox",
-            "  bui kill <compartment|id> [--pid PID] Terminate a sandbox (or single PID inside it)",
-            "  bui shell [compartment] [--join]      Open a shell (shows picker if no compartment given)",
+            "  bui ps [--tree] [--json]              List running compartments & process trees",
+            "  bui top [--interval N] [--once]       Live resource monitor for running compartments",
+            "  bui pause <compartment|id>            Freeze all processes in a compartment",
+            "  bui resume <compartment|id>           Unfreeze a paused compartment",
+            "  bui kill <compartment|id> [--pid PID] Terminate a compartment (or single PID inside it)",
             "  bui logs <compartment> [-n N] [-f]    View detached launch logs for a compartment",
             "  bui completion bash|zsh|fish          Output shell tab-completion script",
-            "  bui net cut|restore <target>          Live network kill switch for a running sandbox",
-            "  bui net allow-host|block-host <t> <h> Live DNS rule update for a running sandbox",
+            "  bui net cut|restore <target>          Live network kill switch for a running compartment",
+            "  bui net allow-host|block-host <t> <h> Live DNS rule update for a running compartment",
             "  bui net log|status <target> [--json]  Inspect live DNS queries & firewall state",
-            "  bui net ports <target> [--json]       List open sandbox ports & active host forwards",
+            "  bui net ports <target> [--json]       List open compartment ports & active host forwards",
             "  bui net expose|unexpose <t> <port>    Live host port forwarding (--host-port, --bind, --persist)",
             "",
             "Built-in Starter Profiles:",
-            "  untrusted         Safe CLI sandbox blocking localhost/private networks",
+            "  untrusted         General-purpose isolated CLI policy blocking localhost/private networks",
             "  ai-cli            Coding agents (host PATH bins, terminal colors, .git protection)",
             "  ai-gui-electron   Electron/Chromium desktop apps (Wayland, GPU, audio, filtered D-Bus)",
-            "  browser           Sandboxed web browsers (Wayland, GPU, audio, filtered D-Bus, /opt apps)",
+            "  browser           Web browsers (Wayland, GPU, audio, filtered D-Bus, /opt apps)",
             "",
             "Examples:",
-            "  # Open the Compartment Manager dashboard",
+            "  # Open the interactive Compartment Manager dashboard",
             "  bui",
             "",
-            "  # Create a persistent compartment for an AI CLI tool and expose a shim",
+            "  # Open an interactive shell inside a compartment (shows picker if no name given)",
+            "  bui shell work-ai",
+            "",
+            "  # Open the standalone Profile Editor TUI to inspect or customize the 'browser' profile",
+            "  bui profile browser",
+            "",
+            "  # Create a persistent compartment with its own home dir under ~/.local/state/bui/compartments/work-ai",
             "  bui compartment create work-ai --policy ai-cli --color purple",
+            "",
+            "  # Create a wrapper script at ~/.local/bin/claude so running `claude` transparently executes inside work-ai",
             "  bui shim add work-ai claude",
             "",
-            "  # Create a browser compartment and add a sandboxed desktop launcher",
+            "  # Create a browser compartment with Wayland, GPU, audio, and filtered D-Bus",
             "  bui compartment create chrome --policy browser --color orange",
+            "",
+            "  # Clone host google-chrome.desktop into ~/.local/share/applications/bui-chrome-google-chrome.desktop",
+            "  # (appears in your app menu as 'Google Chrome [chrome]' with an orange-badged icon, Exec=bui-launch chrome ...)",
             "  bui desktop add chrome google-chrome.desktop",
             "",
-            "  # Run a quick ephemeral command with a profile (in-memory home)",
+            "  # Run a quick one-off command using a profile with an ephemeral in-memory home",
             "  bui --profile untrusted -- bash",
-            "",
-            "  # Open the interactive policy TUI for a one-off command",
-            "  bui -- /bin/bash",
         ]
         return "\n".join(lines) + "\n"
 
@@ -207,7 +214,6 @@ def create_parser() -> argparse.ArgumentParser:
     parser.add_argument("--detach", "-d", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--no-pty", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--quiet", "-q", action="store_true", help=argparse.SUPPRESS)
-    parser.add_argument("--enable-join", action="store_true", help=argparse.SUPPRESS)
 
     parser.add_argument("--list-profiles", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--clean", action="store_true", help=argparse.SUPPRESS)
@@ -243,6 +249,9 @@ def parse_args() -> ParsedArgs:
         subcmd = bui_args[0]
         if subcmd == "compartment":
             handle_compartment_command(bui_args[1:])
+            sys.exit(0)
+        if subcmd == "profile":
+            handle_profile_command(bui_args[1:])
             sys.exit(0)
         if subcmd == "desktop":
             handle_desktop_command(bui_args[1:])
@@ -293,12 +302,6 @@ def parse_args() -> ParsedArgs:
         parser.print_help()
         sys.exit(0)
 
-    if needs_shell_wrap(command):
-        if len(command) == 1:
-            command = ["/bin/bash", "-c", command[0]]
-        else:
-            command = ["/bin/bash", "-c", shlex.join(command)]
-
     bind_paths = [Path(p).expanduser().resolve() for p in args.bind]
     bind_rw_paths = [Path(p).expanduser().resolve() for p in args.bind_rw]
 
@@ -314,7 +317,6 @@ def parse_args() -> ParsedArgs:
         detach=args.detach,
         use_pty=not args.no_pty,
         quiet=args.quiet,
-        enable_join=args.enable_join,
     )
 
 
@@ -353,8 +355,6 @@ def main() -> None:
             "use_pty": args.use_pty,
             "quiet": args.quiet,
         }
-        if args.enable_join:
-            comp_kwargs["enable_join"] = True
         run_compartment_command(**comp_kwargs)  # type: ignore[arg-type]
         return
 
@@ -371,8 +371,6 @@ def main() -> None:
             "quiet": args.quiet,
             "execute_fn": execute_sandbox,
         }
-        if args.enable_join:
-            prof_kwargs["enable_join"] = True
         run_profile_command(**prof_kwargs)  # type: ignore[arg-type]
         return
 

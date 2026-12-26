@@ -74,7 +74,7 @@ bind_opt_apps = _named("bind_opt_apps", UIField(
 ))
 
 protect_git = _named("protect_git", UIField(
-    bool, False, "opt-protect-git",
+    bool, True, "opt-protect-git",
     "Protect .git/config & hooks",
     "Overlay .git/config and .git/hooks read-only on RW mounts to block host git hook traps",
 ))

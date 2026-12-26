@@ -169,24 +169,45 @@ def _add_user_files(manager: VirtualFileManager, config: "SandboxConfig") -> Non
 
 
 def _add_seccomp_filter(manager: VirtualFileManager, config: "SandboxConfig") -> None:
-    """Add seccomp BPF filter if enabled and available."""
-    base_enabled = config._isolation_group.get("enable_seccomp")
-    strict_enabled = config._isolation_group.get("seccomp_strict")
+    """Add seccomp BPF filter if enabled; fail closed if libseccomp is unavailable (#168)."""
+    base_enabled = bool(config._isolation_group.get("enable_seccomp"))
+    strict_enabled = bool(config._isolation_group.get("seccomp_strict"))
 
     if not base_enabled and not strict_enabled:
         return
 
-    from bui.core.seccomp_filter import BLOCKED_SYSCALLS_BASE, BLOCKED_SYSCALLS_STRICT, check_seccomp, generate_seccomp_filter
+    from bui.core.seccomp_filter import (
+        BLOCKED_SYSCALLS_BASE,
+        BLOCKED_SYSCALLS_STRICT,
+        SeccompError,
+        check_seccomp,
+        generate_seccomp_filter,
+        get_seccomp_status,
+    )
 
     if not check_seccomp():
-        return
+        _, hint = get_seccomp_status()
+        manager.cleanup()
+        raise SeccompError(
+            "Seccomp syscall filtering is enabled, but libseccomp Python bindings are "
+            f"not available. Install with: {hint} (or disable seccomp in the profile)."
+        )
 
     blocked: list[str] = []
     if base_enabled:
-        blocked.extend(BLOCKED_SYSCALLS_BASE)
+        disable_userns = bool(config._isolation_group.get("disable_userns"))
+        for sc in BLOCKED_SYSCALLS_BASE:
+            # Allow chroot only when nested user namespaces are explicitly enabled
+            # (required by Chromium/Electron's internal namespace renderer sandbox).
+            if sc == "chroot" and not disable_userns:
+                continue
+            blocked.append(sc)
     if strict_enabled:
         blocked.extend(BLOCKED_SYSCALLS_STRICT)
 
     bpf_data = generate_seccomp_filter(blocked=blocked)
-    if bpf_data:
-        manager.add_binary_file(bpf_data, "/seccomp.bpf", "Seccomp syscall filter")
+    if not bpf_data:
+        manager.cleanup()
+        raise SeccompError("Failed to generate seccomp BPF filter.")
+
+    manager.add_binary_file(bpf_data, "/seccomp.bpf", "Seccomp syscall filter")

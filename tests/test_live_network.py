@@ -76,19 +76,26 @@ def test_offline_profile_blocks_host_listeners(
 
     results = []
 
-    def run_without_terminal(cmd, seccomp_fd=None):
+    def run_without_terminal(cmd, seccomp_fd=None, extra_pass_fds=(), on_spawn=None):
         # Exercise real dispatch, argument generation, virtual files and seccomp;
         # replace only terminal transport to bound execution time and capture output.
+        pass_fds = tuple(
+            fd for fd in ((seccomp_fd,) if seccomp_fd is not None else ()) + extra_pass_fds
+            if fd is not None
+        )
         try:
             result = subprocess.run(
                 cmd, capture_output=True, text=True, timeout=15,
-                pass_fds=() if seccomp_fd is None else (seccomp_fd,),
+                pass_fds=pass_fds,
             )
             results.append(result)
             return result.returncode
         finally:
-            if seccomp_fd is not None:
-                os.close(seccomp_fd)
+            for fd in pass_fds:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
 
     monkeypatch.setattr("bui.core.command_execution._run_with_pty", run_without_terminal)
     profile = Profile(tmp_path / "network.json")
@@ -117,7 +124,7 @@ print("CONNECTED" if connected else "ISOLATED", flush=True)
 
         # Keep all generated files in pytest's disposable directory.
         with monkeypatch.context() as scoped:
-            scoped.setattr("virtual_files.tempfile.tempdir", str(tmp_path))
+            scoped.setattr("bui.core.virtual_files.tempfile.tempdir", str(tmp_path))
             vfiles = create_virtual_files(loaded)
         with pytest.raises(SystemExit) as exc:
             execute_sandbox(

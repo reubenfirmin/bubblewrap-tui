@@ -40,6 +40,58 @@ def prepare_seccomp_fd(cmd: list[str], file_map: dict[str, str] | None) -> tuple
     return new_cmd, fd
 
 
+def prepare_secrets_fd(cmd: list[str]) -> tuple[list[str], int | None]:
+    """Upgrade ``--ro-bind <host> /run/bui-secrets.env`` to one-shot ``--perms 0600 --file FD``.
+
+    Copying secrets via ``--file`` places them in a private regular file inside
+    the sandbox's tmpfs so the launcher wrapper can ``rm -f`` it immediately
+    after sourcing, leaving zero secrets file on disk for the lifetime of the
+    sandbox.
+    """
+    from bui.core.compartments.secrets import SANDBOX_SECRETS_PATH
+
+    sep = cmd.index("--") if "--" in cmd else len(cmd)
+    for i in range(sep - 2):
+        if cmd[i] == "--ro-bind" and cmd[i + 2] == SANDBOX_SECRETS_PATH:
+            host_path = cmd[i + 1]
+            fd = os.open(host_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            os.set_inheritable(fd, True)
+            new_cmd = [
+                *cmd[:i],
+                "--perms",
+                "0600",
+                "--file",
+                str(fd),
+                SANDBOX_SECRETS_PATH,
+                *cmd[i + 3 :],
+            ]
+            return new_cmd, fd
+    return cmd, None
+
+
+def redact_command_for_log(cmd: Sequence[str]) -> list[str]:
+    """Return a copy of ``cmd`` with ``--setenv`` / ``--bind-env`` values redacted."""
+    tokens = list(cmd)
+    out: list[str] = []
+    sep = tokens.index("--") if "--" in tokens else len(tokens)
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if i < sep and tok == "--setenv" and i + 2 < sep:
+            out.extend(["--setenv", tokens[i + 1], "<redacted>"])
+            i += 3
+            continue
+        if i < sep and tok == "--bind-env" and i + 1 < sep:
+            spec = tokens[i + 1]
+            key = spec.split("=", 1)[0] if "=" in spec else spec
+            out.extend(["--bind-env", f"{key}=<redacted>"])
+            i += 2
+            continue
+        out.append(tok)
+        i += 1
+    return out
+
+
 def _get_descendants(pid: int) -> list[int]:
     """Get all descendant PIDs of ``pid`` in deepest-first order."""
     from bui.core.runtime.inspector import _collect_descendant_pids
@@ -355,14 +407,16 @@ def _format_exit_status(rc: int) -> str:
 
 
 def _read_log_snippet(log_path: Path, offset: int, *, max_lines: int = 8) -> str:
-    """Read lines written to ``log_path`` since ``offset``."""
+    """Read lines written to ``log_path`` since ``offset``, sanitized for host terminals."""
+    from bui.core.fileutils import sanitize_terminal_text
+
     try:
         with log_path.open("rb") as f:
             f.seek(max(0, offset))
             chunk = f.read(16384)
     except OSError:
         return ""
-    text = chunk.decode("utf-8", errors="replace").strip()
+    text = sanitize_terminal_text(chunk.decode("utf-8", errors="replace"), preserve_newlines=True).strip()
     if not text:
         return ""
     lines = [line for line in text.splitlines() if line.strip()]
@@ -402,7 +456,7 @@ def _run_detached(
     if log_path is not None and not any(
         line.startswith(("[bui] exec:", "[bui] pasta:")) for line in details_lines
     ):
-        details_lines.append(f"[bui] exec: {shlex.join(cmd)}")
+        details_lines.append(f"[bui] exec: {shlex.join(redact_command_for_log(cmd))}")
 
     log_fd: int | None = None
     log_offset = 0

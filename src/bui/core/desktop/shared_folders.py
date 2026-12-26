@@ -19,7 +19,7 @@ from pathlib import Path
 
 from bui.core.compartments import get_compartment_dir
 from bui.core.detection import RuntimeDirError, get_runtime_dir
-from bui.core.fileutils import safe_rmtree
+from bui.core.fileutils import chmod_nofollow, safe_rmtree
 
 SANDBOX_SHARED_DIR = "/home/sandbox/shared"
 
@@ -88,6 +88,12 @@ class SharedFolderBridge:
     and revoking (removing) them later without restarting the sandbox. Copies
     never follow symlinks pointing outside the source tree and never expose
     the original host directory directly unless explicitly intended.
+
+    Security note: setting ``readonly=True`` marks staged copies non-writable
+    (``chmod a-w``) as an advisory safeguard against accidental edits, but
+    because the sandboxed user owns files inside ``~/shared``, a malicious
+    process can ``chmod u+w`` its own copy (originals on the host are untouched).
+    For kernel-enforced read-only mounts, use ``--bind`` or ``xdg-document-portal``.
     """
 
     def __init__(self, compartment_name: str, *, base_dir: Path | None = None) -> None:
@@ -123,10 +129,7 @@ class SharedFolderBridge:
         else:
             shutil.copy2(src, dest, follow_symlinks=False)
             if readonly:
-                try:
-                    os.chmod(dest, 0o444)
-                except OSError:
-                    pass
+                chmod_nofollow(dest, lambda m: m & ~0o222)
         return dest
 
     def unshare_path(self, name: str) -> bool:
@@ -146,18 +149,39 @@ class SharedFolderBridge:
 
     @staticmethod
     def _chmod_readonly(root_dir: Path) -> None:
-        for root, dirs, files in os.walk(root_dir, topdown=False, followlinks=False):
-            rp = Path(root)
-            for f in files:
-                fp = rp / f
-                if not fp.is_symlink():
-                    try:
-                        st = fp.lstat()
-                        os.chmod(fp, st.st_mode & ~0o222)
-                    except OSError:
-                        pass
+        """Remove write bits bottom-up using ``O_NOFOLLOW`` + ``fchmod`` to avoid symlink races."""
+        o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+        o_directory = getattr(os, "O_DIRECTORY", 0)
+
+        def _walk_fd(parent_fd: int, name: str) -> None:
             try:
-                st = rp.lstat()
-                os.chmod(rp, st.st_mode & ~0o222)
+                dfd = os.open(name, os.O_RDONLY | o_directory | o_nofollow, dir_fd=parent_fd)
             except OSError:
-                pass
+                return
+            try:
+                for entry in os.listdir(dfd):
+                    try:
+                        est = os.lstat(entry, dir_fd=dfd)
+                    except OSError:
+                        continue
+                    mode = est.st_mode
+                    if (mode & 0o170000) == 0o040000:  # directory
+                        _walk_fd(dfd, entry)
+                    elif (mode & 0o170000) == 0o100000:  # regular file
+                        chmod_nofollow(entry, lambda m: m & ~0o222, dir_fd=dfd)
+                try:
+                    cur = os.fstat(dfd).st_mode & 0o7777
+                    os.fchmod(dfd, cur & ~0o222)
+                except OSError:
+                    pass
+            finally:
+                os.close(dfd)
+
+        try:
+            parent_fd = os.open(str(root_dir.parent), os.O_RDONLY | o_directory)
+        except OSError:
+            return
+        try:
+            _walk_fd(parent_fd, root_dir.name)
+        finally:
+            os.close(parent_fd)

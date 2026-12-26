@@ -1,7 +1,7 @@
 """Typed runtime bindings injected into a sandbox invocation at launch time.
 
 Separates ephemeral per-launch runtime resources (filtered D-Bus proxy socket,
-Wayland wp_security_context_v1 socket, optional namespace join helper) from
+Wayland wp_security_context_v1 socket, per-compartment secrets file) from
 static virtual files (``/etc/passwd``, ``/etc/group``, ``/seccomp.bpf``).
 """
 
@@ -19,7 +19,5 @@ class RuntimeBindings:
     wayland_security_socket: str | None = None
     wayland_sandbox_path: str | None = None
     wayland_display_name: str | None = None
-    join_dir: str | None = None
-    join_helper: str | None = None
     secrets_file: str | None = None
     secrets_keys: list[str] | None = None

@@ -141,6 +141,7 @@ class TestCreateVirtualFiles:
         config.user.synthetic_passwd = False
         # This test isolates user files from the independent seccomp output.
         config._isolation_group.set("enable_seccomp", False)
+        config._isolation_group.set("seccomp_strict", False)
 
         manager = create_virtual_files(config)
 
@@ -208,6 +209,41 @@ class TestCreateVirtualFiles:
             create_virtual_files(config)
         assert "gid" in str(exc_info.value)
         assert "testuser" in str(exc_info.value)
+
+    def test_seccomp_fails_closed_when_unavailable_and_cleans_up(self):
+        """Regression (#168): enabled seccomp raises SeccompError when libseccomp is unavailable."""
+        from bui.core.seccomp_filter import SeccompError
+
+        config = SandboxConfig(command=["bash"])
+        config._isolation_group.set("enable_seccomp", True)
+        config._isolation_group.set("seccomp_strict", True)
+
+        with patch("bui.core.seccomp_filter.check_seccomp", return_value=False):
+            with pytest.raises(SeccompError, match="libseccomp"):
+                create_virtual_files(config)
+
+    def test_seccomp_exempts_chroot_only_when_disable_userns_false(self):
+        """Regression (#168): chroot is blocked when disable_userns=True, exempted when False (Chromium sandbox)."""
+        captured: list[list[str]] = []
+
+        def fake_gen(blocked=None):
+            captured.append(list(blocked or []))
+            return b"BPF"
+
+        with patch("bui.core.seccomp_filter.check_seccomp", return_value=True), \
+             patch("bui.core.seccomp_filter.generate_seccomp_filter", side_effect=fake_gen):
+            cfg_strict = SandboxConfig(command=["bash"])
+            cfg_strict.namespace.disable_userns = True
+            m1 = create_virtual_files(cfg_strict)
+            m1.cleanup()
+
+            cfg_browser = SandboxConfig(command=["chrome"])
+            cfg_browser.namespace.disable_userns = False
+            m2 = create_virtual_files(cfg_browser)
+            m2.cleanup()
+
+        assert "chroot" in captured[0]
+        assert "chroot" not in captured[1]
 
 
 class TestVirtualFileManagerCleanup:

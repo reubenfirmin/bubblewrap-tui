@@ -699,3 +699,33 @@ class TestInputNewlineSanitization:
             await pilot.pause()
             pairs = dialog._get_env_pairs()
             assert pairs == [("FOO", "barbaz")]
+
+
+class TestSafeDefaultsTuiSync:
+    """Fresh TUI launch must sync widgets and visibility to safe defaults."""
+
+    @pytest.mark.asyncio
+    async def test_fresh_tui_syncs_unprivileged_uid_and_cleared_env(self):
+        from textual.containers import Container
+
+        app = BubblewrapTUI(command=["bash"])
+        async with app.run_test() as pilot:
+            await pilot.pause()
+
+            uid_input = app.query_one("#opt-uid", Input)
+            gid_input = app.query_one("#opt-gid", Input)
+            uid_box = app.query_one("#uid-gid-options", Container)
+            env_grid = app.query_one(css(ids.ENV_GRID_SCROLL))
+
+            assert app.config.user.unshare_user is True
+            assert uid_input.value == "1000"
+            assert gid_input.value == "1000"
+            assert not uid_box.has_class("hidden")
+            assert app.config.environment.clear_env is True
+            assert env_grid.has_class("hidden")
+            assert "PATH" in app.config.environment.custom_env_vars
+
+            # Syncing UI back to config must preserve 1000:1000 instead of resetting to 0:0
+            app._sync_config_from_ui()
+            assert app.config.user.uid == 1000
+            assert app.config.user.gid == 1000

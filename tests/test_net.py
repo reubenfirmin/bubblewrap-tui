@@ -204,7 +204,9 @@ class TestGenerateIptablesRules:
         assert any("-j DROP" in r and "-d" not in r for r in v4)
 
     def test_blacklist_does_not_add_drop_all(self):
-        """Blacklist mode doesn't add final DROP rule."""
+        """Blacklist mode blocks listed CIDRs without catch-all DROP; blocks external DNS/DoT when proxy/alias active."""
+        from bui.core.net.dns_forward import DNSForwarding
+
         nf = NetworkFilter(
             ip_filter=IPFilter(
                 mode=FilterMode.BLACKLIST,
@@ -212,9 +214,20 @@ class TestGenerateIptablesRules:
             ),
         )
         v4, v6 = generate_iptables_rules(nf)
-        # Should have DROP rule for the CIDR, but not catch-all DROP
-        drop_rules = [r for r in v4 if "-j DROP" in r]
-        assert all("-d" in r for r in drop_rules)
+        # No unconditional catch-all DROP
+        assert "iptables -A OUTPUT -j DROP" not in v4
+        assert "ip6tables -A OUTPUT -j DROP" not in v6
+        # Without DNS proxy or pasta DNS forwarding aliases, unmarked port 53 is not dropped
+        assert "iptables -A OUTPUT -p udp --dport 53 -m mark ! --mark 0x53 -j DROP" not in v4
+
+        # With pasta DNS forwarding aliases (standard runtime), external DNS (:53 without 0x53) and DoT (:853) ARE dropped (#167)
+        dns_fwd = DNSForwarding(servers=(("169.254.53.53", "127.0.0.53"), ("fd00::53", "::1")))
+        v4_fwd, v6_fwd = generate_iptables_rules(nf, dns_forwarding=dns_fwd)
+        assert "iptables -A OUTPUT -j DROP" not in v4_fwd
+        assert "iptables -A OUTPUT -p udp --dport 53 -m mark ! --mark 0x53 -j DROP" in v4_fwd
+        assert "iptables -A OUTPUT -p tcp --dport 53 -m mark ! --mark 0x53 -j DROP" in v4_fwd
+        assert "iptables -A OUTPUT -p tcp --dport 853 -j DROP" in v4_fwd
+        assert "ip6tables -A OUTPUT -p tcp --dport 853 -j DROP" in v6_fwd
 
     def test_whitelist_ip_adds_accept(self):
         """Whitelist IP adds ACCEPT rule."""
@@ -249,10 +262,8 @@ class TestGenerateIptablesRules:
         v4, v6 = generate_iptables_rules(nf)
         assert any("2001:db8::/32" in r for r in v6)
 
-    def test_hostname_filtering_uses_dns_proxy(self):
-        """Hostname filtering uses DNS proxy, not iptables IP rules."""
-        # With DNS proxy active, hostname filtering is handled at DNS layer
-        # so no IP-based iptables rules should be generated for hostnames
+    def test_hostname_filtering_uses_dns_proxy_and_dynamic_allowlist(self):
+        """Hostname whitelist enforces BUI_DNS_ALLOW + default-DROP (Option 1A, #167)."""
         nf = NetworkFilter(
             hostname_filter=HostnameFilter(
                 mode=FilterMode.WHITELIST,
@@ -260,11 +271,37 @@ class TestGenerateIptablesRules:
             ),
         )
         v4, v6 = generate_iptables_rules(nf)
-        # DNS proxy handles filtering, so no hostname IPs in iptables
-        # Only loopback/established rules should exist
+        # No static pre-resolved IP; uses dynamic BUI_DNS_ALLOW chain + default-DROP
         assert not any("93.184.216.34" in r for r in v4)
-        # Should have basic rules (loopback, DNS)
-        assert any("lo" in r for r in v4)
+        assert "iptables -A OUTPUT -j BUI_DNS_ALLOW" in v4
+        assert v4[-1] == "iptables -A OUTPUT -j DROP"
+        assert "ip6tables -A OUTPUT -j BUI_DNS_ALLOW" in v6
+        assert v6[-1] == "ip6tables -A OUTPUT -j DROP"
+
+    def test_empty_hostname_whitelist_fails_closed_even_with_forced_dns_proxy(self):
+        """Regression (#167): empty hostname whitelist must drop all egress even under live control."""
+        nf = NetworkFilter(
+            hostname_filter=HostnameFilter(mode=FilterMode.WHITELIST, hosts=[]),
+        )
+        v4, v6 = generate_iptables_rules(nf, force_dns_proxy=True)
+        assert v4[-1] == "iptables -A OUTPUT -j DROP"
+        assert v6[-1] == "ip6tables -A OUTPUT -j DROP"
+
+    def test_init_script_quotes_binary_paths_and_creates_custom_chains(self):
+        """Regression (#167): iptables paths with spaces/metacharacters are shell-quoted."""
+        nf = NetworkFilter(
+            hostname_filter=HostnameFilter(mode=FilterMode.WHITELIST, hosts=["example.com"]),
+        )
+        script = generate_init_script(
+            nf,
+            "/opt/my bin/iptables;id",
+            "/opt/my bin/ip6tables",
+            is_multicall=False,
+        )
+        assert "'/opt/my bin/iptables;id'" in script
+        assert "'/opt/my bin/ip6tables'" in script
+        assert "-N BUI_KILLSWITCH" in script
+        assert "-N BUI_DNS_ALLOW" in script
 
 
 class TestGenerateInitScript:

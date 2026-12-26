@@ -250,8 +250,14 @@ def find_gpu_paths() -> tuple[list[str], list[str]]:
     return dev_paths, sys_ro_paths
 
 
-def detect_audio_server() -> AudioServerInfo:
-    """Detect PipeWire and/or PulseAudio sockets in XDG_RUNTIME_DIR."""
+def detect_audio_server(*, include_pipewire_raw: bool = False) -> AudioServerInfo:
+    """Detect PulseAudio (default) and optional raw PipeWire sockets in XDG_RUNTIME_DIR.
+
+    By default only ``pulse/native`` (provided by PipeWire's ``pipewire-pulse``
+    compatibility daemon or PulseAudio) is exposed. Raw ``pipewire-0`` grants
+    unrestricted PipeWire manager/graph/camera/microphone control and requires
+    explicit opt-in via ``include_pipewire_raw=True``.
+    """
     info = AudioServerInfo()
     try:
         runtime_dir = get_runtime_dir()
@@ -261,10 +267,11 @@ def detect_audio_server() -> AudioServerInfo:
     has_pipewire = False
     has_pulse = False
 
-    pw_sock = runtime_dir / "pipewire-0"
-    if pw_sock.exists():
-        has_pipewire = True
-        info.paths.append(str(pw_sock))
+    if include_pipewire_raw:
+        pw_sock = runtime_dir / "pipewire-0"
+        if pw_sock.exists():
+            has_pipewire = True
+            info.paths.append(str(pw_sock))
 
     pulse_sock = runtime_dir / "pulse" / "native"
     if pulse_sock.exists():
@@ -452,7 +459,9 @@ def bind_command_executable(
             bind_target = bundle_dir
 
     if not is_path_covered(bind_target, config.bound_dirs):
-        config.bound_dirs.append(BoundDirectory(path=bind_target, readonly=True))
+        config.bound_dirs.append(
+            BoundDirectory(path=bind_target, readonly=True, layer_after_overlays=True)
+        )
     config.command[0] = str(resolved_path)
 
 

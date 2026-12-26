@@ -2,19 +2,86 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
+import re
 import shutil
+import stat
 import tempfile
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
+
+
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b(?:"
+    r"\[[0-?]*[ -/]*[@-~]"  # CSI sequences
+    r"|\][^\x07\x1b]*(?:\x07|\x1b\\)"  # OSC sequences (BEL or ST terminated)
+    r"|[PX^_].*?(?:\x1b\\|$)"  # DCS/SOS/PM/APC sequences
+    r"|[@-Z\\-_]"  # 2-byte Fe/Fp/Fs sequences
+    r")",
+    re.DOTALL,
+)
+_CTRL_KEEP_NL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+_CTRL_ALL_RE = re.compile(r"[\x00-\x08\x0a-\x1f\x7f-\x9f]")
+
+
+def sanitize_terminal_text(text: str, *, preserve_newlines: bool = False) -> str:
+    """Strip ANSI/OSC/CSI escape sequences and C0/C1 control characters from untrusted text.
+
+    Prevents sandboxed processes from injecting terminal escape sequences (such as
+    OSC 52 clipboard writes, title changes, or CSI screen manipulation) when host
+    CLI/TUI commands display process cmdlines, DNS queries, audit hostnames, or logs.
+    """
+    if not text:
+        return ""
+    cleaned = _ANSI_ESCAPE_RE.sub("", text)
+    if preserve_newlines:
+        cleaned = cleaned.replace("\r\n", "\n").replace("\r", "\n")
+        return _CTRL_KEEP_NL_RE.sub("", cleaned)
+    return _CTRL_ALL_RE.sub(" ", cleaned)
 
 
 def utc_now_iso() -> str:
     """Return current UTC timestamp in ISO-8601 format (second precision)."""
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def ensure_private_dir(path: Path) -> Path:
+    """Create or verify a user-owned, non-symlink directory with mode ``0o700``.
+
+    Raises:
+        PermissionError: If ``path`` is a symlink, not a directory, or owned by
+            another user.
+    """
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise PermissionError(f"Refusing to use non-directory/symlink runtime path: {path}")
+    if st.st_uid != os.getuid():
+        raise PermissionError(f"Refusing to use runtime directory owned by another user: {path}")
+    if stat.S_IMODE(st.st_mode) & 0o077:
+        fd = os.open(str(path), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fchmod(fd, 0o700)
+        finally:
+            os.close(fd)
+    return path
+
+
+def get_private_runtime_fallback_dir(subdir: str) -> Path:
+    """Return a private ``0o700`` fallback runtime dir under ``$XDG_STATE_HOME/bui/runtime``.
+
+    Avoids predictable shared ``/tmp/bui-*-<uid>`` directories that another local
+    user could pre-create on multi-user hosts.
+    """
+    xdg_state = os.environ.get("XDG_STATE_HOME")
+    state_root = Path(xdg_state) if xdg_state else (Path.home() / ".local" / "state")
+    bui_state = ensure_private_dir(state_root / "bui")
+    rt_root = ensure_private_dir(bui_state / "runtime")
+    return ensure_private_dir(rt_root / subdir)
 
 
 def write_file_atomic(path: Path, content: str, mode: int) -> None:
@@ -52,67 +119,213 @@ def atomic_write_json(path: Path, data: dict[str, Any], mode: int = 0o600) -> No
         raise
 
 
-def safe_rmtree(path: Path) -> None:
-    """Remove a file, symlink, or directory tree without following symlinks outside it.
+def chmod_nofollow(
+    target: Path | str,
+    mode_fn: Callable[[int], int],
+    *,
+    dir_fd: int | None = None,
+) -> bool:
+    """Change permissions on a non-symlink file/dir without TOCTOU symlink races.
 
-    Ensures owner rwx permissions on real directories (and owner rw on real files)
-    before deletion so read-only trees created inside a sandbox can always be removed.
+    Pins the inode using ``O_NOFOLLOW`` (falling back to ``O_PATH | O_NOFOLLOW``
+    + ``/proc/self/fd/<fd>`` for ``0o000`` entries) so a concurrent symlink swap
+    cannot redirect ``chmod`` outside the target tree.
+
+    Returns True if permissions were updated or already satisfied, False if skipped.
     """
-    if not path.exists() and not path.is_symlink():
-        return
-    if path.is_symlink() or path.is_file():
-        if not path.is_symlink():
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_nonblock = getattr(os, "O_NONBLOCK", 0)
+    o_path = getattr(os, "O_PATH", 0)
+
+    try:
+        fd = os.open(str(target), os.O_RDONLY | o_nofollow | o_nonblock, dir_fd=dir_fd)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOENT):
+            return False
+        if exc.errno == errno.EACCES and o_path:
+            # Handle mode-000 files/dirs without following symlinks via O_PATH
             try:
-                os.chmod(path, 0o600)
+                pfd = os.open(str(target), o_path | o_nofollow, dir_fd=dir_fd)
             except OSError:
-                pass
-        path.unlink()
+                return False
+            try:
+                st = os.fstat(pfd)
+                if stat.S_ISLNK(st.st_mode):
+                    return False
+                new_mode = mode_fn(stat.S_IMODE(st.st_mode))
+                if new_mode != stat.S_IMODE(st.st_mode):
+                    os.chmod(f"/proc/self/fd/{pfd}", new_mode)
+                return True
+            except OSError:
+                return False
+            finally:
+                os.close(pfd)
+        return False
+
+    try:
+        st = os.fstat(fd)
+        if stat.S_ISLNK(st.st_mode):
+            return False
+        cur_mode = stat.S_IMODE(st.st_mode)
+        new_mode = mode_fn(cur_mode)
+        if new_mode != cur_mode:
+            os.fchmod(fd, new_mode)
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def _safe_rmtree_fd(parent_fd: int, name: str) -> None:
+    """Recursively unlink ``name`` under ``parent_fd`` without following symlinks."""
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_directory = getattr(os, "O_DIRECTORY", 0)
+
+    try:
+        st = os.lstat(name, dir_fd=parent_fd)
+    except FileNotFoundError:
         return
 
-    for root, dirs, files in os.walk(path, topdown=True, followlinks=False):
-        root_path = Path(root)
+    if not stat.S_ISDIR(st.st_mode):
+        if stat.S_ISREG(st.st_mode):
+            chmod_nofollow(name, lambda m: m | 0o600, dir_fd=parent_fd)
+        os.unlink(name, dir_fd=parent_fd)
+        return
+
+    # Ensure directory is readable/searchable/writable before descending (without following symlinks)
+    chmod_nofollow(name, lambda m: m | 0o700, dir_fd=parent_fd)
+
+    dfd = os.open(name, os.O_RDONLY | o_directory | o_nofollow, dir_fd=parent_fd)
+    try:
+        for entry in os.listdir(dfd):
+            _safe_rmtree_fd(dfd, entry)
+    finally:
+        os.close(dfd)
+
+    os.rmdir(name, dir_fd=parent_fd)
+
+
+def safe_rmtree(path: Path) -> None:
+    """Remove a file, symlink, or directory tree without TOCTOU symlink races.
+
+    Uses ``dir_fd`` + ``O_NOFOLLOW`` traversal and ``fchmod`` so a concurrent
+    process inside a live compartment cannot swap a file/dir for a symlink to
+    redirect ``chmod`` or deletion outside ``path``.
+    """
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        if stat.S_ISREG(st.st_mode):
+            chmod_nofollow(path, lambda m: m | 0o600)
+        path.unlink(missing_ok=True)
+        return
+
+    parent_fd = os.open(str(path.parent), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        _safe_rmtree_fd(parent_fd, path.name)
+    finally:
+        os.close(parent_fd)
+
+
+_TMP_PREFIX_RE = re.compile(r"(bui-(?:net|audit|vfiles|dbus)-[^/\s\x00]+)")
+
+
+def _collect_active_temp_dir_names(
+    *,
+    running_dir: Path | None = None,
+    proc_root: Path = Path("/proc"),
+) -> set[str]:
+    """Return basenames of ``/tmp/bui-*`` directories currently used by live sandboxes."""
+    active: set[str] = set()
+    try:
+        from bui.core.runtime.inspector import get_instance_pids
+        from bui.core.runtime.registry import list_running_instances
+
+        instances = list_running_instances(
+            prune_stale=False,
+            running_dir=running_dir,
+            proc_root=proc_root,
+        )
+    except Exception:
+        return active
+
+    for inst in instances:
+        for sock_str in (inst.dbus_proxy_socket, inst.net_control_socket):
+            if sock_str:
+                for m in _TMP_PREFIX_RE.finditer(sock_str):
+                    active.add(m.group(1))
+        for bd in inst.bound_dirs:
+            p = str(bd.get("path", ""))
+            for m in _TMP_PREFIX_RE.finditer(p):
+                active.add(m.group(1))
         try:
-            st = root_path.lstat()
-            if st.st_mode & 0o700 != 0o700:
-                os.chmod(root_path, (st.st_mode & 0o7777) | 0o700)
-        except OSError:
-            pass
-        for name in files:
-            fp = root_path / name
-            if not fp.is_symlink():
-                try:
-                    fst = fp.lstat()
-                    if fst.st_mode & 0o600 != 0o600:
-                        os.chmod(fp, (fst.st_mode & 0o7777) | 0o600)
-                except OSError:
-                    pass
-        # Never descend into symlinked directories
-        dirs[:] = [d for d in dirs if not (root_path / d).is_symlink()]
-
-    shutil.rmtree(path)
+            pids = get_instance_pids(inst, proc_root=proc_root)
+        except Exception:
+            pids = [inst.root_pid]
+        for pid in pids:
+            try:
+                raw_cmd = (proc_root / str(pid) / "cmdline").read_bytes()
+                text = raw_cmd.decode("utf-8", errors="ignore")
+                for m in _TMP_PREFIX_RE.finditer(text):
+                    active.add(m.group(1))
+            except OSError:
+                continue
+    return active
 
 
-def clean_temp_files() -> None:
-    """Remove temporary bui runtime directories from /tmp."""
+def clean_temp_files(
+    *,
+    tmp_dir: Path | None = None,
+    running_dir: Path | None = None,
+    proc_root: Path = Path("/proc"),
+) -> None:
+    """Remove stale, user-owned temporary bui runtime directories from /tmp.
+
+    Skips symlinks, foreign-owned entries, and any directory currently in use
+    by a live registered sandbox instance.
+    """
     removed = 0
+    skipped_active = 0
     errors = 0
 
-    tmp_dir = Path(tempfile.gettempdir())
-    for pattern in ("bui-net-*", "bui-audit-*", "bui-vfiles-*", "bui-dbus-*"):
-        for item in tmp_dir.glob(pattern):
-            if item.is_dir():
-                try:
-                    shutil.rmtree(item)
-                    print(f"  Removed: {item}")
-                    removed += 1
-                except OSError as e:
-                    print(f"  Error removing {item}: {e}")
-                    errors += 1
+    target_tmp = tmp_dir if tmp_dir is not None else Path(tempfile.gettempdir())
+    my_uid = os.getuid()
+    active_names = _collect_active_temp_dir_names(running_dir=running_dir, proc_root=proc_root)
 
-    if removed == 0 and errors == 0:
+    for pattern in ("bui-net-*", "bui-audit-*", "bui-vfiles-*", "bui-dbus-*"):
+        for item in sorted(target_tmp.glob(pattern)):
+            try:
+                st = os.lstat(item)
+            except OSError:
+                continue
+            # Never touch symlinks, non-directories, or entries owned by other users
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                continue
+            if st.st_uid != my_uid:
+                continue
+            if item.name in active_names:
+                print(f"  Skipped (in use): {item}")
+                skipped_active += 1
+                continue
+            try:
+                safe_rmtree(item)
+                print(f"  Removed: {item}")
+                removed += 1
+            except OSError as e:
+                print(f"  Error removing {item}: {e}")
+                errors += 1
+
+    if removed == 0 and errors == 0 and skipped_active == 0:
         print("No temporary files found.")
     else:
-        print(f"\nCleaned up {removed} temporary director{'y' if removed == 1 else 'ies'}.")
+        if removed:
+            print(f"\nCleaned up {removed} temporary director{'y' if removed == 1 else 'ies'}.")
+        elif skipped_active:
+            print(f"\nNo stale temporary files removed ({skipped_active} active).")
         if errors:
             print(f"Failed to remove {errors} director{'y' if errors == 1 else 'ies'}.")
 

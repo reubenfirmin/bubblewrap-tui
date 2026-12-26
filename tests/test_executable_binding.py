@@ -181,17 +181,24 @@ def test_executable_runs_without_implicit_sibling_access(
     profile.save(config)
     results = []
 
-    def run_without_terminal(cmd, seccomp_fd=None):
+    def run_without_terminal(cmd, seccomp_fd=None, extra_pass_fds=(), on_spawn=None):
+        pass_fds = tuple(
+            fd for fd in ((seccomp_fd,) if seccomp_fd is not None else ()) + extra_pass_fds
+            if fd is not None
+        )
         try:
             result = subprocess.run(
                 cmd, capture_output=True, text=True, timeout=15,
-                pass_fds=() if seccomp_fd is None else (seccomp_fd,),
+                pass_fds=pass_fds,
             )
             results.append(result)
             return result.returncode
         finally:
-            if seccomp_fd is not None:
-                os.close(seccomp_fd)
+            for fd in pass_fds:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
 
     monkeypatch.setattr("bui.core.command_execution._run_with_pty", run_without_terminal)
     expected = "blocked" if grant == "none" else "allowed"

@@ -157,7 +157,7 @@ class AddShimModal(ModalScreen[dict[str, Any] | None]):
             yield Input(placeholder="e.g., pi, /usr/bin/node, /home/sandbox/.deno/bin/deno", id="shim-target-input")
             yield Label("Custom shim name (optional):", classes="modal-label")
             yield Input(placeholder="Defaults to binary name (e.g., pi-work)", id="shim-name-input")
-            yield Checkbox("Bind current directory read-write (--bind-cwd)", value=True, id="shim-bind-cwd")
+            yield Checkbox("Auto-bind project CWD read-write (skips $HOME & /)", value=True, id="shim-bind-cwd")
             yield Static("", classes="modal-error", id="shim-error")
             with Horizontal(classes="modal-buttons"):
                 yield Button("Cancel", id="shim-cancel-btn", variant="default")

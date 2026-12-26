@@ -40,11 +40,15 @@ def validate_filtering_requirements(nf: "NetworkFilter") -> tuple[str, str | Non
         print("=" * 60, file=sys.stderr)
         sys.exit(1)
 
-    # Check if IPv6 filtering is needed but ip6tables is unavailable
+    # Check if IPv6 filtering is needed but ip6tables is unavailable.
+    # Require ip6tables for ANY IP whitelist (even IPv4-only or empty, closing #120),
+    # hostname filtering, or explicit IPv6 CIDRs so IPv6 can never fail open.
     has_ipv6_filtering = False
     if nf.hostname_filter.mode != FilterMode.OFF:
         has_ipv6_filtering = True
-    if nf.ip_filter.mode != FilterMode.OFF:
+    if nf.ip_filter.mode == FilterMode.WHITELIST:
+        has_ipv6_filtering = True
+    elif nf.ip_filter.mode != FilterMode.OFF:
         from bui.core.net.utils import is_ipv6
         has_ipv6_filtering = has_ipv6_filtering or any(is_ipv6(cidr) for cidr in nf.ip_filter.cidrs)
 
@@ -133,8 +137,11 @@ def create_wrapper_script(
     dns_proxy_setup = ""
 
     if enable_dns_proxy:
+        from bui.core.model.network_filter import FilterMode
+
         dns_proxy_script_path = tmp_path / "dns_proxy.py"
         upstream = dns_forwarding.servers[0][0] if dns_forwarding else None
+        blocked_cidrs = list(nf.ip_filter.cidrs) if nf.ip_filter.mode == FilterMode.BLACKLIST else []
         if control_socket_path is not None:
             dns_rules_path = tmp_path / "dns_rules.json"
             dns_pid_path = tmp_path / "dns_proxy.pid"
@@ -144,6 +151,8 @@ def create_wrapper_script(
                 json.dumps({
                     "mode": nf.hostname_filter.mode.value,
                     "hosts": list(nf.hostname_filter.hosts),
+                    "deny_hosts": [],
+                    "blocked_cidrs": blocked_cidrs,
                 }),
                 0o600,
             )
@@ -154,11 +163,15 @@ def create_wrapper_script(
             upstream_dns=upstream,
             rules_file=str(dns_rules_path) if dns_rules_path else "",
             log_file=str(dns_log_path) if dns_log_path else "",
+            iptables_path=iptables_path,
+            ip6tables_path=ip6tables_path or "",
+            is_multicall=is_multicall,
+            blocked_cidrs=blocked_cidrs,
         )
         write_file_atomic(dns_proxy_script_path, dns_proxy_script, 0o755)
         dns_proxy_setup = get_dns_proxy_init_commands(
             str(dns_proxy_script_path),
-            pid_file=shlex.quote(str(dns_pid_path)) if dns_pid_path else None,
+            pid_file=str(dns_pid_path) if dns_pid_path else None,
         )
 
     if dns_forwarding:
@@ -179,6 +192,7 @@ def create_wrapper_script(
                 "ip_cidrs": list(nf.ip_filter.cidrs),
                 "dns_mode": nf.hostname_filter.mode.value,
                 "dns_hosts": list(nf.hostname_filter.hosts),
+                "dns_deny_hosts": [],
                 "dns_aliases": [addr for addr, _ in dns_forwarding.servers] if dns_forwarding else [],
                 "expose_ports": list(nf.port_forwarding.expose_ports),
                 "host_ports": [int(p) for p in nf.port_forwarding.host_ports],
@@ -214,13 +228,46 @@ def create_wrapper_script(
     # The resolver file must exist before prepare_bwrap_command checks for it.
     bwrap_cmd = prepare_bwrap_command(bwrap_cmd, str(tmp_path))
 
-    # Handle seccomp filter - open FD in shell before exec
+    # Fail-closed invariant: never exec bwrap inside pasta's userns without a
+    # nested user namespace AND full capability drop.
+    bwrap_opts = bwrap_cmd[: bwrap_cmd.index("--")] if "--" in bwrap_cmd else bwrap_cmd
+    has_cap_drop_all = any(
+        bwrap_opts[i] == "--cap-drop" and bwrap_opts[i + 1] == "ALL"
+        for i in range(len(bwrap_opts) - 1)
+    )
+    if "--unshare-user" not in bwrap_opts or not has_cap_drop_all:
+        raise ValueError(
+            "Refusing to run pasta network filter without --unshare-user and --cap-drop ALL"
+        )
+
+    # Handle seccomp filter - open FD 10 in shell before exec
     seccomp_setup = ""
     if seccomp_filter_path:
         # Use FD 10 for seccomp filter, insert --seccomp 10 after bwrap
         seccomp_setup = f"exec 10<{shlex.quote(seccomp_filter_path)}"
         # Insert --seccomp 10 after 'bwrap' in the command
         bwrap_cmd = [bwrap_cmd[0], "--seccomp", "10"] + bwrap_cmd[1:]
+
+    # Handle one-shot compartment secrets via FD 11 + bwrap --perms 0600 --file 11
+    # so the wrapper can unlink /run/bui-secrets.env immediately before exec "$@".
+    from bui.core.compartments.secrets import SANDBOX_SECRETS_PATH
+
+    secrets_setup = ""
+    sep = bwrap_cmd.index("--") if "--" in bwrap_cmd else len(bwrap_cmd)
+    for i in range(sep - 2):
+        if bwrap_cmd[i] == "--ro-bind" and bwrap_cmd[i + 2] == SANDBOX_SECRETS_PATH:
+            host_secrets_path = bwrap_cmd[i + 1]
+            secrets_setup = f"exec 11<{shlex.quote(host_secrets_path)}\n"
+            bwrap_cmd = [
+                *bwrap_cmd[:i],
+                "--perms",
+                "0600",
+                "--file",
+                "11",
+                SANDBOX_SECRETS_PATH,
+                *bwrap_cmd[i + 3 :],
+            ]
+            break
 
     # Build the bwrap command string
     bwrap_cmd_str = " ".join(shlex.quote(arg) for arg in bwrap_cmd)
@@ -237,7 +284,7 @@ _bui_stage="dns_proxy"
 {control_setup}
 _bui_stage="seccomp"
 {seccomp_setup}
-_bui_stage="bwrap"
+{secrets_setup}_bui_stage="bwrap"
 # Execute bwrap with full namespace isolation
 # --unshare-user creates nested user namespace
 # --disable-userns blocks further namespace creation (prevents escapes)

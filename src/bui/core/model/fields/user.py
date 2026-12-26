@@ -22,7 +22,7 @@ def _validate_username(value: str) -> str | None:
 
 
 unshare_user = _named("unshare_user", UIField(
-    bool, False, "opt-unshare-user",
+    bool, True, "opt-unshare-user",
     "Mask user identity", "Appear as different user inside sandbox",
     bwrap_flag="--unshare-user",
     summary="Isolated user IDs — sandbox sees different UID/GID than host",
@@ -44,15 +44,15 @@ overlay_home = _named("overlay_home", UIField(
 ))
 
 # UID/GID/Username fields (Input fields with validation)
-# Default to 0 (root inside sandbox) since that's the common use case
+# Default to unprivileged 1000:1000 inside the sandbox user namespace
 uid_field = _named("uid", UIField(
-    int, 0, "opt-uid",
-    "UID", "User ID inside sandbox (0 = root)",
+    int, 1000, "opt-uid",
+    "UID", "User ID inside sandbox (1000 = unprivileged, 0 = root)",
     value_transform=_validate_uid_gid,
 ))
 
 gid_field = _named("gid", UIField(
-    int, 0, "opt-gid",
+    int, 1000, "opt-gid",
     "GID", "Group ID inside sandbox",
     value_transform=_validate_uid_gid,
 ))

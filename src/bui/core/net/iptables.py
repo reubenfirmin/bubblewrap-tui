@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import logging
 import os
+import shlex
 import shutil
 from typing import TYPE_CHECKING
 
@@ -13,6 +14,9 @@ if TYPE_CHECKING:
     from bui.core.net.dns_forward import DNSForwarding
 
 logger = logging.getLogger(__name__)
+
+KILLSWITCH_CHAIN = "BUI_KILLSWITCH"
+DNS_ALLOW_CHAIN = "BUI_DNS_ALLOW"
 
 
 # Loopback networks for overlap detection
@@ -177,12 +181,14 @@ def generate_iptables_rules(
     # 5. Whitelist ACCEPT rules
     # 6. Final DROP all (if whitelist mode)
 
-    # 1. Always allow loopback INPUT and replies to established connections.
-    # Allowing ESTABLISHED,RELATED on OUTPUT ensures replies from exposed
-    # sandbox servers (SYN-ACK / response traffic) survive loopback and
-    # RFC1918 blacklists while NEW sandbox-initiated connections stay blocked.
+    # 1. Always allow loopback INPUT, check live kill switch, and allow replies
+    # to established connections. Allowing ESTABLISHED,RELATED on OUTPUT ensures
+    # replies from exposed sandbox servers survive loopback/RFC1918 blacklists
+    # while NEW sandbox-initiated connections stay blocked.
     v4_rules.append("iptables -A INPUT -i lo -j ACCEPT")
     v6_rules.append("ip6tables -A INPUT -i lo -j ACCEPT")
+    v4_rules.append(f"iptables -A OUTPUT -j {KILLSWITCH_CHAIN}")
+    v6_rules.append(f"ip6tables -A OUTPUT -j {KILLSWITCH_CHAIN}")
     v4_rules.append("iptables -A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT")
     v6_rules.append("ip6tables -A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT")
 
@@ -206,7 +212,9 @@ def generate_iptables_rules(
     v4_rules.append("iptables -A OUTPUT -m mark --mark 0x54 -j ACCEPT")
     v6_rules.append("ip6tables -A OUTPUT -m mark --mark 0x54 -j ACCEPT")
 
-    # 2b. If DNS proxy is active, allow DNS traffic to loopback before any blocks
+    # 2b. If DNS proxy is active, allow DNS traffic to loopback AND allow the proxy's
+    # own SO_MARK 0x53 upstream DNS queries before any blacklist/whitelist DROP rules
+    # (so non-alias upstreams like direct host resolvers also work under hostname whitelist).
     if dns_proxy_active:
         v4_rules.append("iptables -A OUTPUT -o lo -p udp --dport 53 -j ACCEPT")
         v4_rules.append("iptables -A OUTPUT -o lo -p tcp --dport 53 -j ACCEPT")
@@ -219,6 +227,20 @@ def generate_iptables_rules(
                     f"{tool} -A OUTPUT -o lo -p {protocol} --sport 53 "
                     "-m conntrack --ctstate ESTABLISHED -j ACCEPT"
                 )
+        for rules, tool in ((v4_rules, "iptables"), (v6_rules, "ip6tables")):
+            for protocol in ("udp", "tcp"):
+                rules.append(
+                    f"{tool} -A OUTPUT -p {protocol} --dport 53 -m mark --mark 0x53 -j ACCEPT"
+                )
+
+    # 2b-ii. Block direct external DNS (:53 without SO_MARK 0x53) and DNS-over-TLS/QUIC (:853)
+    # whenever a local DNS proxy, pasta DNS forwarding alias, or hostname filter is active.
+    if dns_proxy_active or bool(dns_forwarding and dns_forwarding.servers) or hf.mode != FilterMode.OFF:
+        for rules, tool in ((v4_rules, "iptables"), (v6_rules, "ip6tables")):
+            for protocol in ("udp", "tcp"):
+                rules.append(f"{tool} -A OUTPUT -p {protocol} --dport 53 -m mark ! --mark 0x53 -j DROP")
+            for protocol in ("tcp", "udp"):
+                rules.append(f"{tool} -A OUTPUT -p {protocol} --dport 853 -j DROP")
 
     # 2c. Allow explicitly configured host->sandbox forwarded ports (-T) on loopback
     # even when 127.0.0.0/8 / ::1 are blacklisted.
@@ -227,7 +249,8 @@ def generate_iptables_rules(
             v4_rules.append(f"iptables -A OUTPUT -o lo -p tcp --dport {hport} -j ACCEPT")
             v6_rules.append(f"ip6tables -A OUTPUT -o lo -p tcp --dport {hport} -j ACCEPT")
 
-    # 3. Blacklist DROP rules - MUST come before general loopback accept
+    # 3. Blacklist DROP rules - MUST come before general loopback accept AND before
+    # BUI_DNS_ALLOW so DNS rebinding to private/loopback/metadata IPs is blocked.
     for ip in v4_block:
         validated = safe_ip(ip)
         if validated:
@@ -243,7 +266,7 @@ def generate_iptables_rules(
     if not blocks_loopback_v6:
         v6_rules.append("ip6tables -A OUTPUT -o lo -j ACCEPT")
 
-    # 5. Whitelist ACCEPT rules
+    # 5. Whitelist ACCEPT rules (static CIDRs and dynamic DNS-proxy allowlist)
     for ip in v4_allow:
         validated = safe_ip(ip)
         if validated:
@@ -253,16 +276,33 @@ def generate_iptables_rules(
         if validated:
             v6_rules.append(f"ip6tables -A OUTPUT -d {validated} -j ACCEPT")
 
-    # 6. If IP whitelist is active, drop everything else
-    # Note: hostname whitelist with DNS proxy does NOT use iptables DROP all
-    # because the DNS proxy needs to forward queries and the proxy IS the filter
+    hostname_whitelist_active = hf.mode == FilterMode.WHITELIST
+    if hostname_whitelist_active and dns_proxy_active:
+        v4_rules.append(f"iptables -A OUTPUT -j {DNS_ALLOW_CHAIN}")
+        v6_rules.append(f"ip6tables -A OUTPUT -j {DNS_ALLOW_CHAIN}")
+
+    # 6. Default-DROP when IP whitelist OR hostname whitelist is active.
+    # In hostname whitelist mode (Option 1A), dns_proxy.py dynamically populates
+    # BUI_DNS_ALLOW from approved A/AAAA DNS responses, blocking direct-IP and
+    # DoH bypasses (and failing closed on empty whitelists).
     ip_whitelist_active = ipf.mode == FilterMode.WHITELIST
-    hostname_whitelist_without_proxy = hf.mode == FilterMode.WHITELIST and not dns_proxy_active
-    if ip_whitelist_active or hostname_whitelist_without_proxy:
+    if ip_whitelist_active or hostname_whitelist_active:
         v4_rules.append("iptables -A OUTPUT -j DROP")
         v6_rules.append("ip6tables -A OUTPUT -j DROP")
 
     return (v4_rules, v6_rules)
+
+
+def _format_tool_cmd(binary_path: str, subcommand: str | None) -> str:
+    quoted = shlex.quote(binary_path)
+    return f"{quoted} {subcommand}" if subcommand else quoted
+
+
+def _render_rule_line(rule: str, tool_name: str, tool_cmd: str) -> str:
+    prefix = f"{tool_name} "
+    if rule.startswith(prefix):
+        return f"{tool_cmd} {rule[len(prefix):]}"
+    return rule
 
 
 def generate_init_script(
@@ -294,26 +334,31 @@ def generate_init_script(
         force_dns_proxy=force_dns_proxy,
     )
 
-    lines = []
+    lines: list[str] = []
 
-    # For multi-call binaries (xtables-nft-multi), invoke as: /path/to/binary iptables <args>
-    # For regular binaries, invoke as: /path/to/iptables <args>
+    # For multi-call binaries (xtables-nft-multi), invoke as: '/path/to/binary' iptables <args>
+    # Always shell-quote binary paths so spaces/metacharacters cannot inject shell syntax.
     if is_multicall:
-        v4_cmd = f"{iptables_path} iptables"
-        v6_cmd = f"{ip6tables_path} ip6tables" if ip6tables_path else None
+        v4_cmd = _format_tool_cmd(iptables_path, "iptables")
+        v6_cmd = _format_tool_cmd(ip6tables_path, "ip6tables") if ip6tables_path else None
     else:
-        v4_cmd = iptables_path
-        v6_cmd = ip6tables_path
+        v4_cmd = _format_tool_cmd(iptables_path, None)
+        v6_cmd = _format_tool_cmd(ip6tables_path, None) if ip6tables_path else None
 
-    lines.append("# IPv4 rules")
-    for rule in v4_rules:
-        lines.append(rule.replace("iptables", v4_cmd))
-    lines.append("")
+    def _emit_family(label: str, tool_name: str, tool_cmd: str, rules: list[str]) -> None:
+        lines.append(f"# {label} rules")
+        lines.append(f"{tool_cmd} -N {KILLSWITCH_CHAIN} 2>/dev/null || true")
+        lines.append(f"{tool_cmd} -F {KILLSWITCH_CHAIN}")
+        if force_dns_proxy or any(DNS_ALLOW_CHAIN in r for r in rules):
+            lines.append(f"{tool_cmd} -N {DNS_ALLOW_CHAIN} 2>/dev/null || true")
+            lines.append(f"{tool_cmd} -F {DNS_ALLOW_CHAIN}")
+        for rule in rules:
+            lines.append(_render_rule_line(rule, tool_name, tool_cmd))
+        lines.append("")
+
+    _emit_family("IPv4", "iptables", v4_cmd, v4_rules)
 
     if v6_cmd and v6_rules:
-        lines.append("# IPv6 rules")
-        for rule in v6_rules:
-            lines.append(rule.replace("ip6tables", v6_cmd))
-        lines.append("")
+        _emit_family("IPv6", "ip6tables", v6_cmd, v6_rules)
 
     return "\n".join(lines)

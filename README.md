@@ -1,6 +1,6 @@
-# bui — Qubes-Style Compartment Manager & Bubblewrap Sandbox TUI
+# bui — Qubes-Style Compartment Manager on Bubblewrap
 
-A Linux sandbox and compartment manager built on [bubblewrap](https://github.com/containers/bubblewrap), [pasta](https://passt.top/), `systemd` user scopes, filtered `xdg-dbus-proxy`, and Wayland `wp_security_context_v1`.
+A Linux compartment manager built on [bubblewrap](https://github.com/containers/bubblewrap), [pasta](https://passt.top/), `systemd` user scopes, filtered `xdg-dbus-proxy`, and Wayland `wp_security_context_v1`.
 
 Organize CLI tools, AI coding agents, browsers, and untrusted apps into color-coded **compartments** with isolated persistent (or disposable) home directories, per-compartment secrets, `.desktop` launchers, `~/.local/bin` shims, live process/memory/CPU/network monitoring, live DNS allow/block rules, a live network kill switch, and on-demand host port forwarding.
 
@@ -63,20 +63,23 @@ Starter profiles are seeded automatically on first run into `~/.config/bui/profi
 
 ## Quick Start
 
-Open the Qubes-style Compartment Manager dashboard:
+Core daily commands:
 
 ```bash
+# Open the Qubes-style Compartment Manager dashboard
 bui
-```
 
-From the dashboard you can create compartments (`n`), inspect processes/network/apps/storage/secrets/policy (`i` or `Enter`), launch apps with fuzzy `.desktop` & binary autosuggest (`l`), pause/resume (`p`), toggle the live network kill switch (`w`), stop (`s`), or destroy (`d`), while watching live process count, memory, CPU, and per-compartment `Net ↓` / `Net ↑` throughput.
+# Open an interactive shell inside a compartment (shows a picker if omitted)
+bui shell [compartment]
 
-Or open the interactive single-sandbox policy TUI for a one-off command:
+# Open the standalone Profile Editor TUI to view or customize policies (no command needed)
+bui profile [name]
 
-```bash
+# Configure mounts/network visually and run a one-off ephemeral command
 bui -- /bin/bash
-bui -- python script.py arg1 arg2
 ```
+
+From the dashboard (`bui`) you can create compartments (`n`), inspect processes/network/apps/storage/secrets/policy (`i` or `Enter`), launch apps with fuzzy `.desktop` & binary autosuggest (`l`), pause/resume (`p`), toggle the live network kill switch (`w`), stop (`s`), or destroy (`d`), while watching live process count, memory, CPU, and per-compartment `Net ↓` / `Net ↑` throughput.
 
 ## Compartments
 
@@ -102,18 +105,19 @@ bui compartment destroy <name>
 Run AI coding assistants (Claude Code, Codex, `pi`, etc.) or untrusted CLI tools without exposing `~/.ssh`, `~/.aws`, `~/.gnupg`, or browser profiles:
 
 ```bash
-# 1. Create a persistent compartment using the ai-cli policy
+# 1. Create a persistent compartment with an isolated home dir under ~/.local/state/bui/compartments/work-ai
 bui compartment create work-ai --policy ai-cli --color purple
 
-# 2. Open a shell inside the compartment (e.g., to install a tool into /home/sandbox)
+# 2. Open an interactive shell inside work-ai (e.g., to install a CLI tool into /home/sandbox)
 bui shell work-ai
 
-# 3. Create a ~/.local/bin shim for a host or sandbox-installed binary
+# 3. Create a ~/.local/bin/claude wrapper script (resolving host PATH or work-ai's home) so typing `claude` runs inside work-ai
 bui shim add work-ai claude
-# Or wrap a binary installed inside the compartment's persistent home:
+
+# Or expose a specific binary installed inside work-ai's persistent home under a custom command name
 bui shim add work-ai /home/sandbox/.deno/bin/deno --as deno
 
-# 4. Run normally from any project directory (CWD is bound RW automatically, .git protected RO)
+# 4. Run the shimmed command from any host project dir — bui transparently launches it inside work-ai with CWD bound RW
 cd ~/projects/myapp
 claude
 ```
@@ -126,14 +130,25 @@ When running in a compartment, `bui` automatically refuses to auto-mount `$HOME`
 # Create a browser compartment (Wayland security context, GPU, PipeWire/PulseAudio, filtered D-Bus)
 bui compartment create chrome --policy browser --color orange
 
-# Discover installed host .desktop entries and add a sandboxed launcher
+# Search installed host .desktop entries (e.g. under /usr/share/applications) to find the app ID
 bui desktop list-host --search chrome
+
+# Clone host google-chrome.desktop into ~/.local/share/applications/bui-chrome-google-chrome.desktop
+# -> Appears in your app menu as "Google Chrome [chrome]" with an orange-badged icon and Exec=bui-launch chrome --detach -- ...
 bui desktop add chrome google-chrome.desktop
 
-# Or launch directly from the CLI (detached, with logging to launch.log)
+# Or launch directly in the background without a PTY (output logged to chrome's launch.log)
 bui-launch chrome --detach -- /usr/bin/google-chrome-stable
+
+# View the compartment's detached launch log (use -f to follow live)
 bui logs chrome
 ```
+
+What `bui desktop add chrome google-chrome.desktop` creates:
+- **File**: `~/.local/share/applications/bui-chrome-google-chrome.desktop` (copied from your existing host `/usr/share/applications/google-chrome.desktop`)
+- **Menu label & icon**: `Name=Google Chrome [chrome]` (customizable with `--name`) and a compartment-color-badged icon under `~/.local/share/icons/hicolor/`
+- **Command**: rewrites `Exec=` (including right-click desktop actions like New Incognito Window) to `bui-launch chrome --detach -- /usr/bin/google-chrome-stable %U` and sets `DBusActivatable=false` so launches always go through `bui-launch`
+- **Tracked cleanup**: recorded in `chrome`'s `compartment.json`, so `bui desktop remove` or `bui compartment destroy chrome` deletes both the `.desktop` file and its badged icon.
 
 GUI policies (`browser`, `ai-gui-electron`) enable:
 - Compositor-enforced `wp_security_context_v1` Wayland isolation when supported (e.g., Sway/wlroots)
@@ -146,14 +161,19 @@ GUI policies (`browser`, `ai-gui-electron`) enable:
 Store API keys or tokens scoped strictly to a single compartment (mode `0600`, masked in UI, never written into CLI args):
 
 ```bash
+# Prompt securely (hidden input) and store ANTHROPIC_API_KEY in work-ai's 0600 secrets file
 bui secret set work-ai ANTHROPIC_API_KEY
+
+# List stored secret key names for work-ai (values are never printed)
 bui secret list work-ai
+
+# Delete a stored secret from work-ai
 bui secret remove work-ai ANTHROPIC_API_KEY
 ```
 
 ## Profiles
 
-Profiles are reusable JSON sandbox policies stored in `~/.config/bui/profiles/`. Four starter profiles ship out of the box:
+Profiles are reusable JSON security policies stored in `~/.config/bui/profiles/`. Compartments reference a profile as their base policy, and you can also launch one-off ephemeral commands directly against a profile. Four starter profiles ship out of the box:
 
 | Profile | Intended Use | Key Defaults |
 | --- | --- | --- |
@@ -162,28 +182,42 @@ Profiles are reusable JSON sandbox policies stored in `~/.config/bui/profiles/`.
 | `ai-gui-electron` | Electron / Chromium apps | Wayland, GPU, audio, fonts, filtered D-Bus, `/dev/shm`, `/opt` app bundles, `TasksMax=1024` |
 | `browser` | Chrome / Firefox / Brave | Same desktop stack as `ai-gui-electron`, no auto-CWD bind, `MOZ_ENABLE_WAYLAND=1` |
 
-List available profiles:
+Manage profiles from the CLI or visual Profile Editor:
 
 ```bash
-bui --list-profiles
+# Open the standalone Profile Editor TUI (or pre-load a specific profile)
+bui profile
+bui profile browser
+
+# List available profiles (built-ins + saved)
+bui profile list
+
+# Print the JSON definition of a profile
+bui profile show ai-cli
+
+# Delete a saved profile from ~/.config/bui/profiles/
+bui profile delete my-profile
 ```
 
 Run an ephemeral one-off command using any profile (unbacked persistent overlays automatically run in memory without leaving directories on disk):
 
 ```bash
+# Run an ephemeral bash shell using the untrusted profile (in-memory /home/sandbox)
 bui --profile untrusted -- bash
+
+# Run a script with an extra host directory mounted read-only
 bui --profile untrusted --bind /path/to/data -- python analyze.py
 ```
 
-Create or edit custom profiles visually via `bui -- /bin/bash` (press `Save`) or from a compartment's **Inspector → Policy** tab in `bui-manager`.
+You can also edit a compartment's base profile directly from **Inspector → Policy** in `bui-manager`.
 
 ## Runtime Monitoring & Control
 
 ```bash
-# List running sandboxes (or process trees / JSON)
+# List running compartments (or process trees / JSON)
 bui ps [--tree] [--json]
 
-# Live top-style resource monitor
+# Live top-style resource monitor for running compartments
 bui top [--interval 1] [--once]
 
 # Freeze, resume, or terminate a running compartment or instance ID
@@ -191,8 +225,8 @@ bui pause <compartment|id>
 bui resume <compartment|id>
 bui kill <compartment|id> [--pid PID]
 
-# Open a shell inside a compartment (interactive picker if omitted; --join enters live namespaces)
-bui shell [compartment] [--join]
+# Open a shell inside a compartment (interactive picker if omitted)
+bui shell [compartment]
 
 # View or follow detached launch logs
 bui logs <compartment> [-n 50] [-f] [--path] [--clear]
@@ -238,7 +272,7 @@ bui net unexpose <target> 3000 [--persist]
 
 ### Audit Mode
 
-Audit mode captures all network traffic from a sandbox to a pcap file without filtering, then prints a summary of contacted hosts, IPs, and byte counts on exit.
+Audit mode captures all network traffic from a compartment to a pcap file without filtering, then prints a summary of contacted hosts, IPs, and byte counts on exit.
 
 ## Shell Completion
 
@@ -286,6 +320,7 @@ src/bui/
 │   ├── completion.py           # `bui completion` & fast `__complete` helper
 │   ├── desktop.py              # `bui desktop` & `bui shim`
 │   ├── net.py                  # `bui net` (kill switch, DNS rules, port exposure)
+│   ├── profiles.py             # `bui profile` (standalone Profile Editor TUI, list/show/delete)
 │   ├── runtime.py              # `bui ps`, `top`, `pause|resume|kill`, `shell`, `logs`
 │   └── secrets.py              # `bui secret`
 ├── core/                       # Pure sandboxing engine (no Textual/UI imports)

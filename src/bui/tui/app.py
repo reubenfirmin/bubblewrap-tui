@@ -59,17 +59,36 @@ from bui.tui.ui.ids import css
 from bui.tui.ui.modals import LoadProfileModal, SaveProfileModal
 import bui.tui.ui.ids as ids
 
-# Set up logging to XDG state directory
+# Set up logging to XDG state directory (private 0700 dir, 0600 file)
 def _get_log_path() -> Path:
     """Get the log file path using XDG Base Directory spec."""
     xdg_state = os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local" / "state"))
     log_dir = Path(xdg_state) / "bui"
-    log_dir.mkdir(parents=True, exist_ok=True)
-    return log_dir / "bui.log"
+    log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(log_dir, 0o700)
+    except OSError:
+        pass
+    log_file = log_dir / "bui.log"
+    try:
+        fd = os.open(
+            str(log_file),
+            os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        try:
+            os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+    return log_file
 
+
+_LOG_LEVEL = logging.DEBUG if os.environ.get("BUI_DEBUG") == "1" else logging.WARNING
 logging.basicConfig(
     filename=str(_get_log_path()),
-    level=logging.DEBUG,
+    level=_LOG_LEVEL,
     format="%(asctime)s - %(levelname)s - %(message)s",
 )
 log = logging.getLogger(__name__)
@@ -94,6 +113,7 @@ class BubblewrapTUI(
 
     BINDINGS = [
         Binding("enter", "execute", "Execute", show=True),
+        Binding("ctrl+s", "save_profile", "Save", show=True),
         Binding("escape", "cancel", "Cancel", show=True),
         Binding("a", "add_directory", "Add Dir", show=True),
     ]
@@ -101,12 +121,24 @@ class BubblewrapTUI(
     config: reactive[SandboxConfig] = reactive(SandboxConfig, recompose=False)
 
     def __init__(
-        self, command: list[str], version: str = "0.0", config: SandboxConfig | None = None
+        self,
+        command: list[str] | None = None,
+        version: str = "0.0",
+        config: SandboxConfig | None = None,
+        *,
+        edit_only: bool = False,
+        profile_name: str | None = None,
+        profiles_dir: Path | None = None,
     ) -> None:
         super().__init__()
         self.version = version
+        self._edit_only = edit_only
+        self._profile_name = profile_name
+        self._profiles_dir = profiles_dir if profiles_dir is not None else BUI_PROFILES_DIR
         self._sync_manager: ConfigSyncManager | None = None
         self._profile_manager: ProfileManager | None = None
+
+        effective_cmd = list(command) if command else ["/bin/bash"]
 
         if config is not None:
             # Use provided config (from profile)
@@ -114,13 +146,19 @@ class BubblewrapTUI(
             self._loaded_from_profile = True
         else:
             # Create new config
-            self.config = SandboxConfig(command=command)
+            self.config = SandboxConfig(command=effective_cmd)
             # Initialize bound_dirs with default-checked quick shortcuts
             self._init_quick_shortcuts_bound_dirs()
-            # Grant the executable file; other host paths require explicit selection.
-            bind_command_executable(self.config)
-            # All env vars kept by default
-            self.config.environment.keep_env_vars = set(os.environ.keys())
+            # Grant the executable file for ad-hoc commands; skip in profile-editor mode.
+            if not edit_only:
+                bind_command_executable(self.config)
+            # Keep only minimal terminal environment variables by default (never leak full host env)
+            self.config.environment.keep_env_vars = {
+                var for var in ("TERM", "COLORTERM", "LANG") if var in os.environ
+            }
+            self.config.environment.custom_env_vars = {
+                "PATH": "/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin",
+            }
             self._loaded_from_profile = False
         self._execute_command = False
         self._saved_hostname: str = ""  # For UTS namespace restore
@@ -157,11 +195,17 @@ class BubblewrapTUI(
             # Add to bound_dirs
             self.config.bound_dirs.append(BoundDirectory(path=path, readonly=True))
 
+    def _header_title_text(self) -> str:
+        if self._edit_only:
+            label = self._profile_name or "New Profile"
+            return f"bui profile — {label}"
+        return f"bui - {' '.join(self.config.command)}"
+
     def compose(self) -> ComposeResult:
         log.debug("compose() starting with %d bound_dirs", len(self.config.bound_dirs))
 
         yield Horizontal(
-            Label(f"bui - {' '.join(self.config.command)}", id="header-title"),
+            Label(self._header_title_text(), id="header-title"),
             Button("Load", id="load-profile-btn", variant="default"),
             Button("Save", id="save-profile-btn", variant="default"),
             id="header-container",
@@ -215,12 +259,20 @@ class BubblewrapTUI(
                     self._format_explanation_colored(),
                 )
 
-        yield Horizontal(
-            Static("", id="status-bar"),
-            Button("Execute [Enter]", id="execute-btn", variant="success"),
-            Button("Cancel [Esc]", id="cancel-btn", variant="error"),
-            id="footer-buttons",
-        )
+        if self._edit_only:
+            yield Horizontal(
+                Static("", id="status-bar"),
+                Button("Save [Ctrl+S]", id="footer-save-btn", variant="success"),
+                Button("Close [Esc]", id="cancel-btn", variant="default"),
+                id="footer-buttons",
+            )
+        else:
+            yield Horizontal(
+                Static("", id="status-bar"),
+                Button("Execute [Enter]", id="execute-btn", variant="success"),
+                Button("Cancel [Esc]", id="cancel-btn", variant="error"),
+                id="footer-buttons",
+            )
 
     # =========================================================================
     # Status and Preview
@@ -256,12 +308,18 @@ class BubblewrapTUI(
     def _format_command_colored(self) -> str:
         """Format the command with section-based color coding."""
         from bui.core.bwrap import BubblewrapSerializer
-        return BubblewrapSerializer(self.config).serialize_colored()
+        try:
+            return BubblewrapSerializer(self.config).serialize_colored()
+        except ValueError as e:
+            return f"[dim](Command preview unavailable: {e})[/dim]"
 
     def _format_explanation_colored(self) -> str:
         """Format the explanation with section-based color coding."""
         from bui.core.bwrap import BubblewrapSummarizer
-        return BubblewrapSummarizer(self.config).summarize_colored()
+        try:
+            return BubblewrapSummarizer(self.config).summarize_colored()
+        except ValueError as e:
+            return f"[dim](Summary preview unavailable: {e})[/dim]"
 
     def _update_preview(self) -> None:
         """Update the command preview and security warnings."""
@@ -300,7 +358,7 @@ class BubblewrapTUI(
             )
         return warnings
 
-    def _validate_config_for_execute(self) -> str | None:
+    def _validate_config_for_execute(self, *, for_save: bool = False) -> str | None:
         """Validate config before execute/save.
 
         Returns error message if invalid, None if valid.
@@ -315,8 +373,9 @@ class BubblewrapTUI(
             if user.get("gid") is None:
                 return "Synthetic user enabled but GID not set. Configure GID in User Identity."
 
-        # Check D-Bus requirements
-        if self.config._desktop_group.get("allow_dbus"):
+        # Check host D-Bus availability only when executing (saving a desktop profile
+        # on a headless/SSH session should still succeed).
+        if not for_save and self.config._desktop_group.get("allow_dbus"):
             dbus_paths = detect_dbus_session()
             if not dbus_paths:
                 return "D-Bus access enabled but no D-Bus session socket found. Check $XDG_RUNTIME_DIR/bus or $DBUS_SESSION_BUS_ADDRESS."
@@ -325,6 +384,9 @@ class BubblewrapTUI(
 
     def action_execute(self) -> None:
         """Execute the configured command (overrides mixin to add validation)."""
+        if self._edit_only:
+            return
+
         # Sync config from UI before validation
         self._sync_config_from_ui()
 
@@ -336,6 +398,13 @@ class BubblewrapTUI(
 
         self._execute_command = True
         self.exit()
+
+    def action_save_profile(self) -> None:
+        """Open the Save Profile modal (pre-filled with the active profile name)."""
+        self.push_screen(
+            SaveProfileModal(initial_name=self._profile_name or ""),
+            self._on_save_profile_result,
+        )
 
     # =========================================================================
     # Config Sync (using ConfigSyncManager)
@@ -789,35 +858,56 @@ class BubblewrapTUI(
                 set_config=self._set_config,
                 on_status=self._set_status,
                 on_config_loaded=self._on_profile_loaded,
+                profiles_dir=self._profiles_dir,
             )
         return self._profile_manager
 
     @on(Button.Pressed, "#load-profile-btn")
     def on_load_profile_pressed(self, event: Button.Pressed) -> None:
         """Open load profile modal."""
-        self.push_screen(LoadProfileModal(), self._on_profile_modal_result)
+        self.push_screen(
+            LoadProfileModal(profiles_dir=self._profiles_dir),
+            self._on_profile_modal_result,
+        )
 
     @on(Button.Pressed, "#save-profile-btn")
     def on_save_profile_pressed(self, event: Button.Pressed) -> None:
         """Open save profile modal."""
-        self.push_screen(SaveProfileModal(), self._on_save_profile_result)
+        self.action_save_profile()
+
+    @on(Button.Pressed, "#footer-save-btn")
+    def on_footer_save_pressed(self, event: Button.Pressed) -> None:
+        """Save profile from footer button in edit-only mode."""
+        self.action_save_profile()
 
     def _on_profile_modal_result(self, profile_path: Path | None) -> None:
         """Handle result from load profile modal."""
         if profile_path:
+            self._profile_name = profile_path.stem
             self._get_profile_manager().load_profile(profile_path)
+            if self._edit_only:
+                try:
+                    self.query_one("#header-title", Label).update(self._header_title_text())
+                except NoMatches:
+                    pass
 
     def _on_save_profile_result(self, name: str | None) -> None:
         """Handle result from save profile modal."""
         if name:
             # Sync and validate before saving
             self._sync_config_from_ui()
-            error = self._validate_config_for_execute()
+            error = self._validate_config_for_execute(for_save=True)
             if error:
                 self._set_status(f"Cannot save: {error}")
                 return
             pm = self._get_profile_manager()
             pm.save_profile(name, lambda: None)  # Already synced above
+            self._profile_name = name
+            if self._edit_only:
+                try:
+                    self.query_one("#header-title", Label).update(self._header_title_text())
+                except NoMatches:
+                    pass
 
     def _set_config(self, config: SandboxConfig) -> None:
         """Set a new config (called by ProfileManager)."""
@@ -901,9 +991,12 @@ class BubblewrapTUI(
     def on_mount(self) -> None:
         """Called when the app is mounted."""
         self._mounted = True  # Track that initial mount is complete
-        # If loaded from profile, sync UI to show loaded config
-        if self._loaded_from_profile:
-            self._sync_ui_from_config()
+        # Always sync UI widgets and progressive disclosure state from config so
+        # defaults (e.g. unshare_user=True, uid=1000, clear_env=True) match the UI.
+        if self._loaded_from_profile and self.config.bound_dirs:
+            self._get_sync_manager().sync_shortcuts_from_bound_dirs()
+        self._sync_ui_from_config()
+        self._update_preview()
         # Focus the tab bar for keyboard navigation
         from textual.widgets import Tabs
         self.query_one("#config-tabs").query_one(Tabs).focus()

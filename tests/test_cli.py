@@ -6,61 +6,34 @@ from unittest.mock import patch
 
 import pytest
 
-from bui.cli import create_parser, needs_shell_wrap, parse_args
+from bui.cli import create_parser, parse_args
 from bui.core.default_profiles import list_profiles
 from bui.core.fileutils import clean_temp_files
 
 
-class TestNeedsShellWrap:
-    """Test needs_shell_wrap() function."""
+class TestNoImplicitShellWrap:
+    """Verify shell metacharacters in argv are passed verbatim without /bin/bash -c (#171)."""
 
-    def test_simple_command_no_wrap(self):
-        """Simple command doesn't need shell wrap."""
-        assert needs_shell_wrap(["python", "script.py"]) is False
+    def test_metacharacters_in_args_are_not_wrapped_in_bash(self):
+        with patch.object(
+            sys,
+            "argv",
+            ["bui", "--", "/opt/google/chrome/chrome", "https://example.com/?a=1&b=2;id$(whoami)"],
+        ):
+            args = parse_args()
+            assert args.command == [
+                "/opt/google/chrome/chrome",
+                "https://example.com/?a=1&b=2;id$(whoami)",
+            ]
 
-    def test_command_with_args_no_wrap(self):
-        """Command with arguments doesn't need shell wrap."""
-        assert needs_shell_wrap(["ls", "-la", "/home"]) is False
+    def test_bui_launch_preserves_metacharacters_verbatim(self):
+        from bui.core.launch import parse_launch_args
 
-    def test_pipe_needs_wrap(self):
-        """Command with pipe needs shell wrap."""
-        assert needs_shell_wrap(["cat file.txt | grep error"]) is True
-
-    def test_and_operator_needs_wrap(self):
-        """Command with && needs shell wrap."""
-        assert needs_shell_wrap(["cd /tmp && ls"]) is True
-
-    def test_or_operator_needs_wrap(self):
-        """Command with || needs shell wrap."""
-        assert needs_shell_wrap(["test -f file || echo missing"]) is True
-
-    def test_semicolon_needs_wrap(self):
-        """Command with semicolon needs shell wrap."""
-        assert needs_shell_wrap(["echo hello; echo world"]) is True
-
-    def test_redirect_out_needs_wrap(self):
-        """Command with > redirect needs shell wrap."""
-        assert needs_shell_wrap(["echo hello > file.txt"]) is True
-
-    def test_redirect_in_needs_wrap(self):
-        """Command with < redirect needs shell wrap."""
-        assert needs_shell_wrap(["cat < input.txt"]) is True
-
-    def test_command_substitution_dollar_needs_wrap(self):
-        """Command with $() substitution needs shell wrap."""
-        assert needs_shell_wrap(["echo $(date)"]) is True
-
-    def test_command_substitution_backtick_needs_wrap(self):
-        """Command with backtick substitution needs shell wrap."""
-        assert needs_shell_wrap(["echo `date`"]) is True
-
-    def test_shell_char_in_any_arg(self):
-        """Shell char in any argument triggers wrap."""
-        assert needs_shell_wrap(["bash", "-c", "cmd1 | cmd2"]) is True
-
-    def test_quoted_string_with_shell_char(self):
-        """Shell char in quoted string still triggers wrap."""
-        assert needs_shell_wrap(['echo "hello | world"']) is True
+        _args, cmd, comp = parse_launch_args(
+            ["web", "--", "/opt/google/chrome/chrome", "https://x.test/a|b;c"]
+        )
+        assert comp == "web"
+        assert cmd == ["/opt/google/chrome/chrome", "https://x.test/a|b;c"]
 
 
 class TestParseArgs:
@@ -110,13 +83,11 @@ class TestParseArgs:
             args = parse_args()
             assert args.command == ["bash"]
 
-    def test_shell_wrap_applied(self):
-        """Shell metacharacters trigger shell wrap."""
+    def test_metacharacters_passed_verbatim_without_shell_wrap(self):
+        """Shell metacharacters after -- are preserved verbatim (#171)."""
         with patch.object(sys, "argv", ["bui", "--", "cat foo | grep bar"]):
             args = parse_args()
-            assert args.command[0] == "/bin/bash"
-            assert args.command[1] == "-c"
-            assert "cat foo | grep bar" in args.command[2]
+            assert args.command == ["cat foo | grep bar"]
 
     def test_bind_cwd_flag(self):
         """--bind-cwd flag is parsed."""
@@ -404,3 +375,109 @@ class TestExecuteBwrapErrorHandling:
         assert exc_info.value.code == 1
         captured = capsys.readouterr()
         assert "Error: Failed to execute bwrap" in captured.err
+
+
+class TestProfileSubcommandAndCoreHelp:
+    """T30: Core help layout, `bui profile` CLI, standalone Profile Editor TUI, and completions."""
+
+    def test_core_help_lists_shell_and_profile(self):
+        help_text = create_parser().format_help()
+        core_section = help_text.split("Core:\n", 1)[1].split("\n\n", 1)[0]
+        assert "bui shell" in core_section
+        assert "bui profile" in core_section
+
+    def test_profile_cli_list_show_delete_and_edit_dispatch(self, tmp_path, capsys):
+        import json
+        from bui.cli.profiles import handle_profile_command
+
+        profiles_dir = tmp_path / "profiles"
+
+        # list seeds/shows built-ins
+        handle_profile_command(["list"], profiles_dir=profiles_dir)
+        out = capsys.readouterr().out
+        assert "browser" in out
+        assert "ai-cli" in out
+
+        # show outputs valid JSON for a profile
+        handle_profile_command(["show", "browser"], profiles_dir=profiles_dir)
+        shown = json.loads(capsys.readouterr().out)
+        assert shown["_process_group"]["_values"]["bind_opt_apps"] is True
+
+        # delete removes a saved profile
+        custom = profiles_dir / "custom.json"
+        custom.write_text(json.dumps(shown))
+        handle_profile_command(["delete", "custom"], profiles_dir=profiles_dir)
+        assert not custom.exists()
+        assert "Deleted profile: custom" in capsys.readouterr().out
+
+        # bare `bui profile`, `bui profile browser`, and `bui profile edit browser` dispatch to editor
+        with patch("bui.cli.profiles._launch_profile_editor") as mock_edit:
+            handle_profile_command([], profiles_dir=profiles_dir)
+            handle_profile_command(["browser"], profiles_dir=profiles_dir)
+            handle_profile_command(["edit", "ai-cli"], profiles_dir=profiles_dir)
+        assert mock_edit.call_args_list[0].args == (None,)
+        assert mock_edit.call_args_list[1].args == ("browser",)
+        assert mock_edit.call_args_list[2].args == ("ai-cli",)
+
+    def test_profile_cli_dispatch_via_parse_args(self):
+        with patch.object(sys, "argv", ["bui", "profile", "list"]), \
+             patch("bui.cli.handle_profile_command") as mock_handler:
+            with pytest.raises(SystemExit) as exc:
+                parse_args()
+            assert exc.value.code == 0
+            mock_handler.assert_called_once_with(["list"])
+
+    def test_profile_shell_completions(self, tmp_path):
+        from bui.cli.completion import complete_words
+
+        profiles_dir = tmp_path / "profiles"
+        assert "profile" in complete_words(["bui", "pr"], 1, profiles_dir=profiles_dir)
+        cands = complete_words(["bui", "profile", ""], 2, profiles_dir=profiles_dir)
+        assert "list" in cands
+        assert "edit" in cands
+        assert "browser" in cands
+        assert "browser" in complete_words(["bui", "profile", "edit", "br"], 3, profiles_dir=profiles_dir)
+        assert "ai-cli" in complete_words(["bui", "--profile", "ai"], 2, profiles_dir=profiles_dir)
+
+    @pytest.mark.asyncio
+    async def test_standalone_profile_editor_tui_mode(self, tmp_path):
+        from textual.widgets import Button, Input, Label
+        from bui.cli.profiles import _resolve_profile_data_and_config
+        from bui.tui.app import BubblewrapTUI
+
+        profiles_dir = tmp_path / "profiles"
+        stem, _raw, cfg = _resolve_profile_data_and_config("browser", profiles_dir=profiles_dir)
+
+        app = BubblewrapTUI(
+            ["/bin/bash"],
+            config=cfg,
+            edit_only=True,
+            profile_name=stem,
+            profiles_dir=profiles_dir,
+        )
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            # Header reflects edit-only profile mode
+            header = str(app.query_one("#header-title", Label).render())
+            assert header == "bui profile — browser"
+            # Footer has Save + Close, NOT Execute
+            assert len(app.query("#execute-btn")) == 0
+            assert app.query_one("#footer-save-btn", Button) is not None
+
+            # Enter does NOT execute or exit in edit_only mode
+            await pilot.press("enter")
+            await pilot.pause()
+            assert app._execute_command is False
+            assert app.is_running
+
+            # Footer Save opens SaveProfileModal pre-filled with active profile name
+            await pilot.click("#footer-save-btn")
+            await pilot.pause()
+            name_input = app.screen.query_one("#profile-name-input", Input)
+            assert name_input.value == "browser"
+            name_input.value = "my-browser"
+            await pilot.click("#save-btn")
+            await pilot.pause()
+
+            assert (profiles_dir / "my-browser.json").exists()
+            assert str(app.query_one("#header-title", Label).render()) == "bui profile — my-browser"

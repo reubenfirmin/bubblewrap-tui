@@ -188,10 +188,17 @@ def render_shim_script(
     extra_env: list[str] | None = None,
     launcher_bin: str = "bui-launch",
 ) -> str:
-    """Render the POSIX ``/bin/sh`` shim wrapper script with strict shell quoting."""
+    """Render the POSIX ``/bin/sh`` shim wrapper script with strict shell quoting.
+
+    When ``bind_cwd=True`` (the default), ``--bind-cwd`` is intentionally omitted
+    so ``bui-launch`` applies its compartment auto-CWD safety guard (refusing to
+    auto-mount ``$HOME``, ``/``, or sensitive host directories and honoring
+    profile ``bind_cwd: false``). When ``bind_cwd=False``, ``--no-bind-cwd`` is
+    passed explicitly.
+    """
     parts: list[str] = [shlex.quote(launcher_bin), shlex.quote(compartment)]
-    if bind_cwd:
-        parts.append("--bind-cwd")
+    if not bind_cwd:
+        parts.append("--no-bind-cwd")
     for p in extra_binds or []:
         parts.extend(["--bind", shlex.quote(str(p))])
     for env_spec in extra_env or []:

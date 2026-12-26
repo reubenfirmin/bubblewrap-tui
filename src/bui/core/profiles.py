@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import logging
+import re
+import types
 from dataclasses import fields, is_dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Any, get_args, get_origin, get_type_hints
+from typing import Any, Union, get_args, get_origin, get_type_hints
 
 log = logging.getLogger(__name__)
 
@@ -25,6 +27,30 @@ class ProfileError(Exception):
     """Raised when profile loading or saving fails."""
 
 
+_PROFILE_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
+
+
+def validate_profile_name(name: str) -> str:
+    """Validate a bare profile name against path traversal and unsafe characters."""
+    if not isinstance(name, str):
+        raise ProfileValidationError("Profile name must be a string")
+    cleaned = name.strip()
+    if cleaned.endswith(".json"):
+        cleaned = cleaned[:-5]
+    if (
+        not cleaned
+        or ".." in cleaned
+        or "/" in cleaned
+        or "\\" in cleaned
+        or not _PROFILE_NAME_RE.match(cleaned)
+    ):
+        raise ProfileValidationError(
+            f"Invalid profile name {name!r}: must start with a letter or digit, "
+            "be 1-64 chars of [a-zA-Z0-9._-], and contain no path traversal ('..')."
+        )
+    return cleaned
+
+
 def validate_config(config: SandboxConfig, profile_name: str | None = None) -> list[str]:
     """Validate a SandboxConfig and return list of warnings.
 
@@ -35,6 +61,16 @@ def validate_config(config: SandboxConfig, profile_name: str | None = None) -> l
     Raises ProfileValidationError for critical issues.
     Returns list of non-critical warnings.
     """
+    from bui.core.desktop.dbus_proxy import DBusProxyError, validate_dbus_call_rule, validate_dbus_name
+    from bui.core.validators import (
+        validate_cpu_quota,
+        validate_hostname,
+        validate_memory_max,
+        validate_tasks_max,
+        validate_tmpfs_size,
+        validate_username,
+    )
+
     warnings = []
     prefix = f"Profile '{profile_name}': " if profile_name else ""
 
@@ -50,6 +86,55 @@ def validate_config(config: SandboxConfig, profile_name: str | None = None) -> l
             raise ProfileValidationError(
                 f"{prefix}Invalid GID: {config.user.gid} (must be 0-{MAX_UID_GID})"
             )
+
+    # Validate username (blocks /etc/passwd newline/colon injection and /home/.. traversal)
+    raw_username = config._user_group.get("username")
+    if raw_username:
+        if not isinstance(raw_username, str) or validate_username(raw_username) is None:
+            raise ProfileValidationError(f"{prefix}Invalid username: {raw_username!r}")
+
+    # Validate custom hostname
+    raw_hostname = config._hostname_group.get("custom_hostname")
+    if raw_hostname:
+        if not isinstance(raw_hostname, str) or validate_hostname(raw_hostname) is None:
+            raise ProfileValidationError(f"{prefix}Invalid hostname: {raw_hostname!r}")
+
+    # Validate tmpfs size
+    raw_tmpfs_size = config._vfs_group.get("tmpfs_size")
+    if raw_tmpfs_size:
+        if not isinstance(raw_tmpfs_size, str) or validate_tmpfs_size(raw_tmpfs_size) is None:
+            raise ProfileValidationError(f"{prefix}Invalid tmpfs_size: {raw_tmpfs_size!r}")
+
+    # Validate systemd cgroup v2 resource limits
+    for field_name, validator in (
+        ("tasks_max", validate_tasks_max),
+        ("memory_max", validate_memory_max),
+        ("cpu_quota", validate_cpu_quota),
+    ):
+        raw_val = config._process_group.get(field_name)
+        if raw_val:
+            if not isinstance(raw_val, str) or validator(raw_val) is None:
+                raise ProfileValidationError(f"{prefix}Invalid {field_name}: {raw_val!r}")
+
+    # Validate D-Bus filter names and call rules
+    for dbus_field in ("dbus_talk", "dbus_own", "dbus_see"):
+        entries = config._desktop_group.get(dbus_field) or []
+        if not isinstance(entries, list):
+            raise ProfileValidationError(f"{prefix}{dbus_field} must be a list")
+        for entry in entries:
+            try:
+                validate_dbus_name(entry)
+            except DBusProxyError as e:
+                raise ProfileValidationError(f"{prefix}{e}") from e
+
+    dbus_call_entries = config._desktop_group.get("dbus_call") or []
+    if not isinstance(dbus_call_entries, list):
+        raise ProfileValidationError(f"{prefix}dbus_call must be a list")
+    for entry in dbus_call_entries:
+        try:
+            validate_dbus_call_rule(entry)
+        except DBusProxyError as e:
+            raise ProfileValidationError(f"{prefix}{e}") from e
 
     # Validate dev_mode is a known value
     valid_dev_modes = {"none", "minimal", "full"}
@@ -242,6 +327,12 @@ def _deserialize_value(value: Any, field_type: type) -> Any:
 
     origin = get_origin(field_type)
     args = get_args(field_type)
+
+    # Handle Optional[X] / X | None
+    if origin in (Union, types.UnionType) and args:
+        non_none = [a for a in args if a is not type(None)]
+        if len(non_none) == 1:
+            return _deserialize_value(value, non_none[0])
 
     # Handle Enum types
     if field_type is not None and isinstance(field_type, type) and issubclass(field_type, Enum):

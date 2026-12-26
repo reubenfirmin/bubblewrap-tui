@@ -1,4 +1,4 @@
-"""Tests for T14 stretch features: namespace joining, Wayland security context, and dynamic folder sharing."""
+"""Tests for T14 stretch features: Wayland security context and dynamic folder sharing."""
 
 from __future__ import annotations
 
@@ -7,31 +7,17 @@ import os
 import socket
 import stat
 import struct
-import sys
 import threading
-import time
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
 from bui import cli
-from bui.core.bwrap import BubblewrapSerializer
 from bui.core.compartments import create_compartment
 from bui.core.detection import DisplayServerInfo
 from bui.core.model import SandboxConfig
 from bui.core.model.serializers import desktop_to_args
-from bui.core.runtime.join import (
-    SANDBOX_JOIN_DIR,
-    SANDBOX_JOIN_HELPER,
-    SANDBOX_JOIN_SOCKET,
-    NamespaceJoinClient,
-    NamespaceJoinError,
-    build_nsenter_command,
-    join_running_instance,
-)
-from bui.core.runtime.join_helper import serve_join_socket
-from bui.core.runtime.registry import RunningInstance, register_running_instance
 from bui.core.desktop.shared_folders import (
     DOCUMENT_PORTAL_DBUS_TALK,
     SharedFolderBridge,
@@ -47,178 +33,21 @@ from bui.core.desktop.wayland_security import (
     _wl_unpack_string,
     detect_wayland_security_context,
 )
-from bui.core.runtime_bindings import RuntimeBindings
 
 
-class TestSharedNamespaceJoining:
-    """Verify Bubblejail-style join_helper.py + NamespaceJoinClient + nsenter fallback + CLI."""
+class TestNamespaceJoinRemoved:
+    """Verify legacy --join and --enable-join flags are removed (#165)."""
 
-    def test_join_helper_exec_passes_stdio_and_returns_exit_code(self, tmp_path):
-        sock_path = tmp_path / "join.sock"
+    def test_join_and_enable_join_flags_rejected(self):
+        from bui.core.launch import parse_launch_args
 
-        # Run helper with a short-lived primary command we terminate via sleep
-        server_thread = threading.Thread(
-            target=serve_join_socket,
-            args=(sock_path, [sys.executable, "-c", "import time; time.sleep(10)"]),
-            daemon=True,
-        )
-        server_thread.start()
+        with pytest.raises(SystemExit) as exc:
+            cli.handle_shell_command(["agents", "--join"], [])
+        assert exc.value.code == 2
 
-        deadline = time.monotonic() + 3.0
-        while not sock_path.exists() and time.monotonic() < deadline:
-            time.sleep(0.02)
-        assert sock_path.exists()
-        assert stat.S_IMODE(sock_path.stat().st_mode) == 0o600
-
-        client = NamespaceJoinClient(sock_path)
-        pong = client.ping()
-        assert pong["ok"] is True
-
-        # Execute a command passing real pipes via SCM_RIGHTS
-        in_r, in_w = os.pipe()
-        out_r, out_w = os.pipe()
-        err_r, err_w = os.pipe()
-        try:
-            os.write(in_w, b"hello-from-host\n")
-            os.close(in_w)
-            in_w = -1
-
-            code = client.run(
-                [
-                    sys.executable,
-                    "-c",
-                    (
-                        "import os, sys; "
-                        "data = sys.stdin.read().strip(); "
-                        "print(f'OUT:{data}:{os.environ.get(\"BUI_JOIN_TEST\")}'); "
-                        "print('ERR:ok', file=sys.stderr); "
-                        "sys.exit(7)"
-                    ),
-                ],
-                use_pty=False,
-                cwd=str(tmp_path),
-                env={"BUI_JOIN_TEST": "yes"},
-                stdio_fds=(in_r, out_w, err_w),
-            )
-        finally:
-            if in_w >= 0:
-                os.close(in_w)
-            os.close(in_r)
-            os.close(out_w)
-            os.close(err_w)
-
-        stdout_data = os.read(out_r, 4096).decode()
-        stderr_data = os.read(err_r, 4096).decode()
-        os.close(out_r)
-        os.close(err_r)
-
-        assert code == 7
-        assert "OUT:hello-from-host:yes" in stdout_data
-        assert "ERR:ok" in stderr_data
-
-    def test_bwrap_serializer_mounts_join_helper_ro_and_wraps_command(self, tmp_path):
-        join_dir = tmp_path / "inst1.join.d"
-        join_dir.mkdir()
-        helper_src = Path(__file__).parent.parent / "src" / "bui" / "core" / "runtime" / "join_helper.py"
-
-        cfg = SandboxConfig(command=["/bin/bash", "-i"])
-        cmd = BubblewrapSerializer(cfg).serialize(
-            runtime_bindings=RuntimeBindings(
-                join_dir=str(join_dir),
-                join_helper=str(helper_src),
-            )
-        )
-
-        # Helper dir mounted RW, helper script mounted RO so sandbox cannot tamper with it
-        assert ["--bind", str(join_dir), SANDBOX_JOIN_DIR] == cmd[cmd.index("--bind") : cmd.index("--bind") + 3]
-        ro_idx = cmd.index(SANDBOX_JOIN_HELPER)
-        assert cmd[ro_idx - 2] == "--ro-bind"
-        assert cmd[ro_idx - 1] == str(helper_src)
-
-        sep = cmd.index("--")
-        wrapped = cmd[sep + 1 :]
-        assert wrapped[0] in ("/usr/bin/python3", "python3")
-        assert wrapped[1:6] == ["-I", SANDBOX_JOIN_HELPER, "--socket", SANDBOX_JOIN_SOCKET, "--"]
-        assert wrapped[6:] == ["/bin/bash", "-i"]
-
-    def test_join_client_caps_response_size_and_rejects_raw_tty_without_pty(self, tmp_path):
-        sock_path = tmp_path / "evil.sock"
-        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        srv.bind(str(sock_path))
-        srv.listen(2)
-
-        def _flood_server():
-            conn, _ = srv.accept()
-            with conn:
-                conn.recvmsg(4096, socket.CMSG_SPACE(16))
-                try:
-                    # Stream >64 KiB without newline to simulate hostile sandbox DoS
-                    conn.sendall(b"A" * 80000)
-                except OSError:
-                    pass
-
-        t = threading.Thread(target=_flood_server, daemon=True)
-        t.start()
-        try:
-            in_r, in_w = os.pipe()
-            out_r, out_w = os.pipe()
-            err_r, err_w = os.pipe()
-            try:
-                client = NamespaceJoinClient(sock_path)
-                with pytest.raises(NamespaceJoinError, match="byte limit"):
-                    client.run(["id"], use_pty=False, stdio_fds=(in_r, out_w, err_w))
-            finally:
-                for fd in (in_r, in_w, out_r, out_w, err_r, err_w):
-                    os.close(fd)
-        finally:
-            t.join(timeout=2)
-            srv.close()
-
-        # Under --no-pty, passing a raw host TTY FD must be rejected (TIOCSTI defense)
-        class _FakeStream:
-            def __init__(self, fd: int) -> None:
-                self._fd = fd
-
-            def fileno(self) -> int:
-                return self._fd
-
-        with patch("bui.core.runtime.join.sys.stdin", _FakeStream(0)), \
-             patch("bui.core.runtime.join.sys.stdout", _FakeStream(1)), \
-             patch("bui.core.runtime.join.sys.stderr", _FakeStream(2)), \
-             patch("bui.core.runtime.join.os.isatty", return_value=True):
-            with pytest.raises(NamespaceJoinError, match="raw host TTY"):
-                NamespaceJoinClient(sock_path).run(["id"], use_pty=False)
-
-    def test_nsenter_fallback_and_cli_shell_join(self, tmp_path):
-        rdir = tmp_path / "running"
-        rdir.mkdir()
-        inst = RunningInstance(
-            instance_id="j1",
-            compartment="agents",
-            command=["pi"],
-            root_pid=os.getpid(),
-            child_pid=4242,
-        )
-        register_running_instance(inst, running_dir=rdir)
-
-        ns_cmd = build_nsenter_command(inst, ["/bin/sh"], nsenter_bin="/usr/bin/nsenter")
-        assert ns_cmd[:4] == ["/usr/bin/nsenter", "--user", "--mount", "--pid"]
-        assert "--target" in ns_cmd and "4242" in ns_cmd
-        assert ns_cmd[-2:] == ["--", "/bin/sh"]
-
-        # Without nsenter binary and without join_socket -> actionable error
-        with pytest.raises(NamespaceJoinError, match="--enable-join"):
-            build_nsenter_command(inst, ["/bin/sh"], nsenter_bin="")
-
-        # CLI `bui shell agents --join -- id` dispatches to join_running_instance
-        with patch("bui.core.runtime.join.join_running_instance", return_value=0) as mock_join:
-            with pytest.raises(SystemExit) as exc:
-                cli.handle_shell_command(["agents", "--join", "--no-pty"], ["id"], running_dir=rdir)
-            assert exc.value.code == 0
-            mock_join.assert_called_once()
-            assert mock_join.call_args[0][0].instance_id == "j1"
-            assert mock_join.call_args[0][1] == ["id"]
-            assert mock_join.call_args.kwargs["use_pty"] is False
+        with pytest.raises(SystemExit) as exc2:
+            parse_launch_args(["agents", "--enable-join", "--", "/bin/sh"])
+        assert exc2.value.code == 2
 
 
 class _MockWaylandCompositor:

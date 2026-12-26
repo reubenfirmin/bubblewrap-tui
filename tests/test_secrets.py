@@ -74,10 +74,57 @@ class TestCompartmentSecretsCore:
         assert remove_compartment_secret("tuneconsole", "ANTHROPIC_API_KEY", base_dir=tmp_path) is True
         assert not path.exists()
 
-    @pytest.mark.parametrize("bad_key", ["", "123BAD", "FOO-BAR", "FOO;id", "PATH", "HOME", "LD_PRELOAD", "IFS"])
+    @pytest.mark.parametrize(
+        "bad_key",
+        [
+            "", "123BAD", "FOO-BAR", "FOO;id", "PATH", "HOME", "LD_PRELOAD", "IFS",
+            "LD_AUDIT", "PYTHONSTARTUP", "PYTHONPATH", "NODE_OPTIONS", "PERL5OPT", "RUBYOPT",
+        ],
+    )
     def test_rejects_invalid_and_reserved_keys(self, bad_key):
         with pytest.raises(CompartmentValidationError):
             validate_secret_key(bad_key)
+
+    def test_one_shot_secrets_fd_and_wrapper_unsets_env_and_unlinks(self, tmp_path):
+        """Regression (#169): secrets use --perms 0600 --file FD, unset ENV/BASH_ENV, and rm -f."""
+        from bui.core.model.network_filter import NetworkFilter
+        from bui.core.net.filtering import create_wrapper_script
+        from bui.core.process_runner import prepare_secrets_fd
+
+        create_compartment("one-shot", base_dir=tmp_path)
+        spath = set_compartment_secret("one-shot", "API_TOKEN", "tok_secret_xyz", base_dir=tmp_path)
+
+        cfg = SandboxConfig(command=["/usr/bin/true"])
+        cmd = cfg.build_command(runtime_bindings=RuntimeBindings(secrets_file=str(spath)))
+        sep = cmd.index("--")
+        sh_script = cmd[sep + 3]
+        assert "unset ENV BASH_ENV;" in sh_script
+        assert f'rm -f "{SANDBOX_SECRETS_PATH}"' in sh_script
+
+        # Direct mode: prepare_secrets_fd replaces --ro-bind with --perms 0600 --file <fd>
+        upgraded, sfd = prepare_secrets_fd(list(cmd))
+        assert sfd is not None
+        try:
+            assert "--ro-bind" not in upgraded or SANDBOX_SECRETS_PATH not in upgraded[upgraded.index("--ro-bind") : upgraded.index("--ro-bind") + 3]
+            idx = upgraded.index("--file")
+            assert upgraded[idx - 2 : idx + 3] == ["--perms", "0600", "--file", str(sfd), SANDBOX_SECRETS_PATH]
+        finally:
+            os.close(sfd)
+
+        # Pasta mode: wrapper.sh opens FD 11 and uses --perms 0600 --file 11
+        pasta_dir = tmp_path / "pasta-sec"
+        pasta_dir.mkdir()
+        wrapper = create_wrapper_script(
+            NetworkFilter(),
+            list(cmd),
+            "/sbin/iptables",
+            None,
+            False,
+            tmp_path=pasta_dir,
+        )
+        wtext = wrapper.read_text()
+        assert "exec 11<" in wtext
+        assert "--perms 0600 --file 11 /run/bui-secrets.env" in wtext
 
     def test_clone_does_not_copy_secrets_and_destroy_removes_them(self, tmp_path):
         create_compartment("src", policy="ai-cli", base_dir=tmp_path)

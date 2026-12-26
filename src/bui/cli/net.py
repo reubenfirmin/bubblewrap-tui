@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from bui.core.compartments import CompartmentError, load_compartment, save_compartment
+from bui.core.fileutils import sanitize_terminal_text
 from bui.core.net import (
     ExposePortSpec,
     NetControlError,
@@ -90,7 +91,7 @@ def handle_net_command(
     """Handle ``bui net status|cut|restore|allow-host|block-host|log|ports|expose|unexpose <target>``."""
     parser = argparse.ArgumentParser(
         prog="bui net",
-        description="Live network kill switch, DNS rules, DNS query log, and port forwarding for running sandboxes.",
+        description="Live network kill switch, DNS rules, DNS query log, and port forwarding for running compartments.",
     )
     sub = parser.add_subparsers(dest="action", required=True)
 
@@ -117,27 +118,27 @@ def handle_net_command(
     p_log.add_argument("--limit", type=int, default=50, help="Maximum entries to show")
     p_log.add_argument("--json", action="store_true", dest="as_json")
 
-    p_ports = sub.add_parser("ports", help="List listening sandbox ports and active host forwards")
+    p_ports = sub.add_parser("ports", help="List listening compartment ports and active host forwards")
     p_ports.add_argument("target", help="Compartment name or instance ID")
     p_ports.add_argument("--json", action="store_true", dest="as_json")
 
-    p_expose = sub.add_parser("expose", help="Expose a sandbox TCP port to the host live")
+    p_expose = sub.add_parser("expose", help="Expose a compartment TCP port to the host live")
     p_expose.add_argument("target", help="Compartment name or instance ID")
-    p_expose.add_argument("port", type=int, help="Sandbox listening TCP port (1-65535)")
-    p_expose.add_argument("--host-port", type=int, default=None, help="Host port to bind (default: same as sandbox port)")
+    p_expose.add_argument("port", type=int, help="Compartment listening TCP port (1-65535)")
+    p_expose.add_argument("--host-port", type=int, default=None, help="Host port to bind (default: same as compartment port)")
     p_expose.add_argument("--bind", default="127.0.0.1", help="Host bind address (default: 127.0.0.1; use 0.0.0.0 for LAN)")
-    p_expose.add_argument("--sandbox-addr", default="auto", help="Sandbox target IP (default: auto -> 127.0.0.1/::1)")
+    p_expose.add_argument("--sandbox-addr", default="auto", help="Target IP inside compartment (default: auto -> 127.0.0.1/::1)")
     p_expose.add_argument("--persist", action="store_true", help="Also save to compartment.json for future launches")
 
     p_unexpose = sub.add_parser("unexpose", help="Stop forwarding an exposed port to the host")
     p_unexpose.add_argument("target", help="Compartment name or instance ID")
-    p_unexpose.add_argument("port", type=int, help="Sandbox or host port number to unexpose")
+    p_unexpose.add_argument("port", type=int, help="Compartment or host port number to unexpose")
     p_unexpose.add_argument("--persist", action="store_true", help="Also remove from compartment.json")
 
     args = parser.parse_args(argv)
     matches = get_running_instances_for(args.target, running_dir=running_dir)
     if not matches:
-        print(f"Error: No running sandbox found matching '{args.target}'", file=sys.stderr)
+        print(f"Error: No running compartment found matching '{args.target}'", file=sys.stderr)
         sys.exit(1)
 
     try:
@@ -202,9 +203,12 @@ def handle_net_command(
                 print("No DNS queries recorded")
                 return
             for entry in all_entries:
+                safe_action = sanitize_terminal_text(str(entry.get("action", "?")))
+                safe_host = sanitize_terminal_text(str(entry.get("hostname", "")))
+                safe_mode = sanitize_terminal_text(str(entry.get("mode", "?")))
                 print(
-                    f"[{entry.get('action', '?'):<5}] {entry.get('hostname', '')}  "
-                    f"(mode={entry.get('mode', '?')}, id={entry.get('instance_id', '')})"
+                    f"[{safe_action:<5}] {safe_host}  "
+                    f"(mode={safe_mode}, id={entry.get('instance_id', '')})"
                 )
 
         elif args.action == "ports":
@@ -256,13 +260,15 @@ def handle_net_command(
                         exp = f"exposed -> {static_by_sp[sp]['host_label']} (static)"
                     else:
                         exp = "not exposed"
+                    safe_proc_name = sanitize_terminal_text(str(lp.get("process_name", "(unknown)")))
                     proc_label = (
-                        f"{lp['process_name']} (pid {lp['pid']})"
+                        f"{safe_proc_name} (pid {lp['pid']})"
                         if lp.get("pid") is not None
-                        else lp.get("process_name", "(unknown)")
+                        else safe_proc_name
                     )
+                    safe_addr = sanitize_terminal_text(str(lp["address"]))
                     addr_disp = (
-                        f"[{lp['address']}]:{sp}" if str(lp["proto"]).endswith("6") else f"{lp['address']}:{sp}"
+                        f"[{safe_addr}]:{sp}" if str(lp["proto"]).endswith("6") else f"{safe_addr}:{sp}"
                     )
                     print(
                         f"{lp['proto']:<5} {addr_disp:<22} {proc_label:<24} {exp}  (id={item['instance_id']})"

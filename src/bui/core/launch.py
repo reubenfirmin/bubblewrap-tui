@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import argparse
 import os
-import shlex
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable
@@ -96,20 +95,19 @@ def load_profile(profile_name: str, command: list[str]) -> SandboxConfig:
         sys.exit(1)
 
 
-def needs_shell_wrap(command: list[str]) -> bool:
-    """Check if command needs to be wrapped in a shell."""
-    shell_chars = ["|", "&&", "||", ";", ">", "<", "$(", "`"]
-    for arg in command:
-        if any(c in arg for c in shell_chars):
-            return True
-    return False
-
-
 def setup_virtual_files(config: SandboxConfig) -> VirtualFileManager:
-    """Set up virtual files for the sandbox."""
+    """Set up virtual files for the sandbox (failing closed on seccomp error)."""
+    from bui.core.seccomp_filter import SeccompError
     from bui.core.virtual_files import create_virtual_files
 
-    return create_virtual_files(config)
+    try:
+        return create_virtual_files(config)
+    except SeccompError as e:
+        print_error_box(
+            "Seccomp syscall filtering unavailable",
+            str(e),
+        )
+        sys.exit(1)
 
 
 def _convert_unbacked_overlays_ephemeral(config: SandboxConfig) -> None:
@@ -177,7 +175,6 @@ def run_profile_command(
     detach: bool = False,
     use_pty: bool = True,
     quiet: bool = False,
-    enable_join: bool = False,
     execute_fn: Callable | None = None,
 ) -> None:
     """Load a profile, apply CLI overrides, and execute an ephemeral sandboxed command."""
@@ -224,8 +221,6 @@ def run_profile_command(
         exec_kwargs["use_pty"] = False
     if quiet:
         exec_kwargs["quiet"] = True
-    if enable_join:
-        exec_kwargs["enable_join"] = True
     runner = execute_fn if execute_fn is not None else execute_sandbox
     runner(
         config,
@@ -238,22 +233,89 @@ def run_profile_command(
     )
 
 
+_UNSAFE_EXACT_SYSTEM_DIRS: tuple[Path, ...] = (
+    Path("/"),
+    Path("/tmp"),
+    Path("/var"),
+    Path("/var/tmp"),
+    Path("/usr"),
+    Path("/opt"),
+    Path("/home"),
+    Path("/mnt"),
+    Path("/media"),
+    Path("/srv"),
+)
+
+_UNSAFE_SYSTEM_SUBTREES: tuple[Path, ...] = (
+    Path("/etc"),
+    Path("/proc"),
+    Path("/dev"),
+    Path("/sys"),
+    Path("/root"),
+    Path("/boot"),
+    Path("/run"),
+)
+
+_UNSAFE_HOME_EXACT_SUBDIRS: tuple[tuple[str, ...], ...] = (
+    (),
+    (".local",),
+    (".local", "share"),
+    (".local", "state"),
+    (".cache",),
+)
+
+_UNSAFE_HOME_SUBTREES: tuple[tuple[str, ...], ...] = (
+    (".ssh",),
+    (".gnupg",),
+    (".aws",),
+    (".kube",),
+    (".docker",),
+    (".config",),
+    (".password-store",),
+    (".pki",),
+    (".local", "state", "bui"),
+    (".local", "share", "keyrings"),
+)
+
+
+def _is_same_or_descendant(path: Path, ancestor: Path) -> bool:
+    """Return True if ``path`` equals ``ancestor`` or is nested under it."""
+    return path == ancestor or ancestor in path.parents
+
+
 def _is_unsafe_auto_cwd(cwd: Path) -> bool:
-    """Return True if ``cwd`` is ``/`` or ``$HOME`` and must not be auto-bound."""
+    """Return True if ``cwd`` is a sensitive host directory that must not be auto-bound."""
     resolved = cwd.resolve()
+
+    if any(resolved == d for d in _UNSAFE_EXACT_SYSTEM_DIRS):
+        return True
+    if any(_is_same_or_descendant(resolved, d) for d in _UNSAFE_SYSTEM_SUBTREES):
+        return True
+
     try:
         home_resolved = Path.home().resolve()
     except RuntimeError:
         home_resolved = None
-    return resolved == Path("/") or (home_resolved is not None and resolved == home_resolved)
+
+    if home_resolved is not None:
+        for parts in _UNSAFE_HOME_EXACT_SUBDIRS:
+            target = home_resolved.joinpath(*parts) if parts else home_resolved
+            if resolved == target:
+                return True
+        for parts in _UNSAFE_HOME_SUBTREES:
+            target = home_resolved.joinpath(*parts)
+            if _is_same_or_descendant(resolved, target):
+                return True
+
+    return False
 
 
 def _print_skipped_cwd_banner(cwd: Path) -> None:
     """Print a colored rounded banner explaining why CWD was not auto-mounted."""
     print_notice_box(
         f"CWD not auto-mounted ({cwd})",
-        "Auto-mounting your host home or root directory read-write would",
-        "expose host files (~/.ssh, ~/.config, etc.) inside the sandbox.",
+        "Auto-mounting your host home, root, or a sensitive system/config",
+        "directory read-write would expose sensitive host files inside the sandbox.",
         "",
         "  • cd into a project directory and re-run to auto-mount it",
         f"  • or pass --bind-cwd explicitly to mount {cwd} anyway",
@@ -273,7 +335,6 @@ def run_compartment_command(
     detach: bool = False,
     use_pty: bool = True,
     quiet: bool = False,
-    enable_join: bool = False,
 ) -> None:
     """Load a compartment and its base policy, apply overrides, and execute.
 
@@ -361,8 +422,6 @@ def run_compartment_command(
     }
     if detach:
         exec_kwargs["log_path"] = compartment.get_log_path(base_dir)
-    if enable_join:
-        exec_kwargs["enable_join"] = True
     secret_keys = list_compartment_secret_keys(compartment.name, base_dir=base_dir)
     if secret_keys:
         exec_kwargs["secrets_file"] = str(get_secrets_path(compartment.name, base_dir=base_dir))
@@ -383,7 +442,7 @@ def create_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="bui-launch",
         usage="bui-launch [compartment] [options] -- <command> [args...]",
-        description="Fast headless sandbox launcher for bui compartments and profiles.",
+        description="Fast headless launcher for bui compartments and profiles.",
     )
     parser.add_argument(
         "target",
@@ -435,7 +494,7 @@ def create_parser() -> argparse.ArgumentParser:
         metavar="VAR=VALUE",
         action="append",
         default=[],
-        help="Set environment variable in sandbox (repeatable)",
+        help="Set environment variable inside compartment (repeatable)",
     )
     parser.add_argument(
         "--detach",
@@ -453,11 +512,6 @@ def create_parser() -> argparse.ArgumentParser:
         "-q",
         action="store_true",
         help="Suppress execution summary header",
-    )
-    parser.add_argument(
-        "--enable-join",
-        action="store_true",
-        help="Start in-sandbox namespace join helper so `bui shell --join` can enter live namespaces",
     )
     return parser
 
@@ -499,12 +553,6 @@ def main(argv: list[str] | None = None) -> None:
         create_parser().print_help()
         sys.exit(0)
 
-    if needs_shell_wrap(command):
-        if len(command) == 1:
-            command = ["/bin/bash", "-c", command[0]]
-        else:
-            command = ["/bin/bash", "-c", shlex.join(command)]
-
     bind_paths = [Path(p).expanduser().resolve() for p in args.bind]
     bind_rw_paths = [Path(p).expanduser().resolve() for p in args.bind_rw]
     use_pty = not args.no_pty
@@ -522,8 +570,6 @@ def main(argv: list[str] | None = None) -> None:
             "use_pty": use_pty,
             "quiet": args.quiet,
         }
-        if args.enable_join:
-            comp_kwargs["enable_join"] = True
         run_compartment_command(**comp_kwargs)  # type: ignore[arg-type]
     else:
         prof_kwargs: dict[str, object] = {
@@ -537,8 +583,6 @@ def main(argv: list[str] | None = None) -> None:
             "use_pty": use_pty,
             "quiet": args.quiet,
         }
-        if args.enable_join:
-            prof_kwargs["enable_join"] = True
         run_profile_command(**prof_kwargs)  # type: ignore[arg-type]
 
 

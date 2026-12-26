@@ -11,10 +11,12 @@ import sys
 from pathlib import Path
 
 from bui.core.compartments import list_compartments
+from bui.core.default_profiles import list_available_profile_names
 from bui.core.runtime import list_running_instances
 
 TOP_LEVEL_SUBCOMMANDS: tuple[str, ...] = (
     "shell",
+    "profile",
     "compartment",
     "secret",
     "desktop",
@@ -30,6 +32,7 @@ TOP_LEVEL_SUBCOMMANDS: tuple[str, ...] = (
 )
 
 SUBCOMMAND_ACTIONS: dict[str, tuple[str, ...]] = {
+    "profile": ("edit", "list", "show", "delete"),
     "compartment": ("create", "list", "show", "clone", "reset", "destroy"),
     "secret": ("set", "list", "remove"),
     "desktop": ("list-host", "add", "list", "remove"),
@@ -39,7 +42,6 @@ SUBCOMMAND_ACTIONS: dict[str, tuple[str, ...]] = {
 }
 
 SHELL_FLAGS: tuple[str, ...] = (
-    "--join",
     "--no-pty",
     "--bind-cwd",
     "--no-bind-cwd",
@@ -60,7 +62,6 @@ LAUNCH_FLAGS: tuple[str, ...] = (
     "--detach",
     "--no-pty",
     "--quiet",
-    "--enable-join",
 )
 
 
@@ -78,12 +79,17 @@ def _running_targets(running_dir: Path | None = None) -> list[str]:
     return targets
 
 
+def _profile_names(profiles_dir: Path | None = None) -> list[str]:
+    return list_available_profile_names(profiles_dir)
+
+
 def complete_words(
     words: list[str],
     cword: int,
     *,
     base_dir: Path | None = None,
     running_dir: Path | None = None,
+    profiles_dir: Path | None = None,
 ) -> list[str]:
     """Return matching completion candidates for shell ``words`` at index ``cword``."""
     if not words:
@@ -103,6 +109,8 @@ def complete_words(
 
     if prev in ("--compartment", "-c"):
         return _filter(_compartment_names(base_dir))
+    if prev == "--profile":
+        return _filter(_profile_names(profiles_dir))
 
     # `bui-launch <compartment> ...`
     if prog == "bui-launch":
@@ -135,8 +143,6 @@ def complete_words(
     if sub == "shell":
         if cur.startswith("-"):
             return _filter(SHELL_FLAGS)
-        if "--join" in before:
-            return _filter(_running_targets(running_dir))
         return _filter(_compartment_names(base_dir))
 
     if sub in ("pause", "resume", "kill"):
@@ -154,6 +160,16 @@ def complete_words(
             return _filter(SUBCOMMAND_ACTIONS["net"])
         if cword == 3:
             return _filter(_running_targets(running_dir))
+        return []
+
+    if sub == "profile":
+        if cword == 2:
+            # Offer both actions (edit/list/show/delete) and profile names (shorthand `bui profile <name>`)
+            candidates = list(dict.fromkeys([*SUBCOMMAND_ACTIONS["profile"], *_profile_names(profiles_dir)]))
+            return _filter(candidates)
+        action = words[2] if len(words) > 2 else ""
+        if action in ("edit", "show", "delete", "rm") and cword == 3:
+            return _filter(_profile_names(profiles_dir))
         return []
 
     if sub == "compartment":

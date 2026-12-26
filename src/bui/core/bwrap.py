@@ -178,28 +178,24 @@ class BubblewrapSerializer:
             else:
                 args.extend(group.to_args())
 
-        # Bound directories (must come before overlays so overlays can override)
+        # Regular bound directories (must come before overlays so overlays can override)
         for bound_dir in self.config.bound_dirs:
-            args.extend(bound_dir.to_args())
+            if not bound_dir.layer_after_overlays:
+                args.extend(bound_dir.to_args())
 
         # Overlays (override bound directories for specific subdirectories)
         for overlay in self.config.overlays:
             args.extend(overlay.to_args())
 
+        # Post-overlay protection binds (e.g. .git RO anchors, host $PATH, command executable)
+        # MUST come after overlays so an ancestor overlay cannot shadow read-only protections.
+        for bound_dir in self.config.bound_dirs:
+            if bound_dir.layer_after_overlays:
+                args.extend(bound_dir.to_args())
+
         # Virtual user setup (must come AFTER overlays so bindings layer on top)
         if file_map:
             args.extend(self._serialize_virtual_user_args(file_map))
-
-        # Optional Bubblejail-style namespace join helper binds
-        join_dir = bindings.join_dir if bindings else None
-        join_helper = bindings.join_helper if bindings else None
-        if join_dir and join_helper:
-            from bui.core.runtime.join import SANDBOX_JOIN_DIR, SANDBOX_JOIN_HELPER
-
-            args.extend([
-                "--bind", join_dir, SANDBOX_JOIN_DIR,
-                "--ro-bind", join_helper, SANDBOX_JOIN_HELPER,
-            ])
 
         # Optional per-compartment secrets file (mounted RO; sourced before exec
         # so secret values never appear in bwrap argv or /proc/<pid>/cmdline)
@@ -209,9 +205,12 @@ class BubblewrapSerializer:
 
             args.extend(["--ro-bind", secrets_file, SANDBOX_SECRETS_PATH])
 
-        # Capability drops
+        # Always drop all capabilities by default so sandboxed processes never
+        # retain user-namespace capabilities (including CAP_NET_ADMIN / CAP_SYS_ADMIN).
+        args.extend(["--cap-drop", "ALL"])
         for cap in self.config.drop_caps:
-            args.extend(["--cap-drop", cap])
+            if cap != "ALL":
+                args.extend(["--cap-drop", cap])
 
         # Command separator and command
         args.append("--")
@@ -222,23 +221,13 @@ class BubblewrapSerializer:
             target_cmd = [
                 "/bin/sh",
                 "-c",
-                f'set -a; . "{SANDBOX_SECRETS_PATH}"; set +a; exec "$@"',
+                (
+                    f'unset ENV BASH_ENV; set -a; . "{SANDBOX_SECRETS_PATH}"; '
+                    f'set +a; rm -f "{SANDBOX_SECRETS_PATH}" 2>/dev/null || true; exec "$@"'
+                ),
                 "bui-secrets",
                 *target_cmd,
             ]
-        if join_dir and join_helper:
-            from pathlib import Path
-            from bui.core.runtime.join import SANDBOX_JOIN_HELPER, SANDBOX_JOIN_SOCKET
-
-            sandbox_python = "/usr/bin/python3" if Path("/usr/bin/python3").exists() else "python3"
-            args.extend([
-                sandbox_python,
-                "-I",
-                SANDBOX_JOIN_HELPER,
-                "--socket",
-                SANDBOX_JOIN_SOCKET,
-                "--",
-            ])
         args.extend(target_cmd)
 
         return args
@@ -290,6 +279,17 @@ class BubblewrapSerializer:
             for arg in args:
                 parts.append(f"[{color}]{shlex.quote(arg)}[/]")
 
+        # Regular bound directories (before overlays, matching serialize())
+        pre_dir_args = []
+        for bound_dir in self.config.bound_dirs:
+            if not bound_dir.layer_after_overlays:
+                pre_dir_args.extend(bound_dir.to_args())
+        if pre_dir_args:
+            color = COLORS[color_idx % len(COLORS)]
+            color_idx += 1
+            for arg in pre_dir_args:
+                parts.append(f"[{color}]{shlex.quote(arg)}[/]")
+
         # Overlays (get their own color)
         overlay_args = []
         for overlay in self.config.overlays:
@@ -300,24 +300,26 @@ class BubblewrapSerializer:
             for arg in overlay_args:
                 parts.append(f"[{color}]{shlex.quote(arg)}[/]")
 
-        # Capability drops (get their own color)
-        cap_args = []
+        # Post-overlay protection binds (e.g. .git RO anchors, host $PATH, command executable)
+        post_dir_args = []
+        for bound_dir in self.config.bound_dirs:
+            if bound_dir.layer_after_overlays:
+                post_dir_args.extend(bound_dir.to_args())
+        if post_dir_args:
+            color = COLORS[color_idx % len(COLORS)]
+            color_idx += 1
+            for arg in post_dir_args:
+                parts.append(f"[{color}]{shlex.quote(arg)}[/]")
+
+        # Capability drops (always drop ALL plus any explicit entries)
+        cap_args = ["--cap-drop", "ALL"]
         for cap in self.config.drop_caps:
-            cap_args.extend(["--cap-drop", cap])
+            if cap != "ALL":
+                cap_args.extend(["--cap-drop", cap])
         if cap_args:
             color = COLORS[color_idx % len(COLORS)]
             color_idx += 1
             for arg in cap_args:
-                parts.append(f"[{color}]{shlex.quote(arg)}[/]")
-
-        # Bound directories (get their own color)
-        dir_args = []
-        for bound_dir in self.config.bound_dirs:
-            dir_args.extend(bound_dir.to_args())
-        if dir_args:
-            color = COLORS[color_idx % len(COLORS)]
-            color_idx += 1
-            for arg in dir_args:
                 parts.append(f"[{color}]{shlex.quote(arg)}[/]")
 
         # Separator and command (white, not colored - it's what the user asked to run)
@@ -448,9 +450,16 @@ class BubblewrapSummarizer:
 
     def _get_virtual_files_summary(self) -> list[str]:
         """Get summary of virtual files that will be injected."""
+        from bui.core.seccomp_filter import SeccompError
         from bui.core.virtual_files import create_virtual_files
-        vfiles = create_virtual_files(self.config)
-        return vfiles.get_summary()
+
+        try:
+            vfiles = create_virtual_files(self.config)
+            summary = vfiles.get_summary()
+            vfiles.cleanup()
+            return summary
+        except SeccompError as e:
+            return [f"/seccomp.bpf: UNAVAILABLE — {e}"]
 
     def summarize_colored(self) -> str:
         """Generate a colored summary matching command group colors."""

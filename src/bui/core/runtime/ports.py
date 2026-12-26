@@ -189,8 +189,6 @@ def _is_infra_process(proc: ProcessInfo) -> bool:
         return True
     if "control_server.py" in proc.cmdline:
         return True
-    if "join_helper.py" in proc.cmdline:
-        return True
     return False
 
 

@@ -51,7 +51,7 @@ _BLOCKED_SYSTEM_ROOTS = (
     Path("/boot"),
 )
 
-# Relative paths under $HOME that hold secrets/state and must never be bound.
+# Relative paths under $HOME that hold secrets/state and must never be bound (including subtrees).
 _BLOCKED_HOME_SUBDIRS = (
     Path(".ssh"),
     Path(".gnupg"),
@@ -60,8 +60,31 @@ _BLOCKED_HOME_SUBDIRS = (
     Path(".docker"),
     Path(".config"),
     Path(".password-store"),
+    Path(".mozilla"),
+    Path(".pki"),
+    Path(".claude"),
+    Path(".codex"),
     Path(".local/state/bui"),
     Path(".local/share/keyrings"),
+    Path(".local/share/gnupg"),
+    Path(".local/share/kwalletd"),
+    Path(".cargo/credentials.toml"),
+    Path(".cargo/credentials"),
+    Path(".npmrc"),
+    Path(".netrc"),
+    Path(".git-credentials"),
+    Path(".vault-token"),
+)
+
+# Exact relative directories under $HOME that hold mixed state and must never be bound as a whole,
+# though narrow tool subdirectories (e.g. ~/.local/share/uv/tools/<app>, ~/.gemini/<tool>/bin)
+# remain eligible via narrow resolution.
+_BLOCKED_HOME_EXACT = (
+    Path(".local"),
+    Path(".local/share"),
+    Path(".local/state"),
+    Path(".gemini"),
+    Path(".cargo"),
 )
 
 _DEFAULT_SANDBOX_PATH = "/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin"
@@ -84,6 +107,8 @@ def _is_blocked_path(path: Path, home_dir: Path | None) -> bool:
         return True
     if home_dir is not None and _is_within(path, home_dir):
         if path == home_dir:
+            return True
+        if any(path == home_dir / sub for sub in _BLOCKED_HOME_EXACT):
             return True
         return any(_is_within(path, home_dir / sub) for sub in _BLOCKED_HOME_SUBDIRS)
     return any(_is_within(path, root) for root in _BLOCKED_SYSTEM_ROOTS)
@@ -274,7 +299,9 @@ def apply_host_path_binds(
     for bind_path in ro_binds:
         if any(_is_within(bind_path, ro) for ro in existing_ro):
             continue
-        config.bound_dirs.append(BoundDirectory(path=bind_path, readonly=True))
+        config.bound_dirs.append(
+            BoundDirectory(path=bind_path, readonly=True, layer_after_overlays=True)
+        )
         existing_ro.append(bind_path)
 
     if path_entries:

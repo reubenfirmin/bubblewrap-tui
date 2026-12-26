@@ -31,7 +31,7 @@ def handle_desktop_command(
     """Handle ``bui desktop list-host|add|list|remove ...``."""
     parser = argparse.ArgumentParser(
         prog="bui desktop",
-        description="Manage sandboxed .desktop application launchers.",
+        description="Manage compartment .desktop application launchers.",
     )
     sub = parser.add_subparsers(dest="action", required=True)
 
@@ -40,9 +40,15 @@ def handle_desktop_command(
     p_host.add_argument("--all", action="store_true", dest="include_hidden", help="Include NoDisplay/Hidden entries")
     p_host.add_argument("--json", action="store_true", dest="as_json", help="Output as JSON")
 
-    p_add = sub.add_parser("add", help="Create a sandboxed .desktop launcher in a compartment")
+    p_add = sub.add_parser(
+        "add",
+        help="Clone a host .desktop entry into ~/.local/share/applications/bui-<comp>-<app>.desktop wrapping Exec= with bui-launch",
+    )
     p_add.add_argument("compartment", help="Target compartment name")
-    p_add.add_argument("app", help="Host .desktop ID, display name, or path")
+    p_add.add_argument(
+        "app",
+        help="Existing host .desktop ID (e.g. google-chrome.desktop from `bui desktop list-host`), display name, or path",
+    )
     p_add.add_argument("--name", default=None, help="Custom launcher display name")
     p_add.add_argument("--bind", action="append", default=[], metavar="PATH", help="Extra read-only host path")
     p_add.add_argument("--no-badge", action="store_true", help="Do not generate a color-badged icon")

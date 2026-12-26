@@ -18,12 +18,14 @@ from bui.core.compartments import (
     load_compartment,
 )
 from bui.core.desktop.dbus_proxy import (
+    DEFAULT_DBUS_CALL,
     DEFAULT_DBUS_TALK,
     DBusProxyError,
     DBusProxySession,
     build_dbus_proxy_args,
     get_dbus_proxy_install_instructions,
     get_effective_talk_names,
+    validate_dbus_call_rule,
     validate_dbus_name,
 )
 from bui.core.model import SandboxConfig
@@ -80,13 +82,34 @@ class TestDBusNameValidationAndArgs:
         ]
         for default_name in DEFAULT_DBUS_TALK:
             assert f"--talk={default_name}" in args
+        for default_call in DEFAULT_DBUS_CALL:
+            assert f"--call={default_call}" in args
         assert "--talk=org.mpris.MediaPlayer2.*" in args
         assert "--own=com.example.MyApp" in args
         assert "--see=org.freedesktop.Secrets" in args
         assert "--fd=7" in args
-        # Dangerous host escape services must never be included by default
+        # Dangerous host escape & wildcard portal services must NEVER be included by default (#162)
+        assert "--talk=org.freedesktop.portal.*" not in args
+        assert not any("portal.Flatpak" in a for a in args)
+        assert not any("portal.Documents" in a for a in args)
+        assert not any("OpenURI" in a for a in args)
+        assert not any("Background" in a for a in args)
+        assert not any("RemoteDesktop" in a for a in args)
         assert not any("systemd1" in a for a in args)
         assert not any("Terminal" in a for a in args)
+
+    def test_validate_dbus_call_rule(self):
+        assert (
+            validate_dbus_call_rule("org.freedesktop.portal.Desktop=org.freedesktop.portal.Settings.*")
+            == "org.freedesktop.portal.Desktop=org.freedesktop.portal.Settings.*"
+        )
+        assert (
+            validate_dbus_call_rule("org.freedesktop.portal.Desktop=org.freedesktop.portal.OpenURI.OpenURI@/org/freedesktop/portal/desktop")
+            == "org.freedesktop.portal.Desktop=org.freedesktop.portal.OpenURI.OpenURI@/org/freedesktop/portal/desktop"
+        )
+        for bad in ("", "org.foo.Bar", "--talk=x", "org.foo.Bar=bad;rm", "org.foo.Bar=a.b\n--own=x"):
+            with pytest.raises(DBusProxyError):
+                validate_dbus_call_rule(bad)
 
     def test_missing_proxy_binary_raises_with_install_hint(self):
         with patch("bui.core.desktop.dbus_proxy.find_dbus_proxy", return_value=None):

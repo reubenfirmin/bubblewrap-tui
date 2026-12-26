@@ -10,37 +10,49 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import Button, Input, Label, Static
 
-from bui.core.default_profiles import ensure_profiles_initialized
+from bui.core.default_profiles import (
+    list_available_profile_names,
+    materialize_builtin_profile,
+)
 from bui.core.profiles import Profile, BUI_PROFILES_DIR
 
 
 class ProfileListItem(Static):
     """A clickable profile list item."""
 
-    def __init__(self, profile: Profile) -> None:
-        super().__init__(profile.name)
-        self.profile = profile
+    def __init__(self, name: str, profiles_dir: Path) -> None:
+        super().__init__(name)
+        self.profile_name = name
+        self.profiles_dir = profiles_dir
         self.add_class("profile-list-item")
 
     def on_click(self) -> None:
-        """Handle click - dismiss modal with this profile."""
-        self.screen.dismiss(self.profile.path)
+        """Handle click - materialize built-in if needed and dismiss with profile path."""
+        path = self.profiles_dir / f"{self.profile_name}.json"
+        if not path.exists():
+            materialized = materialize_builtin_profile(self.profile_name, self.profiles_dir)
+            if materialized is not None:
+                path = materialized
+        self.screen.dismiss(path)
 
 
 class LoadProfileModal(ModalScreen[Path | None]):
-    """Modal for loading a saved profile."""
+    """Modal for loading a saved or built-in profile."""
 
     BINDINGS = [("escape", "cancel", "Cancel")]
+
+    def __init__(self, profiles_dir: Path | None = None) -> None:
+        super().__init__()
+        self._profiles_dir = profiles_dir if profiles_dir is not None else BUI_PROFILES_DIR
 
     def compose(self) -> ComposeResult:
         with Vertical(id="load-profile-modal"):
             yield Label("Load Profile", id="modal-title")
             with VerticalScroll(id="modal-profile-list"):
-                ensure_profiles_initialized(BUI_PROFILES_DIR)
-                profiles = Profile.list_profiles(BUI_PROFILES_DIR)
-                if profiles:
-                    for profile in profiles:
-                        yield ProfileListItem(profile)
+                names = list_available_profile_names(self._profiles_dir)
+                if names:
+                    for name in names:
+                        yield ProfileListItem(name, self._profiles_dir)
                 else:
                     yield Static("No saved profiles", id="no-profiles")
             with Horizontal(id="modal-buttons"):
@@ -59,10 +71,18 @@ class SaveProfileModal(ModalScreen[str | None]):
 
     BINDINGS = [("escape", "cancel", "Cancel")]
 
+    def __init__(self, initial_name: str = "") -> None:
+        super().__init__()
+        self._initial_name = initial_name
+
     def compose(self) -> ComposeResult:
         with Vertical(id="save-profile-modal"):
             yield Label("Save Profile", id="modal-title")
-            yield Input(placeholder="Profile name...", id="profile-name-input")
+            yield Input(
+                value=self._initial_name,
+                placeholder="Profile name...",
+                id="profile-name-input",
+            )
             with Horizontal(id="modal-buttons"):
                 yield Button("Cancel", id="cancel-btn", variant="default")
                 yield Button("Save", id="save-btn", variant="success")

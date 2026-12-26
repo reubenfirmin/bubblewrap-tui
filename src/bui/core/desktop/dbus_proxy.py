@@ -5,9 +5,18 @@ sandboxed code call ``org.freedesktop.systemd1`` (``StartTransientUnit``) or
 desktop services to execute arbitrary unsandboxed commands on the host.
 
 This module spawns a per-sandbox ``xdg-dbus-proxy --filter`` instance that
-exposes only safe, explicitly allowed D-Bus interfaces (XDG portals,
-notifications, and status-notifier tray icons by default) on a private socket
+exposes only narrow, explicitly allowed D-Bus interfaces (scoped portal
+``--call=`` rules for Settings/FileChooser/Request/Properties, plus
+notifications and status-notifier tray icons by default) on a private socket
 and ties the proxy's lifetime to the sandbox via ``--fd=FD``.
+
+Security note on ``xdg-desktop-portal``: because ``bui`` sandboxes do not
+present a Flatpak ``/.flatpak-info`` identity, ``xdg-desktop-portal`` treats
+``xdg-dbus-proxy`` as an unsandboxed host client (``app_id=""``). Therefore
+wildcard ``--talk=org.freedesktop.portal.*`` is NEVER granted by default, and
+privileged portal interfaces (``Flatpak``, ``Documents``, ``Background``,
+``DynamicLauncher``, ``OpenURI``, ``RemoteDesktop``, ``InputCapture``,
+``Screenshot``, ``ScreenCast``, ``Secret``, ``Trash``) are excluded.
 """
 
 from __future__ import annotations
@@ -28,16 +37,35 @@ from bui.core.detection import detect_dbus_session, format_package_install_hint,
 log = logging.getLogger(__name__)
 
 # Safe default D-Bus bus names allowed to talk to when filtered D-Bus is enabled.
-# Explicitly excludes org.freedesktop.systemd1, org.gnome.Terminal, Flatpak, dconf, etc.
+# Explicitly excludes org.freedesktop.systemd1, org.freedesktop.portal.* wildcard,
+# org.freedesktop.portal.Flatpak, org.freedesktop.portal.Documents, org.gnome.Terminal, dconf, etc.
 DEFAULT_DBUS_TALK: tuple[str, ...] = (
-    "org.freedesktop.portal.*",
     "org.freedesktop.Notifications",
     "org.kde.StatusNotifierWatcher",
     "org.freedesktop.StatusNotifierWatcher",
 )
 
-# Valid D-Bus well-known name or prefix wildcard (e.g., org.freedesktop.portal.*)
+# Narrow, interface-scoped portal --call= rules allowed by default.
+# Excludes Background, DynamicLauncher, OpenURI, RemoteDesktop, InputCapture,
+# Screenshot, ScreenCast, Secret, Trash, and org.freedesktop.portal.Flatpak/Documents.
+DEFAULT_DBUS_CALL: tuple[str, ...] = (
+    "org.freedesktop.portal.Desktop=org.freedesktop.portal.Settings.*",
+    "org.freedesktop.portal.Desktop=org.freedesktop.portal.FileChooser.*",
+    "org.freedesktop.portal.Desktop=org.freedesktop.portal.Request.*",
+    "org.freedesktop.portal.Desktop=org.freedesktop.DBus.Properties.*",
+)
+
+# Valid D-Bus well-known name or prefix wildcard (e.g., org.freedesktop.Notifications)
 _DBUS_NAME_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_-]*(\.[a-zA-Z_][a-zA-Z0-9_-]*)+(\.\*)?$")
+# Valid xdg-dbus-proxy --call=RULE: <bus_name>=<iface_or_method>[/<object_path>] or <iface>@<path>
+_DBUS_CALL_RULE_RE = re.compile(
+    r"^[a-zA-Z_][a-zA-Z0-9_-]*(\.[a-zA-Z_][a-zA-Z0-9_-]*)+(\.\*)?"
+    r"=("
+    r"\*|"
+    r"[a-zA-Z_][a-zA-Z0-9_]*(\.[a-zA-Z_][a-zA-Z0-9_]*)+(\.[a-zA-Z0-9_*]+)?"
+    r")"
+    r"(@/[a-zA-Z0-9_/*-]*)?$"
+)
 
 
 class DBusProxyError(Exception):
@@ -95,6 +123,29 @@ def get_upstream_dbus_address() -> tuple[str, str]:
     return upstream_addr, socket_path
 
 
+def validate_dbus_call_rule(rule: str) -> str:
+    """Validate an ``xdg-dbus-proxy --call=RULE`` specification."""
+    if not isinstance(rule, str):
+        raise DBusProxyError(f"Invalid D-Bus call rule: {rule!r}")
+    stripped = rule.strip()
+    if not stripped or "\n" in stripped or "\r" in stripped or not _DBUS_CALL_RULE_RE.match(stripped):
+        raise DBusProxyError(
+            f"Invalid D-Bus call rule {rule!r}: expected 'bus.Name=iface.Name.*' "
+            "or 'bus.Name=iface.Method@/object/path'."
+        )
+    return stripped
+
+
+def get_effective_call_rules(extra_call: list[str] | None = None) -> list[str]:
+    """Combine safe default --call= rules with any user/compartment additions."""
+    result: list[str] = list(DEFAULT_DBUS_CALL)
+    for rule in extra_call or []:
+        validated = validate_dbus_call_rule(rule)
+        if validated not in result:
+            result.append(validated)
+    return result
+
+
 def get_effective_talk_names(extra_talk: list[str] | None = None) -> list[str]:
     """Combine safe default talk rules with any user/compartment additions."""
     result: list[str] = list(DEFAULT_DBUS_TALK)
@@ -110,6 +161,7 @@ def build_dbus_proxy_args(
     proxy_socket_path: Path | str,
     *,
     talk: list[str] | None = None,
+    call: list[str] | None = None,
     own: list[str] | None = None,
     see: list[str] | None = None,
     sync_fd: int | None = None,
@@ -122,12 +174,13 @@ def build_dbus_proxy_args(
         upstream_address: Host session D-Bus address (e.g. ``unix:path=/run/user/1000/bus``)
         proxy_socket_path: Path where the filtered proxy socket will be created
         talk: Additional D-Bus names allowed with ``--talk=``
+        call: Additional scoped interface call rules allowed with ``--call=``
         own: D-Bus names allowed with ``--own=``
         see: D-Bus names allowed with ``--see=``
         sync_fd: Optional read-end FD passed via ``--fd=FD`` so the proxy exits
             automatically when the write end is closed
         proxy_bin: Optional explicit path to ``xdg-dbus-proxy``
-        include_defaults: Whether to include ``DEFAULT_DBUS_TALK`` rules
+        include_defaults: Whether to include ``DEFAULT_DBUS_TALK`` & ``DEFAULT_DBUS_CALL``
 
     Returns:
         Argument list suitable for ``subprocess.Popen``.
@@ -141,8 +194,10 @@ def build_dbus_proxy_args(
 
     if include_defaults:
         talk_names = get_effective_talk_names(talk)
+        call_rules = get_effective_call_rules(call)
     else:
         talk_names = [validate_dbus_name(n) for n in (talk or [])]
+        call_rules = [validate_dbus_call_rule(r) for r in (call or [])]
     own_names = [validate_dbus_name(n) for n in (own or [])]
     see_names = [validate_dbus_name(n) for n in (see or [])]
 
@@ -154,6 +209,8 @@ def build_dbus_proxy_args(
     ]
     for name in talk_names:
         args.append(f"--talk={name}")
+    for rule in call_rules:
+        args.append(f"--call={rule}")
     for name in own_names:
         args.append(f"--own={name}")
     for name in see_names:
@@ -189,6 +246,7 @@ class DBusProxySession:
     process: subprocess.Popen[bytes]
     hold_fd: int | None = None
     talk: list[str] = field(default_factory=list)
+    call: list[str] = field(default_factory=list)
     own: list[str] = field(default_factory=list)
     see: list[str] = field(default_factory=list)
     _handed_over: bool = False
@@ -198,6 +256,7 @@ class DBusProxySession:
         cls,
         *,
         talk: list[str] | None = None,
+        call: list[str] | None = None,
         own: list[str] | None = None,
         see: list[str] | None = None,
         startup_timeout: float = 3.0,
@@ -216,6 +275,7 @@ class DBusProxySession:
                 upstream_address,
                 socket_path,
                 talk=talk,
+                call=call,
                 own=own,
                 see=see,
                 sync_fd=r_fd,
@@ -281,6 +341,7 @@ class DBusProxySession:
             process=proc,
             hold_fd=w_fd,
             talk=get_effective_talk_names(talk),
+            call=get_effective_call_rules(call),
             own=list(own or []),
             see=list(see or []),
         )

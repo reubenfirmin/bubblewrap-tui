@@ -60,6 +60,7 @@ class TestGranularDesktopAndHardwareToggles:
         assert "/dev/dri" in summary
 
     def test_detect_and_bind_audio_sockets(self, tmp_path, monkeypatch):
+        """Regression (#162): allow_audio defaults to pulse/native only; raw pipewire-0 requires opt-in."""
         runtime_dir = tmp_path / "runtime"
         runtime_dir.mkdir(mode=0o700)
         (runtime_dir / "pipewire-0").write_text("")
@@ -67,9 +68,10 @@ class TestGranularDesktopAndHardwareToggles:
         (runtime_dir / "pulse" / "native").write_text("")
 
         monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime_dir))
+        # Default: pulse/native ONLY (raw pipewire-0 excluded)
         audio = detect_audio_server()
-        assert audio.type == "both"
-        assert str(runtime_dir / "pipewire-0") in audio.paths
+        assert audio.type == "pulse"
+        assert str(runtime_dir / "pipewire-0") not in audio.paths
         assert str(runtime_dir / "pulse" / "native") in audio.paths
         assert audio.env_vars["PULSE_SERVER"] == f"unix:{runtime_dir / 'pulse' / 'native'}"
 
@@ -77,9 +79,54 @@ class TestGranularDesktopAndHardwareToggles:
         cfg.desktop.allow_audio = True
         args = BubblewrapSerializer(cfg).serialize()
         triples = list(zip(args, args[1:], args[2:]))
-        assert ("--bind", str(runtime_dir / "pipewire-0"), str(runtime_dir / "pipewire-0")) in triples
+        assert ("--bind", str(runtime_dir / "pipewire-0"), str(runtime_dir / "pipewire-0")) not in triples
         assert ("--bind", str(runtime_dir / "pulse" / "native"), str(runtime_dir / "pulse" / "native")) in triples
         assert ("--setenv", "PULSE_SERVER", f"unix:{runtime_dir / 'pulse' / 'native'}") in triples
+
+        # Explicit opt-in: allow_pipewire_raw=True exposes pipewire-0 and warns in summary
+        audio_raw = detect_audio_server(include_pipewire_raw=True)
+        assert audio_raw.type == "both"
+        assert str(runtime_dir / "pipewire-0") in audio_raw.paths
+
+        cfg.desktop.allow_pipewire_raw = True
+        args_raw = BubblewrapSerializer(cfg).serialize()
+        triples_raw = list(zip(args_raw, args_raw[1:], args_raw[2:]))
+        assert ("--bind", str(runtime_dir / "pipewire-0"), str(runtime_dir / "pipewire-0")) in triples_raw
+        assert "WARNING" in BubblewrapSummarizer(cfg).summarize()
+
+    def test_wayland_fallback_warns_by_default_and_fails_closed_when_required(self, capsys):
+        """Regression (#162): raw Wayland fallback prints warning by default and aborts when required."""
+        from bui.core.command_execution import execute_sandbox
+
+        fake_wl = DisplayServerInfo(
+            type="wayland",
+            paths=["/run/user/1000/wayland-0"],
+            env_vars=["WAYLAND_DISPLAY", "XDG_RUNTIME_DIR"],
+        )
+
+        # 1. Default (require_wayland_security_context=False): warns and proceeds
+        cfg = SandboxConfig(command=["/bin/true"])
+        cfg.desktop.allow_display = True
+        with patch("bui.core.desktop.wayland_security.WaylandSecurityContextSession.start", return_value=None), \
+             patch("bui.core.detection.detect_display_server", return_value=fake_wl), \
+             patch("bui.core.command_execution._execute_direct", return_value=0):
+            with pytest.raises(SystemExit) as exc:
+                execute_sandbox(cfg, None, lambda c, fm: ["bwrap", "--", "true"], None, [], None)
+            assert exc.value.code == 0
+        assert "falling back to raw host Wayland socket" in capsys.readouterr().err
+
+        # 2. Opt-in fail-closed (require_wayland_security_context=True): exits 1 before launching bwrap
+        cfg_strict = SandboxConfig(command=["/bin/true"])
+        cfg_strict.desktop.allow_display = True
+        cfg_strict.desktop.require_wayland_security_context = True
+        with patch("bui.core.desktop.wayland_security.WaylandSecurityContextSession.start", return_value=None), \
+             patch("bui.core.detection.detect_display_server", return_value=fake_wl), \
+             patch("bui.core.command_execution._execute_direct") as mock_direct:
+            with pytest.raises(SystemExit) as exc2:
+                execute_sandbox(cfg_strict, None, lambda c, fm: ["bwrap", "--", "true"], None, [], None)
+            assert exc2.value.code == 1
+            mock_direct.assert_not_called()
+        assert "Refusing to fall back" in capsys.readouterr().err
 
     @patch("bui.core.detection.find_font_paths", return_value=["/usr/share/fonts", "/etc/fonts"])
     def test_bind_fonts_binds_readonly(self, _mock_fonts):

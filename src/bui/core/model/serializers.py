@@ -255,7 +255,8 @@ def desktop_to_args(
                 bound_paths.add(sys_path)
 
     if group.get("allow_audio"):
-        audio_info = detect_audio_server()
+        include_pw = bool(group.get("allow_pipewire_raw"))
+        audio_info = detect_audio_server(include_pipewire_raw=include_pw)
         for audio_path in audio_info.paths:
             if audio_path not in bound_paths:
                 args.extend(["--bind", audio_path, audio_path])
@@ -296,7 +297,12 @@ def desktop_to_summary(group: ConfigGroup) -> str | None:
         elif display_type == "both":
             lines.append("Display: Wayland + X11 — WARNING: X11/XWayland exposes host apps to keylogging")
         elif display_type == "wayland":
-            lines.append("Display: Wayland — apps isolated from each other (more secure than X11)")
+            sec_note = (
+                " (requires wp_security_context_v1 — fail closed)"
+                if group.get("require_wayland_security_context")
+                else " (uses wp_security_context_v1 when supported, warns on raw fallback)"
+            )
+            lines.append(f"Display: Wayland — apps isolated from each other{sec_note}")
         elif display_type:
             lines.append(f"Display: {display_type.upper()}")
 
@@ -304,15 +310,21 @@ def desktop_to_summary(group: ConfigGroup) -> str | None:
         lines.append("GPU: Selective /dev/dri access (no full /dev exposure)")
 
     if group.get("allow_audio"):
-        audio_info = detect_audio_server()
-        if audio_info.type == "both":
+        include_pw = bool(group.get("allow_pipewire_raw"))
+        audio_info = detect_audio_server(include_pipewire_raw=include_pw)
+        if include_pw and audio_info.type in ("both", "pipewire"):
+            lines.append(
+                "Audio: WARNING — Raw PipeWire (pipewire-0) + PulseAudio access "
+                "(exposes full PipeWire graph/mic/camera control)"
+            )
+        elif audio_info.type == "pulse":
+            lines.append("Audio: PulseAudio socket access (pulse/native)")
+        elif audio_info.type == "both":
             lines.append("Audio: PipeWire + PulseAudio socket access")
         elif audio_info.type == "pipewire":
             lines.append("Audio: PipeWire socket access")
-        elif audio_info.type == "pulse":
-            lines.append("Audio: PulseAudio socket access")
         else:
-            lines.append("Audio: Enabled (no PipeWire/PulseAudio socket detected)")
+            lines.append("Audio: Enabled (no PulseAudio socket detected)")
 
     if group.get("bind_fonts"):
         lines.append("Fonts: Read-only system fonts and fontconfig")
@@ -325,17 +337,20 @@ def desktop_to_summary(group: ConfigGroup) -> str | None:
         else:
             extras = []
             extra_talk = group.get("dbus_talk") or []
+            extra_call = group.get("dbus_call") or []
             extra_own = group.get("dbus_own") or []
             extra_see = group.get("dbus_see") or []
             if extra_talk:
                 extras.append(f"+talk: {', '.join(extra_talk)}")
+            if extra_call:
+                extras.append(f"+call: {', '.join(extra_call)}")
             if extra_own:
                 extras.append(f"+own: {', '.join(extra_own)}")
             if extra_see:
                 extras.append(f"+see: {', '.join(extra_see)}")
             suffix = f" ({'; '.join(extras)})" if extras else ""
             lines.append(
-                f"D-Bus: Filtered via xdg-dbus-proxy (portals, notifications, tray){suffix}"
+                f"D-Bus: Filtered via xdg-dbus-proxy (scoped portal --call, notifications, tray){suffix}"
             )
 
     # Note: bind_user_config is now shown via Quick Shortcuts in directories tab

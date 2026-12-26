@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import shutil
+import stat
 from pathlib import Path
 
 from bui.core.compartments.model import (
@@ -131,6 +133,40 @@ def list_compartments(base_dir: Path | None = None) -> list[Compartment]:
     return compartments
 
 
+def _ignore_special_files(directory: str, names: list[str]) -> set[str]:
+    """Skip FIFOs, sockets, and device nodes so cloning a compartment home never hangs."""
+    ignored: set[str] = set()
+    for name in names:
+        try:
+            mode = os.lstat(os.path.join(directory, name)).st_mode
+        except OSError:
+            ignored.add(name)
+            continue
+        if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode) or stat.S_ISLNK(mode)):
+            ignored.add(name)
+    return ignored
+
+
+def _stop_running_compartment_instances(
+    name: str,
+    *,
+    running_dir: Path | None = None,
+) -> None:
+    """Stop any live running instances of ``name`` before destructive reset/destroy."""
+    try:
+        from bui.core.runtime.inspector import kill_instance
+        from bui.core.runtime.registry import get_running_instances_for
+
+        matches = get_running_instances_for(name, running_dir=running_dir)
+    except Exception:
+        return
+    for inst in matches:
+        try:
+            kill_instance(inst, running_dir=running_dir)
+        except Exception:
+            pass
+
+
 def clone_compartment(
     src_name: str,
     dst_name: str,
@@ -142,6 +178,7 @@ def clone_compartment(
 
     Tracked launchers (``.desktop`` entries and CLI shims) are intentionally NOT
     copied so the clone does not collide with the source's host launcher files.
+    Special files (FIFOs, sockets, device nodes) are skipped so cloning never hangs.
     """
     src = load_compartment(src_name, base_dir=base_dir)
     validate_compartment_name(dst_name)
@@ -165,14 +202,29 @@ def clone_compartment(
         src_home = src.get_home_dir(base_dir)
         dst_home = dst.get_home_dir(base_dir)
         if src_home.exists():
-            shutil.copytree(src_home, dst_home, symlinks=True, dirs_exist_ok=True)
+            shutil.copytree(
+                src_home,
+                dst_home,
+                symlinks=True,
+                dirs_exist_ok=True,
+                ignore=_ignore_special_files,
+            )
 
     return dst
 
 
-def reset_compartment(name: str, base_dir: Path | None = None) -> None:
-    """Wipe a compartment's persistent home directory while keeping its config."""
+def reset_compartment(
+    name: str,
+    base_dir: Path | None = None,
+    *,
+    running_dir: Path | None = None,
+) -> None:
+    """Wipe a compartment's persistent home directory while keeping its config.
+
+    Stops any live running instances first to avoid deleting files under active sandboxes.
+    """
     compartment = load_compartment(name, base_dir=base_dir)
+    _stop_running_compartment_instances(compartment.name, running_dir=running_dir)
     home_dir = compartment.get_home_dir(base_dir)
     if home_dir.exists() or home_dir.is_symlink():
         safe_rmtree(home_dir)
@@ -187,9 +239,11 @@ def destroy_compartment(
     bin_dir: Path | None = None,
     applications_dir: Path | None = None,
     icons_dir: Path | None = None,
+    running_dir: Path | None = None,
 ) -> dict[str, list[str]]:
-    """Destroy a compartment, removing its tracked launchers and state directory."""
+    """Destroy a compartment, stopping running instances and removing launchers and state."""
     compartment = load_compartment(name, base_dir=base_dir)
+    _stop_running_compartment_instances(compartment.name, running_dir=running_dir)
     bin_root = bin_dir if bin_dir is not None else (Path.home() / ".local" / "bin")
     apps_root = (
         applications_dir

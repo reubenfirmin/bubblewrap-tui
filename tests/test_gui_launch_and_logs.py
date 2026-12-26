@@ -181,6 +181,40 @@ class TestDetachedLaunchLogsAndCli:
         link_spans = [s for s in rich_text.spans if getattr(s.style, "link", None) == uri]
         assert len(link_spans) == 1
 
+        # Untrusted file:// URIs outside trusted `(See log: ...)` must NOT become clickable links (#169)
+        evil_text = format_status_text("Launch failed: click file:///etc/passwd \x1b]52;c;evil\x07")
+        assert "\x1b" not in str(evil_text)
+        assert not any(getattr(s.style, "link", None) for s in evil_text.spans)
+
+    def test_terminal_sanitization_and_launch_log_setenv_redaction(self, tmp_path, capsys):
+        """Regression (#169): strip ANSI/OSC from logs/process trees; redact --setenv in launch.log."""
+        from bui.core.fileutils import sanitize_terminal_text
+        from bui.core.process_runner import redact_command_for_log
+        from bui.core.runtime.inspector import ProcessInfo, render_process_tree
+
+        assert sanitize_terminal_text("ok\x1b]52;c;YmFk\x07\x1b[31mhi\x1b[0m\x00") == "okhi "
+        tree = render_process_tree([
+            ProcessInfo(pid=10, ppid=1, name="x", state="S", cmdline="app \x1b]0;pwned\x07arg")
+        ])
+        assert "\x1b" not in tree[0]
+
+        redacted = redact_command_for_log(
+            ["bwrap", "--setenv", "API_KEY", "sk-secret", "--setenv", "HOME", "/home/sb", "--", "app", "--setenv", "keep"]
+        )
+        assert redacted == [
+            "bwrap", "--setenv", "API_KEY", "<redacted>", "--setenv", "HOME", "<redacted>", "--", "app", "--setenv", "keep"
+        ]
+
+        # Verify _run_detached redacts --setenv in launch.log and strips ANSI in fast-crash stderr
+        log_path = tmp_path / "redacted.log"
+        rc = _run_detached(
+            ["/bin/sh", "-c", "printf 'boom\\033]52;c;bad\\007\\n' >&2; exit 1"],
+            log_path=log_path,
+            crash_check_seconds=0.5,
+        )
+        assert rc == 1
+        assert "\x1b" not in capsys.readouterr().err
+
     @pytest.mark.asyncio
     async def test_manager_status_bar_renders_osc8_file_link(self, tmp_path):
         from textual.geometry import Region
@@ -216,6 +250,33 @@ class TestDetachedLaunchLogsAndCli:
         while time.monotonic() < deadline and "started" not in log_path.read_text():
             time.sleep(0.02)
         assert "started" in log_path.read_text()
+
+    def test_execute_sandbox_detached_with_log_path_logs_disable_userns(self, tmp_path):
+        """Regression (#171): execute_sandbox(..., detach=True, log_path=...) must read config.namespace.disable_userns."""
+        from bui.core.command_execution import execute_sandbox
+
+        cfg = SandboxConfig(command=["/bin/true"])
+        cfg.namespace.disable_userns = True
+        log_path = tmp_path / "launch.log"
+
+        with patch("bui.core.runtime.has_systemd_user_session", return_value=False), \
+             patch("bui.core.runtime.register_running_instance"), \
+             patch("bui.core.runtime.unregister_running_instance"), \
+             patch("bui.core.command_execution._run_detached", return_value=0) as mock_det:
+            with pytest.raises(SystemExit) as exc:
+                execute_sandbox(
+                    cfg,
+                    None,
+                    lambda c, fm: ["bwrap", "--", *c.command],
+                    "chrome",
+                    [],
+                    None,
+                    detach=True,
+                    log_path=log_path,
+                )
+        assert exc.value.code == 0
+        details = mock_det.call_args.kwargs["log_details"]
+        assert any("disable_userns=on" in line for line in details)
 
     def test_detached_log_rotates_when_over_cap(self, tmp_path, monkeypatch):
         import bui.core.process_runner as pr

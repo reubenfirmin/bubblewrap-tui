@@ -176,3 +176,34 @@ class TestBlockedSyscalls:
         """All entries should be strings."""
         for syscall in BLOCKED_SYSCALLS:
             assert isinstance(syscall, str)
+
+    def test_expanded_coverage_and_badarch_kill_and_arg_filters(self, tmp_path):
+        """Regression (#168): expanded syscalls, BADARCH->KILL, TIOCSTI/TIOCLINUX, and exotic sockets."""
+        from bui.core.seccomp_filter import build_seccomp_filter
+
+        for expected_base in ("syslog", "settimeofday", "mount", "pivot_root", "chroot", "fsopen", "move_mount"):
+            assert expected_base in BLOCKED_SYSCALLS_BASE
+        for expected_strict in ("bpf", "ptrace", "process_vm_readv", "keyctl", "add_key", "request_key", "memfd_secret"):
+            assert expected_strict in BLOCKED_SYSCALLS_STRICT
+
+        if not check_seccomp():
+            pytest.skip("libseccomp not available")
+
+        flt = build_seccomp_filter()
+        assert flt is not None
+        pfc_file = tmp_path / "filter.pfc"
+        with pfc_file.open("w") as fp:
+            flt.export_pfc(fp)
+        pfc = pfc_file.read_text()
+
+        # Non-native / 32-bit compat architectures must be KILLed
+        assert "action KILL" in pfc
+        # Keyring, ptrace, bpf, mount blocked
+        for name in ("keyctl", "ptrace", "bpf", "mount"):
+            assert name in pfc
+        # TIOCSTI (0x5412 = 21522) and TIOCLINUX (0x541C = 21532) blocked on ioctl
+        assert "ioctl" in pfc
+        assert "21522" in pfc or "0x5412" in pfc
+        # AF_PACKET (17) / AF_VSOCK (40) blocked on socket
+        assert "socket" in pfc
+        assert "17" in pfc and "40" in pfc

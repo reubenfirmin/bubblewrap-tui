@@ -454,6 +454,7 @@ OptionCard Checkbox {
 /* Profile Modals */
 LoadProfileModal,
 SaveProfileModal {
+    layout: vertical;
     align: center middle;
 }
 

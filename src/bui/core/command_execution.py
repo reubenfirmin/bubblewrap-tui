@@ -93,7 +93,6 @@ def execute_sandbox(
     detach: bool = False,
     use_pty: bool = True,
     quiet: bool = False,
-    enable_join: bool = False,
     secrets_file: str | None = None,
     secret_keys: list[str] | None = None,
     log_path: Path | None = None,
@@ -126,6 +125,7 @@ def execute_sandbox(
         try:
             dbus_session = DBusProxySession.start(
                 talk=config._desktop_group.get("dbus_talk") or [],
+                call=config._desktop_group.get("dbus_call") or [],
                 own=config._desktop_group.get("dbus_own") or [],
                 see=config._desktop_group.get("dbus_see") or [],
             )
@@ -135,14 +135,13 @@ def execute_sandbox(
 
         bindings.dbus_proxy_socket = str(dbus_session.socket_path)
         bindings.dbus_sandbox_path = dbus_session.sandbox_socket_path
-        if detach:
-            hold_fd = dbus_session.detach_handover()
-            if hold_fd is not None:
-                extra_pass_fds = (*extra_pass_fds, hold_fd)
 
-    # 2. Opportunistically upgrade Wayland display access to wp_security_context_v1
+    # 2. Upgrade Wayland display access to wp_security_context_v1 when available;
+    # warn on raw Wayland fallback or fail closed when require_wayland_security_context=True.
+    wayland_raw_fallback = False
     if config.desktop.allow_display:
         from bui.core.desktop.wayland_security import WaylandSecurityContextSession
+        from bui.core.detection import detect_display_server
 
         wayland_sec_session = WaylandSecurityContextSession.start(
             app_id=sandbox_name or (Path(config.command[0]).name if config.command else "bui"),
@@ -152,21 +151,38 @@ def execute_sandbox(
             bindings.wayland_security_socket = str(wayland_sec_session.socket_path)
             bindings.wayland_sandbox_path = wayland_sec_session.sandbox_socket_path
             bindings.wayland_display_name = wayland_sec_session.sandbox_display_name
-            if detach:
-                wl_hold_fd = wayland_sec_session.detach_handover()
-                if wl_hold_fd is not None:
-                    extra_pass_fds = (*extra_pass_fds, wl_hold_fd)
+        else:
+            disp_info = detect_display_server()
+            if disp_info.type in ("wayland", "both"):
+                require_wl_sec = bool(config._desktop_group.get("require_wayland_security_context"))
+                if require_wl_sec:
+                    if dbus_session is not None:
+                        dbus_session.stop()
+                    print(
+                        "Error: Profile requires Wayland wp_security_context_v1, but the compositor "
+                        "does not support it (or setup failed). Refusing to fall back to the raw "
+                        "host Wayland socket.",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
+                wayland_raw_fallback = True
+                if not quiet:
+                    print(
+                        "Warning: Wayland compositor lacks wp_security_context_v1; falling back to "
+                        "raw host Wayland socket (set require_wayland_security_context=true to fail closed).",
+                        file=sys.stderr,
+                    )
 
-    # 3. Optional Bubblejail-style namespace join helper
-    join_socket_path: Path | None = None
-    if enable_join:
-        from bui.core.runtime.join import get_join_dir_path, get_join_socket_path
-
-        join_dir = get_join_dir_path(instance_id)
-        join_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        join_socket_path = get_join_socket_path(instance_id)
-        bindings.join_dir = str(join_dir)
-        bindings.join_helper = str(Path(__file__).parent / "runtime" / "join_helper.py")
+    # Hand over helper lifecycle FDs only after all desktop sessions succeed
+    if detach:
+        if dbus_session is not None:
+            hold_fd = dbus_session.detach_handover()
+            if hold_fd is not None:
+                extra_pass_fds = (*extra_pass_fds, hold_fd)
+        if wayland_sec_session is not None:
+            wl_hold_fd = wayland_sec_session.detach_handover()
+            if wl_hold_fd is not None:
+                extra_pass_fds = (*extra_pass_fds, wl_hold_fd)
 
     if secrets_file:
         bindings.secrets_file = secrets_file
@@ -194,12 +210,15 @@ def execute_sandbox(
 
     def _on_spawn(pid: int) -> None:
         nonlocal registered_instance
+        from bui.core.runtime.registry import read_pid_starttime
+
         cgroup_path = find_scope_cgroup_path(scope_unit, pid=pid) if scope_unit else None
         inst = RunningInstance(
             instance_id=instance_id,
             compartment=sandbox_name,
             command=list(config.command),
             root_pid=pid,
+            root_pid_starttime=read_pid_starttime(pid),
             systemd_unit=scope_unit,
             cgroup_path=str(cgroup_path) if cgroup_path else None,
             detached=detach,
@@ -210,7 +229,6 @@ def execute_sandbox(
             network_mode=effective_net_mode,
             dbus_proxy_socket=str(dbus_session.socket_path) if dbus_session else None,
             net_control_socket=str(net_control_socket_path) if net_control_socket_path else None,
-            join_socket=str(join_socket_path) if join_socket_path else None,
         )
         registered_instance = inst
         try:
@@ -221,9 +239,12 @@ def execute_sandbox(
     def _on_bwrap_info(info: dict[str, Any]) -> None:
         if registered_instance is None or not info:
             return
+        from bui.core.runtime.registry import read_pid_starttime
+
         child_pid = info.get("child-pid")
         if isinstance(child_pid, int):
             registered_instance.child_pid = child_pid
+            registered_instance.child_pid_starttime = read_pid_starttime(child_pid)
         ns: dict[str, int] = {}
         for key, short in (
             ("mnt-namespace", "mnt"),
@@ -270,7 +291,11 @@ def execute_sandbox(
             display_state = (
                 "wayland-sec"
                 if wayland_sec_session is not None
-                else ("enabled" if config.desktop.allow_display else "off")
+                else (
+                    "wayland-raw-fallback"
+                    if wayland_raw_fallback
+                    else ("enabled" if config.desktop.allow_display else "off")
+                )
             )
             dbus_state = (
                 "raw"
@@ -285,7 +310,7 @@ def execute_sandbox(
                 f"[bui] compartment={sandbox_name or '-'} net={effective_net_mode} "
                 f"display={display_state} dbus={dbus_state} "
                 f"opt_apps={'on' if config._process_group.get('bind_opt_apps') else 'off'} "
-                f"disable_userns={'on' if config.isolation.disable_userns else 'off'} "
+                f"disable_userns={'on' if config.namespace.disable_userns else 'off'} "
                 f"scope={scope_unit or 'none'}"
             ]
             extra_kwargs["crash_check_seconds"] = 0.5
@@ -418,54 +443,65 @@ def _execute_direct(
     from bui.core.runtime.scope import prepare_info_fd, read_info_fd, wrap_with_systemd_scope
 
     cmd = build_command_fn(config, file_map)
-    cmd, seccomp_fd = prepare_seccomp_fd(cmd, file_map)
-
+    seccomp_fd: int | None = None
+    secrets_fd: int | None = None
     info_r_fd: int | None = None
     info_w_fd: int | None = None
     child_pass_fds: tuple[int, ...] = ()
-    if use_info_fd and not scope_unit:
-        cmd, info_r_fd, info_w_fd = prepare_info_fd(cmd)
-        if info_w_fd is not None:
-            if detach:
-                # Pass --info-fd directly to bwrap, NOT to detach_holder (which would hold it open)
-                child_pass_fds = (info_w_fd,)
-            else:
-                extra_pass_fds = (*extra_pass_fds, info_w_fd)
-
-    if scope_unit:
-        cmd = wrap_with_systemd_scope(cmd, scope_unit, resource_limits=resource_limits)
-
-    if not quiet and not detach:
-        hdr_kwargs: dict[str, Any] = {
-            "sandbox_name": sandbox_name if overlay_dirs else None,
-            "overlay_dirs": overlay_dirs,
-        }
-        if scope_unit and resource_limits:
-            hdr_kwargs["resource_limits"] = resource_limits
-        if secret_keys:
-            hdr_kwargs["secret_keys"] = secret_keys
-        print_execution_header(cmd, **hdr_kwargs)
-
-    def _combined_on_spawn(pid: int) -> None:
-        if on_spawn is not None:
-            on_spawn(pid)
-        if info_r_fd is not None:
-            info = read_info_fd(info_r_fd)
-            if on_info is not None and info:
-                on_info(info)
-
-    effective_on_spawn = _combined_on_spawn if (on_spawn is not None or info_r_fd is not None) else None
-
-    sys.stdout.flush()
-    sys.stderr.flush()
-
-    run_kwargs: dict[str, Any] = {}
-    if extra_pass_fds:
-        run_kwargs["extra_pass_fds"] = extra_pass_fds
-    if effective_on_spawn is not None:
-        run_kwargs["on_spawn"] = effective_on_spawn
 
     try:
+        cmd, seccomp_fd = prepare_seccomp_fd(cmd, file_map)
+        from bui.core.process_runner import prepare_secrets_fd
+
+        cmd, secrets_fd = prepare_secrets_fd(cmd)
+
+        if secrets_fd is not None:
+            if detach:
+                child_pass_fds = (*child_pass_fds, secrets_fd)
+            else:
+                extra_pass_fds = (*extra_pass_fds, secrets_fd)
+        if use_info_fd and not scope_unit:
+            cmd, info_r_fd, info_w_fd = prepare_info_fd(cmd)
+            if info_w_fd is not None:
+                if detach:
+                    # Pass --info-fd directly to bwrap, NOT to detach_holder (which would hold it open)
+                    child_pass_fds = (*child_pass_fds, info_w_fd)
+                else:
+                    extra_pass_fds = (*extra_pass_fds, info_w_fd)
+
+        if scope_unit:
+            cmd = wrap_with_systemd_scope(cmd, scope_unit, resource_limits=resource_limits)
+
+        if not quiet and not detach:
+            hdr_kwargs: dict[str, Any] = {
+                "sandbox_name": sandbox_name if overlay_dirs else None,
+                "overlay_dirs": overlay_dirs,
+            }
+            if scope_unit and resource_limits:
+                hdr_kwargs["resource_limits"] = resource_limits
+            if secret_keys:
+                hdr_kwargs["secret_keys"] = secret_keys
+            print_execution_header(cmd, **hdr_kwargs)
+
+        def _combined_on_spawn(pid: int) -> None:
+            if on_spawn is not None:
+                on_spawn(pid)
+            if info_r_fd is not None:
+                info = read_info_fd(info_r_fd)
+                if on_info is not None and info:
+                    on_info(info)
+
+        effective_on_spawn = _combined_on_spawn if (on_spawn is not None or info_r_fd is not None) else None
+
+        sys.stdout.flush()
+        sys.stderr.flush()
+
+        run_kwargs: dict[str, Any] = {}
+        if extra_pass_fds:
+            run_kwargs["extra_pass_fds"] = extra_pass_fds
+        if effective_on_spawn is not None:
+            run_kwargs["on_spawn"] = effective_on_spawn
+
         if detach:
             if child_pass_fds:
                 run_kwargs["child_pass_fds"] = child_pass_fds
@@ -484,9 +520,10 @@ def _execute_direct(
             return _run_without_pty(cmd, seccomp_fd, **run_kwargs)
         return _run_with_pty(cmd, seccomp_fd, **run_kwargs)
     except Exception:
-        if info_r_fd is not None:
-            try:
-                os.close(info_r_fd)
-            except OSError:
-                pass
+        for fd in (seccomp_fd, secrets_fd, info_r_fd, info_w_fd):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
         raise

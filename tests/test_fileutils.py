@@ -57,3 +57,81 @@ class TestWriteFileAtomic:
         content = "Hello 世界 🌍"
         write_file_atomic(path, content, 0o644)
         assert path.read_text() == content
+
+
+class TestRuntimeDirAndSafeCleanup:
+    """Regression tests for #164 (private runtime dirs, TOCTOU-free safe_rmtree, safe --clean)."""
+
+    def test_ensure_private_dir_rejects_symlink_and_tightens_mode(self, tmp_path):
+        from bui.core.fileutils import ensure_private_dir
+
+        real = tmp_path / "real"
+        real.mkdir(mode=0o755)
+        ensure_private_dir(real)
+        assert stat.S_IMODE(real.stat().st_mode) == 0o700
+
+        link = tmp_path / "link"
+        link.symlink_to(real)
+        with pytest.raises(PermissionError, match="symlink"):
+            ensure_private_dir(link)
+
+    def test_safe_rmtree_removes_mode_000_dir_and_never_touches_symlink_targets(self, tmp_path):
+        from bui.core.fileutils import safe_rmtree
+
+        victim = tmp_path / "victim.txt"
+        victim.write_text("protected")
+        os.chmod(victim, 0o400)
+
+        target = tmp_path / "compartment"
+        locked = target / "locked"
+        locked.mkdir(parents=True)
+        (locked / "inner.txt").write_text("data")
+        os.chmod(locked / "inner.txt", 0o000)
+        os.chmod(locked, 0o000)
+        (target / "escape-link").symlink_to(victim)
+
+        safe_rmtree(target)
+        assert not target.exists()
+        assert victim.exists()
+        assert stat.S_IMODE(victim.stat().st_mode) == 0o400
+
+    def test_clean_temp_files_skips_symlinks_and_active_sandbox_dirs(self, tmp_path, capsys):
+        from bui.core.fileutils import clean_temp_files
+        from bui.core.runtime import RunningInstance, register_running_instance
+
+        fake_tmp = tmp_path / "tmp"
+        fake_tmp.mkdir()
+        rdir = tmp_path / "running"
+        rdir.mkdir(mode=0o700)
+
+        stale_dir = fake_tmp / "bui-net-stale123"
+        stale_dir.mkdir()
+        (stale_dir / "wrapper.sh").write_text("#!/bin/sh\n")
+
+        active_dir = fake_tmp / "bui-dbus-active456"
+        active_dir.mkdir()
+        (active_dir / "bus").write_text("")
+
+        victim_dir = tmp_path / "victim-dir"
+        victim_dir.mkdir()
+        (victim_dir / "keep.txt").write_text("keep")
+        sym_dir = fake_tmp / "bui-vfiles-symlink789"
+        sym_dir.symlink_to(victim_dir)
+
+        register_running_instance(
+            RunningInstance(
+                instance_id="live1",
+                compartment="work",
+                command=["bash"],
+                root_pid=os.getpid(),
+                dbus_proxy_socket=str(active_dir / "bus"),
+            ),
+            running_dir=rdir,
+        )
+
+        clean_temp_files(tmp_dir=fake_tmp, running_dir=rdir)
+        out = capsys.readouterr().out
+        assert not stale_dir.exists()
+        assert active_dir.exists()
+        assert "Skipped (in use)" in out
+        assert victim_dir.exists() and (victim_dir / "keep.txt").exists()

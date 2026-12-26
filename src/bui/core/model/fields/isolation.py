@@ -42,7 +42,7 @@ unshare_cgroup = _named("unshare_cgroup", UIField(
 ))
 
 disable_userns = _named("disable_userns", UIField(
-    bool, False, "opt-disable-userns",
+    bool, True, "opt-disable-userns",
     "Nested sandboxing",
     "Cannot create containers inside (Docker, Podman, Flatpak). Breaks apps with internal sandboxing (Chrome, Electron).",
     bwrap_flag="--disable-userns",
@@ -57,7 +57,7 @@ enable_seccomp = _named("enable_seccomp", UIField(
 ))
 
 seccomp_strict = _named("seccomp_strict", UIField(
-    bool, False, "opt-seccomp-strict",
+    bool, True, "opt-seccomp-strict",
     "Block exploit primitives",
     "Block io_uring, userfaultfd, perf_event_open. May break databases, profilers, and high-performance servers.",
     summary="Exploit primitives blocked — io_uring, userfaultfd, perf_event_open",

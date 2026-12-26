@@ -9,16 +9,15 @@ import sys
 import time
 from pathlib import Path
 
+from bui.core.fileutils import sanitize_terminal_text
 from bui.core.runtime import (
     CpuRateTracker,
-    NamespaceJoinError,
     RuntimeControlError,
     format_bytes,
     format_cpu_percent,
     format_cpu_usec,
     get_running_instances_for,
     inspect_all_running,
-    join_running_instance,
     kill_instance,
     kill_pid_in_instance,
     pause_instance,
@@ -30,7 +29,7 @@ from bui.core.runtime import (
 def _print_ps_table(snapshots, *, show_tree: bool = False) -> None:
     """Render running sandbox snapshots as a clean aligned table."""
     if not snapshots:
-        print("No running sandboxes")
+        print("No running compartments")
         return
 
     header = (
@@ -41,8 +40,8 @@ def _print_ps_table(snapshots, *, show_tree: bool = False) -> None:
     print("-" * len(header))
     for snap in snapshots:
         inst = snap.instance
-        comp = (inst.compartment or "-")[:16]
-        cmd_str = " ".join(inst.command)
+        comp = sanitize_terminal_text(inst.compartment or "-")[:16]
+        cmd_str = sanitize_terminal_text(" ".join(inst.command))
         cpu_col = (
             format_cpu_percent(snap.cpu_percent)
             if snap.cpu_percent is not None
@@ -65,7 +64,7 @@ def handle_ps_command(
     proc_root: Path = Path("/proc"),
 ) -> None:
     """Handle ``bui ps [--tree] [--json]``."""
-    parser = argparse.ArgumentParser(prog="bui ps", description="List running sandboxes.")
+    parser = argparse.ArgumentParser(prog="bui ps", description="List running compartments.")
     parser.add_argument("--tree", "-t", action="store_true", help="Show host+inner process tree")
     parser.add_argument("--json", action="store_true", dest="as_json", help="Output as JSON")
     args = parser.parse_args(argv)
@@ -84,7 +83,7 @@ def handle_top_command(
     proc_root: Path = Path("/proc"),
 ) -> None:
     """Handle ``bui top [--interval N] [--once] [--json]``."""
-    parser = argparse.ArgumentParser(prog="bui top", description="Live resource monitor for running sandboxes.")
+    parser = argparse.ArgumentParser(prog="bui top", description="Live resource monitor for running compartments.")
     parser.add_argument("--interval", "-n", type=float, default=1.0, help="Refresh interval in seconds")
     parser.add_argument("--once", action="store_true", help="Print a single snapshot and exit")
     parser.add_argument("--json", action="store_true", dest="as_json", help="Output as JSON (implies --once)")
@@ -119,16 +118,16 @@ def handle_lifecycle_command(
     proc_root: Path = Path("/proc"),
 ) -> None:
     """Handle ``bui pause|resume|kill <target>``."""
-    parser = argparse.ArgumentParser(prog=f"bui {action}", description=f"{action.capitalize()} a running sandbox.")
+    parser = argparse.ArgumentParser(prog=f"bui {action}", description=f"{action.capitalize()} a running compartment.")
     parser.add_argument("target", help="Compartment name or running instance ID")
     if action == "kill":
-        parser.add_argument("--pid", type=int, default=None, help="Kill a single host PID inside the sandbox")
+        parser.add_argument("--pid", type=int, default=None, help="Kill a single host PID inside the compartment")
         parser.add_argument("--force", "-9", action="store_true", help="Send SIGKILL (with --pid)")
     args = parser.parse_args(argv)
 
     matches = get_running_instances_for(args.target, running_dir=running_dir)
     if not matches:
-        print(f"Error: No running sandbox found matching '{args.target}'", file=sys.stderr)
+        print(f"Error: No running compartment found matching '{args.target}'", file=sys.stderr)
         sys.exit(1)
 
     try:
@@ -187,14 +186,9 @@ def handle_shell_command(
         "compartment",
         nargs="?",
         default=None,
-        help="Compartment name (omit for interactive picker; or instance ID with --join)",
+        help="Compartment name (omit for interactive picker)",
     )
-    parser.add_argument(
-        "--join",
-        action="store_true",
-        help="Join an already-running compartment's live namespaces (helper socket or nsenter)",
-    )
-    parser.add_argument("--no-pty", action="store_true", help="Do not allocate a PTY when joining")
+    parser.add_argument("--no-pty", action="store_true", help="Run shell in foreground without allocating a PTY")
     parser.add_argument("--profile", default=None, help="Optional profile override")
     parser.add_argument("--bind", action="append", default=[], metavar="PATH", help="Extra read-only host path")
     parser.add_argument("--bind-rw", action="append", default=[], metavar="PATH", help="Extra read-write host path")
@@ -228,12 +222,11 @@ def handle_shell_command(
         if sys.stdin.isatty() and sys.stdout.isatty():
             from bui.manager.picker import pick_compartment
 
-            title = "Select a running compartment to join" if args.join else "Select a compartment for shell"
             chosen = pick_compartment(
                 base_dir=base_dir,
                 running_dir=running_dir,
                 proc_root=proc_root,
-                title=title,
+                title="Select a compartment for shell",
             )
             if not chosen:
                 sys.exit(0)
@@ -252,42 +245,6 @@ def handle_shell_command(
             return load_compartment(name, base_dir=base_dir).color
         except CompartmentError:
             return "blue"
-
-    if args.join:
-        from bui.core.runtime import join as join_mod
-
-        matches = get_running_instances_for(compartment, running_dir=running_dir)
-        if not matches:
-            print(
-                f"Error: No running compartment or instance found matching '{compartment}'",
-                file=sys.stderr,
-            )
-            sys.exit(1)
-        target = next((m for m in matches if m.join_socket), matches[-1])
-        join_env: dict[str, str] | None = None
-        if command_args:
-            shell_cmd = command_args
-        else:
-            comp_label = target.compartment or compartment
-            shell_cmd, join_env = build_interactive_shell_command(
-                comp_label, color=_lookup_color(comp_label)
-            )
-        join_kwargs: dict[str, object] = {
-            "use_pty": not args.no_pty,
-            "proc_root": proc_root,
-        }
-        if join_env:
-            join_kwargs["env"] = join_env
-        try:
-            code = join_mod.join_running_instance(
-                target,
-                shell_cmd,
-                **join_kwargs,  # type: ignore[arg-type]
-            )
-        except NamespaceJoinError as e:
-            print(f"Error: {e}", file=sys.stderr)
-            sys.exit(1)
-        sys.exit(code)
 
     shell_env_specs: list[str] = []
     if command_args:
@@ -312,6 +269,7 @@ def handle_shell_command(
         bind_rw_paths=bind_rw_paths,
         bind_env=[*shell_env_specs, *args.bind_env],
         base_dir=base_dir,
+        use_pty=not args.no_pty,
     )
 
 
@@ -358,7 +316,10 @@ def handle_logs_command(
         log_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         log_path.touch(mode=0o600, exist_ok=True)
 
-    text = log_path.read_text(encoding="utf-8", errors="replace")
+    text = sanitize_terminal_text(
+        log_path.read_text(encoding="utf-8", errors="replace"),
+        preserve_newlines=True,
+    )
     lines = text.splitlines()
     shown = lines if args.lines <= 0 else lines[-args.lines :]
     if shown:
@@ -371,7 +332,7 @@ def handle_logs_command(
                 while True:
                     line = f.readline()
                     if line:
-                        sys.stdout.write(line)
+                        sys.stdout.write(sanitize_terminal_text(line, preserve_newlines=True))
                         sys.stdout.flush()
                     else:
                         time.sleep(0.2)

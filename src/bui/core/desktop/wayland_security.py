@@ -22,12 +22,12 @@ import logging
 import os
 import socket
 import struct
-import tempfile
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
 from bui.core.detection import RuntimeDirError, get_runtime_dir
+from bui.core.fileutils import ensure_private_dir, get_private_runtime_fallback_dir
 
 log = logging.getLogger(__name__)
 
@@ -208,12 +208,12 @@ class WaylandSecurityContextSession:
 
         if socket_dir is None:
             try:
-                base_dir = get_runtime_dir() / "bui" / "wayland"
-            except RuntimeDirError:
-                base_dir = Path(tempfile.gettempdir()) / f"bui-wayland-{os.getuid()}"
+                bui_rt = ensure_private_dir(get_runtime_dir() / "bui")
+                base_dir = ensure_private_dir(bui_rt / "wayland")
+            except (RuntimeDirError, OSError, PermissionError):
+                base_dir = get_private_runtime_fallback_dir("wayland")
         else:
-            base_dir = socket_dir
-        base_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            base_dir = ensure_private_dir(socket_dir)
 
         tag = f"{instance_id}-{uuid.uuid4().hex[:6]}"
         listen_path = base_dir / f"wl-sec-{tag}.sock"

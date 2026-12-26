@@ -24,11 +24,17 @@ MAX_ICON_BYTES = 2 * 1024 * 1024  # 2 MiB safety cap for embedded SVG icon data
 
 def resolve_icon_file(icon_spec: str) -> Path | None:
     """Resolve a ``.desktop`` ``Icon=`` value to a concrete SVG/PNG file."""
-    if not icon_spec:
+    if not icon_spec or "\x00" in icon_spec:
         return None
     p = Path(icon_spec).expanduser()
-    if p.is_file() and p.suffix.lower() in (".svg", ".png"):
-        return p
+    if p.is_absolute():
+        if p.is_file() and p.suffix.lower() in (".svg", ".png"):
+            return p
+        return None
+
+    # Reject path separators or traversal components in relative icon names
+    if "/" in icon_spec or "\\" in icon_spec or ".." in icon_spec:
+        return None
 
     search_roots = [
         Path.home() / ".local" / "share" / "icons" / "hicolor",

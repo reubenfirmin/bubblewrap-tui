@@ -78,8 +78,10 @@ from bui.core.model.fields.desktop import (
     dbus_raw,
     allow_display,
     prefer_wayland,
+    require_wayland_security_context,
     allow_gpu,
     allow_audio,
+    allow_pipewire_raw,
     bind_fonts,
     bind_user_config,
 )
