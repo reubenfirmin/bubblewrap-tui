@@ -201,12 +201,31 @@ class BubblewrapSerializer:
                 "--ro-bind", join_helper, SANDBOX_JOIN_HELPER,
             ])
 
+        # Optional per-compartment secrets file (mounted RO; sourced before exec
+        # so secret values never appear in bwrap argv or /proc/<pid>/cmdline)
+        secrets_file = bindings.secrets_file if bindings else None
+        if secrets_file:
+            from bui.core.compartments.secrets import SANDBOX_SECRETS_PATH
+
+            args.extend(["--ro-bind", secrets_file, SANDBOX_SECRETS_PATH])
+
         # Capability drops
         for cap in self.config.drop_caps:
             args.extend(["--cap-drop", cap])
 
         # Command separator and command
         args.append("--")
+        target_cmd = list(self.config.command)
+        if secrets_file:
+            from bui.core.compartments.secrets import SANDBOX_SECRETS_PATH
+
+            target_cmd = [
+                "/bin/sh",
+                "-c",
+                f'set -a; . "{SANDBOX_SECRETS_PATH}"; set +a; exec "$@"',
+                "bui-secrets",
+                *target_cmd,
+            ]
         if join_dir and join_helper:
             from pathlib import Path
             from bui.core.runtime.join import SANDBOX_JOIN_HELPER, SANDBOX_JOIN_SOCKET
@@ -220,7 +239,7 @@ class BubblewrapSerializer:
                 SANDBOX_JOIN_SOCKET,
                 "--",
             ])
-        args.extend(self.config.command)
+        args.extend(target_cmd)
 
         return args
 

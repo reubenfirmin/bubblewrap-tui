@@ -234,19 +234,13 @@ class TestParseArgs:
             with pytest.raises(SystemExit):
                 parse_args()
 
-    def test_install_flag_exits(self):
-        """--install flag exits."""
+    def test_install_without_sandbox_errors(self, capsys):
+        """--install without --sandbox exits 1 pointing users to uv tool."""
         with patch.object(sys, "argv", ["bui", "--install"]):
-            with patch("bui.cli.do_install"):
-                with pytest.raises(SystemExit):
-                    parse_args()
-
-    def test_update_flag_exits(self):
-        """--update flag exits."""
-        with patch.object(sys, "argv", ["bui", "--update"]):
-            with patch("bui.cli.do_update"):
-                with pytest.raises(SystemExit):
-                    parse_args()
+            with pytest.raises(SystemExit) as exc:
+                parse_args()
+            assert exc.value.code == 1
+            assert "uv tool" in capsys.readouterr().err
 
     def test_install_with_sandbox_calls_install_sandbox_binary(self):
         """--install with --sandbox calls install_sandbox_binary."""
@@ -256,14 +250,6 @@ class TestParseArgs:
                 with pytest.raises(SystemExit):
                     parse_args()
                 mock_install.assert_called_once_with("test", "untrusted", None, None)
-
-    def test_install_without_sandbox_installs_bui(self):
-        """--install without --sandbox installs bui itself."""
-        with patch.object(sys, "argv", ["bui", "--install"]):
-            with patch("bui.cli.do_install") as mock_do_install:
-                with pytest.raises(SystemExit):
-                    parse_args()
-                mock_do_install.assert_called_once()
 
     def test_uninstall_with_sandbox_exits(self):
         """--uninstall with --sandbox calls uninstall_sandbox and exits."""
@@ -977,16 +963,20 @@ class TestListOverlays:
 class TestListProfiles:
     """Test list_profiles() function."""
 
-    def test_no_profiles_dir(self, tmp_path, capsys):
-        """Shows message when no profiles directory exists."""
+    def test_no_profiles_dir_seeds_starter_profiles(self, tmp_path, capsys):
+        """Seeds out-of-the-box starter profiles once when directory does not exist yet."""
         profiles_dir = tmp_path / ".config" / "bui" / "profiles"
-        # Don't create the directory
+        assert not profiles_dir.exists()
 
         with patch("bui.core.sandbox.BUI_PROFILES_DIR", profiles_dir):
             list_profiles()
 
         captured = capsys.readouterr()
-        assert "No profiles found" in captured.out
+        assert "Profiles:" in captured.out
+        assert "untrusted" in captured.out
+        assert "ai-cli" in captured.out
+        assert "ai-gui-electron" in captured.out
+        assert "browser" in captured.out
 
     def test_empty_profiles_dir(self, tmp_path, capsys):
         """Shows message when profiles directory is empty."""

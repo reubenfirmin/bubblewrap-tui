@@ -11,6 +11,7 @@ from bui.manager.tabs.messages import (
 from bui.manager.tabs.network import NetworkTab, poll_network_data
 from bui.manager.tabs.policy import PolicyTab
 from bui.manager.tabs.processes import ProcessesTab, flatten_process_tree
+from bui.manager.tabs.secrets import SecretsTab
 from bui.manager.tabs.storage import StorageTab, dir_usage
 
 __all__ = [
@@ -23,6 +24,7 @@ __all__ = [
     "ProcessesTab",
     "RefreshRequested",
     "RestartRequired",
+    "SecretsTab",
     "StorageTab",
     "dir_usage",
     "flatten_process_tree",

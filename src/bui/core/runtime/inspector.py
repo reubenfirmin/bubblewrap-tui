@@ -17,7 +17,9 @@ from bui.core.runtime.registry import (
     is_instance_alive,
     list_running_instances,
     unregister_running_instance,
+    update_running_instance,
 )
+from bui.core.runtime.scope import find_scope_cgroup_path
 
 
 class RuntimeControlError(Exception):
@@ -62,6 +64,7 @@ class InstanceSnapshot:
     process_tree: list[ProcessInfo]
     memory_bytes: int
     cpu_usage_usec: int | None = None
+    cpu_percent: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -70,9 +73,62 @@ class InstanceSnapshot:
             "process_count": len(self.processes),
             "memory_bytes": self.memory_bytes,
             "cpu_usage_usec": self.cpu_usage_usec,
+            "cpu_percent": self.cpu_percent,
             "processes": [p.to_dict() for p in self.processes],
             "process_tree": [p.to_dict() for p in self.process_tree],
         }
+
+
+class CpuRateTracker:
+    """Computes live CPU percentage from consecutive monotonic ``cpu_usage_usec`` samples."""
+
+    def __init__(self, *, min_interval: float = 0.2) -> None:
+        self._min_interval = min_interval
+        # key -> (monotonic_sec, cpu_usec, last_percent)
+        self._samples: dict[str, tuple[float, int, float | None]] = {}
+
+    def update(
+        self,
+        key: str,
+        cpu_usec: int | None,
+        *,
+        now: float | None = None,
+    ) -> float | None:
+        if cpu_usec is None:
+            self._samples.pop(key, None)
+            return None
+        t = time.monotonic() if now is None else now
+        prev = self._samples.get(key)
+        if prev is None:
+            self._samples[key] = (t, cpu_usec, None)
+            return None
+        prev_t, prev_usec, prev_pct = prev
+        dt = t - prev_t
+        if dt < self._min_interval:
+            return prev_pct
+        dusec = max(0, cpu_usec - prev_usec)
+        pct = (dusec / (dt * 1_000_000.0)) * 100.0
+        self._samples[key] = (t, cpu_usec, pct)
+        return pct
+
+    def apply_to_snapshots(
+        self,
+        snapshots: list[InstanceSnapshot],
+        *,
+        now: float | None = None,
+        prune: bool = True,
+    ) -> None:
+        """Populate ``snap.cpu_percent`` in place for each snapshot."""
+        t = time.monotonic() if now is None else now
+        active: set[str] = set()
+        for snap in snapshots:
+            iid = snap.instance.instance_id
+            active.add(iid)
+            snap.cpu_percent = self.update(iid, snap.cpu_usage_usec, now=t)
+        if prune:
+            for k in list(self._samples):
+                if k not in active:
+                    del self._samples[k]
 
 
 def read_process_info(pid: int, *, proc_root: Path = Path("/proc")) -> ProcessInfo | None:
@@ -231,14 +287,48 @@ def _collect_descendant_pids(seed_pids: list[int], *, proc_root: Path = Path("/p
     return seen
 
 
+def _resolve_instance_cgroup(
+    instance: RunningInstance,
+    *,
+    proc_root: Path = Path("/proc"),
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
+) -> Path | None:
+    """Resolve an instance's cgroup v2 directory, lazily recovering from spawn races.
+
+    At the instant ``pty.fork()`` returns, ``systemd-run --user --scope`` has
+    not yet created the transient scope unit, so ``instance.cgroup_path`` is
+    often ``None`` initially. Lazily resolving ``instance.systemd_unit`` here
+    recovers full cgroup v2 CPU/memory/freeze/PID tracking on the first poll.
+    """
+    if instance.cgroup_path:
+        cg_dir = Path(instance.cgroup_path)
+        if cg_dir.exists():
+            return cg_dir
+
+    if instance.systemd_unit:
+        found = find_scope_cgroup_path(
+            instance.systemd_unit,
+            pid=instance.root_pid,
+            cgroup_root=cgroup_root,
+            proc_root=proc_root,
+        )
+        if found is not None:
+            instance.cgroup_path = str(found)
+            return found
+
+    return None
+
+
 def get_instance_pids(
     instance: RunningInstance,
     *,
     proc_root: Path = Path("/proc"),
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
 ) -> list[int]:
     """Return exact host PIDs belonging to a running sandbox instance."""
-    if instance.cgroup_path:
-        procs_file = Path(instance.cgroup_path) / "cgroup.procs"
+    cg_dir = _resolve_instance_cgroup(instance, proc_root=proc_root, cgroup_root=cgroup_root)
+    if cg_dir is not None:
+        procs_file = cg_dir / "cgroup.procs"
         try:
             if procs_file.exists():
                 pids = [int(p) for p in procs_file.read_text().split() if p.strip().isdigit()]
@@ -315,9 +405,11 @@ def inspect_instance(
     instance: RunningInstance,
     *,
     proc_root: Path = Path("/proc"),
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
 ) -> InstanceSnapshot:
     """Gather a live process, memory, CPU, and freeze-status snapshot for an instance."""
-    pids = get_instance_pids(instance, proc_root=proc_root)
+    cg_dir = _resolve_instance_cgroup(instance, proc_root=proc_root, cgroup_root=cgroup_root)
+    pids = get_instance_pids(instance, proc_root=proc_root, cgroup_root=cgroup_root)
     processes: list[ProcessInfo] = []
     for pid in pids:
         info = read_process_info(pid, proc_root=proc_root)
@@ -330,15 +422,22 @@ def inspect_instance(
     cpu_usage_usec: int | None = None
     frozen: bool | None = None
 
-    if instance.cgroup_path:
-        cg_dir = Path(instance.cgroup_path)
-        if cg_dir.exists():
-            memory_bytes = _read_cgroup_memory(cg_dir)
-            cpu_usage_usec = _read_cgroup_cpu_usec(cg_dir)
-            frozen = _is_cgroup_frozen(cg_dir)
+    if cg_dir is not None:
+        memory_bytes = _read_cgroup_memory(cg_dir)
+        cpu_usage_usec = _read_cgroup_cpu_usec(cg_dir)
+        frozen = _is_cgroup_frozen(cg_dir)
 
     if memory_bytes is None:
         memory_bytes = sum(p.rss_bytes for p in processes)
+
+    if cpu_usage_usec is None and processes:
+        try:
+            clk_tck = os.sysconf("SC_CLK_TCK")
+        except (AttributeError, ValueError, OSError):
+            clk_tck = 100
+        if clk_tck > 0:
+            total_ticks = sum(p.cpu_ticks for p in processes)
+            cpu_usage_usec = int(total_ticks * 1_000_000 / clk_tck)
 
     if frozen is True:
         status = "paused"
@@ -364,6 +463,7 @@ def inspect_all_running(
     prune_stale: bool = True,
     running_dir: Path | None = None,
     proc_root: Path = Path("/proc"),
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
 ) -> list[InstanceSnapshot]:
     """Return snapshots for all live running sandbox instances."""
     instances = list_running_instances(
@@ -371,7 +471,17 @@ def inspect_all_running(
         running_dir=running_dir,
         proc_root=proc_root,
     )
-    return [inspect_instance(inst, proc_root=proc_root) for inst in instances]
+    snapshots: list[InstanceSnapshot] = []
+    for inst in instances:
+        prev_cg = inst.cgroup_path
+        snap = inspect_instance(inst, proc_root=proc_root, cgroup_root=cgroup_root)
+        if inst.cgroup_path and inst.cgroup_path != prev_cg:
+            try:
+                update_running_instance(inst, running_dir=running_dir)
+            except OSError:
+                pass
+        snapshots.append(snap)
+    return snapshots
 
 
 def pause_instance(
@@ -380,8 +490,9 @@ def pause_instance(
     proc_root: Path = Path("/proc"),
 ) -> str:
     """Freeze all processes in an instance via ``cgroup.freeze`` (or ``SIGSTOP`` fallback)."""
-    if instance.cgroup_path:
-        freeze_file = Path(instance.cgroup_path) / "cgroup.freeze"
+    cg_dir = _resolve_instance_cgroup(instance, proc_root=proc_root)
+    if cg_dir is not None:
+        freeze_file = cg_dir / "cgroup.freeze"
         if freeze_file.exists():
             try:
                 freeze_file.write_text("1\n")
@@ -406,8 +517,9 @@ def resume_instance(
     proc_root: Path = Path("/proc"),
 ) -> str:
     """Unfreeze all processes in an instance via ``cgroup.freeze`` (or ``SIGCONT`` fallback)."""
-    if instance.cgroup_path:
-        freeze_file = Path(instance.cgroup_path) / "cgroup.freeze"
+    cg_dir = _resolve_instance_cgroup(instance, proc_root=proc_root)
+    if cg_dir is not None:
+        freeze_file = cg_dir / "cgroup.freeze"
         if freeze_file.exists():
             try:
                 freeze_file.write_text("0\n")
@@ -543,6 +655,13 @@ def format_cpu_usec(usec: int | None) -> str:
         return f"{secs:.2f}s"
     mins, rem = divmod(secs, 60.0)
     return f"{int(mins)}m{rem:04.1f}s"
+
+
+def format_cpu_percent(pct: float | None, *, pending: str = "-") -> str:
+    """Format live CPU percentage (e.g. ``14.2%``, ``185.0%``)."""
+    if pct is None:
+        return pending
+    return f"{pct:.1f}%"
 
 
 def render_process_tree(roots: list[ProcessInfo], *, indent: str = "") -> list[str]:

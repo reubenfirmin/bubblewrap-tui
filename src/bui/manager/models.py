@@ -46,6 +46,11 @@ class CompartmentRowData:
         return sum(vals) if vals else None
 
     @property
+    def cpu_percent(self) -> float | None:
+        vals = [s.cpu_percent for s in self.snapshots if s.cpu_percent is not None]
+        return sum(vals) if vals else None
+
+    @property
     def network_mode(self) -> str:
         if self.snapshots:
             return self.snapshots[0].instance.network_mode

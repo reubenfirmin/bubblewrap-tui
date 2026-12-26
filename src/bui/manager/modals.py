@@ -69,9 +69,8 @@ class NewCompartmentModal(ModalScreen[dict[str, Any] | None]):
     def __init__(self, available_policies: list[str] | None = None) -> None:
         super().__init__()
         policies = list(available_policies or [])
-        for builtin in ("untrusted", "ai-cli", "ai-gui-electron", "browser"):
-            if builtin not in policies:
-                policies.append(builtin)
+        if not policies:
+            policies = ["untrusted"]
         self._policies = policies
 
     def compose(self) -> ComposeResult:

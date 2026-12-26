@@ -71,14 +71,15 @@ def wrap_with_systemd_scope(
     *,
     description: str | None = None,
     systemd_run_bin: str | None = None,
+    resource_limits: dict[str, str] | None = None,
 ) -> list[str]:
-    """Wrap a command in ``systemd-run --user --scope``."""
+    """Wrap a command in ``systemd-run --user --scope`` with optional cgroup limits."""
     binary = systemd_run_bin or find_systemd_run()
     if not binary:
         return cmd
 
     desc = description or f"bui sandbox ({unit_name})"
-    return [
+    args = [
         binary,
         "--user",
         "--scope",
@@ -86,9 +87,13 @@ def wrap_with_systemd_scope(
         "--collect",
         f"--unit={unit_name}",
         f"--description={desc}",
-        "--",
-        *cmd,
     ]
+    for prop, value in (resource_limits or {}).items():
+        if value:
+            args.extend(["-p", f"{prop}={value}"])
+    args.append("--")
+    args.extend(cmd)
+    return args
 
 
 def find_scope_cgroup_path(

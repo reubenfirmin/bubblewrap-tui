@@ -300,17 +300,24 @@ class TestRuntimeCLI:
         assert "Killed pi" in capsys.readouterr().out
         assert not (rdir / "abcd.json").exists()
 
-    def test_shell_cli_defaults_to_bash_and_accepts_custom_cmd(self, tmp_path):
+    def test_shell_cli_uses_user_shell_and_accepts_custom_cmd(self, tmp_path, monkeypatch):
+        fake_shell = tmp_path / "bash"
+        fake_shell.write_text("#!/bin/sh\n")
+        fake_shell.chmod(0o755)
+        monkeypatch.setenv("SHELL", str(fake_shell))
+
         with patch("bui.cli.run_compartment_command") as mock_run:
             cli.handle_shell_command(["work", "--bind-cwd"], [], base_dir=tmp_path)
             mock_run.assert_called_once()
             assert mock_run.call_args.kwargs["compartment_name"] == "work"
-            assert mock_run.call_args.kwargs["command"] == ["/bin/bash"]
+            assert mock_run.call_args.kwargs["command"] == [str(fake_shell)]
             assert mock_run.call_args.kwargs["bind_cwd"] is True
+            assert any(e.startswith("PS1=") and "[bui:work]" in e for e in mock_run.call_args.kwargs["bind_env"])
 
         with patch("bui.cli.run_compartment_command") as mock_run:
             cli.handle_shell_command(["work"], ["/bin/zsh", "-l"], base_dir=tmp_path)
             assert mock_run.call_args.kwargs["command"] == ["/bin/zsh", "-l"]
+            assert mock_run.call_args.kwargs["bind_env"] == []
 
     def test_double_dash_preserves_ps_and_kill_as_commands(self):
         with patch.object(sys, "argv", ["bui", "--", "ps", "aux"]):
@@ -345,3 +352,81 @@ class TestRuntimeCLI:
             assert pids == [100, 101]
             # Verify proc_root itself was NEVER iterated when task/*/children existed
             assert proc_root not in iterated_paths
+
+    def test_lazy_cgroup_resolution_and_proc_cpu_fallback(self, tmp_path):
+        import os
+        from bui.core.runtime.registry import list_running_instances
+
+        proc_root = tmp_path / "proc"
+        cgroup_root = tmp_path / "cgroup"
+        running_dir = tmp_path / "running"
+        running_dir.mkdir()
+        live_pid = os.getpid()
+
+        # Case 1: cgroup_path was None at spawn time (pty.fork -> systemd-run race)
+        unit = "bui-tuneconsole-abcd.scope"
+        cg_rel = f"user.slice/user-1000.slice/user@1000.service/app.slice/{unit}"
+        cg_dir = cgroup_root / cg_rel
+        cg_dir.mkdir(parents=True)
+        (cg_dir / "cgroup.procs").write_text(f"{live_pid}\n")
+        (cg_dir / "memory.current").write_text(str(64 * 1024 * 1024))
+        (cg_dir / "cpu.stat").write_text("usage_usec 3750000\n")
+        (cg_dir / "cgroup.freeze").write_text("0\n")
+
+        _write_fake_proc(proc_root, pid=live_pid, ppid=1, name="fish", cmdline=["/usr/bin/fish"])
+        (proc_root / str(live_pid) / "cgroup").write_text(f"0::/{cg_rel}\n")
+
+        register_running_instance(
+            RunningInstance(
+                instance_id="abcd",
+                compartment="tuneconsole",
+                command=["/usr/bin/fish"],
+                root_pid=live_pid,
+                systemd_unit=unit,
+                cgroup_path=None,  # missed at spawn
+            ),
+            running_dir=running_dir,
+        )
+
+        snaps = inspect_all_running(
+            prune_stale=False,
+            running_dir=running_dir,
+            proc_root=proc_root,
+            cgroup_root=cgroup_root,
+        )
+        assert len(snaps) == 1
+        assert snaps[0].cpu_usage_usec == 3_750_000
+        assert snaps[0].memory_bytes == 64 * 1024 * 1024
+        # Persisted back to the running record for future polls
+        reloaded = [i for i in list_running_instances(prune_stale=False, running_dir=running_dir) if i.instance_id == "abcd"]
+        assert reloaded and reloaded[0].cgroup_path == str(cg_dir)
+
+        # Case 2: No cgroup at all -> falls back to summing /proc/<pid>/stat cpu_ticks
+        _write_fake_proc(proc_root, pid=4200, ppid=1, name="python", cmdline=["python"])
+        inst_no_cg = RunningInstance(
+            instance_id="efgh",
+            compartment="nocg",
+            command=["python"],
+            root_pid=4200,
+            cgroup_path=None,
+        )
+        snap_fallback = inspect_instance(inst_no_cg, proc_root=proc_root, cgroup_root=cgroup_root)
+        assert snap_fallback.cpu_usage_usec is not None
+        assert snap_fallback.cpu_usage_usec > 0
+
+    def test_cpu_rate_tracker_computes_live_percentage_and_handles_fast_repoll(self):
+        from bui.core.runtime import CpuRateTracker, format_cpu_percent
+
+        tracker = CpuRateTracker(min_interval=0.2)
+        # First sample has no prior delta yet
+        assert tracker.update("inst1", 1_000_000, now=10.0) is None
+        # 2.0s elapsed, 1.5s CPU used -> 75.0%
+        pct = tracker.update("inst1", 2_500_000, now=12.0)
+        assert pct == pytest.approx(75.0)
+        assert format_cpu_percent(pct) == "75.0%"
+        # Sub-threshold rapid repoll keeps previous reading instead of flickering to None
+        assert tracker.update("inst1", 2_510_000, now=12.05) == pytest.approx(75.0)
+        # Multi-core burst: 2.0s elapsed, 4.0s CPU used -> 200.0%
+        pct2 = tracker.update("inst1", 6_500_000, now=14.0)
+        assert pct2 == pytest.approx(200.0)
+        assert format_cpu_percent(None, pending="…") == "…"

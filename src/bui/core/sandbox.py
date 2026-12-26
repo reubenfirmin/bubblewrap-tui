@@ -7,6 +7,7 @@ import shutil
 import sys
 from pathlib import Path
 
+from bui.core.default_profiles import ensure_profiles_initialized
 from bui.core.profiles import BUI_PROFILES_DIR, Profile
 
 # Base directory for overlay storage
@@ -397,6 +398,7 @@ def list_overlays() -> None:
 
 def list_profiles() -> None:
     """List available profiles."""
+    ensure_profiles_initialized(BUI_PROFILES_DIR)
     profiles = Profile.list_profiles(BUI_PROFILES_DIR)
 
     if not profiles:

@@ -16,6 +16,7 @@ from bui.core.compartments import (
     CompartmentError,
     save_compartment,
 )
+from bui.core.default_profiles import ensure_profiles_initialized
 from bui.core.profiles import Profile, ProfileError, ProfileValidationError
 from bui.manager.inspector_modals import PolicyEditorModal
 from bui.manager.tabs.messages import CompartmentUpdated, InspectorStatus, RestartRequired
@@ -54,10 +55,8 @@ class PolicyTab(Vertical):
         self._compartment = compartment
         if compartment is None:
             return
+        ensure_profiles_initialized(self.manager_app.profiles_dir)
         policies = [p.name for p in Profile.list_profiles(self.manager_app.profiles_dir)]
-        for builtin in ("untrusted", "ai-cli", "ai-gui-electron", "browser"):
-            if builtin not in policies:
-                policies.append(builtin)
         if compartment.policy not in policies:
             policies.insert(0, compartment.policy)
 
@@ -108,6 +107,7 @@ class PolicyTab(Vertical):
     def _on_edit_base_profile(self) -> None:
         if self._compartment is None:
             return
+        ensure_profiles_initialized(self.manager_app.profiles_dir)
         profile_name = self._compartment.policy
         profile_path = (
             Path(profile_name).expanduser()

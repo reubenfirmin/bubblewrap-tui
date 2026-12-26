@@ -144,11 +144,11 @@ ModalScreen {
     margin: 1 2 0 2;
 }
 
-ProcessesTab, NetworkTab, AppsTab, StorageTab, PolicyTab {
+ProcessesTab, NetworkTab, AppsTab, StorageTab, SecretsTab, PolicyTab {
     height: 1fr;
 }
 
-#proc-table, #dns-log-table, #launchers-table, #mounts-table {
+#proc-table, #dns-log-table, #launchers-table, #mounts-table, #secrets-table {
     height: 1fr;
     border: solid $primary-darken-2;
 }
@@ -176,10 +176,25 @@ ProcessesTab, NetworkTab, AppsTab, StorageTab, PolicyTab {
     margin-right: 1;
 }
 
-#home-usage {
+#home-usage, #secrets-hint {
     height: auto;
     padding: 0 1 1 1;
     color: $text;
+}
+
+#secret-value-row {
+    height: auto;
+    width: 100%;
+}
+
+#secret-value-row Input {
+    width: 1fr;
+}
+
+#secret-reveal-btn {
+    width: 8;
+    min-width: 8;
+    margin-left: 1;
 }
 
 #policy-form-scroll {

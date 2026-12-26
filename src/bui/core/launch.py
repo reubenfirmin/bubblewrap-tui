@@ -16,12 +16,18 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Callable
 
 from bui.core.command_execution import execute_sandbox
+from bui.core.commandoutput import print_error_box, print_notice_box
 from bui.core.compartments import (
     CompartmentError,
     apply_compartment_to_config,
+    get_secrets_path,
+    list_compartment_secret_keys,
     load_compartment,
 )
+from bui.core.default_profiles import ensure_profiles_initialized
 from bui.core.detection import bind_command_executable
+from bui.core.git_protect import apply_git_protection
+from bui.core.host_path import apply_host_path_binds
 from bui.core.model import BoundDirectory
 from bui.core.net import check_pasta, get_install_instructions
 from bui.core.profiles import BUI_PROFILES_DIR, Profile, ProfileError, ProfileValidationError
@@ -38,19 +44,15 @@ if TYPE_CHECKING:
     from bui.core.virtual_files import VirtualFileManager
 
 
-def print_error_box(title: str, *lines: str) -> None:
-    """Print a formatted error box to stderr."""
-    print("=" * 60, file=sys.stderr)
-    print(f"Error: {title}", file=sys.stderr)
-    print("", file=sys.stderr)
-    for line in lines:
-        print(line, file=sys.stderr)
-    print("=" * 60, file=sys.stderr)
-
-
 def load_profile(profile_name: str, command: list[str]) -> SandboxConfig:
-    """Load a profile from the profiles directory or explicit path."""
-    if "/" not in profile_name and "\\" not in profile_name:
+    """Load a profile from the profiles directory or explicit path.
+
+    On a fresh install (when ``BUI_PROFILES_DIR`` does not exist yet), starter
+    profiles are seeded once before resolving bare profile names.
+    """
+    is_bare_name = "/" not in profile_name and "\\" not in profile_name
+    if is_bare_name:
+        ensure_profiles_initialized(BUI_PROFILES_DIR)
         if not profile_name.endswith(".json"):
             profile_name = f"{profile_name}.json"
         path = BUI_PROFILES_DIR / profile_name
@@ -195,6 +197,12 @@ def run_profile_command(
         cwd = Path(os.getcwd())
         config.bound_dirs.append(BoundDirectory(path=cwd, readonly=False))
 
+    if config._process_group.get("protect_git"):
+        apply_git_protection(config)
+
+    if config._process_group.get("bind_host_path"):
+        apply_host_path_binds(config)
+
     _bind_command_if_host_binary(config)
 
     for env_spec in bind_env or []:
@@ -242,12 +250,34 @@ def run_profile_command(
     )
 
 
+def _is_unsafe_auto_cwd(cwd: Path) -> bool:
+    """Return True if ``cwd`` is ``/`` or ``$HOME`` and must not be auto-bound."""
+    resolved = cwd.resolve()
+    try:
+        home_resolved = Path.home().resolve()
+    except RuntimeError:
+        home_resolved = None
+    return resolved == Path("/") or (home_resolved is not None and resolved == home_resolved)
+
+
+def _print_skipped_cwd_banner(cwd: Path) -> None:
+    """Print a colored rounded banner explaining why CWD was not auto-mounted."""
+    print_notice_box(
+        f"CWD not auto-mounted ({cwd})",
+        "Auto-mounting your host home or root directory read-write would",
+        "expose host files (~/.ssh, ~/.config, etc.) inside the sandbox.",
+        "",
+        "  • cd into a project directory and re-run to auto-mount it",
+        f"  • or pass --bind-cwd explicitly to mount {cwd} anyway",
+    )
+
+
 def run_compartment_command(
     compartment_name: str,
     command: list[str],
     *,
     profile_override: str | None = None,
-    bind_cwd: bool = False,
+    bind_cwd: bool | None = None,
     bind_paths: list[Path] | None = None,
     bind_rw_paths: list[Path] | None = None,
     bind_env: list[str] | None = None,
@@ -257,7 +287,14 @@ def run_compartment_command(
     quiet: bool = False,
     enable_join: bool = False,
 ) -> None:
-    """Load a compartment and its base policy, apply overrides, and execute."""
+    """Load a compartment and its base policy, apply overrides, and execute.
+
+    ``bind_cwd`` semantics for compartments:
+    - ``True`` (explicit ``--bind-cwd``): always bind CWD read-write.
+    - ``False`` (explicit ``--no-bind-cwd``): never bind CWD.
+    - ``None`` (default): bind CWD read-write unless the profile disables
+      ``process.bind_cwd`` or CWD is ``$HOME`` or ``/`` (safety guard).
+    """
     try:
         compartment = load_compartment(compartment_name, base_dir=base_dir)
     except CompartmentError as e:
@@ -275,9 +312,30 @@ def run_compartment_command(
     for path in bind_rw_paths or []:
         config.bound_dirs.append(BoundDirectory(path=path, readonly=False))
 
-    if bind_cwd:
-        cwd = Path(os.getcwd())
-        config.bound_dirs.append(BoundDirectory(path=cwd, readonly=False))
+    should_bind_cwd = False
+    cwd = Path(os.getcwd())
+    if bind_cwd is True:
+        should_bind_cwd = True
+    elif bind_cwd is None:
+        if config._process_group.get("bind_cwd") is not False:
+            if _is_unsafe_auto_cwd(cwd):
+                if not quiet and not detach:
+                    _print_skipped_cwd_banner(cwd)
+            else:
+                should_bind_cwd = True
+
+    if should_bind_cwd:
+        if not any(bd.path == cwd and not bd.readonly for bd in config.bound_dirs):
+            config.bound_dirs.append(BoundDirectory(path=cwd, readonly=False))
+        if not config.process.chdir:
+            config.process.chdir = str(cwd)
+
+    # Apply read-only protections AFTER RW mounts so they layer strictly RO.
+    if config._process_group.get("protect_git"):
+        apply_git_protection(config)
+
+    if config._process_group.get("bind_host_path"):
+        apply_host_path_binds(config)
 
     _bind_command_if_host_binary(config)
 
@@ -308,13 +366,17 @@ def run_compartment_command(
     vfiles = setup_virtual_files(config)
     file_map = vfiles.get_file_map()
 
-    exec_kwargs: dict[str, bool] = {
+    exec_kwargs: dict[str, object] = {
         "detach": detach,
         "use_pty": use_pty,
         "quiet": quiet,
     }
     if enable_join:
         exec_kwargs["enable_join"] = True
+    secret_keys = list_compartment_secret_keys(compartment.name, base_dir=base_dir)
+    if secret_keys:
+        exec_kwargs["secrets_file"] = str(get_secrets_path(compartment.name, base_dir=base_dir))
+        exec_kwargs["secret_keys"] = secret_keys
     execute_sandbox(
         config,
         file_map if file_map else None,
@@ -322,7 +384,7 @@ def run_compartment_command(
         compartment.name,
         overlay_dirs,
         None,
-        **exec_kwargs,
+        **exec_kwargs,  # type: ignore[arg-type]
     )
 
 
@@ -374,7 +436,14 @@ def create_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--bind-cwd",
         action="store_true",
-        help="Bind current working directory read-write",
+        default=None,
+        help="Bind current working directory read-write (default for compartments unless disabled by profile)",
+    )
+    parser.add_argument(
+        "--no-bind-cwd",
+        dest="bind_cwd",
+        action="store_false",
+        help="Do not automatically bind current working directory in a compartment",
     )
     parser.add_argument(
         "--bind-env",
@@ -478,7 +547,7 @@ def main(argv: list[str] | None = None) -> None:
             "profile_path": args.profile or "untrusted",
             "command": command,
             "sandbox_name": args.sandbox,
-            "bind_cwd": args.bind_cwd,
+            "bind_cwd": bool(args.bind_cwd),
             "bind_paths": bind_paths,
             "bind_rw_paths": bind_rw_paths,
             "bind_env": args.bind_env,

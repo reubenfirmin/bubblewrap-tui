@@ -13,6 +13,7 @@ from bui.core.compartments import (
     clone_compartment,
     create_compartment,
     destroy_compartment,
+    list_compartment_secret_keys,
     list_compartments,
     load_compartment,
     reset_compartment,
@@ -102,8 +103,11 @@ def handle_compartment_command(argv: list[str], base_dir: Path | None = None) ->
 
         elif args.action == "show":
             comp = load_compartment(args.name, base_dir=base_dir)
+            secret_keys = list_compartment_secret_keys(comp.name, base_dir=base_dir)
             if args.as_json:
-                print(json.dumps(comp.to_dict(), indent=2))
+                payload = comp.to_dict()
+                payload["secret_keys"] = secret_keys
+                print(json.dumps(payload, indent=2))
                 return
             print(f"Compartment: {comp.name}")
             print(f"  policy:      {comp.policy}")
@@ -119,6 +123,8 @@ def handle_compartment_command(argv: list[str], base_dir: Path | None = None) ->
                     print(f"    - {bd}")
             if comp.env_vars:
                 print(f"  env_vars:    {', '.join(sorted(comp.env_vars))}")
+            if secret_keys:
+                print(f"  secrets:     {', '.join(secret_keys)}")
             if comp.launchers.desktop_entries:
                 print(f"  desktop:     {', '.join(comp.launchers.desktop_entries)}")
             if comp.launchers.shims:

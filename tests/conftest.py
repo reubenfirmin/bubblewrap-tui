@@ -19,14 +19,14 @@ from bui.core.model import (
 
 
 @pytest.fixture
-def untrusted_config(tmp_path, monkeypatch):
-    """Load the real installed default, not a hand-written profile fixture."""
-    from bui.core import installer
+def untrusted_config(tmp_path):
+    """Load the real seeded default profile, not a hand-written profile fixture."""
+    from bui.core.default_profiles import ensure_profiles_initialized
     from bui.core.profiles import Profile
 
-    monkeypatch.setattr(installer, "get_profiles_dir", lambda: tmp_path)
-    installer.create_default_profiles()
-    config, warnings = Profile(tmp_path / "untrusted.json").load(["true"])
+    profiles_dir = tmp_path / "profiles"
+    ensure_profiles_initialized(profiles_dir)
+    config, warnings = Profile(profiles_dir / "untrusted.json").load(["true"])
     assert warnings == []
     return config
 

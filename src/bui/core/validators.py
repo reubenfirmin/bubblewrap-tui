@@ -98,6 +98,44 @@ def validate_tmpfs_size(value: str) -> str | None:
     return stripped
 
 
+def validate_tasks_max(value: str) -> str | None:
+    """Validate systemd TasksMax value (empty, 'infinity', or positive integer)."""
+    stripped = value.strip()
+    if not stripped:
+        return ""
+    if stripped.lower() == "infinity":
+        return "infinity"
+    if stripped.isdigit() and int(stripped) > 0:
+        return stripped
+    return None
+
+
+def validate_memory_max(value: str) -> str | None:
+    """Validate systemd MemoryMax value (empty, 'infinity', size like '8G'/'512M', or '50%')."""
+    stripped = value.strip()
+    if not stripped:
+        return ""
+    if stripped.lower() == "infinity":
+        return "infinity"
+    if re.match(r"^\d+[KMGTkmgt]?$", stripped):
+        # Uppercase unit suffix for systemd consistency
+        return stripped[:-1] + stripped[-1].upper() if stripped[-1].isalpha() else stripped
+    if re.match(r"^\d+%$", stripped):
+        pct = int(stripped[:-1])
+        return stripped if 1 <= pct <= 100 else None
+    return None
+
+
+def validate_cpu_quota(value: str) -> str | None:
+    """Validate systemd CPUQuota value (empty or positive percentage like '200%')."""
+    stripped = value.strip()
+    if not stripped:
+        return ""
+    if re.match(r"^\d+%$", stripped) and int(stripped[:-1]) > 0:
+        return stripped
+    return None
+
+
 def validate_chdir(value: str) -> str:
     """Validate/transform chdir path.
 

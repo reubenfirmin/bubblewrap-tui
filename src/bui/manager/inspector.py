@@ -23,6 +23,7 @@ from bui.core.runtime import (
     InstanceSnapshot,
     ProcessInfo,
     format_bytes,
+    format_cpu_percent,
     format_cpu_usec,
     inspect_all_running,
     kill_instance,
@@ -33,6 +34,7 @@ from bui.manager.inspector_modals import (
     AddShimModal,
     PolicyEditorModal,
     SandboxAppPickerModal,
+    SetSecretModal,
 )
 from bui.manager.tabs import (
     AppsTab,
@@ -44,6 +46,7 @@ from bui.manager.tabs import (
     ProcessesTab,
     RefreshRequested,
     RestartRequired,
+    SecretsTab,
     StorageTab,
     dir_usage as _dir_usage,
     flatten_process_tree as _flatten_process_tree,
@@ -59,6 +62,7 @@ __all__ = [
     "CompartmentInspectorScreen",
     "PolicyEditorModal",
     "SandboxAppPickerModal",
+    "SetSecretModal",
     "_dir_usage",
     "_flatten_process_tree",
     "kill_pid_in_instance",
@@ -115,6 +119,8 @@ class CompartmentInspectorScreen(Screen):
                 yield AppsTab(self.compartment_name, id="apps-tab-widget")
             with TabPane("Storage & Mounts", id="tab-storage"):
                 yield StorageTab(self.compartment_name, id="storage-tab-widget")
+            with TabPane("Secrets", id="tab-secrets"):
+                yield SecretsTab(self.compartment_name, id="secrets-tab-widget")
             with TabPane("Policy", id="tab-policy"):
                 yield PolicyTab(id="policy-tab-widget")
 
@@ -131,10 +137,34 @@ class CompartmentInspectorScreen(Screen):
 
     def _update_restart_banner(self) -> None:
         banner = self.query_one("#restart-banner", Horizontal)
-        if self._restart_required and self._snapshots:
-            banner.remove_class("hidden")
-        else:
+        banner_text = self.query_one("#restart-banner-text", Static)
+        restart_btn = self.query_one("#btn-restart-compartment", Button)
+
+        if not (self._restart_required and self._snapshots):
             banner.add_class("hidden")
+            return
+
+        restartable = [s for s in self._snapshots if s.instance.detached and s.instance.command]
+        attached = [s for s in self._snapshots if not s.instance.detached]
+
+        banner.remove_class("hidden")
+        if restartable:
+            restart_btn.remove_class("hidden")
+            if attached:
+                restart_btn.label = "Restart Detached"
+                banner_text.update(
+                    "⚠ Changes saved — restart detached app(s) now; exit and reopen interactive shell(s) manually."
+                )
+            else:
+                restart_btn.label = "Restart Now"
+                banner_text.update(
+                    "⚠ Changes saved — Restart required to apply to running app(s)."
+                )
+        else:
+            restart_btn.add_class("hidden")
+            banner_text.update(
+                "⚠ Changes saved — exit and reopen your running shell session(s) to apply."
+            )
 
     def _reload_snapshots(self) -> None:
         all_snaps = inspect_all_running(
@@ -142,6 +172,7 @@ class CompartmentInspectorScreen(Screen):
             running_dir=self.manager_app.running_dir,
             proc_root=self.manager_app.proc_root,
         )
+        self.manager_app._cpu_tracker.apply_to_snapshots(all_snaps)
         self._snapshots = [s for s in all_snaps if s.instance.compartment == self.compartment_name]
         if not self._snapshots:
             self._restart_required = False
@@ -160,7 +191,13 @@ class CompartmentInspectorScreen(Screen):
         total_procs = sum(len(s.processes) for s in self._snapshots)
         total_mem = sum(s.memory_bytes for s in self._snapshots)
         cpu_vals = [s.cpu_usage_usec for s in self._snapshots if s.cpu_usage_usec is not None]
-        cpu_str = format_cpu_usec(sum(cpu_vals) if cpu_vals else None)
+        pct_vals = [s.cpu_percent for s in self._snapshots if s.cpu_percent is not None]
+        if pct_vals:
+            cpu_str = f"{format_cpu_percent(sum(pct_vals))} ({format_cpu_usec(sum(cpu_vals) if cpu_vals else None)})"
+        elif self._snapshots and cpu_vals:
+            cpu_str = f"… ({format_cpu_usec(sum(cpu_vals))})"
+        else:
+            cpu_str = "-"
 
         header = Text()
         header.append(f"● {comp.name}", style=f"bold {hex_col}")
@@ -184,6 +221,7 @@ class CompartmentInspectorScreen(Screen):
             running_dir=self.manager_app.running_dir,
             proc_root=self.manager_app.proc_root,
         )
+        self.manager_app._cpu_tracker.apply_to_snapshots(all_snaps)
         snaps = [s for s in all_snaps if s.instance.compartment == self.compartment_name]
         net_data = poll_network_data(snaps)
         self.app.call_from_thread(self._apply_live_poll, snaps, net_data)
@@ -230,6 +268,7 @@ class CompartmentInspectorScreen(Screen):
             self._compartment,
             recalc_usage=recalc_usage,
         )
+        self.query_one("#secrets-tab-widget", SecretsTab).render_secrets()
         if reload_form:
             self.query_one("#policy-tab-widget", PolicyTab).populate(self._compartment)
         self._update_restart_banner()
@@ -282,19 +321,21 @@ class CompartmentInspectorScreen(Screen):
 
     @on(Button.Pressed, "#btn-restart-compartment")
     def _on_restart_compartment(self) -> None:
-        if not self._snapshots:
-            self._restart_required = False
+        restartable = [s for s in self._snapshots if s.instance.detached and s.instance.command]
+        if not restartable:
             self._update_restart_banner()
+            self._set_status("Interactive shells cannot be restarted remotely — reopen your shell.")
             return
-        cmds_to_relaunch = [list(s.instance.command) for s in self._snapshots if s.instance.command]
-        for snap in list(self._snapshots):
+        cmds_to_relaunch = [list(s.instance.command) for s in restartable]
+        for snap in restartable:
             kill_instance(
                 snap.instance,
                 running_dir=self.manager_app.running_dir,
                 proc_root=self.manager_app.proc_root,
             )
-        self._restart_required = False
+        has_attached = any(not s.instance.detached for s in self._snapshots)
+        self._restart_required = has_attached
         for cmd in cmds_to_relaunch:
             self.manager_app._spawn_launcher(self.compartment_name, cmd, detach=True)
         self.refresh_all(reload_form=False)
-        self._set_status(f"Restarted '{self.compartment_name}' ({len(cmds_to_relaunch)} instance(s))")
+        self._set_status(f"Restarted {len(cmds_to_relaunch)} detached instance(s) of '{self.compartment_name}'")

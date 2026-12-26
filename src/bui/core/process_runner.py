@@ -159,9 +159,9 @@ def _run_with_pty(
                 try:
                     data = os.read(stdin_fd, 1024)
                     if data:
-                        if b"\x03" in data:
-                            return cleanup_child()
                         os.write(fd, data)
+                    else:
+                        stdin_fd = None
                 except OSError:
                     break
 

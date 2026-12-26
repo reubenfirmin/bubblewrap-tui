@@ -70,6 +70,14 @@ def apply_compartment_to_config(
 
     config.overlays = [home_overlay, *remaining_overlays]
     config.environment.custom_env_vars["HOME"] = home_dest
+    config.environment.custom_env_vars["BUI_COMPARTMENT"] = compartment.name
+    config.environment.custom_env_vars["BUI_COLOR"] = compartment.color
+
+    # Give the compartment its own hostname unless the base profile customized it
+    if config._hostname_group.get("unshare_uts"):
+        current_host = config._hostname_group.get("custom_hostname") or ""
+        if current_host in ("", "sandbox"):
+            config._hostname_group.set("custom_hostname", compartment.name)
 
     for bd in compartment.bound_dirs:
         config.bound_dirs.append(

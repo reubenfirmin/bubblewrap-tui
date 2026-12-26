@@ -190,6 +190,76 @@ class AddShimModal(ModalScreen[dict[str, Any] | None]):
         self._submit()
 
 
+class SetSecretModal(ModalScreen[dict[str, Any] | None]):
+    """Modal for adding or updating a masked per-compartment secret."""
+
+    BINDINGS = [("escape", "cancel", "Cancel")]
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="manager-modal", id="set-secret-modal"):
+            yield Label("Add / Update Compartment Secret", classes="modal-title")
+            yield Label("Variable name:", classes="modal-label")
+            yield Input(placeholder="e.g., GH_TOKEN, ANTHROPIC_API_KEY", id="secret-key-input")
+            yield Label("Secret value:", classes="modal-label")
+            with Horizontal(id="secret-value-row"):
+                yield Input(placeholder="Paste token / API key...", password=True, id="secret-value-input")
+                yield Button("👁", id="secret-reveal-btn", variant="default")
+            yield Checkbox(
+                "Import value from host environment variable ($KEY)",
+                value=False,
+                id="secret-from-env-checkbox",
+            )
+            yield Static("", classes="modal-error", id="secret-error")
+            with Horizontal(classes="modal-buttons"):
+                yield Button("Cancel", id="secret-cancel-btn", variant="default")
+                yield Button("Save Secret", id="secret-ok-btn", variant="success")
+
+    def on_mount(self) -> None:
+        self.query_one("#secret-key-input", Input).focus()
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+    @on(Button.Pressed, "#secret-reveal-btn")
+    def on_toggle_reveal(self) -> None:
+        val_input = self.query_one("#secret-value-input", Input)
+        val_input.password = not val_input.password
+        btn = self.query_one("#secret-reveal-btn", Button)
+        btn.label = "Hide" if not val_input.password else "👁"
+
+    @on(Button.Pressed, "#secret-cancel-btn")
+    def on_cancel(self) -> None:
+        self.dismiss(None)
+
+    def _submit(self) -> None:
+        from bui.core.compartments import CompartmentValidationError, validate_secret_key
+
+        raw_key = self.query_one("#secret-key-input", Input).value.strip()
+        try:
+            key = validate_secret_key(raw_key)
+        except CompartmentValidationError as e:
+            self.query_one("#secret-error", Static).update(str(e))
+            return
+
+        from_env = bool(self.query_one("#secret-from-env-checkbox", Checkbox).value)
+        value = self.query_one("#secret-value-input", Input).value
+        if not from_env and not value:
+            self.query_one("#secret-error", Static).update(
+                "Enter a secret value or check 'Import value from host environment'."
+            )
+            return
+
+        self.dismiss({"key": key, "value": value, "from_env": from_env})
+
+    @on(Button.Pressed, "#secret-ok-btn")
+    def on_ok(self) -> None:
+        self._submit()
+
+    @on(Input.Submitted, "#secret-value-input")
+    def on_submitted(self) -> None:
+        self._submit()
+
+
 class PolicyEditorModal(ModalScreen[bool]):
     """Reusable full-profile editor embedding ``bui.tui``'s sandbox configuration tab."""
 

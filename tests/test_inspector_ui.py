@@ -10,7 +10,7 @@ from unittest.mock import patch
 import pytest
 from textual.widgets import Checkbox, DataTable, Input, Select, Static, TabbedContent
 
-from bui.core import installer
+from bui.core.default_profiles import ensure_profiles_initialized
 from bui.core.compartments import create_compartment, load_compartment
 from bui.core.desktop import list_managed_desktop_entries
 from bui.core.profiles import Profile
@@ -47,6 +47,7 @@ def _seed_running_compartment(
     proc_root: Path,
     name: str = "antigravity",
     policy: str = "untrusted",
+    detached: bool = False,
 ) -> Path:
     comp = create_compartment(name, policy=policy, color="purple", base_dir=comp_root)
     (comp.get_home_dir(comp_root) / "settings.json").write_text('{"ok": true}')
@@ -68,6 +69,7 @@ def _seed_running_compartment(
             command=["/opt/app/bin"],
             root_pid=6001,
             cgroup_path=str(cg_dir),
+            detached=detached,
             network_mode="filter",
         ),
         running_dir=running_dir,
@@ -185,9 +187,7 @@ class TestCompartmentInspectorUI:
         running_dir = tmp_path / "running"
         proc_root = tmp_path / "proc"
         profiles_dir = tmp_path / "profiles"
-        profiles_dir.mkdir()
-        monkeypatch.setattr(installer, "get_profiles_dir", lambda: profiles_dir)
-        installer.create_default_profiles()
+        ensure_profiles_initialized(profiles_dir)
 
         _seed_running_compartment(
             tmp_path,
@@ -196,6 +196,7 @@ class TestCompartmentInspectorUI:
             proc_root=proc_root,
             name="antigravity",
             policy="untrusted",
+            detached=True,
         )
 
         app = CompartmentManagerApp(
@@ -254,6 +255,54 @@ class TestCompartmentInspectorUI:
                 await pilot.pause()
                 mock_spawn.assert_called_once_with("antigravity", ["/opt/app/bin"], detach=True)
             assert "hidden" in app.screen.query_one("#restart-banner").classes
+
+    @pytest.mark.asyncio
+    async def test_interactive_shell_hides_restart_now_button(self, tmp_path):
+        comp_root = tmp_path / "compartments"
+        running_dir = tmp_path / "running"
+        proc_root = tmp_path / "proc"
+        profiles_dir = tmp_path / "profiles"
+        ensure_profiles_initialized(profiles_dir)
+
+        # detached=False simulates an attached interactive `bui shell` session
+        _seed_running_compartment(
+            tmp_path,
+            comp_root=comp_root,
+            running_dir=running_dir,
+            proc_root=proc_root,
+            name="tuneconsole",
+            policy="ai-cli",
+            detached=False,
+        )
+
+        app = CompartmentManagerApp(
+            base_dir=comp_root,
+            running_dir=running_dir,
+            proc_root=proc_root,
+            profiles_dir=profiles_dir,
+            refresh_interval=0,
+        )
+        async with app.run_test(size=(120, 38)) as pilot:
+            await pilot.pause()
+            app.push_screen(CompartmentInspectorScreen("tuneconsole"))
+            await pilot.pause()
+
+            # Add a mount to trigger RestartRequired on the attached shell
+            app.screen.query_one("#inspector-tabs", TabbedContent).active = "tab-storage"
+            await pilot.pause()
+            await pilot.click("#btn-add-mount")
+            await pilot.pause()
+            app.screen.query_one("#mount-path-input", Input).value = str(tmp_path / "proj")
+            await pilot.click("#mount-ok-btn")
+            await pilot.pause()
+
+            banner = app.screen.query_one("#restart-banner")
+            restart_btn = app.screen.query_one("#btn-restart-compartment")
+            banner_text = str(app.screen.query_one("#restart-banner-text", Static).render())
+
+            assert "hidden" not in banner.classes
+            assert "hidden" in restart_btn.classes
+            assert "reopen your running shell" in banner_text
 
     @pytest.mark.asyncio
     async def test_async_home_usage_worker_updates_storage_tab_without_blocking(self, tmp_path):

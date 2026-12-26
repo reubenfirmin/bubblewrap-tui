@@ -15,6 +15,16 @@ from bui.core.compartments.model import (
     validate_compartment_color,
     validate_compartment_name,
 )
+from bui.core.compartments.secrets import (
+    SANDBOX_SECRETS_PATH,
+    SECRETS_FILENAME,
+    get_secrets_path,
+    list_compartment_secret_keys,
+    load_compartment_secrets,
+    remove_compartment_secret,
+    set_compartment_secret,
+    validate_secret_key,
+)
 from bui.core.compartments.storage import (
     clone_compartment,
     create_compartment,
@@ -39,6 +49,8 @@ __all__ = [
     "CompartmentNotFoundError",
     "CompartmentValidationError",
     "NetworkOverrides",
+    "SANDBOX_SECRETS_PATH",
+    "SECRETS_FILENAME",
     "TrackedLaunchers",
     "_atomic_write_json",
     "_now_iso",
@@ -48,10 +60,16 @@ __all__ = [
     "create_compartment",
     "destroy_compartment",
     "get_compartment_dir",
+    "get_secrets_path",
+    "list_compartment_secret_keys",
     "list_compartments",
     "load_compartment",
+    "load_compartment_secrets",
+    "remove_compartment_secret",
     "reset_compartment",
     "save_compartment",
+    "set_compartment_secret",
     "validate_compartment_color",
     "validate_compartment_name",
+    "validate_secret_key",
 ]

@@ -21,3 +21,5 @@ class RuntimeBindings:
     wayland_display_name: str | None = None
     join_dir: str | None = None
     join_helper: str | None = None
+    secrets_file: str | None = None
+    secrets_keys: list[str] | None = None

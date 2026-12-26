@@ -1,11 +1,13 @@
 """Runtime tracking, systemd user scopes, and cgroup v2 process registry."""
 
 from bui.core.runtime.inspector import (
+    CpuRateTracker,
     InstanceSnapshot,
     ProcessInfo,
     RuntimeControlError,
     build_process_tree,
     format_bytes,
+    format_cpu_percent,
     format_cpu_usec,
     get_instance_pids,
     inspect_all_running,
@@ -50,6 +52,7 @@ from bui.core.runtime.scope import (
 )
 
 __all__ = [
+    "CpuRateTracker",
     "InstanceSnapshot",
     "NamespaceJoinClient",
     "NamespaceJoinError",
@@ -64,6 +67,7 @@ __all__ = [
     "find_scope_cgroup_path",
     "find_systemd_run",
     "format_bytes",
+    "format_cpu_percent",
     "format_cpu_usec",
     "get_instance_pids",
     "get_join_dir_path",

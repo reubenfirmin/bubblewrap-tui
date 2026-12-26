@@ -6,6 +6,7 @@ import logging
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
+from bui.core.default_profiles import ensure_profiles_initialized
 from bui.core.profiles import (
     BUI_PROFILES_DIR,
     Profile,
@@ -67,7 +68,8 @@ class ProfileManager:
             # Clear existing items
             for item in list(profiles_list.query(profile_item_class)):
                 item.remove()
-            # Load profiles from directory
+            # Seed out-of-the-box starter profiles on first run, then load from directory
+            ensure_profiles_initialized(self.profiles_dir)
             for profile in Profile.list_profiles(self.profiles_dir):
                 profiles_list.mount(
                     profile_item_class(profile.path, self.load_profile, self.delete_profile)

@@ -10,6 +10,7 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import Button, Input, Label, Static
 
+from bui.core.default_profiles import ensure_profiles_initialized
 from bui.core.profiles import Profile, BUI_PROFILES_DIR
 
 
@@ -35,6 +36,7 @@ class LoadProfileModal(ModalScreen[Path | None]):
         with Vertical(id="load-profile-modal"):
             yield Label("Load Profile", id="modal-title")
             with VerticalScroll(id="modal-profile-list"):
+                ensure_profiles_initialized(BUI_PROFILES_DIR)
                 profiles = Profile.list_profiles(BUI_PROFILES_DIR)
                 if profiles:
                     for profile in profiles:

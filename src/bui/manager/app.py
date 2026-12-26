@@ -24,12 +24,14 @@ from bui.core.compartments import (
 )
 from bui.core.model.bound_directory import BoundDirectory
 from bui.core.net import NetControlError, connect_instance_net_control
+from bui.core.default_profiles import ensure_profiles_initialized
 from bui.core.profiles import BUI_PROFILES_DIR, Profile
 from bui.core.runtime import (
+    CpuRateTracker,
     InstanceSnapshot,
     RuntimeControlError,
     format_bytes,
-    format_cpu_usec,
+    format_cpu_percent,
     inspect_all_running,
     kill_instance,
     pause_instance,
@@ -109,6 +111,7 @@ class CompartmentManagerApp(App):
 
         self._rows: dict[str, CompartmentRowData] = {}
         self._row_order: list[str] = []
+        self._cpu_tracker = CpuRateTracker()
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -175,6 +178,7 @@ class CompartmentManagerApp(App):
             running_dir=self.running_dir,
             proc_root=self.proc_root,
         )
+        self._cpu_tracker.apply_to_snapshots(snapshots)
 
         by_comp: dict[str, list[InstanceSnapshot]] = {}
         for snap in snapshots:
@@ -230,7 +234,7 @@ class CompartmentManagerApp(App):
                 comp = row.compartment
                 mode = "disposable" if comp.disposable else "persistent"
                 mem = format_bytes(row.memory_bytes) if row.snapshots else "-"
-                cpu = format_cpu_usec(row.cpu_usage_usec) if row.snapshots else "-"
+                cpu = format_cpu_percent(row.cpu_percent, pending="…") if row.snapshots else "-"
                 procs = str(row.process_count) if row.snapshots else "-"
                 net_cell: str | Text = (
                     Text("⛔ CUT", style="bold #EF4444") if row.net_cut else row.network_mode
@@ -365,6 +369,7 @@ class CompartmentManagerApp(App):
         self._set_status("Refreshed")
 
     def action_new_compartment(self) -> None:
+        ensure_profiles_initialized(self.profiles_dir)
         available = [p.name for p in Profile.list_profiles(self.profiles_dir)]
 
         def _handle_result(result: dict[str, Any] | None) -> None:

@@ -62,6 +62,23 @@ def _fix_overlay_workdir_permissions(path: Path) -> None:
         pass
 
 
+def _extract_resource_limits(config: "SandboxConfig") -> dict[str, str]:
+    """Extract configured systemd cgroup v2 resource limits from ``config``."""
+    limits: dict[str, str] = {}
+    pg = getattr(config, "_process_group", None)
+    if pg is None:
+        return limits
+    for field_name, prop_name in (
+        ("tasks_max", "TasksMax"),
+        ("memory_max", "MemoryMax"),
+        ("cpu_quota", "CPUQuota"),
+    ):
+        val = (pg.get(field_name) or "").strip()
+        if val:
+            limits[prop_name] = val
+    return limits
+
+
 def execute_sandbox(
     config: "SandboxConfig",
     file_map: dict[str, str] | None,
@@ -74,6 +91,8 @@ def execute_sandbox(
     use_pty: bool = True,
     quiet: bool = False,
     enable_join: bool = False,
+    secrets_file: str | None = None,
+    secret_keys: list[str] | None = None,
 ) -> None:
     """Execute a sandboxed command, manage helper daemons, and handle cleanup."""
     from bui.core.net import execute_with_audit, execute_with_network_filter
@@ -145,6 +164,10 @@ def execute_sandbox(
         bindings.join_dir = str(join_dir)
         bindings.join_helper = str(Path(__file__).parent / "runtime" / "join_helper.py")
 
+    if secrets_file:
+        bindings.secrets_file = secrets_file
+        bindings.secrets_keys = list(secret_keys or [])
+
     network_filter = config.network_filter
     if network_filter.is_audit_mode():
         effective_net_mode = "audit"
@@ -215,9 +238,14 @@ def execute_sandbox(
             pass
 
     exit_code = 0
+    resource_limits = _extract_resource_limits(config)
     extra_kwargs: dict[str, Any] = {"on_spawn": _on_spawn}
     if scope_unit:
         extra_kwargs["scope_unit"] = scope_unit
+    if resource_limits:
+        extra_kwargs["resource_limits"] = resource_limits
+    if secret_keys:
+        extra_kwargs["secret_keys"] = list(secret_keys)
     if detach:
         extra_kwargs["detach"] = True
     if not use_pty:
@@ -230,12 +258,22 @@ def execute_sandbox(
     prev_bindings = getattr(config, "runtime_bindings", None)
     config.runtime_bindings = bindings
 
+    # When running in foreground PTY mode, _run_with_pty() allocates a dedicated
+    # isolated PTY via pty.fork(), which already prevents TIOCSTI against the
+    # host terminal. Passing bwrap --new-session inside that isolated PTY strips
+    # the sandbox's controlling terminal, breaking job control in bash/zsh and
+    # causing interactive fish to exit immediately with ENOTTY.
+    pty_isolated = use_pty and not detach and not network_filter.is_audit_mode()
+    prev_new_session = config.process.new_session
+    if pty_isolated:
+        config.process.new_session = False
+
     try:
         if network_filter.is_audit_mode():
             audit_kwargs = {
                 k: v
                 for k, v in extra_kwargs.items()
-                if k in ("detach", "quiet", "extra_pass_fds", "scope_unit", "on_spawn")
+                if k in ("detach", "quiet", "extra_pass_fds", "scope_unit", "resource_limits", "on_spawn")
             }
             exit_code = execute_with_audit(
                 config,
@@ -272,6 +310,7 @@ def execute_sandbox(
                 **direct_kwargs,
             )
     finally:
+        config.process.new_session = prev_new_session
         config.runtime_bindings = prev_bindings
         if not detach and registered_instance is not None:
             try:
@@ -310,6 +349,8 @@ def _execute_direct(
     quiet: bool = False,
     extra_pass_fds: tuple[int, ...] = (),
     scope_unit: str | None = None,
+    resource_limits: dict[str, str] | None = None,
+    secret_keys: list[str] | None = None,
     on_spawn: Callable[[int], None] | None = None,
     use_info_fd: bool = False,
     on_info: Callable[[dict[str, Any]], None] | None = None,
@@ -329,14 +370,18 @@ def _execute_direct(
             extra_pass_fds = (*extra_pass_fds, info_w_fd)
 
     if scope_unit:
-        cmd = wrap_with_systemd_scope(cmd, scope_unit)
+        cmd = wrap_with_systemd_scope(cmd, scope_unit, resource_limits=resource_limits)
 
     if not quiet and not detach:
-        print_execution_header(
-            cmd,
-            sandbox_name=sandbox_name if overlay_dirs else None,
-            overlay_dirs=overlay_dirs,
-        )
+        hdr_kwargs: dict[str, Any] = {
+            "sandbox_name": sandbox_name if overlay_dirs else None,
+            "overlay_dirs": overlay_dirs,
+        }
+        if scope_unit and resource_limits:
+            hdr_kwargs["resource_limits"] = resource_limits
+        if secret_keys:
+            hdr_kwargs["secret_keys"] = secret_keys
+        print_execution_header(cmd, **hdr_kwargs)
 
     def _combined_on_spawn(pid: int) -> None:
         if on_spawn is not None:

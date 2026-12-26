@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING
 
 from bui import BUI_VERSION
 from bui.cli.compartments import handle_compartment_command
+from bui.cli.completion import handle_complete_internal, handle_completion_command
 from bui.cli.desktop import handle_desktop_command, handle_shim_command
 from bui.cli.net import handle_net_command
 from bui.cli.runtime import (
@@ -30,8 +31,8 @@ from bui.cli.runtime import (
     handle_shell_command,
     handle_top_command,
 )
+from bui.cli.secrets import handle_secret_command
 from bui.core.command_execution import execute_sandbox
-from bui.core.installer import check_for_updates, do_install, do_update, show_update_notice
 from bui.core.launch import (
     _build_bwrap_command,
     apply_sandbox_to_overlays,
@@ -57,9 +58,6 @@ from bui.core.sandbox import (
 if TYPE_CHECKING:
     from bui.core.model import SandboxConfig
 
-# Global to store update message for display after TUI exits
-_update_available: str | None = None
-
 __all__ = [
     "BuiHelpFormatter",
     "ParsedArgs",
@@ -70,10 +68,13 @@ __all__ = [
     "execute_bwrap",
     "get_overlay_write_dir",
     "handle_compartment_command",
+    "handle_complete_internal",
+    "handle_completion_command",
     "handle_desktop_command",
     "handle_lifecycle_command",
     "handle_net_command",
     "handle_ps_command",
+    "handle_secret_command",
     "handle_shell_command",
     "handle_shim_command",
     "handle_top_command",
@@ -100,6 +101,7 @@ class ParsedArgs:
     bind_paths: list[Path]
     bind_env: list[str]
     compartment_name: str | None = None
+    bind_cwd_explicit: bool | None = None
     bind_rw_paths: list[Path] = field(default_factory=list)
     detach: bool = False
     use_pty: bool = True
@@ -120,17 +122,14 @@ class BuiHelpFormatter(argparse.RawDescriptionHelpFormatter):
             "  bui                                   Open Qubes-style Compartment Manager TUI",
             "  bui -- <command> [args...]            Configure and run a sandboxed command",
             "",
-            "Bui Install/Update:",
-            "  bui --install                         Install bui to ~/.local/bin",
-            "  bui --update                          Download latest version and install",
-            "",
             "Profile & Compartment Options:",
             "  bui --compartment <name> -- <cmd>     Run command inside a named compartment",
             "  bui --profile <name> -- <command>     Load profile and run command",
             "  bui --sandbox <name>                  Name for overlay storage (legacy; use --profile)",
             "  bui --bind[-dir] <path>               Bind path read-only (repeatable)",
             "  bui --bind-rw <path>                  Bind path read-write (repeatable)",
-            "  bui --bind-cwd                        Bind CWD read-write",
+            "  bui --bind-cwd                        Bind CWD read-write (default for compartments)",
+            "  bui --no-bind-cwd                     Disable automatic CWD bind in compartments",
             "  bui --bind-env <VAR=VALUE>            Set env var in sandbox (repeatable)",
             "  bui --detach, -d                      Launch detached without PTY (for GUI apps)",
             "  bui --no-pty                          Run foreground without allocating a PTY",
@@ -143,6 +142,9 @@ class BuiHelpFormatter(argparse.RawDescriptionHelpFormatter):
             "  bui compartment clone <src> <dst>     Clone a compartment (--no-copy-home)",
             "  bui compartment reset <name>          Wipe compartment home directory",
             "  bui compartment destroy <name>        Remove compartment and tracked launchers",
+            "  bui secret set <comp> <KEY>           Store a per-compartment secret (hidden prompt, 0600)",
+            "  bui secret list <comp>                List secret key names (values hidden)",
+            "  bui secret remove <comp> <KEY>        Remove a stored secret",
             "",
             "Desktop Launchers (.desktop) & CLI Shims:",
             "  bui desktop list-host [--search Q]    List installed host desktop applications",
@@ -159,7 +161,8 @@ class BuiHelpFormatter(argparse.RawDescriptionHelpFormatter):
             "  bui pause <compartment|id>            Freeze all processes in a sandbox",
             "  bui resume <compartment|id>           Unfreeze a paused sandbox",
             "  bui kill <compartment|id> [--pid PID] Terminate a sandbox (or single PID inside it)",
-            "  bui shell <compartment> [--join]      Open a shell in (or join a running) compartment",
+            "  bui shell [compartment] [--join]      Open a shell (shows picker if no compartment given)",
+            "  bui completion bash|zsh|fish          Output shell tab-completion script",
             "  bui net cut|restore <target>          Live network kill switch for a running sandbox",
             "  bui net allow-host|block-host <t> <h> Live DNS rule update for a running sandbox",
             "  bui net log|status <target> [--json]  Inspect live DNS queries & firewall state",
@@ -206,14 +209,14 @@ def create_parser() -> argparse.ArgumentParser:
     )
 
     parser.add_argument("--install", action="store_true", help=argparse.SUPPRESS)
-    parser.add_argument("--update", action="store_true", help=argparse.SUPPRESS)
 
     parser.add_argument("--compartment", "-c", metavar="NAME", help=argparse.SUPPRESS)
     parser.add_argument("--profile", metavar="NAME", help=argparse.SUPPRESS)
     parser.add_argument("--sandbox", metavar="NAME", help=argparse.SUPPRESS)
     parser.add_argument("--bind", "--bind-dir", metavar="PATH", action="append", default=[], help=argparse.SUPPRESS)
     parser.add_argument("--bind-rw", metavar="PATH", action="append", default=[], help=argparse.SUPPRESS)
-    parser.add_argument("--bind-cwd", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--bind-cwd", action="store_true", default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--no-bind-cwd", dest="bind_cwd", action="store_false", help=argparse.SUPPRESS)
     parser.add_argument("--bind-env", metavar="VAR=VALUE", action="append", default=[], help=argparse.SUPPRESS)
     parser.add_argument("--detach", "-d", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--no-pty", action="store_true", help=argparse.SUPPRESS)
@@ -280,16 +283,24 @@ def parse_args() -> ParsedArgs:
         if subcmd == "net":
             handle_net_command(bui_args[1:])
             sys.exit(0)
+        if subcmd == "secret":
+            handle_secret_command(bui_args[1:])
+            sys.exit(0)
+        if subcmd == "completion":
+            handle_completion_command(bui_args[1:])
+            sys.exit(0)
+        if subcmd == "__complete":
+            handle_complete_internal(bui_args[1:])
+            sys.exit(0)
 
     args = parser.parse_args(bui_args)
 
     if args.install and not args.sandbox:
-        do_install(BUI_VERSION)
-        sys.exit(0)
-
-    if args.update:
-        do_update(BUI_VERSION)
-        sys.exit(0)
+        print(
+            "Error: --install requires --sandbox <name> (install/update bui itself via uv tool).",
+            file=sys.stderr,
+        )
+        sys.exit(1)
 
     if args.list_sandboxes:
         list_sandboxes()
@@ -339,10 +350,11 @@ def parse_args() -> ParsedArgs:
         command=command,
         profile_path=args.profile,
         sandbox_name=args.sandbox,
-        bind_cwd=args.bind_cwd,
+        bind_cwd=bool(args.bind_cwd),
         bind_paths=bind_paths,
         bind_env=args.bind_env,
         compartment_name=args.compartment,
+        bind_cwd_explicit=args.bind_cwd,
         bind_rw_paths=bind_rw_paths,
         detach=args.detach,
         use_pty=not args.no_pty,
@@ -365,18 +377,14 @@ def execute_bwrap(config: SandboxConfig) -> None:
 
 def main() -> None:
     """Main entry point for ``bui``."""
-    global _update_available
     args = parse_args()
 
     cleanup_orphaned_sandboxes()
-    _update_available = check_for_updates(BUI_VERSION)
 
     if args.open_manager:
         from bui.manager.app import CompartmentManagerApp
 
         CompartmentManagerApp().run()
-        if _update_available:
-            show_update_notice(BUI_VERSION, _update_available)
         sys.exit(0)
 
     if args.compartment_name:
@@ -384,7 +392,7 @@ def main() -> None:
             "compartment_name": args.compartment_name,
             "command": args.command,
             "profile_override": args.profile_path,
-            "bind_cwd": args.bind_cwd,
+            "bind_cwd": args.bind_cwd_explicit,
             "bind_paths": args.bind_paths,
             "bind_rw_paths": args.bind_rw_paths,
             "bind_env": args.bind_env,
@@ -421,9 +429,6 @@ def main() -> None:
 
     app = BubblewrapTUI(args.command, version=BUI_VERSION)
     app.run()
-
-    if _update_available:
-        show_update_notice(BUI_VERSION, _update_available)
 
     if app._execute_command:
         if not validate_network_filter(app.config):

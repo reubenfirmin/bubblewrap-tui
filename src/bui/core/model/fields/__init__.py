@@ -49,6 +49,12 @@ from bui.core.model.fields.process import (
     new_session,
     as_pid_1,
     chdir,
+    bind_cwd,
+    bind_host_path,
+    protect_git,
+    tasks_max,
+    memory_max,
+    cpu_quota,
 )
 
 # Network

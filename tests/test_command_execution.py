@@ -208,6 +208,44 @@ class TestExecuteDirect:
         assert call_kwargs["sandbox_name"] == "test-sandbox"
         assert call_kwargs["overlay_dirs"] == [Path("/tmp/overlay")]
 
+    def test_execute_sandbox_omits_new_session_in_isolated_pty_and_keeps_it_without_pty(self):
+        """PTY mode already isolates the TTY, so --new-session is omitted; non-PTY keeps it."""
+        from bui.core.model import SandboxConfig
+
+        cfg = SandboxConfig(command=["/usr/bin/fish"])
+        cfg.process.new_session = True
+        cfg.network.share_net = True
+
+        seen_new_session: list[bool] = []
+
+        def fake_build(config, _file_map):
+            seen_new_session.append(bool(config.process.new_session))
+            args = ["bwrap"]
+            if config.process.new_session:
+                args.append("--new-session")
+            args.extend(["--", *config.command])
+            return args
+
+        with patch("bui.core.runtime.has_systemd_user_session", return_value=False), \
+             patch("bui.core.runtime.register_running_instance"), \
+             patch("bui.core.runtime.unregister_running_instance"), \
+             patch("bui.core.command_execution._run_with_pty", return_value=0) as mock_pty, \
+             patch("bui.core.command_execution._run_without_pty", return_value=0) as mock_nopty, \
+             patch("bui.core.commandoutput.print_execution_header"):
+            with pytest.raises(SystemExit) as exc1:
+                execute_sandbox(cfg, None, fake_build, "box", [], None, use_pty=True, quiet=True)
+            assert exc1.value.code == 0
+            assert seen_new_session == [False]
+            assert "--new-session" not in mock_pty.call_args[0][0]
+            assert cfg.process.new_session is True  # restored cleanly
+
+            with pytest.raises(SystemExit) as exc2:
+                execute_sandbox(cfg, None, fake_build, "box", [], None, use_pty=False, quiet=True)
+            assert exc2.value.code == 0
+            assert seen_new_session == [False, True]
+            assert "--new-session" in mock_nopty.call_args[0][0]
+            assert cfg.process.new_session is True
+
 
 class TestPtyTerminalHandling:
     """Tests for PTY terminal handling specifics."""

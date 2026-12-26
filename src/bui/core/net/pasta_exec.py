@@ -61,6 +61,8 @@ def execute_with_pasta(
     quiet: bool = False,
     extra_pass_fds: tuple[int, ...] = (),
     scope_unit: str | None = None,
+    resource_limits: dict[str, str] | None = None,
+    secret_keys: list[str] | None = None,
     on_spawn: Callable[[int], None] | None = None,
     net_control_socket: Path | None = None,
 ) -> int:
@@ -154,13 +156,17 @@ def execute_with_pasta(
     bwrap_cmd = prepare_bwrap_command(bwrap_cmd, tmp_dir)
     if not quiet and not detach:
         from bui.core.commandoutput import print_execution_header
-        print_execution_header(
-            bwrap_cmd,
-            network_filter=nf,
-            sandbox_name=sandbox_name,
-            overlay_dirs=overlay_dirs,
-            dns_forwarding=dns_forwarding,
-        )
+        hdr_kwargs: dict[str, object] = {
+            "network_filter": nf,
+            "sandbox_name": sandbox_name,
+            "overlay_dirs": overlay_dirs,
+            "dns_forwarding": dns_forwarding,
+        }
+        if scope_unit and resource_limits:
+            hdr_kwargs["resource_limits"] = resource_limits
+        if secret_keys:
+            hdr_kwargs["secret_keys"] = secret_keys
+        print_execution_header(bwrap_cmd, **hdr_kwargs)  # type: ignore[arg-type]
 
     # Build pasta command: pasta [args] -- /bin/sh wrapper.sh
     # We use /bin/sh to execute the script rather than directly because
@@ -170,7 +176,9 @@ def execute_with_pasta(
 
     if scope_unit:
         from bui.core.runtime.scope import wrap_with_systemd_scope
-        full_cmd = wrap_with_systemd_scope(full_cmd, scope_unit)
+        full_cmd = wrap_with_systemd_scope(
+            full_cmd, scope_unit, resource_limits=resource_limits
+        )
 
     run_kwargs = {}
     if extra_pass_fds:
@@ -203,6 +211,7 @@ def execute_with_audit(
     quiet: bool = False,
     extra_pass_fds: tuple[int, ...] = (),
     scope_unit: str | None = None,
+    resource_limits: dict[str, str] | None = None,
     on_spawn: Callable[[int], None] | None = None,
     net_control_socket: Path | None = None,
 ) -> int:
@@ -268,7 +277,9 @@ def execute_with_audit(
 
     if scope_unit:
         from bui.core.runtime.scope import wrap_with_systemd_scope
-        full_cmd = wrap_with_systemd_scope(full_cmd, scope_unit)
+        full_cmd = wrap_with_systemd_scope(
+            full_cmd, scope_unit, resource_limits=resource_limits
+        )
 
     if detach:
         det_kwargs = {}

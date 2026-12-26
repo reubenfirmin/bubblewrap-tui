@@ -1,0 +1,193 @@
+"""Tests for out-of-the-box starter profiles and silent 3-way default sync."""
+
+from __future__ import annotations
+
+import json
+from copy import deepcopy
+from pathlib import Path
+
+import pytest
+
+from bui.core.default_profiles import (
+    _sync_single_profile,
+    build_starter_profiles,
+    ensure_profiles_initialized,
+)
+from bui.core.model import SandboxConfig
+from bui.core.model.network_filter import FilterMode, NetworkMode
+from bui.core.model.serializers import network_to_args
+from bui.core.net.iptables import generate_iptables_rules
+from bui.core.profiles import Profile, deserialize, serialize
+
+
+@pytest.fixture
+def seeded_profiles(tmp_path):
+    profiles_dir = tmp_path / "profiles"
+    assert ensure_profiles_initialized(profiles_dir) is True
+    return profiles_dir
+
+
+@pytest.fixture
+def default_profile(seeded_profiles):
+    return seeded_profiles / "untrusted.json"
+
+
+def test_first_run_seeds_starter_profiles_silently(tmp_path, capsys):
+    profiles_dir = tmp_path / "fresh" / "profiles"
+    assert ensure_profiles_initialized(profiles_dir) is True
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == ""
+    assert [p.name for p in Profile.list_profiles(profiles_dir)] == [
+        "ai-cli",
+        "ai-gui-electron",
+        "browser",
+        "untrusted",
+    ]
+    assert (profiles_dir / ".defaults" / ".stamp").exists()
+
+
+def test_upgrade_silently_merges_untouched_fields_and_preserves_user_edits(default_profile, capsys):
+    defaults = json.loads(default_profile.read_text())
+    previous = deepcopy(defaults)
+    previous["_network_group"]["_values"]["network_mode"] = "off"
+    previous["_hostname_group"]["_values"]["custom_hostname"] = "old-default"
+    del previous["_isolation_group"]["_values"]["seccomp_strict"]
+    previous["obsolete_default"] = True
+
+    baseline = default_profile.parent / ".defaults" / "untrusted.json"
+    baseline.write_text(json.dumps(previous))
+    (default_profile.parent / ".defaults" / ".stamp").write_text("stale-digest")
+
+    current = deepcopy(previous)
+    current["_hostname_group"]["_values"]["custom_hostname"] = "my-hostname"
+    current["_environment_group"]["_values"]["custom_env_vars"]["MY_VAR"] = "my-value"
+    current["bound_dirs"].append({"path": "/my/data", "readonly": False})
+    del current["_process_group"]["_values"]["chdir"]
+    current["my_setting"] = None
+    default_profile.write_text(json.dumps(current))
+
+    ensure_profiles_initialized(default_profile.parent)
+    assert capsys.readouterr().out == ""
+
+    updated = json.loads(default_profile.read_text())
+    assert updated["_network_group"]["_values"]["network_mode"] == "filter"
+    assert updated["_isolation_group"]["_values"]["seccomp_strict"] is True
+    assert updated["_hostname_group"]["_values"]["custom_hostname"] == "my-hostname"
+    assert updated["_environment_group"] == current["_environment_group"]
+    assert updated["bound_dirs"] == current["bound_dirs"]
+    assert "chdir" not in updated["_process_group"]["_values"]
+    assert "obsolete_default" not in updated
+    assert "my_setting" in updated and updated["my_setting"] is None
+    assert json.loads(baseline.read_text()) == defaults
+
+
+def test_upgrade_never_resurrects_deleted_starter_profiles(seeded_profiles):
+    browser_path = seeded_profiles / "browser.json"
+    browser_path.unlink()
+    (seeded_profiles / ".defaults" / ".stamp").write_text("stale-digest")
+
+    ensure_profiles_initialized(seeded_profiles)
+
+    assert not browser_path.exists()
+    assert [p.name for p in Profile.list_profiles(seeded_profiles)] == [
+        "ai-cli",
+        "ai-gui-electron",
+        "untrusted",
+    ]
+
+
+def test_upgrade_preserves_edited_rule_lists(default_profile):
+    defaults = json.loads(default_profile.read_text())
+    previous = deepcopy(defaults)
+    previous["_network_group"]["_values"]["ip_cidrs"].remove("fc00::/7")
+    baseline = default_profile.parent / ".defaults" / "untrusted.json"
+    baseline.write_text(json.dumps(previous))
+    (default_profile.parent / ".defaults" / ".stamp").write_text("stale-digest")
+
+    current = deepcopy(previous)
+    current["_network_group"]["_values"]["ip_cidrs"].append("203.0.113.0/24")
+    default_profile.write_text(json.dumps(current))
+
+    ensure_profiles_initialized(default_profile.parent)
+    assert json.loads(default_profile.read_text()) == current
+
+
+def test_profile_edits_survive_successive_updates(default_profile):
+    defaults = json.loads(default_profile.read_text())
+    baseline = default_profile.parent / ".defaults" / "untrusted.json"
+    current = deepcopy(defaults)
+    current["_hostname_group"]["_values"]["custom_hostname"] = "my-hostname"
+    default_profile.write_text(json.dumps(current))
+
+    for hostname in ("new-default", "newer-default"):
+        updated_defaults = deepcopy(defaults)
+        updated_defaults["_hostname_group"]["_values"]["custom_hostname"] = hostname
+        _sync_single_profile(default_profile, baseline, updated_defaults)
+        assert json.loads(default_profile.read_text()) == current
+        assert json.loads(baseline.read_text()) == updated_defaults
+
+
+@pytest.mark.parametrize("profile_text", ['{ "custom": true }\n', "{}\n", "not-json\n", "[]", "null"])
+def test_existing_profile_without_history_is_preserved(tmp_path, profile_text):
+    profiles_dir = tmp_path / "profiles"
+    profiles_dir.mkdir()
+    profile_path = profiles_dir / "untrusted.json"
+    profile_path.write_text(profile_text)
+
+    ensure_profiles_initialized(profiles_dir)
+
+    assert profile_path.read_text() == profile_text
+    assert not (profiles_dir / ".defaults").exists()
+
+
+@pytest.mark.parametrize("baseline_text", ["broken-json", "[]", "null"])
+def test_invalid_history_preserves_profile(default_profile, baseline_text):
+    baseline = default_profile.parent / ".defaults" / "untrusted.json"
+    baseline.write_text(baseline_text)
+    (default_profile.parent / ".defaults" / ".stamp").write_text("stale-digest")
+    profile_text = '{ "custom": true }\n'
+    default_profile.write_text(profile_text)
+
+    ensure_profiles_initialized(default_profile.parent)
+
+    assert default_profile.read_text() == profile_text
+    assert baseline.read_text() == baseline_text
+
+
+def test_unchanged_sync_preserves_profile_formatting(default_profile):
+    data = json.loads(default_profile.read_text())
+    data["_hostname_group"]["_values"]["custom_hostname"] = "my-hostname"
+    profile_text = json.dumps(data, indent=4, sort_keys=True) + "\n"
+    default_profile.write_text(profile_text)
+    (default_profile.parent / ".defaults" / ".stamp").write_text("stale-digest")
+
+    ensure_profiles_initialized(default_profile.parent)
+    assert default_profile.read_text() == profile_text
+
+
+def test_seeded_untrusted_activates_network_filtering(untrusted_config):
+    nf = untrusted_config.network_filter
+    assert nf.mode == NetworkMode.FILTER
+    assert nf.ip_filter.mode == FilterMode.BLACKLIST
+    assert nf.requires_pasta()
+    assert set(nf.ip_filter.cidrs) == {
+        "127.0.0.0/8", "::1/128", "10.0.0.0/8", "172.16.0.0/12",
+        "192.168.0.0/16", "169.254.0.0/16", "fe80::/10", "fc00::/7",
+    }
+    args = network_to_args(untrusted_config._network_group, nf)
+    assert "--unshare-net" in args
+    assert "--share-net" not in args
+
+    v4, v6 = generate_iptables_rules(nf)
+    for cidr in nf.ip_filter.cidrs:
+        rules, tool = (v6, "ip6tables") if ":" in cidr else (v4, "iptables")
+        assert f"{tool} -A OUTPUT -d {cidr} -j DROP" in rules
+    assert not any(rule.endswith("-A OUTPUT -j DROP") for rule in v4 + v6)
+
+
+def test_untrusted_filter_survives_profile_save_and_reload(untrusted_config):
+    restored = deserialize(SandboxConfig, serialize(untrusted_config))
+    assert restored.network_filter == untrusted_config.network_filter
+    assert restored.network_filter.requires_pasta()

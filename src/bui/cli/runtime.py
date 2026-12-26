@@ -10,9 +10,11 @@ import time
 from pathlib import Path
 
 from bui.core.runtime import (
+    CpuRateTracker,
     NamespaceJoinError,
     RuntimeControlError,
     format_bytes,
+    format_cpu_percent,
     format_cpu_usec,
     get_running_instances_for,
     inspect_all_running,
@@ -41,9 +43,14 @@ def _print_ps_table(snapshots, *, show_tree: bool = False) -> None:
         inst = snap.instance
         comp = (inst.compartment or "-")[:16]
         cmd_str = " ".join(inst.command)
+        cpu_col = (
+            format_cpu_percent(snap.cpu_percent)
+            if snap.cpu_percent is not None
+            else format_cpu_usec(snap.cpu_usage_usec)
+        )
         print(
             f"{inst.instance_id:<10} {comp:<16} {snap.status:<8} {len(snap.processes):>5} "
-            f"{format_bytes(snap.memory_bytes):>10} {format_cpu_usec(snap.cpu_usage_usec):>8} "
+            f"{format_bytes(snap.memory_bytes):>10} {cpu_col:>8} "
             f"{inst.network_mode:<8} {cmd_str}"
         )
         if show_tree and snap.process_tree:
@@ -88,9 +95,11 @@ def handle_top_command(
         print(json.dumps([s.to_dict() for s in snapshots], indent=2))
         return
 
+    tracker = CpuRateTracker()
     try:
         while True:
             snapshots = inspect_all_running(running_dir=running_dir, proc_root=proc_root)
+            tracker.apply_to_snapshots(snapshots)
             if not args.once and sys.stdout.isatty():
                 sys.stdout.write("\x1b[2J\x1b[H")
             _print_ps_table(snapshots, show_tree=True)
@@ -164,9 +173,22 @@ def handle_shell_command(
     running_dir: Path | None = None,
     proc_root: Path = Path("/proc"),
 ) -> None:
-    """Handle ``bui shell <compartment> [options] [-- <shell-cmd>]``."""
-    parser = argparse.ArgumentParser(prog="bui shell", description="Open an interactive shell inside a compartment.")
-    parser.add_argument("compartment", help="Compartment name (or running instance ID with --join)")
+    """Handle ``bui shell [compartment] [options] [-- <shell-cmd>]``.
+
+    If ``compartment`` is omitted on an interactive terminal, launches a
+    searchable compartment picker menu with fuzzy autosuggest and overflow
+    scrolling.
+    """
+    parser = argparse.ArgumentParser(
+        prog="bui shell",
+        description="Open an interactive shell inside a compartment (opens picker if none given).",
+    )
+    parser.add_argument(
+        "compartment",
+        nargs="?",
+        default=None,
+        help="Compartment name (omit for interactive picker; or instance ID with --join)",
+    )
     parser.add_argument(
         "--join",
         action="store_true",
@@ -176,34 +198,105 @@ def handle_shell_command(
     parser.add_argument("--profile", default=None, help="Optional profile override")
     parser.add_argument("--bind", action="append", default=[], metavar="PATH", help="Extra read-only host path")
     parser.add_argument("--bind-rw", action="append", default=[], metavar="PATH", help="Extra read-write host path")
-    parser.add_argument("--bind-cwd", action="store_true", help="Bind current working directory read-write")
+    parser.add_argument(
+        "--bind-cwd",
+        action="store_true",
+        default=None,
+        help="Bind current working directory read-write (default unless disabled by profile)",
+    )
+    parser.add_argument(
+        "--no-bind-cwd",
+        dest="bind_cwd",
+        action="store_false",
+        help="Do not bind current working directory into the compartment",
+    )
     parser.add_argument("--bind-env", action="append", default=[], metavar="VAR=VALUE", help="Extra env var")
     args = parser.parse_args(argv)
 
-    shell_cmd = command_args if command_args else ["/bin/bash"]
+    compartment = args.compartment
+    if compartment is None:
+        from bui.core.compartments import list_compartments
+
+        available = list_compartments(base_dir=base_dir)
+        if not available:
+            print(
+                "No compartments found. Create one with: bui compartment create <name>",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+
+        if sys.stdin.isatty() and sys.stdout.isatty():
+            from bui.manager.picker import pick_compartment
+
+            title = "Select a running compartment to join" if args.join else "Select a compartment for shell"
+            chosen = pick_compartment(
+                base_dir=base_dir,
+                running_dir=running_dir,
+                proc_root=proc_root,
+                title=title,
+            )
+            if not chosen:
+                sys.exit(0)
+            compartment = chosen
+        else:
+            print("Available compartments (pass one to `bui shell <name>`):", file=sys.stderr)
+            for c in available:
+                print(f"  {c.name}  [{c.color}]  policy={c.policy}", file=sys.stderr)
+            sys.exit(1)
+
+    from bui.core.compartments import CompartmentError, load_compartment
+    from bui.core.shell import build_interactive_shell_command
+
+    def _lookup_color(name: str) -> str:
+        try:
+            return load_compartment(name, base_dir=base_dir).color
+        except CompartmentError:
+            return "blue"
 
     if args.join:
         from bui.core.runtime import join as join_mod
 
-        matches = get_running_instances_for(args.compartment, running_dir=running_dir)
+        matches = get_running_instances_for(compartment, running_dir=running_dir)
         if not matches:
             print(
-                f"Error: No running compartment or instance found matching '{args.compartment}'",
+                f"Error: No running compartment or instance found matching '{compartment}'",
                 file=sys.stderr,
             )
             sys.exit(1)
         target = next((m for m in matches if m.join_socket), matches[-1])
+        join_env: dict[str, str] | None = None
+        if command_args:
+            shell_cmd = command_args
+        else:
+            comp_label = target.compartment or compartment
+            shell_cmd, join_env = build_interactive_shell_command(
+                comp_label, color=_lookup_color(comp_label)
+            )
+        join_kwargs: dict[str, object] = {
+            "use_pty": not args.no_pty,
+            "proc_root": proc_root,
+        }
+        if join_env:
+            join_kwargs["env"] = join_env
         try:
             code = join_mod.join_running_instance(
                 target,
                 shell_cmd,
-                use_pty=not args.no_pty,
-                proc_root=proc_root,
+                **join_kwargs,  # type: ignore[arg-type]
             )
         except NamespaceJoinError as e:
             print(f"Error: {e}", file=sys.stderr)
             sys.exit(1)
         sys.exit(code)
+
+    shell_env_specs: list[str] = []
+    if command_args:
+        shell_cmd = command_args
+    else:
+        shell_cmd, shell_env = build_interactive_shell_command(
+            compartment, color=_lookup_color(compartment)
+        )
+        shell_env_specs = [f"{k}={v}" for k, v in shell_env.items()]
 
     bind_paths = [Path(p).expanduser().resolve() for p in args.bind]
     bind_rw_paths = [Path(p).expanduser().resolve() for p in args.bind_rw]
@@ -211,12 +304,12 @@ def handle_shell_command(
     import bui.cli as cli_pkg
 
     cli_pkg.run_compartment_command(
-        compartment_name=args.compartment,
+        compartment_name=compartment,
         command=shell_cmd,
         profile_override=args.profile,
         bind_cwd=args.bind_cwd,
         bind_paths=bind_paths,
         bind_rw_paths=bind_rw_paths,
-        bind_env=args.bind_env,
+        bind_env=[*shell_env_specs, *args.bind_env],
         base_dir=base_dir,
     )

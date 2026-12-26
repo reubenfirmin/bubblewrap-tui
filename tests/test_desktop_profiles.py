@@ -10,7 +10,7 @@ from unittest.mock import patch
 import pytest
 from textual.widgets import Checkbox
 
-from bui.core import installer
+from bui.core.default_profiles import ensure_profiles_initialized
 from bui.core.bwrap import BubblewrapSerializer, BubblewrapSummarizer
 from bui.core.compartments import apply_compartment_to_config, create_compartment
 from bui.core.detection import (
@@ -150,10 +150,10 @@ class TestBuiltinProfiles:
     """Verify curated ai-cli, ai-gui-electron, browser, and untrusted profiles."""
 
     @pytest.fixture
-    def installed_profiles(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(installer, "get_profiles_dir", lambda: tmp_path)
-        installer.create_default_profiles()
-        return tmp_path
+    def installed_profiles(self, tmp_path):
+        profiles_dir = tmp_path / "profiles"
+        ensure_profiles_initialized(profiles_dir)
+        return profiles_dir
 
     def test_all_builtin_profiles_created_and_load_without_warnings(self, installed_profiles):
         names = [p.name for p in Profile.list_profiles(installed_profiles)]
@@ -238,11 +238,50 @@ class TestBuiltinProfiles:
         data = json.loads(ai_cli_path.read_text())
         data["_hostname_group"]["_values"]["custom_hostname"] = "my-agent"
         ai_cli_path.write_text(json.dumps(data, indent=2))
+        (installed_profiles / ".defaults" / ".stamp").write_text("stale")
 
-        installer.create_default_profiles()
+        ensure_profiles_initialized(installed_profiles)
 
         reloaded = json.loads(ai_cli_path.read_text())
         assert reloaded["_hostname_group"]["_values"]["custom_hostname"] == "my-agent"
+
+    def test_first_run_seeds_starter_profiles_silently_and_respects_deletions(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        from bui.core import launch
+        from bui.core.default_profiles import ensure_profiles_initialized
+
+        # Fresh install: profiles directory does not exist yet
+        profiles_dir = tmp_path / "fresh" / "profiles"
+        monkeypatch.setattr(launch, "BUI_PROFILES_DIR", profiles_dir)
+        assert not profiles_dir.exists()
+
+        cfg = launch.load_profile("ai-cli", ["/bin/bash"])
+        captured = capsys.readouterr()
+        assert captured.out == ""  # Never pollutes stdout
+        assert captured.err == ""
+        assert cfg.desktop.allow_display is False
+        assert cfg.command == ["/bin/bash"]
+        assert sorted(p.name for p in Profile.list_profiles(profiles_dir)) == [
+            "ai-cli",
+            "ai-gui-electron",
+            "browser",
+            "untrusted",
+        ]
+
+        # Once initialized, user deletions are respected (no zombie resurrection)
+        (profiles_dir / "browser.json").unlink()
+        assert ensure_profiles_initialized(profiles_dir) is False
+        assert not (profiles_dir / "browser.json").exists()
+        with pytest.raises(SystemExit) as exc:
+            launch.load_profile("browser", ["/bin/bash"])
+        assert exc.value.code == 1
+        assert not (profiles_dir / "browser.json").exists()
+
+        # Unknown profile still exits cleanly with error
+        with pytest.raises(SystemExit) as exc:
+            launch.load_profile("does-not-exist", ["/bin/bash"])
+        assert exc.value.code == 1
 
 
 class TestTuiDesktopToggleWidgets:
