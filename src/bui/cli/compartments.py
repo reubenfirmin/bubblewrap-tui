@@ -10,6 +10,7 @@ from pathlib import Path
 from bui.core.compartments import (
     COMPARTMENT_COLORS,
     CompartmentError,
+    NetworkOverrides,
     clone_compartment,
     create_compartment,
     destroy_compartment,
@@ -37,6 +38,18 @@ def _create_compartment_parser() -> argparse.ArgumentParser:
     p_create.add_argument("--bind", action="append", default=[], metavar="PATH", help="Extra read-only host path")
     p_create.add_argument("--bind-rw", action="append", default=[], metavar="PATH", help="Extra read-write host path")
     p_create.add_argument("--bind-env", action="append", default=[], metavar="VAR=VALUE", help="Extra env var")
+    p_create.add_argument(
+        "--allow-loopback",
+        action="store_true",
+        default=None,
+        help="Allow intra-compartment 127.0.0.1 / ::1 loopback (host loopback stays isolated)",
+    )
+    p_create.add_argument(
+        "--no-allow-loopback",
+        dest="allow_loopback",
+        action="store_false",
+        help="Block intra-compartment 127.0.0.1 / ::1 loopback even if base policy allows it",
+    )
     p_create.add_argument("--description", default="", help="Optional description")
 
     p_list = sub.add_parser("list", help="List compartments")
@@ -75,6 +88,11 @@ def _cmd_create(args: argparse.Namespace, base_dir: Path | None) -> None:
             sys.exit(1)
         k, v = spec.split("=", 1)
         env_vars[k] = v
+    network = (
+        NetworkOverrides(allow_loopback=args.allow_loopback)
+        if args.allow_loopback is not None
+        else None
+    )
     comp = create_compartment(
         args.name,
         policy=args.policy,
@@ -82,6 +100,7 @@ def _cmd_create(args: argparse.Namespace, base_dir: Path | None) -> None:
         disposable=args.disposable,
         bound_dirs=bound_dirs,
         env_vars=env_vars,
+        network=network,
         description=args.description,
         base_dir=base_dir,
     )
@@ -119,6 +138,9 @@ def _cmd_show(args: argparse.Namespace, base_dir: Path | None) -> None:
         print(f"  home:        {comp.get_home_dir(base_dir)}")
     if comp.description:
         print(f"  description: {comp.description}")
+    if comp.network.allow_loopback is not None:
+        state = "allowed" if comp.network.allow_loopback else "blocked"
+        print(f"  loopback:    {state} (override)")
     if comp.bound_dirs:
         print("  bound_dirs:")
         for bd in comp.bound_dirs:

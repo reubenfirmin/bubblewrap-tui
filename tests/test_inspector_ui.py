@@ -406,3 +406,64 @@ class TestCompartmentInspectorUI:
             assert len(table.columns) == 12
             assert "Disk" in [str(c.label) for c in table.columns.values()]
             assert not app_wide.screen.has_class("narrow")
+
+    @pytest.mark.asyncio
+    async def test_inspector_policy_tab_loopback_override_and_restart_banner(self, tmp_path):
+        """Policy tab checkbox reflects base profile, saves per-compartment override, and flags restart."""
+        comp_root = tmp_path / "compartments"
+        running_dir = tmp_path / "running"
+        proc_root = tmp_path / "proc"
+        profiles_dir = tmp_path / "profiles"
+        ensure_profiles_initialized(profiles_dir)
+
+        _seed_running_compartment(
+            tmp_path,
+            comp_root=comp_root,
+            running_dir=running_dir,
+            proc_root=proc_root,
+            name="webtest",
+            policy="untrusted",
+            detached=True,
+        )
+
+        app = CompartmentManagerApp(
+            base_dir=comp_root,
+            running_dir=running_dir,
+            proc_root=proc_root,
+            profiles_dir=profiles_dir,
+            refresh_interval=0,
+        )
+        async with app.run_test(size=(120, 38)) as pilot:
+            await pilot.pause()
+            await pilot.press("i")
+            await pilot.pause()
+            await pilot.click("#--content-tab-tab-policy")
+            await pilot.pause()
+
+            loopback_cb = app.screen.query_one("#insp-allow-loopback", Checkbox)
+            # untrusted blocks loopback by default
+            assert loopback_cb.value is False
+            assert "hidden" in app.screen.query_one("#restart-banner").classes
+
+            # Toggle Allow internal loopback on -> Save Overrides persists True & triggers restart banner
+            loopback_cb.value = True
+            await pilot.click("#btn-save-policy")
+            await pilot.pause()
+
+            saved = load_compartment("webtest", base_dir=comp_root)
+            assert saved.network.allow_loopback is True
+            assert "hidden" not in app.screen.query_one("#restart-banner").classes
+
+            # Uncheck back to match untrusted default -> clears explicit override back to None (inherit)
+            await pilot.pause(0.25)
+            loopback_cb.value = False
+            await pilot.click("#btn-save-policy")
+            await pilot.pause()
+
+            saved2 = load_compartment("webtest", base_dir=comp_root)
+            assert saved2.network.allow_loopback is None
+
+            # Switching base policy to ai-cli while inheriting automatically reflects ai-cli's True default
+            app.screen.query_one("#insp-policy-select", Select).value = "ai-cli"
+            await pilot.pause()
+            assert loopback_cb.value is True

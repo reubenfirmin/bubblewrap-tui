@@ -49,7 +49,7 @@ uv tool install git+https://github.com/reubenfirmin/bubblewrap-tui
 
 This installs two commands into `~/.local/bin`:
 
-- `bui` — Unified CLI and Qubes-style Compartment Manager TUI (default when invoked with no arguments; `bui --install-desktop` adds a desktop menu shortcut)
+- `bui` — Unified CLI and Qubes-style Compartment Manager TUI (default when invoked with no arguments; automatically registers `bui.desktop` on first launch when `~/Desktop` exists)
 - `bui-launch` — Fast headless launcher used by `.desktop` entries and CLI shims (zero Textual import overhead)
 
 Upgrade to the latest version:

@@ -132,7 +132,6 @@ def complete_words(
                     "--no-bind-cwd",
                     "--detach",
                     "--refresh",
-                    "--install-desktop",
                     "--list-profiles",
                     "--clean",
                     "--version",

@@ -41,11 +41,14 @@ class ExposePortSpec:
             return f"[{self.bind_addr}]:{self.host_port}:{self.sandbox_port}"
         return f"{self.bind_addr}:{self.host_port}:{self.sandbox_port}"
 
-    def to_pasta_spec(self) -> str:
-        """Format as a ``pasta -t`` argument (``ADDR/HOST_PORT[:NS_PORT]``)."""
-        if self.host_port == self.sandbox_port:
-            return f"{self.bind_addr}/{self.host_port}"
-        return f"{self.bind_addr}/{self.host_port}:{self.sandbox_port}"
+    def to_pasta_spec(self, *, auto: bool = False) -> str:
+        """Format as a ``pasta -t`` argument (``ADDR/HOST_PORT[:NS_PORT][,auto]``)."""
+        base = (
+            f"{self.bind_addr}/{self.host_port}"
+            if self.host_port == self.sandbox_port
+            else f"{self.bind_addr}/{self.host_port}:{self.sandbox_port}"
+        )
+        return f"{base},auto" if auto else base
 
     def host_label(self) -> str:
         """Human-readable ``host:port`` display string."""

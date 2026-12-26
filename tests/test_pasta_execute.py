@@ -103,36 +103,81 @@ class TestGetDescendants:
 class TestCheckPortAvailability:
     """Tests for _check_port_availability pre-flight check."""
 
-    def test_passes_when_ports_are_free(self):
-        """Does not exit when ports are available."""
+    def test_passes_when_ports_are_free(self, capsys):
+        """Returns empty busy set and prints no warning when ports are available."""
         from bui.core.net.pasta_exec import _check_port_availability
 
         nf = NetworkFilter(
             mode=NetworkMode.FILTER,
             port_forwarding=PortForwarding(expose_ports=[19876], host_ports=[19877]),
         )
-        # Should not raise
-        _check_port_availability(nf)
+        busy = _check_port_availability(nf)
+        assert busy == set()
+        assert capsys.readouterr().err == ""
 
-    def test_exits_when_expose_port_in_use(self):
-        """Exits with error when an expose port is already bound."""
+    def test_warns_without_exiting_when_expose_port_in_use(self, capsys):
+        """Does NOT exit when an expose port is busy; warns and returns busy specs."""
         import socket
 
         from bui.core.net.pasta_exec import _check_port_availability
+        from bui.core.net.utils import ExposePortSpec
 
-        # Bind a port to simulate conflict
         blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         blocker.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        blocker.bind(("", 19878))
+        blocker.bind(("127.0.0.1", 0))
         blocker.listen(1)
+        port = blocker.getsockname()[1]
         try:
             nf = NetworkFilter(
                 mode=NetworkMode.FILTER,
-                port_forwarding=PortForwarding(expose_ports=[19878]),
+                port_forwarding=PortForwarding(expose_ports=[port]),
             )
-            with pytest.raises(SystemExit) as exc_info:
-                _check_port_availability(nf)
-            assert exc_info.value.code == 1
+            busy = _check_port_availability(nf, auto_expose=True)
+            assert busy == {ExposePortSpec(sandbox_port=port, host_port=port, bind_addr="127.0.0.1")}
+            err = capsys.readouterr().err
+            assert f"127.0.0.1:{port}" in err
+            assert "automatically" in err
+
+            # quiet=True suppresses stderr warning while still reporting busy specs
+            busy_quiet = _check_port_availability(nf, auto_expose=False, quiet=True)
+            assert busy_quiet == busy
+            assert capsys.readouterr().err == ""
+        finally:
+            blocker.close()
+
+    def test_execute_with_pasta_succeeds_when_expose_port_busy(self, tmp_path):
+        """Launching with a busy persisted expose_port must not crash and passes ,auto to pasta."""
+        import socket
+
+        from bui.core.net.pasta_exec import execute_with_pasta
+
+        blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        blocker.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        blocker.bind(("127.0.0.1", 0))
+        blocker.listen(1)
+        port = blocker.getsockname()[1]
+
+        cfg = SandboxConfig(command=["/bin/true"])
+        cfg.network.share_net = True
+        cfg.network.network_mode = "filter"
+        cfg.network.bind_resolv_conf = False
+        cfg.network.expose_ports = [port]
+
+        try:
+            with patch("bui.core.net.pasta_exec.validate_filtering_requirements", return_value=("/sbin/iptables", "/sbin/ip6tables", False)), \
+                 patch("bui.core.net.pasta_exec.create_wrapper_script", return_value=tmp_path / "wrapper.sh"), \
+                 patch("bui.core.net.pasta_exec.pasta_supports_scoped_auto", return_value=True), \
+                 patch("bui.core.net.pasta_exec._run_without_pty", return_value=0) as mock_run:
+                rc = execute_with_pasta(
+                    cfg,
+                    None,
+                    lambda c, f: ["bwrap", "--unshare-user", "--cap-drop", "ALL", "--", "/bin/true"],
+                    use_pty=False,
+                    quiet=True,
+                )
+            assert rc == 0
+            launched_cmd = mock_run.call_args[0][0]
+            assert f"127.0.0.1/{port},auto" in launched_cmd
         finally:
             blocker.close()
 
@@ -142,18 +187,17 @@ class TestCheckPortAvailability:
 
         from bui.core.net.pasta_exec import _check_port_availability
 
-        # Bind a port to simulate an existing host service
         blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         blocker.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        blocker.bind(("", 19879))
+        blocker.bind(("", 0))
         blocker.listen(1)
+        port = blocker.getsockname()[1]
         try:
             nf = NetworkFilter(
                 mode=NetworkMode.FILTER,
-                port_forwarding=PortForwarding(host_ports=[19879]),
+                port_forwarding=PortForwarding(host_ports=[port]),
             )
-            # Should NOT exit — host_ports are expected to be in use
-            _check_port_availability(nf)
+            assert _check_port_availability(nf) == set()
         finally:
             blocker.close()
 
@@ -162,7 +206,7 @@ class TestCheckPortAvailability:
         from bui.core.net.pasta_exec import _check_port_availability
 
         nf = NetworkFilter(mode=NetworkMode.FILTER)
-        _check_port_availability(nf)
+        assert _check_port_availability(nf) == set()
 
 
 class TestValidateFilteringRequirements:

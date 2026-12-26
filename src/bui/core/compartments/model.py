@@ -102,6 +102,7 @@ class NetworkOverrides:
     extra_hosts: list[str] = field(default_factory=list)
     ip_mode: str | None = None  # "off", "whitelist", "blacklist"
     extra_cidrs: list[str] = field(default_factory=list)
+    allow_loopback: bool | None = None  # True=allow lo, False=block lo, None=inherit policy
     expose_ports: list[int | str] = field(default_factory=list)
     host_ports: list[int] = field(default_factory=list)
 
@@ -113,6 +114,7 @@ class NetworkOverrides:
             "extra_hosts": list(self.extra_hosts),
             "ip_mode": self.ip_mode,
             "extra_cidrs": list(self.extra_cidrs),
+            "allow_loopback": self.allow_loopback,
             "expose_ports": list(self.expose_ports),
             "host_ports": list(self.host_ports),
         }
@@ -140,6 +142,10 @@ class NetworkOverrides:
         if share_net is not None and not isinstance(share_net, bool):
             raise CompartmentValidationError("network.share_net must be a boolean or null")
 
+        allow_loopback = data.get("allow_loopback")
+        if allow_loopback is not None and not isinstance(allow_loopback, bool):
+            raise CompartmentValidationError("network.allow_loopback must be a boolean or null")
+
         expose_ports: list[int | str] = []
         for raw_port in data.get("expose_ports", []):
             try:
@@ -154,6 +160,7 @@ class NetworkOverrides:
             extra_hosts=[str(h) for h in data.get("extra_hosts", [])],
             ip_mode=ip_mode,
             extra_cidrs=[str(c) for c in data.get("extra_cidrs", [])],
+            allow_loopback=allow_loopback,
             expose_ports=expose_ports,
             host_ports=[int(p) for p in data.get("host_ports", [])],
         )

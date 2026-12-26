@@ -136,3 +136,81 @@ print("CONNECTED" if connected else "ISOLATED", flush=True)
         assert ("CONNECTED" if share_net else "ISOLATED") in result.stdout
 
     host_control()
+
+
+def test_pasta_scoped_auto_binds_after_host_port_released(tmp_path):
+    """Host holds port -> pasta -t 127.0.0.1/<port>,auto launches cleanly -> host frees port -> sandbox binds -> host connects (#183)."""
+    import shutil
+    import sys
+    import time
+
+    from bui.core.model.network_filter import NetworkFilter, NetworkMode, PortForwarding
+    from bui.core.net.pasta_args import generate_pasta_args, pasta_supports_scoped_auto
+
+    if shutil.which("pasta") is None or not pasta_supports_scoped_auto():
+        pytest.skip("pasta with port-scoped ',auto' not installed")
+
+    blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    blocker.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    blocker.bind(("127.0.0.1", 0))
+    blocker.listen(4)
+    port = blocker.getsockname()[1]
+
+    trigger = tmp_path / "start_server"
+    ready = tmp_path / "server_ready"
+    server_code = f"""
+import pathlib, socket, time
+while not pathlib.Path({str(trigger)!r}).exists():
+    time.sleep(0.05)
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", {port}))
+srv.listen(4)
+pathlib.Path({str(ready)!r}).write_text("ok")
+conn, _ = srv.accept()
+with conn:
+    data = conn.recv(64)
+    conn.sendall(b"echo:" + data)
+srv.close()
+"""
+    nf = NetworkFilter(
+        mode=NetworkMode.FILTER,
+        port_forwarding=PortForwarding(expose_ports=[port]),
+    )
+    pasta_cmd = generate_pasta_args(nf, auto_expose=True) + ["--", sys.executable, "-c", server_code]
+    proc = subprocess.Popen(pasta_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        # Pasta must stay alive while the host still holds the port
+        time.sleep(0.5)
+        assert proc.poll() is None, proc.stderr.read().decode()
+
+        # Release the host blocker and start the sandbox listener
+        blocker.close()
+        trigger.write_text("go")
+
+        deadline = time.monotonic() + 5.0
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert ready.exists()
+
+        # Wait up to 4s for pasta's 1s scanner to bind 127.0.0.1:<port>
+        reply = b""
+        deadline = time.monotonic() + 4.0
+        while time.monotonic() < deadline:
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=1.0) as client:
+                    client.settimeout(1.0)
+                    client.sendall(b"hello")
+                    reply = client.recv(64)
+                    if reply:
+                        break
+            except OSError:
+                time.sleep(0.15)
+        assert reply == b"echo:hello"
+    finally:
+        blocker.close()
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()

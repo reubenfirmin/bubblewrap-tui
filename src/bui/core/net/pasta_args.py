@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import functools
 import logging
+import shutil
+import subprocess
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Collection
 
-from bui.core.net.utils import parse_expose_port_spec
+from bui.core.net.utils import ExposePortSpec, parse_expose_port_spec
 
 if TYPE_CHECKING:
     from bui.core.model.network_filter import NetworkFilter
@@ -15,11 +18,37 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+@functools.lru_cache(maxsize=1)
+def pasta_supports_scoped_auto() -> bool:
+    """Return True if the installed ``pasta`` binary supports port-scoped ``,auto`` specs.
+
+    Modern ``pasta`` supports ``-t 127.0.0.1/8765,auto`` so ports are only bound
+    on the host when a process inside the namespace actually listens on them
+    (avoiding startup EADDRINUSE crashes and automatically binding/retrying once
+    both the sandbox listener is up and the host port is free).
+    """
+    pasta_bin = shutil.which("pasta")
+    if not pasta_bin:
+        return False
+    try:
+        res = subprocess.run(
+            [pasta_bin, "--help"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return ",auto" in (res.stdout + res.stderr)
+
+
 def generate_pasta_args(
     nf: "NetworkFilter", pcap_path: Path | None = None,
     dns_forwarding: "DNSForwarding | None" = None,
     *,
     ipv4_only: bool = False,
+    auto_expose: bool | None = None,
+    skip_expose_specs: Collection[ExposePortSpec] = (),
 ) -> list[str]:
     """Generate pasta command arguments for spawn mode.
 
@@ -47,6 +76,7 @@ def generate_pasta_args(
         "--config-net",  # Auto-configure networking
         "--foreground",  # Stay in foreground (default backgrounds, breaking terminal)
         "--quiet",  # Suppress output
+        "--map-host-loopback", "none",  # Never translate gateway/address to host loopback
     ]
     if ipv4_only:
         args.append("--ipv4-only")
@@ -65,11 +95,22 @@ def generate_pasta_args(
         # forwards reach services bound to 127.0.0.1/::1 inside the namespace.
         args.append("--host-lo-to-ns-lo")
 
-    # Inbound TCP (sandbox -> host): explicit list or 'none' (override pasta's 'auto' default)
-    if nf.port_forwarding.expose_ports:
-        for entry in nf.port_forwarding.expose_ports:
-            spec = parse_expose_port_spec(entry)
-            args.extend(["-t", spec.to_pasta_spec()])
+    # Inbound TCP (sandbox -> host): explicit list or 'none' (override pasta's 'auto' default).
+    # Prefer port-scoped ',auto' when supported so pasta binds on demand once a
+    # sandbox process listens (and retries automatically if the host port is
+    # currently busy instead of failing at launch).
+    use_auto_expose = pasta_supports_scoped_auto() if auto_expose is None else auto_expose
+    skip_set = set(skip_expose_specs)
+    active_expose: list[ExposePortSpec] = []
+    for entry in nf.port_forwarding.expose_ports:
+        spec = parse_expose_port_spec(entry)
+        if not use_auto_expose and spec in skip_set:
+            continue
+        active_expose.append(spec)
+
+    if active_expose:
+        for spec in active_expose:
+            args.extend(["-t", spec.to_pasta_spec(auto=use_auto_expose)])
     else:
         args.extend(["-t", "none"])
 

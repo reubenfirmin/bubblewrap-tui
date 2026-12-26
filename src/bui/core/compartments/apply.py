@@ -100,6 +100,20 @@ def apply_compartment_to_config(
         config.network.ip_mode = net.ip_mode
     if net.extra_cidrs:
         _extend_unique(config.network.ip_cidrs, net.extra_cidrs)
+    if net.allow_loopback is True:
+        if config.network.ip_mode == "blacklist":
+            from bui.core.net.iptables import is_loopback_cidr
+
+            config.network.ip_cidrs = [
+                c for c in config.network.ip_cidrs if not is_loopback_cidr(c)
+            ]
+    elif net.allow_loopback is False:
+        if config.network.ip_mode == "blacklist":
+            _extend_unique(config.network.ip_cidrs, ["127.0.0.0/8", "::1/128"])
+        elif config.network.ip_mode == "off" and config.network.share_net:
+            config.network.network_mode = "filter"
+            config.network.ip_mode = "blacklist"
+            _extend_unique(config.network.ip_cidrs, ["127.0.0.0/8", "::1/128"])
     if net.expose_ports:
         _extend_unique(config.network.expose_ports, net.expose_ports)
     if net.host_ports:

@@ -194,6 +194,32 @@ def test_seeded_untrusted_activates_network_filtering(untrusted_config):
     assert not any(rule.endswith("-A OUTPUT -j DROP") for rule in v4 + v6)
 
 
+def test_starter_profiles_differentiate_intra_compartment_loopback():
+    """ai-cli and ai-gui-electron allow compartment-internal lo; untrusted and browser block it."""
+    starters = build_starter_profiles()
+
+    for name in ("untrusted", "browser"):
+        cidrs = starters[name]["_network_group"]["_values"]["ip_cidrs"]
+        assert "127.0.0.0/8" in cidrs
+        assert "::1/128" in cidrs
+
+    for name in ("ai-cli", "ai-gui-electron"):
+        cfg = deserialize(SandboxConfig, starters[name], command=["/bin/true"])
+        nf = cfg.network_filter
+        assert "127.0.0.0/8" not in nf.ip_filter.cidrs
+        assert "::1/128" not in nf.ip_filter.cidrs
+        # RFC1918 / link-local / CGNAT / metadata remain blocked
+        assert "10.0.0.0/8" in nf.ip_filter.cidrs
+        assert "192.168.0.0/16" in nf.ip_filter.cidrs
+        assert "169.254.0.0/16" in nf.ip_filter.cidrs
+
+        v4, v6 = generate_iptables_rules(nf)
+        assert "iptables -A OUTPUT -o lo -j ACCEPT" in v4
+        assert "ip6tables -A OUTPUT -o lo -j ACCEPT" in v6
+        assert "iptables -A OUTPUT -d 127.0.0.0/8 -j DROP" not in v4
+        assert "ip6tables -A OUTPUT -d ::1/128 -j DROP" not in v6
+
+
 def test_untrusted_filter_survives_profile_save_and_reload(untrusted_config):
     restored = deserialize(SandboxConfig, serialize(untrusted_config))
     assert restored.network_filter == untrusted_config.network_filter

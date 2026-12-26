@@ -338,6 +338,40 @@ class TestApplyCompartmentToConfig:
         pairs = list(zip(cmd, cmd[1:]))
         assert ("--tmpfs", "/home/sandbox") in pairs
 
+    def test_allow_loopback_override_true_strips_loopback_cidrs(self, untrusted_config, tmp_path):
+        comp = create_compartment(
+            "dev-loopback",
+            policy="untrusted",
+            network=NetworkOverrides(allow_loopback=True),
+            base_dir=tmp_path,
+        )
+        apply_compartment_to_config(untrusted_config, comp, base_dir=tmp_path)
+        nf = untrusted_config.network_filter
+        assert "127.0.0.0/8" not in nf.ip_filter.cidrs
+        assert "::1/128" not in nf.ip_filter.cidrs
+        assert "10.0.0.0/8" in nf.ip_filter.cidrs  # LAN/private ranges stay blocked
+
+        # Round-trip serialization preserves allow_loopback=True
+        reloaded = load_compartment("dev-loopback", base_dir=tmp_path)
+        assert reloaded.network.allow_loopback is True
+
+    def test_allow_loopback_override_false_blocks_loopback_on_ai_cli(self, tmp_path):
+        from bui.core.default_profiles import build_starter_profiles
+        from bui.core.profiles import deserialize
+
+        ai_cfg = deserialize(SandboxConfig, build_starter_profiles()["ai-cli"], command=["/bin/true"])
+        assert "127.0.0.0/8" not in ai_cfg.network.ip_cidrs
+
+        comp = create_compartment(
+            "strict-agent",
+            policy="ai-cli",
+            network=NetworkOverrides(allow_loopback=False),
+            base_dir=tmp_path,
+        )
+        apply_compartment_to_config(ai_cfg, comp, base_dir=tmp_path)
+        assert "127.0.0.0/8" in ai_cfg.network.ip_cidrs
+        assert "::1/128" in ai_cfg.network.ip_cidrs
+
 
 class TestConcurrentCompartmentUsage:
     """Verify concurrent launches in the same persistent compartment are safe."""

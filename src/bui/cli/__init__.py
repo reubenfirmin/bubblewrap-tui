@@ -115,7 +115,6 @@ class BuiHelpFormatter(argparse.RawDescriptionHelpFormatter):
             "",
             "Core:",
             "  bui [--refresh SEC]                   Open Qubes-style Compartment Manager TUI",
-            "  bui --install-desktop                 Install desktop menu shortcut for Compartment Manager",
             "  bui shell [compartment]               Open a shell in a compartment (picker if omitted)",
             "  bui profile [name|list|show|delete]   Open Profile Editor TUI or manage profiles",
             "  bui -- <command> [args...]            Open interactive policy TUI for an ephemeral command",
@@ -215,7 +214,6 @@ def create_parser() -> argparse.ArgumentParser:
 
     parser.add_argument("--version", action="version", version=f"bui {BUI_VERSION}", help=argparse.SUPPRESS)
     parser.add_argument("--refresh", type=float, default=None, metavar="SECONDS", help=argparse.SUPPRESS)
-    parser.add_argument("--install-desktop", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--list-profiles", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--clean", action="store_true", help=argparse.SUPPRESS)
 
@@ -290,13 +288,6 @@ def parse_args() -> ParsedArgs:
 
     args = parser.parse_args(bui_args)
 
-    if args.install_desktop:
-        from bui.core.desktop import install_manager_desktop_entry
-
-        path = install_manager_desktop_entry()
-        print(f"Installed desktop entry: {path}")
-        sys.exit(0)
-
     if args.list_profiles:
         list_profiles()
         sys.exit(0)
@@ -352,6 +343,14 @@ def execute_bwrap(config: SandboxConfig) -> None:
 
 def main() -> None:
     """Main entry point for ``bui``."""
+    argv = sys.argv[1:]
+    if not (argv and argv[0] == "__complete") and not any(
+        flag in argv for flag in ("-h", "--help", "--version", "-V")
+    ):
+        from bui.core.desktop import ensure_manager_desktop_entry
+
+        ensure_manager_desktop_entry()
+
     args = parse_args()
 
     if args.open_manager:

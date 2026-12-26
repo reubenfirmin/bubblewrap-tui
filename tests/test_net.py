@@ -352,6 +352,9 @@ class TestGeneratePastaArgs:
         assert args[0] == "pasta"
         assert "--config-net" in args
         assert "--quiet" in args
+        # Explicitly disable pasta gateway->host-loopback translation
+        ml_idx = args.index("--map-host-loopback")
+        assert args[ml_idx + 1] == "none"
         # Spawn mode doesn't use --netns
         assert "--netns" not in args
         # Explicit 'none' overrides pasta's 'auto' defaults for all 4 directions
@@ -360,26 +363,51 @@ class TestGeneratePastaArgs:
             assert args[idx + 1] == "none"
 
     def test_port_forwarding(self):
-        """Port forwards bind loopback by default and support host:sandbox remapping & LAN opt-in."""
+        """Port forwards bind loopback by default, use port-scoped ,auto when supported, and support remapping."""
+        from bui.core.net.utils import ExposePortSpec
+
         nf = NetworkFilter(
             port_forwarding=PortForwarding(
                 expose_ports=[8080, "18080:3000", "0.0.0.0:9000:9000"],
                 host_ports=[5432, 6379],
             ),
         )
-        args = generate_pasta_args(nf)
-        # Expose ports use -t with explicit bind addr (127.0.0.1 by default)
-        assert "-t" in args
-        assert "127.0.0.1/8080" in args
-        assert "127.0.0.1/18080:3000" in args
-        assert "0.0.0.0/9000" in args
+        # Modern pasta (auto_expose=True): emits port-scoped ',auto' specs even if host port is busy
+        args_auto = generate_pasta_args(
+            nf,
+            auto_expose=True,
+            skip_expose_specs={ExposePortSpec(sandbox_port=8080, host_port=8080)},
+        )
+        assert "-t" in args_auto
+        assert "127.0.0.1/8080,auto" in args_auto
+        assert "127.0.0.1/18080:3000,auto" in args_auto
+        assert "0.0.0.0/9000,auto" in args_auto
         # Host ports use -T
-        assert "-T" in args
-        assert "5432" in args
-        assert "6379" in args
+        assert "-T" in args_auto
+        assert "5432" in args_auto
+        assert "6379" in args_auto
         # UDP directions still explicitly disabled
-        assert args[args.index("-u") + 1] == "none"
-        assert args[args.index("-U") + 1] == "none"
+        assert args_auto[args_auto.index("-u") + 1] == "none"
+        assert args_auto[args_auto.index("-U") + 1] == "none"
+
+        # Legacy pasta fallback (auto_expose=False): static specs, skipping busy host ports
+        args_legacy = generate_pasta_args(
+            nf,
+            auto_expose=False,
+            skip_expose_specs={ExposePortSpec(sandbox_port=8080, host_port=8080)},
+        )
+        assert "127.0.0.1/8080" not in args_legacy
+        assert "127.0.0.1/18080:3000" in args_legacy
+        assert "0.0.0.0/9000" in args_legacy
+
+        # If all ports are skipped on legacy pasta, fall back cleanly to '-t none'
+        nf_single = NetworkFilter(port_forwarding=PortForwarding(expose_ports=[8080]))
+        args_all_busy = generate_pasta_args(
+            nf_single,
+            auto_expose=False,
+            skip_expose_specs={ExposePortSpec(sandbox_port=8080, host_port=8080)},
+        )
+        assert args_all_busy[args_all_busy.index("-t") + 1] == "none"
 
     def test_loopback_flag_included_in_non_audit_mode(self):
         """--host-lo-to-ns-lo is always enabled in non-audit mode."""

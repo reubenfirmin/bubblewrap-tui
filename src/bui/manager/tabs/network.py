@@ -372,13 +372,13 @@ class NetworkTab(Vertical):
                 self.post_message(RestartRequired())
                 self.post_message(
                     InspectorStatus(
-                        f"Removed static port {row.sandbox_port} from compartment — restart required to unbind pasta"
+                        f"Removed auto-forward port {row.sandbox_port} from compartment — restart required to stop pasta auto-forwarding"
                     )
                 )
             else:
                 self.post_message(
                     InspectorStatus(
-                        f"Port {row.sandbox_port} was bound statically at launch — check 'Persist to compartment' and restart to unbind"
+                        f"Port {row.sandbox_port} is auto-forwarded by pasta from launch config — check 'Persist to compartment' and restart to remove"
                     )
                 )
             return

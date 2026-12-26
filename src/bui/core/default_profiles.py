@@ -32,12 +32,17 @@ def _default_system_bound_dirs() -> list[dict]:
     return bound_dirs
 
 
-def _private_network_cidrs() -> list[str]:
-    """CIDRs blocked by default to prevent loopback/LAN/VPN/metadata exfiltration."""
-    return [
-        # Loopback
-        "127.0.0.0/8",
-        "::1/128",
+def _private_network_cidrs(*, include_loopback: bool = True) -> list[str]:
+    """CIDRs blocked by default to prevent LAN/VPN/metadata (and optionally loopback) access."""
+    cidrs: list[str] = []
+    if include_loopback:
+        cidrs.extend([
+            # Loopback (intra-compartment; host loopback is separately blocked by
+            # pasta --map-host-loopback none -T none -U none)
+            "127.0.0.0/8",
+            "::1/128",
+        ])
+    cidrs.extend([
         # Unspecified / "this network"
         "0.0.0.0/8",
         "::/128",
@@ -64,7 +69,8 @@ def _private_network_cidrs() -> list[str]:
         "192.0.0.0/24",
         "198.18.0.0/15",
         "240.0.0.0/4",
-    ]
+    ])
+    return cidrs
 
 
 def _make_base_profile(bound_dirs: list[dict]) -> dict:
@@ -174,9 +180,13 @@ def build_starter_profiles() -> dict[str, dict]:
     untrusted = _make_base_profile(bound_dirs)
 
     # 2. ai-cli: CLI/TUI coding agents (pi, Claude Code, Codex, etc.)
+    # Allow intra-compartment loopback (127.0.0.1 / ::1) so dev servers, pytest
+    # HTTP servers, LSPs, and Playwright CDP work; host localhost remains
+    # isolated by pasta --map-host-loopback none -T none -U none.
     ai_cli = _make_base_profile(bound_dirs)
     ai_cli["_process_group"]["_values"]["bind_host_path"] = True
     ai_cli["_vfs_group"]["_values"]["mount_shm"] = False
+    ai_cli["_network_group"]["_values"]["ip_cidrs"] = _private_network_cidrs(include_loopback=False)
     ai_cli["_desktop_group"]["_values"].update({
         "allow_dbus": False,
         "dbus_raw": False,
@@ -197,6 +207,7 @@ def build_starter_profiles() -> dict[str, dict]:
     ai_gui_electron["_isolation_group"]["_values"]["disable_userns"] = False
     ai_gui_electron["_process_group"]["_values"]["bind_opt_apps"] = True
     ai_gui_electron["_process_group"]["_values"]["tasks_max"] = "1024"
+    ai_gui_electron["_network_group"]["_values"]["ip_cidrs"] = _private_network_cidrs(include_loopback=False)
     ai_gui_electron["_desktop_group"]["_values"].update({
         "allow_dbus": True,
         "dbus_raw": False,

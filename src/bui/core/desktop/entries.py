@@ -23,7 +23,7 @@ from bui.core.desktop.parser import (
     section_to_dict as _section_to_dict,
     slugify_desktop_id as _slugify,
 )
-from bui.core.paths import get_applications_dir, get_xdg_data_home
+from bui.core.paths import get_applications_dir, get_state_dir, get_xdg_data_home
 
 # Default user location per XDG Base Directory Specification
 BUI_APPLICATIONS_DIR = get_applications_dir()
@@ -48,7 +48,9 @@ __all__ = [
     "ManagedDesktopEntry",
     "add_desktop_entry",
     "discover_host_desktop_entries",
+    "ensure_manager_desktop_entry",
     "find_host_desktop_entry",
+    "install_manager_desktop_entry",
     "list_managed_desktop_entries",
     "parse_desktop_file",
     "remove_desktop_entry",
@@ -425,7 +427,7 @@ def install_manager_desktop_entry(
     exec_cmd: str = "bui",
 ) -> Path:
     """Create a ``.desktop`` launcher so the Compartment Manager TUI opens from desktop menus."""
-    apps_dir = applications_dir if applications_dir is not None else BUI_APPLICATIONS_DIR
+    apps_dir = applications_dir if applications_dir is not None else get_applications_dir()
     apps_dir.mkdir(parents=True, exist_ok=True, mode=0o755)
     desktop_path = apps_dir / "bui.desktop"
     content = (
@@ -441,3 +443,37 @@ def install_manager_desktop_entry(
     )
     desktop_path.write_text(content, encoding="utf-8")
     return desktop_path
+
+
+def ensure_manager_desktop_entry(
+    *,
+    home_dir: Path | None = None,
+    applications_dir: Path | None = None,
+    state_dir: Path | None = None,
+    exec_cmd: str = "bui",
+) -> Path | None:
+    """Silently install ``bui.desktop`` once on first launch if ``~/Desktop`` exists.
+
+    Records a sentinel file (``.desktop-installed``) in bui's state directory so
+    subsequent launches do a single ``stat()`` and deleted shortcuts are never
+    recreated. Fails silently on read-only or headless environments.
+    """
+    state_root = state_dir if state_dir is not None else get_state_dir()
+    sentinel = state_root / ".desktop-installed"
+    if sentinel.exists():
+        return None
+
+    home = home_dir if home_dir is not None else Path.home()
+    if not (home / "Desktop").is_dir():
+        return None
+
+    try:
+        desktop_path = install_manager_desktop_entry(
+            applications_dir=applications_dir,
+            exec_cmd=exec_cmd,
+        )
+        state_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        sentinel.write_text(f"{desktop_path}\n", encoding="utf-8")
+        return desktop_path
+    except OSError:
+        return None

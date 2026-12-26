@@ -65,6 +65,11 @@ def _overlaps_loopback_v6(cidr: str) -> bool:
         return False
 
 
+def is_loopback_cidr(cidr: str) -> bool:
+    """Return True if ``cidr`` overlaps IPv4 (127.0.0.0/8) or IPv6 (::1/128) loopback."""
+    return _overlaps_loopback_v4(cidr) or _overlaps_loopback_v6(cidr)
+
+
 def find_iptables() -> tuple[str | None, str | None, bool]:
     """Find iptables/ip6tables and determine if they're multi-call binaries.
 

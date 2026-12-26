@@ -17,15 +17,47 @@ from bui.core.compartments import (
     save_compartment,
 )
 from bui.core.default_profiles import (
+    get_builtin_profile_data,
     list_available_profile_names,
     materialize_builtin_profile,
 )
-from bui.core.profiles import ProfileError, ProfileValidationError
+from bui.core.model.sandbox_config import SandboxConfig
+from bui.core.net.iptables import is_loopback_cidr
+from bui.core.profiles import Profile, ProfileError, ProfileValidationError, deserialize
 from bui.manager.inspector_modals import PolicyEditorModal
 from bui.manager.tabs.messages import CompartmentUpdated, InspectorStatus, RestartRequired
 
 if TYPE_CHECKING:
     from bui.manager.app import CompartmentManagerApp
+
+
+def _profile_allows_loopback(policy_name: str, profiles_dir: Path) -> bool:
+    """Return True if the base profile permits intra-compartment loopback."""
+    cfg: SandboxConfig | None = None
+    profile_path = (
+        Path(policy_name).expanduser()
+        if "/" in policy_name
+        else profiles_dir / f"{policy_name}.json"
+    )
+    if profile_path.exists():
+        try:
+            cfg, _ = Profile(profile_path).load(["/bin/true"])
+        except (ProfileError, ProfileValidationError, OSError):
+            cfg = None
+    if cfg is None and "/" not in policy_name:
+        data = get_builtin_profile_data(policy_name)
+        if data is not None:
+            try:
+                cfg = deserialize(SandboxConfig, data, command=["/bin/true"])
+            except (ValueError, KeyError, TypeError):
+                cfg = None
+    if cfg is None:
+        return False
+    if cfg.network.ip_mode == "blacklist" and any(
+        is_loopback_cidr(c) for c in cfg.network.ip_cidrs
+    ):
+        return False
+    return True
 
 
 class PolicyTab(Vertical):
@@ -34,6 +66,7 @@ class PolicyTab(Vertical):
     def __init__(self, **kwargs) -> None:
         super().__init__(**kwargs)
         self._compartment: Compartment | None = None
+        self._populating: bool = False
 
     @property
     def manager_app(self) -> CompartmentManagerApp:
@@ -46,6 +79,11 @@ class PolicyTab(Vertical):
             yield Label("Color Tag:", classes="modal-label")
             yield Select([(c, c) for c in COMPARTMENT_COLORS], value="blue", allow_blank=False, id="insp-color-select")
             yield Checkbox("Disposable (tmpfs home)", value=False, id="insp-disposable")
+            yield Checkbox(
+                "Allow internal loopback (127.0.0.1 / ::1 inside compartment only; host stays isolated)",
+                value=False,
+                id="insp-allow-loopback",
+            )
             yield Label("Description:", classes="modal-label")
             yield Input(placeholder="Description", id="insp-description")
             yield Label("Extra D-Bus talk rules (comma-separated):", classes="modal-label")
@@ -54,22 +92,51 @@ class PolicyTab(Vertical):
             yield Button("Save Overrides", id="btn-save-policy", variant="success")
             yield Button("Edit Base Profile", id="btn-edit-base-profile", variant="primary")
 
+    def _effective_loopback(self, policy_name: str, override: bool | None) -> bool:
+        if override is not None:
+            return override
+        return _profile_allows_loopback(policy_name, self.manager_app.profiles_dir)
+
     def populate(self, compartment: Compartment | None) -> None:
         self._compartment = compartment
         if compartment is None:
             return
-        policies = list_available_profile_names(self.manager_app.profiles_dir)
-        if compartment.policy not in policies:
-            policies.insert(0, compartment.policy)
+        self._populating = True
+        try:
+            policies = list_available_profile_names(self.manager_app.profiles_dir)
+            if compartment.policy not in policies:
+                policies.insert(0, compartment.policy)
 
-        policy_select = self.query_one("#insp-policy-select", Select)
-        policy_select.set_options([(p, p) for p in policies])
-        policy_select.value = compartment.policy
+            policy_select = self.query_one("#insp-policy-select", Select)
+            policy_select.set_options([(p, p) for p in policies])
+            policy_select.value = compartment.policy
 
-        self.query_one("#insp-color-select", Select).value = compartment.color
-        self.query_one("#insp-disposable", Checkbox).value = compartment.disposable
-        self.query_one("#insp-description", Input).value = compartment.description
-        self.query_one("#insp-dbus-talk", Input).value = ", ".join(compartment.dbus_talk)
+            self.query_one("#insp-color-select", Select).value = compartment.color
+            self.query_one("#insp-disposable", Checkbox).value = compartment.disposable
+            loopback_cb = self.query_one("#insp-allow-loopback", Checkbox)
+            with loopback_cb.prevent(Checkbox.Changed):
+                loopback_cb.value = self._effective_loopback(
+                    compartment.policy,
+                    compartment.network.allow_loopback,
+                )
+            self.query_one("#insp-description", Input).value = compartment.description
+            self.query_one("#insp-dbus-talk", Input).value = ", ".join(compartment.dbus_talk)
+        finally:
+            self._populating = False
+
+    @on(Select.Changed, "#insp-policy-select")
+    def _on_policy_select_changed(self, event: Select.Changed) -> None:
+        if self._populating or self._compartment is None:
+            return
+        if self._compartment.network.allow_loopback is not None:
+            return
+        if event.value is Select.NULL:
+            return
+        loopback_cb = self.query_one("#insp-allow-loopback", Checkbox)
+        with loopback_cb.prevent(Checkbox.Changed):
+            loopback_cb.value = _profile_allows_loopback(
+                str(event.value), self.manager_app.profiles_dir
+            )
 
     @on(Button.Pressed, "#btn-save-policy")
     def _on_save_policy(self) -> None:
@@ -78,6 +145,9 @@ class PolicyTab(Vertical):
         new_policy = str(self.query_one("#insp-policy-select", Select).value)
         new_color = str(self.query_one("#insp-color-select", Select).value)
         new_disposable = bool(self.query_one("#insp-disposable", Checkbox).value)
+        loopback_checked = bool(self.query_one("#insp-allow-loopback", Checkbox).value)
+        base_allows = _profile_allows_loopback(new_policy, self.manager_app.profiles_dir)
+        new_allow_loopback: bool | None = None if loopback_checked == base_allows else loopback_checked
         new_desc = self.query_one("#insp-description", Input).value.strip()
         raw_talk = self.query_one("#insp-dbus-talk", Input).value.strip()
         new_talk = [x.strip() for x in raw_talk.split(",") if x.strip()]
@@ -85,12 +155,14 @@ class PolicyTab(Vertical):
         immutable_changed = (
             new_policy != self._compartment.policy
             or new_disposable != self._compartment.disposable
+            or new_allow_loopback != self._compartment.network.allow_loopback
             or new_talk != self._compartment.dbus_talk
         )
 
         self._compartment.policy = new_policy
         self._compartment.color = new_color
         self._compartment.disposable = new_disposable
+        self._compartment.network.allow_loopback = new_allow_loopback
         self._compartment.description = new_desc
         self._compartment.dbus_talk = new_talk
 
@@ -126,6 +198,12 @@ class PolicyTab(Vertical):
         def _on_saved(saved: bool) -> None:
             if not saved:
                 return
+            if self._compartment is not None and self._compartment.network.allow_loopback is None:
+                loopback_cb = self.query_one("#insp-allow-loopback", Checkbox)
+                with loopback_cb.prevent(Checkbox.Changed):
+                    loopback_cb.value = _profile_allows_loopback(
+                        self._compartment.policy, self.manager_app.profiles_dir
+                    )
             self.post_message(RestartRequired())
             self.post_message(InspectorStatus(f"Updated base profile '{profile_name}'"))
 

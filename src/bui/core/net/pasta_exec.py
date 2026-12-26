@@ -20,22 +20,35 @@ if TYPE_CHECKING:
 from bui.core.net.dns_forward import DNSConfigurationError, read_dns_forwarding
 from bui.core.net.dns_proxy import needs_dns_proxy
 from bui.core.net.filtering import create_wrapper_script, validate_filtering_requirements
-from bui.core.net.pasta_args import generate_pasta_args, prepare_bwrap_command
-from bui.core.net.utils import HostnameResolutionError, parse_expose_port_spec
+from bui.core.net.pasta_args import (
+    generate_pasta_args,
+    pasta_supports_scoped_auto,
+    prepare_bwrap_command,
+)
+from bui.core.net.utils import ExposePortSpec, HostnameResolutionError, parse_expose_port_spec
 from bui.core.process_runner import _run_detached, _run_with_pty, _run_without_pty
 
 logger = logging.getLogger(__name__)
 
 
-def _check_port_availability(nf: "NetworkFilter") -> None:
-    """Check that forwarded ports are available on the host.
+def _check_port_availability(
+    nf: "NetworkFilter",
+    *,
+    auto_expose: bool = True,
+    quiet: bool = False,
+) -> set[ExposePortSpec]:
+    """Check whether configured expose_ports are currently busy on the host.
 
-    pasta with --quiet silently fails to set up port forwarding when a port
-    is already in use. This pre-flight check gives a clear error instead.
+    Never aborts sandbox launch: returns the set of busy ``ExposePortSpec``
+    entries and prints a concise non-fatal warning to stderr (unless
+    ``quiet=True``). With port-scoped ``pasta -t <spec>,auto``, pasta does not
+    squat on host ports at startup and will automatically bind once a sandbox
+    process listens on the port and the host port becomes free.
     """
-    # Only check expose_ports (-t): pasta needs to bind a new listener on the host.
+    # Only check expose_ports (-t): pasta binds a host listener for those.
     # host_ports (-T) forward existing host services into the sandbox,
     # so those ports SHOULD already be in use.
+    busy: set[ExposePortSpec] = set()
     for entry in nf.port_forwarding.expose_ports:
         spec = parse_expose_port_spec(entry)
         family = socket.AF_INET6 if spec.is_ipv6 else socket.AF_INET
@@ -44,14 +57,24 @@ def _check_port_availability(nf: "NetworkFilter") -> None:
             sock.bind((spec.bind_addr, spec.host_port))
         except OSError as e:
             if e.errno == errno.EADDRINUSE:
-                print(f"Error: Port {spec.host_label()} is already in use", file=sys.stderr)
-                print("", file=sys.stderr)
-                print(f"Another process is listening on {spec.host_label()}.", file=sys.stderr)
-                print("pasta cannot forward this port while it is in use.", file=sys.stderr)
-                print("Stop the other process or choose a different port.", file=sys.stderr)
-                sys.exit(1)
+                busy.add(spec)
+                if not quiet:
+                    if auto_expose:
+                        print(
+                            f"Warning: Port {spec.host_label()} is currently in use on the host — "
+                            f"pasta will bind it automatically once a sandbox process listens on "
+                            f":{spec.sandbox_port} and the host port is free.",
+                            file=sys.stderr,
+                        )
+                    else:
+                        print(
+                            f"Warning: Port {spec.host_label()} is already in use on the host — "
+                            f"skipping static forward (use `bui net expose` once free).",
+                            file=sys.stderr,
+                        )
         finally:
             sock.close()
+    return busy
 
 
 def _wrap_scope_if_needed(
@@ -173,8 +196,13 @@ def execute_with_pasta(
         print("=" * 60, file=sys.stderr)
         sys.exit(1)
 
+    use_auto_expose = pasta_supports_scoped_auto()
     try:
-        _check_port_availability(nf)
+        busy_expose_specs = _check_port_availability(
+            nf,
+            auto_expose=use_auto_expose,
+            quiet=quiet,
+        )
     except BaseException:
         shutil.rmtree(tmp_dir, ignore_errors=True)
         raise
@@ -200,6 +228,8 @@ def execute_with_pasta(
         nf,
         dns_forwarding=dns_forwarding,
         ipv4_only=(ip6tables_path is None),
+        auto_expose=use_auto_expose,
+        skip_expose_specs=busy_expose_specs,
     )
     full_cmd = _wrap_scope_if_needed(
         pasta_args + ["--", "/bin/sh", str(wrapper_script_path)],

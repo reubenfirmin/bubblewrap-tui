@@ -264,7 +264,7 @@ def format_exposure_cell(row: PortRow) -> Text:
         tag = "live, persisted" if row.persisted_spec is not None else "live"
         return Text(f"● {label} ({tag})", style="bold #22C55E")
     if row.static_spec is not None:
-        tag = "static, persisted" if row.persisted_spec is not None else "static"
+        tag = "auto, persisted" if row.persisted_spec is not None else "auto"
         return Text(f"● {row.static_spec.host_label()} ({tag})", style="#22C55E")
     if row.persisted_spec is not None:
         return Text(f"○ {row.persisted_spec.host_label()} (persisted)", style="#F59E0B")
