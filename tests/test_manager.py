@@ -461,6 +461,59 @@ async def test_dashboard_live_net_columns_and_inspector_cumulative_details(tmp_p
             assert "total 768.0 KiB" in net_summary
 
 
+@pytest.mark.asyncio
+async def test_dashboard_disk_usage_column_and_async_worker(tmp_path):
+    comp_root = tmp_path / "compartments"
+    comp_a = create_compartment("alpha", policy="ai-cli", base_dir=comp_root)
+    create_compartment("beta", policy="browser", disposable=True, base_dir=comp_root)
+
+    # Seed 2 KiB inside alpha's persistent home plus a symlink that must not double-count
+    nested = comp_a.get_home_dir(comp_root) / "cache"
+    nested.mkdir(parents=True, exist_ok=True)
+    data_file = nested / "blob.bin"
+    data_file.write_bytes(b"x" * 2048)
+    (nested / "link.bin").symlink_to(data_file)
+
+    # Synchronous mode (refresh_interval=0)
+    app = CompartmentManagerApp(
+        base_dir=comp_root,
+        running_dir=tmp_path / "running",
+        proc_root=tmp_path / "proc",
+        profiles_dir=tmp_path / "profiles",
+        refresh_interval=0,
+    )
+    async with app.run_test(size=(140, 34)) as pilot:
+        await pilot.pause()
+        table = app.query_one("#compartments-table", DataTable)
+        col_labels = [str(col.label) for col in table.columns.values()]
+        assert "Disk" in col_labels
+        disk_idx = col_labels.index("Disk")
+
+        row_alpha = table.get_row_at(0)
+        row_beta = table.get_row_at(1)
+        assert str(row_alpha[disk_idx]) == "2.0 KiB"
+        assert str(row_beta[disk_idx]) == "tmpfs"
+        assert "Disk: 2.0 KiB" in str(app.query_one("#summary-bar", Static).render())
+
+    # Async background worker mode (refresh_interval > 0)
+    app_bg = CompartmentManagerApp(
+        base_dir=comp_root,
+        running_dir=tmp_path / "running",
+        proc_root=tmp_path / "proc",
+        profiles_dir=tmp_path / "profiles",
+        refresh_interval=10.0,
+    )
+    async with app_bg.run_test(size=(140, 34)) as pilot:
+        await pilot.pause()
+        await app_bg.workers.wait_for_complete()
+        await pilot.pause()
+        table = app_bg.query_one("#compartments-table", DataTable)
+        disk_idx = [str(col.label) for col in table.columns.values()].index("Disk")
+        assert str(table.get_row_at(0)[disk_idx]) == "2.0 KiB"
+        assert str(table.get_row_at(1)[disk_idx]) == "tmpfs"
+        assert "Disk: 2.0 KiB" in str(app_bg.query_one("#summary-bar", Static).render())
+
+
 def test_install_manager_desktop_entry_validates(tmp_path):
     path = install_manager_desktop_entry(applications_dir=tmp_path)
     assert path.is_file()

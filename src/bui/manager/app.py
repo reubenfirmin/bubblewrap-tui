@@ -23,6 +23,7 @@ from bui.core.compartments import (
 from bui.core.model.bound_directory import BoundDirectory
 from bui.core.net import NetControlError, connect_instance_net_control
 from bui.core.default_profiles import list_available_profile_names
+from bui.core.fileutils import dir_usage
 from bui.core.profiles import BUI_PROFILES_DIR
 from bui.core.runtime import (
     CpuRateTracker,
@@ -58,6 +59,7 @@ MANAGER_CSS = (Path(__file__).parent / "styles.css").read_text(encoding="utf-8")
 # Responsive breakpoints (#17)
 COMPACT_TABLE_WIDTH = 105
 NARROW_DASHBOARD_WIDTH = 90
+DISK_REFRESH_INTERVAL = 30.0
 
 WIDE_COLUMNS: tuple[str, ...] = (
     "",
@@ -66,6 +68,7 @@ WIDE_COLUMNS: tuple[str, ...] = (
     "Status",
     "Procs",
     "Memory",
+    "Disk",
     "CPU",
     "Net",
     "Net ↓",
@@ -77,6 +80,7 @@ COMPACT_COLUMNS: tuple[str, ...] = (
     "Compartment",
     "Status",
     "Memory",
+    "Disk",
     "CPU",
     "Net ↓",
     "Net ↑",
@@ -134,6 +138,7 @@ class CompartmentManagerApp(App):
 
         self._rows: dict[str, CompartmentRowData] = {}
         self._row_order: list[str] = []
+        self._disk_cache: dict[str, int] = {}
         self._cpu_tracker = CpuRateTracker()
         self._net_tracker = NetRateTracker()
         self._compact_table: bool = False
@@ -182,9 +187,10 @@ class CompartmentManagerApp(App):
         self._configure_table_columns(compact=(self.size.width < COMPACT_TABLE_WIDTH))
         if self.size.width < NARROW_DASHBOARD_WIDTH:
             self.screen.add_class("narrow")
-        self.refresh_compartments()
+        self.refresh_compartments(refresh_disk=True)
         if self.refresh_interval > 0:
             self.set_interval(self.refresh_interval, self._poll_compartments_bg)
+            self.set_interval(DISK_REFRESH_INTERVAL, self._poll_disk_usage_bg)
 
     @on(events.Resize)
     def _on_resize(self, event: events.Resize) -> None:
@@ -206,7 +212,36 @@ class CompartmentManagerApp(App):
         name = self._get_selected_name()
         return self._rows.get(name) if name else None
 
-    def _collect_rows_data(self) -> tuple[dict[str, CompartmentRowData], list[str]]:
+    def _collect_disk_usage(self) -> dict[str, int]:
+        """Compute persistent home directory byte usage per compartment (thread-safe)."""
+        usage: dict[str, int] = {}
+        for comp in list_compartments(base_dir=self.base_dir):
+            if comp.disposable:
+                continue
+            total_bytes, _file_count = dir_usage(comp.get_home_dir(self.base_dir))
+            usage[comp.name] = total_bytes
+        return usage
+
+    @work(thread=True, exclusive=True, group="dashboard-disk")
+    def _poll_disk_usage_bg(self) -> None:
+        """Background worker computing persistent home disk usage off the UI loop."""
+        usage = self._collect_disk_usage()
+        self.call_from_thread(self._apply_disk_usage, usage)
+
+    def _apply_disk_usage(self, usage: dict[str, int]) -> None:
+        if not self.is_mounted:
+            return
+        self._disk_cache = usage
+        for name, row in self._rows.items():
+            row.disk_bytes = None if row.compartment.disposable else usage.get(name)
+        self._render_table_rows()
+        self._update_summary_bar()
+
+    def _collect_rows_data(
+        self,
+        *,
+        include_disk: bool = False,
+    ) -> tuple[dict[str, CompartmentRowData], list[str]]:
         """Collect compartments, live snapshots, and network cut state (thread-safe)."""
         compartments = list_compartments(base_dir=self.base_dir)
         snapshots = inspect_all_running(
@@ -222,6 +257,14 @@ class CompartmentManagerApp(App):
             key = snap.instance.compartment
             if key:
                 by_comp.setdefault(key, []).append(snap)
+
+        disk_cache = dict(self._disk_cache)
+        if include_disk:
+            disk_cache = {
+                c.name: dir_usage(c.get_home_dir(self.base_dir))[0]
+                for c in compartments
+                if not c.disposable
+            }
 
         rows: dict[str, CompartmentRowData] = {}
         for c in compartments:
@@ -244,6 +287,7 @@ class CompartmentManagerApp(App):
                 snapshots=snaps,
                 net_cut=net_cut,
                 has_net_control=has_net_ctrl,
+                disk_bytes=None if c.disposable else disk_cache.get(c.name),
             )
         return rows, [c.name for c in compartments]
 
@@ -301,6 +345,13 @@ class CompartmentManagerApp(App):
                 net_down = "-"
                 net_up = "-"
 
+            if comp.disposable:
+                disk_cell: str | Text = Text("tmpfs", style="dim")
+            elif row.disk_bytes is not None:
+                disk_cell = format_bytes(row.disk_bytes)
+            else:
+                disk_cell = Text("…", style="dim")
+
             if self._compact_table:
                 status_cell: str | Text = (
                     Text("⛔ CUT", style="bold #EF4444")
@@ -312,6 +363,7 @@ class CompartmentManagerApp(App):
                     comp.name,
                     status_cell,
                     mem,
+                    disk_cell,
                     cpu,
                     net_down,
                     net_up,
@@ -325,6 +377,7 @@ class CompartmentManagerApp(App):
                     _status_badge(row.status),
                     procs,
                     mem,
+                    disk_cell,
                     cpu,
                     net_cell,
                     net_down,
@@ -344,10 +397,19 @@ class CompartmentManagerApp(App):
         rows, order = self._collect_rows_data()
         self.call_from_thread(self._apply_rows_data, rows, order)
 
-    def refresh_compartments(self) -> None:
+    def refresh_compartments(self, *, refresh_disk: bool = False) -> None:
         """Reload compartments and live cgroup/proc snapshots, preserving row selection."""
-        rows, order = self._collect_rows_data()
+        sync_disk = self.refresh_interval <= 0
+        rows, order = self._collect_rows_data(include_disk=sync_disk)
+        if sync_disk:
+            self._disk_cache = {
+                name: row.disk_bytes
+                for name, row in rows.items()
+                if row.disk_bytes is not None
+            }
         self._apply_rows_data(rows, order)
+        if refresh_disk and self.refresh_interval > 0:
+            self._poll_disk_usage_bg()
 
     def _update_summary_bar(self) -> None:
         total = len(self._rows)
@@ -355,9 +417,14 @@ class CompartmentManagerApp(App):
         paused = sum(1 for r in self._rows.values() if r.status == "paused")
         procs = sum(r.process_count for r in self._rows.values())
         mem = sum(r.memory_bytes for r in self._rows.values())
+        persistent = [r for r in self._rows.values() if not r.compartment.disposable]
+        if persistent and any(r.disk_bytes is None for r in persistent):
+            disk_str = "…"
+        else:
+            disk_str = format_bytes(sum(r.disk_bytes or 0 for r in persistent))
         summary = (
             f"Compartments: {total}   |   Running: {running}   |   Paused: {paused}   |   "
-            f"Processes: {procs}   |   Memory: {format_bytes(mem)}"
+            f"Processes: {procs}   |   Memory: {format_bytes(mem)}   |   Disk: {disk_str}"
         )
         self.query_one("#summary-bar", Static).update(summary)
 
@@ -469,7 +536,7 @@ class CompartmentManagerApp(App):
         self.push_screen(CompartmentInspectorScreen(row.compartment.name))
 
     def action_refresh(self) -> None:
-        self.refresh_compartments()
+        self.refresh_compartments(refresh_disk=True)
         self._set_status("Refreshed")
 
     def action_new_compartment(self) -> None:
@@ -491,7 +558,7 @@ class CompartmentManagerApp(App):
                     description=result["description"],
                     base_dir=self.base_dir,
                 )
-                self.refresh_compartments()
+                self.refresh_compartments(refresh_disk=True)
                 self._set_status(f"Created compartment '{comp.name}'")
             except CompartmentError as e:
                 self._set_status(f"Error: {e}")
@@ -615,7 +682,7 @@ class CompartmentManagerApp(App):
                     applications_dir=self.applications_dir,
                     icons_dir=self.icons_dir,
                 )
-                self.refresh_compartments()
+                self.refresh_compartments(refresh_disk=True)
                 self._set_status(f"Destroyed compartment '{name}'")
             except CompartmentError as e:
                 self._set_status(f"Error: {e}")

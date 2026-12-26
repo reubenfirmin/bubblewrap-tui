@@ -325,7 +325,7 @@ class CompartmentInspectorScreen(Screen):
         )
 
     def action_back(self) -> None:
-        self.manager_app.refresh_compartments()
+        self.manager_app.refresh_compartments(refresh_disk=True)
         self.app.pop_screen()
 
     def action_refresh_inspector(self) -> None:

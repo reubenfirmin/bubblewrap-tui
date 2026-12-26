@@ -375,7 +375,7 @@ class TestCompartmentInspectorUI:
 
     @pytest.mark.asyncio
     async def test_dashboard_responsive_columns_narrow_vs_wide(self, tmp_path):
-        """Narrow terminals show compact 7 columns; wide terminals show all 11 (#17)."""
+        """Narrow terminals show compact 8 columns; wide terminals show all 12 (#17)."""
         comp_root = tmp_path / "compartments"
         create_compartment("alpha", policy="untrusted", base_dir=comp_root)
 
@@ -389,7 +389,8 @@ class TestCompartmentInspectorUI:
         async with app_narrow.run_test(size=(80, 30)) as pilot:
             await pilot.pause()
             table = app_narrow.query_one("#compartments-table", DataTable)
-            assert len(table.columns) == 7
+            assert len(table.columns) == 8
+            assert "Disk" in [str(c.label) for c in table.columns.values()]
             assert app_narrow.screen.has_class("narrow")
 
         app_wide = CompartmentManagerApp(
@@ -402,5 +403,6 @@ class TestCompartmentInspectorUI:
         async with app_wide.run_test(size=(120, 35)) as pilot:
             await pilot.pause()
             table = app_wide.query_one("#compartments-table", DataTable)
-            assert len(table.columns) == 11
+            assert len(table.columns) == 12
+            assert "Disk" in [str(c.label) for c in table.columns.values()]
             assert not app_wide.screen.has_class("narrow")

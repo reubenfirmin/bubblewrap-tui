@@ -25,6 +25,7 @@ class CompartmentRowData:
     snapshots: list[InstanceSnapshot] = field(default_factory=list)
     net_cut: bool = False
     has_net_control: bool = False
+    disk_bytes: int | None = None
 
     @property
     def status(self) -> str:

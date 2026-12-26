@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import os
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 from textual import on, work
@@ -17,6 +15,7 @@ from bui.core.compartments import (
     reset_compartment,
     save_compartment,
 )
+from bui.core.fileutils import dir_usage
 from bui.core.model.bound_directory import BoundDirectory
 from bui.core.runtime import format_bytes
 from bui.manager.inspector_modals import AddMountModal
@@ -24,26 +23,8 @@ from bui.manager.modals import ConfirmActionModal
 from bui.manager.tabs.messages import InspectorStatus, RefreshRequested, RestartRequired
 
 if TYPE_CHECKING:
+    from pathlib import Path
     from bui.manager.app import CompartmentManagerApp
-
-
-def dir_usage(path: Path) -> tuple[int, int]:
-    """Return ``(total_bytes, file_count)`` for a directory without following symlinks."""
-    total_bytes = 0
-    file_count = 0
-    if not path.exists():
-        return 0, 0
-    for root, _dirs, files in os.walk(path, followlinks=False):
-        for name in files:
-            fp = Path(root) / name
-            try:
-                st = fp.lstat()
-                file_count += 1
-                if not fp.is_symlink():
-                    total_bytes += st.st_size
-            except OSError:
-                pass
-    return total_bytes, file_count
 
 
 class StorageTab(Vertical):

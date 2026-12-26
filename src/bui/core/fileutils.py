@@ -43,6 +43,40 @@ def sanitize_terminal_text(text: str, *, preserve_newlines: bool = False) -> str
     return _CTRL_ALL_RE.sub(" ", cleaned)
 
 
+def dir_usage(path: Path) -> tuple[int, int]:
+    """Return ``(total_bytes, file_count)`` for a directory without following symlinks.
+
+    Uses an iterative ``os.scandir()`` traversal so deep directory trees cannot
+    hit Python's recursion limit and symlink loops are never traversed.
+    """
+    if not path.exists():
+        return 0, 0
+    total_bytes = 0
+    file_count = 0
+    stack: list[str] = [os.fspath(path)]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_symlink():
+                            if not entry.is_dir(follow_symlinks=True):
+                                file_count += 1
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                        else:
+                            st = entry.stat(follow_symlinks=False)
+                            file_count += 1
+                            total_bytes += st.st_size
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return total_bytes, file_count
+
+
 def utc_now_iso() -> str:
     """Return current UTC timestamp in ISO-8601 format (second precision)."""
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
