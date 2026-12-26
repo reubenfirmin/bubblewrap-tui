@@ -1,0 +1,31 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "bubblewrap-tui"
+version = "0.6.7"
+description = "A terminal user interface and compartment manager for configuring and launching bubblewrap sandboxes"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.12"
+dependencies = [
+    "textual>=7.3.0",
+    "dpkt>=1.9.8",
+    "pyseccomp>=0.1.2",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.24",
+    "pytest-cov>=5.0",
+]
+
+[project.scripts]
+bui = "bui.cli:main"
+bui-launch = "bui.core.launch:main"
+bui-manager = "bui.manager.app:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/bui"]

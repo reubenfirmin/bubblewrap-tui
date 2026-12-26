@@ -5,7 +5,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from detection import (
+from bui.core.detection import (
     RuntimeDirError,
     detect_dbus_session,
     detect_display_server,
@@ -15,7 +15,7 @@ from detection import (
     is_path_covered,
     resolve_command_executable,
 )
-from model import BoundDirectory
+from bui.core.model import BoundDirectory
 
 
 class TestGetRuntimeDir:
@@ -76,7 +76,7 @@ class TestGetRuntimeDir:
 class TestDetectDisplayServer:
     """Test detect_display_server() function."""
 
-    @patch("detection.get_runtime_dir")
+    @patch("bui.core.detection.get_runtime_dir")
     def test_no_display_server(self, mock_runtime_dir, mock_env):
         """No display server when env vars unset."""
         mock_runtime_dir.return_value = Path("/run/user/1000")
@@ -85,8 +85,8 @@ class TestDetectDisplayServer:
         assert result.paths == []
         assert result.env_vars == []
 
-    @patch("detection.get_runtime_dir")
-    @patch("detection.Path.exists")
+    @patch("bui.core.detection.get_runtime_dir")
+    @patch("bui.core.detection.Path.exists")
     @patch.dict(
         "os.environ",
         {"WAYLAND_DISPLAY": "wayland-0"},
@@ -102,8 +102,8 @@ class TestDetectDisplayServer:
         assert "WAYLAND_DISPLAY" in result.env_vars
         assert "XDG_RUNTIME_DIR" in result.env_vars
 
-    @patch("detection.get_runtime_dir")
-    @patch("detection.Path.exists")
+    @patch("bui.core.detection.get_runtime_dir")
+    @patch("bui.core.detection.Path.exists")
     @patch.dict(
         "os.environ",
         {"WAYLAND_DISPLAY": "wayland-0"},
@@ -116,8 +116,8 @@ class TestDetectDisplayServer:
         result = detect_display_server()
         assert result.type is None
 
-    @patch("detection.get_runtime_dir")
-    @patch("detection.Path.exists")
+    @patch("bui.core.detection.get_runtime_dir")
+    @patch("bui.core.detection.Path.exists")
     @patch.dict("os.environ", {"DISPLAY": ":0"}, clear=True)
     def test_x11_detected(self, mock_exists, mock_runtime_dir):
         """X11 detected when socket exists."""
@@ -128,8 +128,8 @@ class TestDetectDisplayServer:
         assert "DISPLAY" in result.env_vars
         assert "/tmp/.X11-unix" in result.paths
 
-    @patch("detection.get_runtime_dir")
-    @patch("detection.Path.exists")
+    @patch("bui.core.detection.get_runtime_dir")
+    @patch("bui.core.detection.Path.exists")
     @patch.dict(
         "os.environ",
         {
@@ -147,8 +147,8 @@ class TestDetectDisplayServer:
         assert "DISPLAY" in result.env_vars
         assert "WAYLAND_DISPLAY" in result.env_vars
 
-    @patch("detection.get_runtime_dir")
-    @patch("detection.Path.exists")
+    @patch("bui.core.detection.get_runtime_dir")
+    @patch("bui.core.detection.Path.exists")
     @patch.dict(
         "os.environ",
         {"DISPLAY": ":0", "XAUTHORITY": "/home/user/.Xauthority"},
@@ -166,9 +166,9 @@ class TestDetectDisplayServer:
 class TestFindSslCertPaths:
     """Test find_ssl_cert_paths() function."""
 
-    @patch("detection.Path.exists")
-    @patch("detection.Path.resolve")
-    @patch("detection.Path.is_symlink")
+    @patch("bui.core.detection.Path.exists")
+    @patch("bui.core.detection.Path.resolve")
+    @patch("bui.core.detection.Path.is_symlink")
     def test_finds_existing_paths(self, mock_symlink, mock_resolve, mock_exists):
         """Returns only existing paths."""
         mock_exists.return_value = True
@@ -187,9 +187,9 @@ class TestFindSslCertPaths:
 class TestFindDnsPaths:
     """Test find_dns_paths() function."""
 
-    @patch("detection.Path.exists")
-    @patch("detection.Path.resolve")
-    @patch("detection.Path.is_symlink")
+    @patch("bui.core.detection.Path.exists")
+    @patch("bui.core.detection.Path.resolve")
+    @patch("bui.core.detection.Path.is_symlink")
     def test_includes_resolv_conf(self, mock_symlink, mock_resolve, mock_exists):
         """Includes /etc/resolv.conf when it exists."""
         mock_exists.return_value = True
@@ -208,16 +208,16 @@ class TestFindDnsPaths:
 class TestDetectDbusSession:
     """Test detect_dbus_session() function."""
 
-    @patch("detection.get_runtime_dir")
+    @patch("bui.core.detection.get_runtime_dir")
     def test_no_dbus_without_env(self, mock_runtime_dir, mock_env):
         """No D-Bus paths without relevant env vars."""
         mock_runtime_dir.return_value = Path("/run/user/1000")
-        with patch("detection.Path.exists", return_value=False):
+        with patch("bui.core.detection.Path.exists", return_value=False):
             paths = detect_dbus_session()
             assert paths == []
 
-    @patch("detection.get_runtime_dir")
-    @patch("detection.Path.exists")
+    @patch("bui.core.detection.get_runtime_dir")
+    @patch("bui.core.detection.Path.exists")
     def test_standard_bus_path(self, mock_exists, mock_runtime_dir):
         """Finds standard bus path in XDG_RUNTIME_DIR."""
         mock_runtime_dir.return_value = Path("/run/user/1000")
@@ -225,8 +225,8 @@ class TestDetectDbusSession:
         paths = detect_dbus_session()
         assert "/run/user/1000/bus" in paths
 
-    @patch("detection.get_runtime_dir")
-    @patch("detection.Path.exists")
+    @patch("bui.core.detection.get_runtime_dir")
+    @patch("bui.core.detection.Path.exists")
     @patch.dict(
         "os.environ",
         {"DBUS_SESSION_BUS_ADDRESS": "unix:path=/custom/socket"},
@@ -239,8 +239,8 @@ class TestDetectDbusSession:
         paths = detect_dbus_session()
         assert "/custom/socket" in paths
 
-    @patch("detection.get_runtime_dir")
-    @patch("detection.Path.exists")
+    @patch("bui.core.detection.get_runtime_dir")
+    @patch("bui.core.detection.Path.exists")
     @patch.dict(
         "os.environ",
         {"DBUS_SESSION_BUS_ADDRESS": "unix:path"},
@@ -254,8 +254,8 @@ class TestDetectDbusSession:
         paths = detect_dbus_session()
         assert isinstance(paths, list)
 
-    @patch("detection.get_runtime_dir")
-    @patch("detection.Path.exists")
+    @patch("bui.core.detection.get_runtime_dir")
+    @patch("bui.core.detection.Path.exists")
     @patch.dict(
         "os.environ",
         {"DBUS_SESSION_BUS_ADDRESS": "unix:path="},

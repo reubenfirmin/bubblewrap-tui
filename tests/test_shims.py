@@ -1,0 +1,269 @@
+"""Tests for host-binary and compartment-local CLI shims (T9)."""
+
+from __future__ import annotations
+
+import json
+import os
+import stat
+import subprocess
+import sys
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+from bui import cli
+from bui.core.compartments import create_compartment, destroy_compartment, load_compartment, save_compartment
+from bui.core.desktop import (
+    ShimError,
+    add_shim,
+    is_bui_shim,
+    list_shims,
+    remove_shim,
+    render_shim_script,
+    resolve_target_binary,
+    validate_shim_name,
+)
+
+
+class TestShimValidationAndResolution:
+    """Test name validation, binary resolution, and strict shell quoting."""
+
+    @pytest.mark.parametrize("bad", ["", "../evil", "a/b", "-flag", "bui", "bui-launch", "bui-manager", "a..b"])
+    def test_invalid_or_reserved_shim_names_rejected(self, bad):
+        with pytest.raises(ShimError):
+            validate_shim_name(bad)
+
+    def test_resolve_host_and_compartment_local_binaries(self, tmp_path):
+        comp_root = tmp_path / "compartments"
+        comp = create_compartment("ai", base_dir=comp_root)
+        comp_home = comp.get_home_dir(comp_root)
+
+        # 1. Explicit /home/sandbox/... path preserved verbatim
+        target, default_name = resolve_target_binary("/home/sandbox/.deno/bin/deno", compartment_home=comp_home)
+        assert target == "/home/sandbox/.deno/bin/deno"
+        assert default_name == "deno"
+
+        # 2. Binary inside compartment's host home dir maps to /home/sandbox/...
+        local_bin = comp_home / ".local" / "bin"
+        local_bin.mkdir(parents=True)
+        claude_bin = local_bin / "claude"
+        claude_bin.write_text("#!/bin/sh\n")
+        claude_bin.chmod(0o755)
+
+        target2, name2 = resolve_target_binary(str(claude_bin), compartment_home=comp_home)
+        assert target2 == "/home/sandbox/.local/bin/claude"
+        assert name2 == "claude"
+
+        # 3. Bare command name found inside compartment home when not on host PATH
+        target3, name3 = resolve_target_binary("claude", compartment_home=comp_home)
+        assert target3 == "/home/sandbox/.local/bin/claude"
+        assert name3 == "claude"
+
+        # 4. Host binary resolved cleanly
+        host_tool = tmp_path / "host_pi"
+        host_tool.write_text("#!/bin/sh\necho hi\n")
+        host_tool.chmod(0o755)
+        target4, name4 = resolve_target_binary(str(host_tool), compartment_home=comp_home)
+        assert target4 == str(host_tool.resolve())
+        assert name4 == "host_pi"
+
+    def test_render_shim_script_quotes_metacharacters_safely(self):
+        script = render_shim_script(
+            "work",
+            "/opt/My App/bin/tool's$(id)",
+            bind_cwd=True,
+            extra_binds=[Path("/tmp/dir with spaces")],
+            extra_env=["API_KEY=foo;rm -rf /"],
+        )
+        assert script.startswith("#!/bin/sh\n")
+        assert "# bui-managed-shim:" in script
+        assert "'/opt/My App/bin/tool'\"'\"'s$(id)'" in script
+        assert "'/tmp/dir with spaces'" in script
+        assert "'API_KEY=foo;rm -rf /'" in script
+        assert '"$@"' in script
+
+
+class TestShimExecutionCollisionAndCleanup:
+    """Test real shim execution, collision protection, and safe destroy cleanup."""
+
+    def test_generated_shim_executes_and_forwards_arguments_verbatim(self, tmp_path):
+        comp_root = tmp_path / "compartments"
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        create_compartment("dev", base_dir=comp_root)
+
+        # Host binary we're wrapping
+        host_bin = tmp_path / "my-agent"
+        host_bin.write_text("#!/bin/sh\n")
+        host_bin.chmod(0o755)
+
+        # Fake bui-launch that records exact argv as JSON
+        argv_out = tmp_path / "argv.json"
+        fake_launcher = tmp_path / "fake-bui-launch"
+        fake_launcher.write_text(
+            f"#!{sys.executable}\n"
+            "import json, pathlib, sys\n"
+            f"pathlib.Path({str(argv_out)!r}).write_text(json.dumps(sys.argv[1:]))\n"
+        )
+        fake_launcher.chmod(0o755)
+
+        shim = add_shim(
+            "dev",
+            str(host_bin),
+            shim_name="agent-sb",
+            bind_cwd=True,
+            extra_binds=[tmp_path / "extra"],
+            extra_env=["FOO=bar baz"],
+            launcher_bin=str(fake_launcher),
+            base_dir=comp_root,
+            bin_dir=bin_dir,
+        )
+
+        assert shim.path.is_file()
+        assert stat.S_IMODE(shim.path.stat().st_mode) == 0o755
+        assert is_bui_shim(shim.path)
+
+        # Run the actual generated POSIX shell script with tricky arguments
+        res = subprocess.run(
+            [str(shim.path), "--prompt", "hello world; $(echo nope)", "arg 2"],
+            capture_output=True,
+            text=True,
+        )
+        assert res.returncode == 0, res.stderr
+        recorded = json.loads(argv_out.read_text())
+        assert recorded == [
+            "dev",
+            "--bind-cwd",
+            "--bind",
+            str(tmp_path / "extra"),
+            "--bind-env",
+            "FOO=bar baz",
+            "--",
+            str(host_bin.resolve()),
+            "--prompt",
+            "hello world; $(echo nope)",
+            "arg 2",
+        ]
+
+    def test_collision_protection_and_force_override(self, tmp_path):
+        comp_root = tmp_path / "compartments"
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        create_compartment("dev", base_dir=comp_root)
+
+        host_bin = tmp_path / "pi"
+        host_bin.write_text("#!/bin/sh\n")
+        host_bin.chmod(0o755)
+
+        existing = bin_dir / "pi"
+        existing.write_text("#!/bin/sh\necho real-pi\n")
+        existing.chmod(0o755)
+
+        # Must refuse to overwrite unmanaged binary without --force
+        with pytest.raises(ShimError, match="Refusing to overwrite"):
+            add_shim("dev", str(host_bin), base_dir=comp_root, bin_dir=bin_dir)
+        assert "real-pi" in existing.read_text()
+
+        # With --force it succeeds, and subsequent updates to a bui-managed shim succeed without --force
+        add_shim("dev", str(host_bin), force=True, base_dir=comp_root, bin_dir=bin_dir)
+        assert is_bui_shim(existing)
+        add_shim("dev", str(host_bin), bind_cwd=False, base_dir=comp_root, bin_dir=bin_dir)
+        assert "--bind-cwd" not in existing.read_text()
+
+    def test_remove_and_destroy_refuse_to_delete_non_bui_binaries(self, tmp_path):
+        comp_root = tmp_path / "compartments"
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        comp = create_compartment("dev", base_dir=comp_root)
+
+        host_bin = tmp_path / "tool"
+        host_bin.write_text("#!/bin/sh\n")
+        host_bin.chmod(0o755)
+
+        managed = add_shim("dev", str(host_bin), shim_name="tool-sb", base_dir=comp_root, bin_dir=bin_dir)
+
+        # Plant an unrelated non-bui binary and inject its name into compartment metadata
+        foreign = bin_dir / "foreign-bin"
+        foreign.write_text("#!/bin/sh\necho keep-me\n")
+        foreign.chmod(0o755)
+
+        with pytest.raises(ShimError, match="Refusing to remove non-bui"):
+            remove_shim("foreign-bin", base_dir=comp_root, bin_dir=bin_dir)
+        assert foreign.exists()
+
+        comp = load_compartment("dev", base_dir=comp_root)
+        comp.launchers.shims.append("foreign-bin")
+        save_compartment(comp, base_dir=comp_root)
+
+        summary = destroy_compartment("dev", base_dir=comp_root, bin_dir=bin_dir)
+        assert not managed.path.exists()
+        assert str(managed.path) in summary["removed_shims"]
+        # Foreign non-bui binary must survive destroy!
+        assert foreign.exists()
+        assert str(foreign) not in summary["removed_shims"]
+
+
+class TestShimCLI:
+    """Test `bui shim add|list|remove` CLI."""
+
+    def test_shim_cli_flow(self, tmp_path, capsys):
+        comp_root = tmp_path / "compartments"
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        create_compartment("agents", base_dir=comp_root)
+
+        host_bin = tmp_path / "pi"
+        host_bin.write_text("#!/bin/sh\n")
+        host_bin.chmod(0o755)
+
+        cli.handle_shim_command(
+            ["add", "agents", str(host_bin), "--as", "pi-sb"],
+            base_dir=comp_root,
+            bin_dir=bin_dir,
+        )
+        assert "Created shim:" in capsys.readouterr().out
+
+        cli.handle_shim_command(["list", "agents", "--json"], bin_dir=bin_dir)
+        listed = json.loads(capsys.readouterr().out)
+        assert len(listed) == 1
+        assert listed[0]["name"] == "pi-sb"
+        assert listed[0]["compartment"] == "agents"
+        assert listed[0]["bind_cwd"] is True
+
+        cli.handle_shim_command(["remove", "pi-sb"], base_dir=comp_root, bin_dir=bin_dir)
+        assert "Removed:" in capsys.readouterr().out
+        assert list_shims(bin_dir=bin_dir) == []
+        assert load_compartment("agents", base_dir=comp_root).launchers.shims == []
+
+    def test_double_dash_preserves_shim_as_command(self):
+        with patch.object(sys, "argv", ["bui", "--", "shim"]):
+            parsed = cli.parse_args()
+            assert parsed.command == ["shim"]
+
+    def test_force_replaces_symlink_atomically_without_clobbering_target(self, tmp_path):
+        comp_root = tmp_path / "compartments"
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        create_compartment("agents", base_dir=comp_root)
+
+        host_bin = tmp_path / "pi"
+        host_bin.write_text("#!/bin/sh\n")
+        host_bin.chmod(0o755)
+
+        victim = tmp_path / "victim.txt"
+        victim.write_text("DO NOT OVERWRITE")
+        symlink_path = bin_dir / "pi-link"
+        symlink_path.symlink_to(victim)
+
+        add_shim(
+            "agents",
+            str(host_bin),
+            shim_name="pi-link",
+            force=True,
+            base_dir=comp_root,
+            bin_dir=bin_dir,
+        )
+        assert victim.read_text() == "DO NOT OVERWRITE"
+        assert not symlink_path.is_symlink()
+        assert is_bui_shim(symlink_path)

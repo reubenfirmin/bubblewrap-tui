@@ -12,9 +12,9 @@ import uuid
 
 import pytest
 
-from command_execution import execute_sandbox
-from profiles import Profile
-from virtual_files import create_virtual_files
+from bui.core.command_execution import execute_sandbox
+from bui.core.profiles import Profile
+from bui.core.virtual_files import create_virtual_files
 
 
 pytestmark = pytest.mark.skipif(
@@ -71,8 +71,8 @@ def test_offline_profile_blocks_host_listeners(
     def unexpected_pasta(*args, **kwargs):
         pytest.fail("A profile without active filters/audit must not launch pasta")
 
-    monkeypatch.setattr("net.execute_with_network_filter", unexpected_pasta)
-    monkeypatch.setattr("net.execute_with_audit", unexpected_pasta)
+    monkeypatch.setattr("bui.core.net.execute_with_network_filter", unexpected_pasta)
+    monkeypatch.setattr("bui.core.net.execute_with_audit", unexpected_pasta)
 
     results = []
 
@@ -90,7 +90,7 @@ def test_offline_profile_blocks_host_listeners(
             if seccomp_fd is not None:
                 os.close(seccomp_fd)
 
-    monkeypatch.setattr("command_execution._run_with_pty", run_without_terminal)
+    monkeypatch.setattr("bui.core.command_execution._run_with_pty", run_without_terminal)
     profile = Profile(tmp_path / "network.json")
 
     # Positive and negative controls run identical socket code through bwrap.

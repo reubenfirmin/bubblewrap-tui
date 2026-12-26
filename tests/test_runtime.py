@@ -1,0 +1,350 @@
+"""Tests for transient systemd user scopes, bwrap --info-fd fallback, and runtime registry (T6)."""
+
+from __future__ import annotations
+
+import json
+import os
+import stat
+import subprocess
+import sys
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+from bui.core.command_execution import execute_sandbox
+from bui.core.model import SandboxConfig
+from bui.core.runtime import (
+    RunningInstance,
+    find_scope_cgroup_path,
+    get_running_instances_for,
+    has_systemd_user_session,
+    is_instance_alive,
+    list_running_instances,
+    make_scope_unit_name,
+    parse_bwrap_info,
+    prepare_info_fd,
+    read_info_fd,
+    register_running_instance,
+    unregister_running_instance,
+    update_running_instance,
+    wrap_with_systemd_scope,
+)
+
+
+class TestSystemdScopeHelpers:
+    """Test transient scope unit naming, command wrapping, and cgroup discovery."""
+
+    def test_make_scope_unit_name(self):
+        assert make_scope_unit_name("antigravity", "a1b2c3d4") == "bui-antigravity-a1b2c3d4.scope"
+        assert make_scope_unit_name(None, "deadbeef") == "bui-adhoc-deadbeef.scope"
+        assert make_scope_unit_name("my/bad name!", "1234") == "bui-my-bad-name-1234.scope"
+
+    def test_wrap_with_systemd_scope(self):
+        wrapped = wrap_with_systemd_scope(
+            ["bwrap", "--ro-bind", "/usr", "/usr", "--", "bash"],
+            "bui-work-12345678.scope",
+            systemd_run_bin="/usr/bin/systemd-run",
+        )
+        assert wrapped[:6] == [
+            "/usr/bin/systemd-run",
+            "--user",
+            "--scope",
+            "--quiet",
+            "--collect",
+            "--unit=bui-work-12345678.scope",
+        ]
+        sep = wrapped.index("--")
+        assert wrapped[sep + 1 :] == ["bwrap", "--ro-bind", "/usr", "/usr", "--", "bash"]
+
+    def test_has_systemd_user_session_respects_disable_env(self, monkeypatch):
+        monkeypatch.setenv("BUI_DISABLE_SYSTEMD", "1")
+        assert has_systemd_user_session() is False
+
+    def test_has_systemd_user_session_checks_private_socket_and_systemctl(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.delenv("BUI_DISABLE_SYSTEMD", raising=False)
+        runtime_dir = tmp_path / "run"
+        runtime_dir.mkdir(mode=0o700)
+        (runtime_dir / "systemd").mkdir()
+        (runtime_dir / "systemd" / "private").write_text("")
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime_dir))
+
+        with patch("bui.core.runtime.scope.find_systemd_run", return_value="/usr/bin/systemd-run"), \
+             patch("bui.core.runtime.scope.shutil.which", return_value="/usr/bin/systemctl"), \
+             patch("bui.core.runtime.scope.subprocess.run", return_value=subprocess.CompletedProcess([], 0)):
+            assert has_systemd_user_session() is True
+
+        with patch("bui.core.runtime.scope.find_systemd_run", return_value="/usr/bin/systemd-run"), \
+             patch("bui.core.runtime.scope.shutil.which", return_value="/usr/bin/systemctl"), \
+             patch("bui.core.runtime.scope.subprocess.run", return_value=subprocess.CompletedProcess([], 1)):
+            assert has_systemd_user_session() is False
+
+    def test_find_scope_cgroup_path_from_proc_cgroup(self, tmp_path):
+        cgroup_root = tmp_path / "cgroup"
+        unit_rel = "user.slice/user-1000.slice/user@1000.service/app.slice/bui-work-abcd.scope"
+        unit_dir = cgroup_root / unit_rel
+        unit_dir.mkdir(parents=True)
+
+        proc_root = tmp_path / "proc"
+        (proc_root / "9999").mkdir(parents=True)
+        (proc_root / "9999" / "cgroup").write_text(f"0::/{unit_rel}\n")
+
+        found = find_scope_cgroup_path(
+            "bui-work-abcd.scope",
+            pid=9999,
+            cgroup_root=cgroup_root,
+            proc_root=proc_root,
+        )
+        assert found == unit_dir
+
+
+class TestBwrapInfoFdFallback:
+    """Test --info-fd injection and JSON parsing."""
+
+    def test_prepare_and_read_info_fd(self):
+        cmd, r_fd, w_fd = prepare_info_fd(["bwrap", "--unshare-pid", "--", "true"])
+        assert cmd[0] == "bwrap"
+        assert cmd[1] == "--info-fd"
+        assert cmd[2] == str(w_fd)
+        assert r_fd is not None and w_fd is not None
+
+        payload = json.dumps({
+            "child-pid": 4321,
+            "mnt-namespace": 4026532200,
+            "pid-namespace": 4026532201,
+            "net-namespace": 4026532202,
+        }).encode()
+        os.write(w_fd, payload)
+        os.close(w_fd)
+
+        parsed = read_info_fd(r_fd, timeout=1.0)
+        assert parsed["child-pid"] == 4321
+        assert parsed["mnt-namespace"] == 4026532200
+
+        # r_fd should be closed
+        with pytest.raises(OSError):
+            os.fstat(r_fd)
+
+    def test_prepare_info_fd_skips_non_bwrap(self):
+        cmd, r_fd, w_fd = prepare_info_fd(["pasta", "--config-net", "--", "sh"])
+        assert cmd == ["pasta", "--config-net", "--", "sh"]
+        assert r_fd is None and w_fd is None
+
+    def test_parse_bwrap_info_handles_invalid_json(self):
+        assert parse_bwrap_info(b"") == {}
+        assert parse_bwrap_info(b"not-json") == {}
+
+
+class TestRuntimeRegistry:
+    """Test runtime JSON persistence, liveness checks, and stale pruning."""
+
+    def test_register_update_unregister_and_permissions(self, tmp_path):
+        rdir = tmp_path / "running"
+        inst = RunningInstance(
+            instance_id="abcd1234",
+            compartment="antigravity",
+            command=["/opt/antigravity/app"],
+            root_pid=os.getpid(),
+            systemd_unit="bui-antigravity-abcd1234.scope",
+            network_mode="filter",
+            bound_dirs=[{"path": "/home/u/proj", "readonly": False}],
+        )
+
+        record_path = register_running_instance(inst, running_dir=rdir)
+        assert record_path.exists()
+        assert stat.S_IMODE(rdir.stat().st_mode) == 0o700
+        assert stat.S_IMODE(record_path.stat().st_mode) == 0o600
+
+        inst.child_pid = os.getpid()
+        inst.namespaces = {"mnt": 111, "pid": 222}
+        update_running_instance(inst, running_dir=rdir)
+
+        reloaded = RunningInstance.from_dict(json.loads(record_path.read_text()))
+        assert reloaded.compartment == "antigravity"
+        assert reloaded.child_pid == os.getpid()
+        assert reloaded.namespaces == {"mnt": 111, "pid": 222}
+
+        unregister_running_instance("abcd1234", running_dir=rdir)
+        assert not record_path.exists()
+
+    def test_liveness_prefers_cgroup_procs(self, tmp_path):
+        cg_dir = tmp_path / "bui-work-1111.scope"
+        cg_dir.mkdir()
+        procs = cg_dir / "cgroup.procs"
+        procs.write_text("12345\n12346\n")
+
+        inst = RunningInstance(
+            instance_id="1111",
+            compartment="work",
+            command=["bash"],
+            root_pid=99999999,  # non-existent PID, but cgroup still has live procs
+            cgroup_path=str(cg_dir),
+        )
+        assert is_instance_alive(inst) is True
+
+        procs.write_text("")
+        assert is_instance_alive(inst) is False
+
+        procs.unlink()
+        cg_dir.rmdir()
+        assert is_instance_alive(inst) is False
+
+    def test_list_prunes_stale_and_corrupt_entries(self, tmp_path):
+        rdir = tmp_path / "running"
+        live_inst = RunningInstance(
+            instance_id="live0001",
+            compartment="pi",
+            command=["pi"],
+            root_pid=os.getpid(),
+        )
+        dead_inst = RunningInstance(
+            instance_id="dead0002",
+            compartment="old",
+            command=["bash"],
+            root_pid=99999999,
+        )
+        register_running_instance(live_inst, running_dir=rdir)
+        register_running_instance(dead_inst, running_dir=rdir)
+        corrupt_file = rdir / "corrupt.json"
+        corrupt_file.write_text("{broken")
+
+        live = list_running_instances(prune_stale=True, running_dir=rdir)
+        assert [i.instance_id for i in live] == ["live0001"]
+        assert not (rdir / "dead0002.json").exists()
+        assert not corrupt_file.exists()
+
+        # Lookup by compartment name or instance_id
+        assert len(get_running_instances_for("pi", running_dir=rdir)) == 1
+        assert len(get_running_instances_for("live0001", running_dir=rdir)) == 1
+        assert get_running_instances_for("nonexistent", running_dir=rdir) == []
+
+
+class TestExecuteSandboxRuntimeIntegration:
+    """Verify execute_sandbox wires both systemd-scope and --info-fd fallback paths."""
+
+    def test_systemd_scope_path_registers_and_cleans_up_on_foreground_exit(
+        self, minimal_config, tmp_path
+    ):
+        rdir = tmp_path / "running"
+        cg_dir = tmp_path / "fake.scope"
+        cg_dir.mkdir()
+        (cg_dir / "cgroup.procs").write_text(f"{os.getpid()}\n")
+
+        captured_cmds: list[list[str]] = []
+        seen_during_run: list[list[RunningInstance]] = []
+
+        def fake_run_without_pty(cmd, seccomp_fd=None, extra_pass_fds=(), on_spawn=None):
+            captured_cmds.append(cmd)
+            if on_spawn:
+                on_spawn(os.getpid())
+            seen_during_run.append(list_running_instances(running_dir=rdir))
+            return 0
+
+        with patch("bui.core.runtime.has_systemd_user_session", return_value=True), \
+             patch("bui.core.runtime.scope.find_systemd_run", return_value="/usr/bin/systemd-run"), \
+             patch("bui.core.runtime.find_scope_cgroup_path", return_value=cg_dir), \
+             patch("bui.core.runtime.registry.get_running_dir", return_value=rdir), \
+             patch("bui.core.command_execution._run_without_pty", side_effect=fake_run_without_pty), \
+             patch("bui.core.commandoutput.print_execution_header"):
+            with pytest.raises(SystemExit) as exc:
+                execute_sandbox(
+                    minimal_config,
+                    None,
+                    lambda cfg, files: cfg.build_command(files),
+                    "work",
+                    [],
+                    None,
+                    use_pty=False,
+                )
+
+        assert exc.value.code == 0
+        # Command was wrapped in systemd-run --user --scope
+        assert captured_cmds[0][0] == "/usr/bin/systemd-run"
+        assert "--scope" in captured_cmds[0]
+        assert any(a.startswith("--unit=bui-work-") and a.endswith(".scope") for a in captured_cmds[0])
+
+        # Record existed while running with cgroup_path populated
+        assert len(seen_during_run[0]) == 1
+        assert seen_during_run[0][0].compartment == "work"
+        assert seen_during_run[0][0].cgroup_path == str(cg_dir)
+
+        # Record cleaned up automatically after foreground exit
+        assert list(rdir.glob("*.json")) == []
+
+    def test_detached_launch_keeps_runtime_record(self, minimal_config, tmp_path):
+        rdir = tmp_path / "running"
+        cg_dir = tmp_path / "det.scope"
+        cg_dir.mkdir()
+        (cg_dir / "cgroup.procs").write_text(f"{os.getpid()}\n")
+
+        def fake_detached(cmd, seccomp_fd=None, extra_pass_fds=(), on_spawn=None):
+            if on_spawn:
+                on_spawn(os.getpid())
+            return 0
+
+        with patch("bui.core.runtime.has_systemd_user_session", return_value=True), \
+             patch("bui.core.runtime.scope.find_systemd_run", return_value="/usr/bin/systemd-run"), \
+             patch("bui.core.runtime.find_scope_cgroup_path", return_value=cg_dir), \
+             patch("bui.core.runtime.registry.get_running_dir", return_value=rdir), \
+             patch("bui.core.command_execution._run_detached", side_effect=fake_detached):
+            with pytest.raises(SystemExit) as exc:
+                execute_sandbox(
+                    minimal_config,
+                    None,
+                    lambda cfg, files: cfg.build_command(files),
+                    "chrome",
+                    [],
+                    None,
+                    detach=True,
+                )
+
+        assert exc.value.code == 0
+        live = list_running_instances(running_dir=rdir)
+        assert len(live) == 1
+        assert live[0].compartment == "chrome"
+        assert live[0].detached is True
+
+    def test_fallback_without_systemd_uses_bwrap_info_fd(self, minimal_config, tmp_path):
+        rdir = tmp_path / "running"
+        seen_after_info: list[list[RunningInstance]] = []
+
+        def fake_run_without_pty(cmd, seccomp_fd=None, extra_pass_fds=(), on_spawn=None):
+            assert cmd[0] == "bwrap"
+            assert cmd[1] == "--info-fd"
+            info_w_fd = int(cmd[2])
+            # Simulate bwrap writing JSON to --info-fd and closing it
+            os.write(
+                info_w_fd,
+                json.dumps({"child-pid": os.getpid(), "pid-namespace": 987654}).encode(),
+            )
+            for fd in extra_pass_fds:
+                os.close(fd)
+            if on_spawn:
+                on_spawn(os.getpid())
+            seen_after_info.append(list_running_instances(running_dir=rdir))
+            return 0
+
+        with patch("bui.core.runtime.has_systemd_user_session", return_value=False), \
+             patch("bui.core.runtime.registry.get_running_dir", return_value=rdir), \
+             patch("bui.core.command_execution._run_without_pty", side_effect=fake_run_without_pty), \
+             patch("bui.core.commandoutput.print_execution_header"):
+            with pytest.raises(SystemExit) as exc:
+                execute_sandbox(
+                    minimal_config,
+                    None,
+                    lambda cfg, files: cfg.build_command(files),
+                    "pi",
+                    [],
+                    None,
+                    use_pty=False,
+                )
+
+        assert exc.value.code == 0
+        assert len(seen_after_info[0]) == 1
+        rec = seen_after_info[0][0]
+        assert rec.systemd_unit is None
+        assert rec.child_pid == os.getpid()
+        assert rec.namespaces == {"pid": 987654}
+        assert list(rdir.glob("*.json")) == []

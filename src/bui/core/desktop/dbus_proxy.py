@@ -1,0 +1,333 @@
+"""Filtered D-Bus proxy management via ``xdg-dbus-proxy``.
+
+Binding the raw host session bus (``/run/user/$UID/bus``) into a sandbox lets
+sandboxed code call ``org.freedesktop.systemd1`` (``StartTransientUnit``) or
+desktop services to execute arbitrary unsandboxed commands on the host.
+
+This module spawns a per-sandbox ``xdg-dbus-proxy --filter`` instance that
+exposes only safe, explicitly allowed D-Bus interfaces (XDG portals,
+notifications, and status-notifier tray icons by default) on a private socket
+and ties the proxy's lifetime to the sandbox via ``--fd=FD``.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from bui.core.detection import detect_dbus_session, format_package_install_hint, get_runtime_dir
+
+log = logging.getLogger(__name__)
+
+# Safe default D-Bus bus names allowed to talk to when filtered D-Bus is enabled.
+# Explicitly excludes org.freedesktop.systemd1, org.gnome.Terminal, Flatpak, dconf, etc.
+DEFAULT_DBUS_TALK: tuple[str, ...] = (
+    "org.freedesktop.portal.*",
+    "org.freedesktop.Notifications",
+    "org.kde.StatusNotifierWatcher",
+    "org.freedesktop.StatusNotifierWatcher",
+)
+
+# Valid D-Bus well-known name or prefix wildcard (e.g., org.freedesktop.portal.*)
+_DBUS_NAME_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_-]*(\.[a-zA-Z_][a-zA-Z0-9_-]*)+(\.\*)?$")
+
+
+class DBusProxyError(Exception):
+    """Raised when xdg-dbus-proxy cannot be configured or started."""
+
+
+def find_dbus_proxy() -> str | None:
+    """Return path to ``xdg-dbus-proxy`` binary, or None if not installed."""
+    return shutil.which("xdg-dbus-proxy")
+
+
+def check_dbus_proxy() -> bool:
+    """Return True if ``xdg-dbus-proxy`` is available."""
+    return find_dbus_proxy() is not None
+
+
+def get_dbus_proxy_install_instructions() -> str:
+    """Return distro-appropriate install instructions for ``xdg-dbus-proxy``."""
+    return format_package_install_hint("xdg-dbus-proxy")
+
+
+def validate_dbus_name(name: str) -> str:
+    """Validate a D-Bus well-known name or wildcard prefix."""
+    if not isinstance(name, str):
+        raise DBusProxyError(f"Invalid D-Bus bus name: {name!r}")
+    stripped = name.strip()
+    if not stripped or not _DBUS_NAME_RE.match(stripped):
+        raise DBusProxyError(
+            f"Invalid D-Bus bus name {name!r}: expected dotted name like "
+            "'org.freedesktop.Notifications' or 'org.freedesktop.portal.*'."
+        )
+    return stripped
+
+
+def get_upstream_dbus_address() -> tuple[str, str]:
+    """Return ``(upstream_address, sandbox_socket_path)`` for the host session bus.
+
+    Raises:
+        DBusProxyError: If no usable host session D-Bus socket is found.
+    """
+    dbus_paths = detect_dbus_session()
+    if not dbus_paths:
+        raise DBusProxyError(
+            "D-Bus access enabled but no host D-Bus session socket found. "
+            "Check that $XDG_RUNTIME_DIR/bus exists or $DBUS_SESSION_BUS_ADDRESS is valid."
+        )
+
+    socket_path = dbus_paths[0]
+    env_addr = os.environ.get("DBUS_SESSION_BUS_ADDRESS", "")
+    if env_addr.startswith("unix:path="):
+        upstream_addr = env_addr
+    else:
+        upstream_addr = f"unix:path={socket_path}"
+
+    return upstream_addr, socket_path
+
+
+def get_effective_talk_names(extra_talk: list[str] | None = None) -> list[str]:
+    """Combine safe default talk rules with any user/compartment additions."""
+    result: list[str] = list(DEFAULT_DBUS_TALK)
+    for name in extra_talk or []:
+        validated = validate_dbus_name(name)
+        if validated not in result:
+            result.append(validated)
+    return result
+
+
+def build_dbus_proxy_args(
+    upstream_address: str,
+    proxy_socket_path: Path | str,
+    *,
+    talk: list[str] | None = None,
+    own: list[str] | None = None,
+    see: list[str] | None = None,
+    sync_fd: int | None = None,
+    proxy_bin: str | None = None,
+    include_defaults: bool = True,
+) -> list[str]:
+    """Build the command-line arguments for ``xdg-dbus-proxy``.
+
+    Args:
+        upstream_address: Host session D-Bus address (e.g. ``unix:path=/run/user/1000/bus``)
+        proxy_socket_path: Path where the filtered proxy socket will be created
+        talk: Additional D-Bus names allowed with ``--talk=``
+        own: D-Bus names allowed with ``--own=``
+        see: D-Bus names allowed with ``--see=``
+        sync_fd: Optional read-end FD passed via ``--fd=FD`` so the proxy exits
+            automatically when the write end is closed
+        proxy_bin: Optional explicit path to ``xdg-dbus-proxy``
+        include_defaults: Whether to include ``DEFAULT_DBUS_TALK`` rules
+
+    Returns:
+        Argument list suitable for ``subprocess.Popen``.
+    """
+    binary = proxy_bin or find_dbus_proxy()
+    if not binary:
+        raise DBusProxyError(
+            "xdg-dbus-proxy is required for filtered D-Bus access. "
+            f"Install with: {get_dbus_proxy_install_instructions()}"
+        )
+
+    if include_defaults:
+        talk_names = get_effective_talk_names(talk)
+    else:
+        talk_names = [validate_dbus_name(n) for n in (talk or [])]
+    own_names = [validate_dbus_name(n) for n in (own or [])]
+    see_names = [validate_dbus_name(n) for n in (see or [])]
+
+    args = [
+        binary,
+        upstream_address,
+        str(proxy_socket_path),
+        "--filter",
+    ]
+    for name in talk_names:
+        args.append(f"--talk={name}")
+    for name in own_names:
+        args.append(f"--own={name}")
+    for name in see_names:
+        args.append(f"--see={name}")
+    if sync_fd is not None:
+        args.append(f"--fd={sync_fd}")
+
+    return args
+
+
+def _create_proxy_dir() -> Path:
+    """Create a private 0o700 directory for the per-sandbox proxy socket."""
+    suffix = uuid.uuid4().hex[:10]
+    try:
+        runtime_dir = get_runtime_dir()
+        base = runtime_dir / "bui"
+        base.mkdir(parents=True, exist_ok=True, mode=0o700)
+        proxy_dir = base / f"dbus-{suffix}"
+        proxy_dir.mkdir(mode=0o700)
+        return proxy_dir
+    except Exception:
+        # Fallback to private /tmp dir if XDG_RUNTIME_DIR isn't available/writable
+        return Path(tempfile.mkdtemp(prefix="bui-dbus-"))
+
+
+@dataclass
+class DBusProxySession:
+    """Running ``xdg-dbus-proxy`` instance tied to a sandbox's lifetime."""
+
+    proxy_dir: Path
+    socket_path: Path
+    sandbox_socket_path: str
+    process: subprocess.Popen[bytes]
+    hold_fd: int | None = None
+    talk: list[str] = field(default_factory=list)
+    own: list[str] = field(default_factory=list)
+    see: list[str] = field(default_factory=list)
+    _handed_over: bool = False
+
+    @classmethod
+    def start(
+        cls,
+        *,
+        talk: list[str] | None = None,
+        own: list[str] | None = None,
+        see: list[str] | None = None,
+        startup_timeout: float = 3.0,
+    ) -> DBusProxySession:
+        """Spawn a filtered ``xdg-dbus-proxy`` and wait until its socket is ready."""
+        upstream_address, sandbox_socket_path = get_upstream_dbus_address()
+        proxy_dir = _create_proxy_dir()
+        socket_path = proxy_dir / "bus"
+
+        r_fd, w_fd = os.pipe()
+        os.set_inheritable(r_fd, True)
+        os.set_inheritable(w_fd, False)
+
+        try:
+            cmd = build_dbus_proxy_args(
+                upstream_address,
+                socket_path,
+                talk=talk,
+                own=own,
+                see=see,
+                sync_fd=r_fd,
+            )
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+                pass_fds=(r_fd,),
+            )
+        except Exception:
+            os.close(r_fd)
+            os.close(w_fd)
+            shutil.rmtree(proxy_dir, ignore_errors=True)
+            raise
+        finally:
+            # Parent no longer needs the read end once spawned
+            try:
+                os.close(r_fd)
+            except OSError:
+                pass
+
+        # Wait for xdg-dbus-proxy to create the listening socket
+        deadline = time.monotonic() + startup_timeout
+        while not socket_path.exists():
+            rc = proc.poll()
+            if rc is not None:
+                stderr_text = ""
+                if proc.stderr:
+                    stderr_text = proc.stderr.read().decode(errors="replace").strip()
+                try:
+                    os.close(w_fd)
+                except OSError:
+                    pass
+                shutil.rmtree(proxy_dir, ignore_errors=True)
+                raise DBusProxyError(
+                    f"xdg-dbus-proxy exited early (code {rc})"
+                    + (f": {stderr_text}" if stderr_text else "")
+                )
+            if time.monotonic() >= deadline:
+                try:
+                    os.close(w_fd)
+                except OSError:
+                    pass
+                proc.terminate()
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                shutil.rmtree(proxy_dir, ignore_errors=True)
+                raise DBusProxyError(
+                    f"Timed out waiting for xdg-dbus-proxy socket at {socket_path}"
+                )
+            time.sleep(0.02)
+
+        return cls(
+            proxy_dir=proxy_dir,
+            socket_path=socket_path,
+            sandbox_socket_path=sandbox_socket_path,
+            process=proc,
+            hold_fd=w_fd,
+            talk=get_effective_talk_names(talk),
+            own=list(own or []),
+            see=list(see or []),
+        )
+
+    def detach_handover(self) -> int | None:
+        """Prepare ``hold_fd`` for inheritance by a detached sandbox child.
+
+        Marks ``hold_fd`` inheritable so the detached process keeps the pipe
+        open until it exits, at which point ``xdg-dbus-proxy`` exits on its own.
+        The caller must close the returned FD in the parent after ``Popen``.
+        """
+        if self.hold_fd is None:
+            return None
+        fd = self.hold_fd
+        os.set_inheritable(fd, True)
+        self.hold_fd = None
+        self._handed_over = True
+        return fd
+
+    def stop(self) -> None:
+        """Close the sync pipe so ``xdg-dbus-proxy`` exits cleanly, and remove temp dir."""
+        if self._handed_over:
+            # Detached sandbox now owns the lifecycle FD; do not kill the proxy or delete its socket.
+            return
+
+        if self.hold_fd is not None:
+            try:
+                os.close(self.hold_fd)
+            except OSError:
+                pass
+            self.hold_fd = None
+
+        if self.process.poll() is None:
+            try:
+                self.process.wait(timeout=1.5)
+            except subprocess.TimeoutExpired:
+                self.process.terminate()
+                try:
+                    self.process.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    self.process.kill()
+                    self.process.wait()
+
+        if self.process.stderr:
+            try:
+                self.process.stderr.close()
+            except OSError:
+                pass
+
+        shutil.rmtree(self.proxy_dir, ignore_errors=True)

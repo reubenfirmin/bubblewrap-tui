@@ -1,0 +1,324 @@
+/* Styles for bui Compartment Manager TUI */
+
+Screen {
+    background: $surface;
+}
+
+#summary-bar {
+    height: 3;
+    padding: 1 2;
+    background: $boost;
+    color: $text;
+    border-bottom: solid $primary-darken-2;
+}
+
+#compartments-table {
+    height: 1fr;
+    margin: 1 2 0 2;
+    border: solid $primary-darken-2;
+}
+
+#empty-state {
+    height: 1fr;
+    content-align: center middle;
+    color: $text-muted;
+    margin: 1 2 0 2;
+    border: dashed $primary-darken-2;
+}
+
+#action-bar {
+    height: auto;
+    margin: 1 2 0 2;
+    align: left middle;
+}
+
+#action-bar Button {
+    margin-right: 1;
+    min-width: 8;
+}
+
+#action-spacer {
+    width: 1fr;
+}
+
+#action-divider {
+    width: auto;
+    padding: 1 1 0 0;
+    color: $surface-lighten-2;
+}
+
+#btn-destroy {
+    margin-right: 0;
+}
+
+.launch-modal {
+    width: 82;
+    max-width: 94%;
+    height: 28;
+    max-height: 90%;
+}
+
+#launch-suggestions {
+    height: 1fr;
+    min-height: 6;
+    margin-top: 1;
+    border: solid $primary-darken-2;
+}
+
+#launch-suggest-hint {
+    height: 1;
+    color: $text-muted;
+}
+
+#status-bar {
+    height: auto;
+    min-height: 1;
+    max-height: 4;
+    margin: 1 2 0 2;
+    color: $accent;
+}
+
+/* Modal dialogs */
+ModalScreen {
+    align: center middle;
+}
+
+.manager-modal {
+    width: 68;
+    max-width: 90%;
+    height: auto;
+    max-height: 90%;
+    padding: 1 2;
+    background: $surface;
+    border: thick $primary;
+}
+
+.modal-scroll {
+    height: auto;
+}
+
+.modal-label-first {
+    color: $text-muted;
+}
+
+.modal-two-col {
+    height: auto;
+    width: 100%;
+}
+
+.modal-col {
+    width: 1fr;
+    height: auto;
+    margin-right: 1;
+}
+
+.modal-col:last-child {
+    margin-right: 0;
+}
+
+.modal-mount-row {
+    height: auto;
+    width: 100%;
+    align: left middle;
+}
+
+.modal-mount-row Input {
+    width: 1fr;
+    margin-right: 1;
+}
+
+.modal-mount-row Checkbox {
+    width: auto;
+}
+
+.modal-title {
+    text-style: bold;
+    color: $text;
+    margin-bottom: 1;
+}
+
+.modal-label {
+    margin-top: 1;
+    color: $text-muted;
+}
+
+.modal-error {
+    color: $error;
+    height: auto;
+    margin-top: 1;
+}
+
+.modal-buttons {
+    height: auto;
+    margin-top: 1;
+    align: right middle;
+}
+
+.modal-buttons Button {
+    margin-left: 1;
+}
+
+.modal-row {
+    height: auto;
+    margin-top: 1;
+}
+
+.hidden {
+    display: none;
+}
+
+/* Compartment Inspector Screen (T11) */
+#inspector-header {
+    height: auto;
+    padding: 1 2;
+    background: $boost;
+    border-bottom: solid $primary-darken-2;
+}
+
+#restart-banner {
+    height: 3;
+    padding: 0 2;
+    margin: 1 2 0 2;
+    background: $warning-darken-3;
+    border: solid $warning;
+    align: left middle;
+}
+
+#restart-banner Button {
+    height: 1;
+    min-height: 1;
+    border: none;
+}
+
+#restart-banner-text {
+    width: 1fr;
+    color: $warning-lighten-2;
+    text-style: bold;
+}
+
+#inspector-tabs {
+    height: 1fr;
+    margin: 1 2 0 2;
+}
+
+ProcessesTab, NetworkTab, AppsTab, StorageTab, SecretsTab, PolicyTab {
+    height: 1fr;
+}
+
+#proc-table, #dns-log-table, #launchers-table, #mounts-table, #secrets-table {
+    height: 1fr;
+    border: solid $primary-darken-2;
+}
+
+#proc-empty, #dns-log-empty, #launchers-empty {
+    height: 1fr;
+    content-align: center middle;
+    color: $text-muted;
+}
+
+#net-summary {
+    height: auto;
+    padding: 0 2;
+    margin-bottom: 1;
+    background: $boost;
+    border: solid $primary-darken-2;
+}
+
+#net-summary.net-cut-active {
+    background: $error-darken-3;
+    border: solid $error;
+}
+
+#ports-bar {
+    height: auto;
+    margin-bottom: 1;
+    align: left middle;
+}
+
+#ports-header {
+    width: 1fr;
+    color: $text-muted;
+    text-style: bold;
+    padding: 0 1;
+}
+
+#ports-bar Button {
+    height: 1;
+    min-height: 1;
+    border: none;
+    margin-left: 1;
+}
+
+#ports-table {
+    height: auto;
+    max-height: 8;
+    margin-bottom: 1;
+    border: solid $primary-darken-2;
+}
+
+#net-actions Checkbox {
+    margin-right: 1;
+}
+
+#home-usage, #secrets-hint {
+    height: auto;
+    padding: 0 1 1 1;
+    color: $text;
+}
+
+#secret-value-row {
+    height: auto;
+    width: 100%;
+}
+
+#secret-value-row Input {
+    width: 1fr;
+}
+
+#secret-reveal-btn {
+    width: 8;
+    min-width: 8;
+    margin-left: 1;
+}
+
+#policy-form-scroll {
+    height: 1fr;
+    padding: 0 1;
+}
+
+.inspector-actions {
+    height: auto;
+    margin-top: 1;
+    align: left middle;
+}
+
+.inspector-actions Button {
+    margin-right: 1;
+}
+
+#inspector-status {
+    height: auto;
+    min-height: 1;
+    max-height: 4;
+    margin: 0 2 1 2;
+    color: $accent;
+}
+
+.picker-modal {
+    width: 80;
+    height: 24;
+}
+
+#host-apps-table {
+    height: 1fr;
+    margin-top: 1;
+}
+
+.policy-editor-modal {
+    width: 90%;
+    height: 90%;
+}
+
+#policy-editor-scroll {
+    height: 1fr;
+}

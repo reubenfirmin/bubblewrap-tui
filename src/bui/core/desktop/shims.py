@@ -1,0 +1,334 @@
+"""Host-binary and compartment-local CLI shim management (`~/.local/bin`)."""
+
+from __future__ import annotations
+
+import os
+import re
+import shlex
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from bui.core.compartments import (
+    CompartmentError,
+    load_compartment,
+    save_compartment,
+)
+from bui.core.fileutils import write_file_atomic
+
+BUI_BIN_DIR = Path.home() / ".local" / "bin"
+SHIM_MARKER_PREFIX = "# bui-managed-shim:"
+
+_SHIM_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._+-]{0,127}$")
+_RESERVED_SHIM_NAMES = {"bui", "bui-launch", "bui-manager"}
+
+
+class ShimError(Exception):
+    """Raised when creating, inspecting, or removing a CLI shim fails."""
+
+
+@dataclass
+class ManagedShim:
+    """Metadata for a bui-managed CLI shim in ``~/.local/bin``."""
+
+    name: str
+    path: Path
+    compartment: str
+    target_binary: str
+    bind_cwd: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "path": str(self.path),
+            "compartment": self.compartment,
+            "target_binary": self.target_binary,
+            "bind_cwd": self.bind_cwd,
+        }
+
+
+def validate_shim_name(name: str) -> str:
+    """Validate a CLI shim filename."""
+    if not isinstance(name, str) or not _SHIM_NAME_RE.match(name) or ".." in name:
+        raise ShimError(
+            f"Invalid shim name {name!r}: must start with alphanumeric and contain "
+            "only letters, digits, '.', '_', '+', or '-'."
+        )
+    if name in _RESERVED_SHIM_NAMES:
+        raise ShimError(f"Cannot overwrite reserved bui executable name {name!r}")
+    return name
+
+
+def is_bui_shim(path: Path) -> bool:
+    """Return True if ``path`` is a regular text script carrying the bui shim marker."""
+    if not path.exists() or path.is_dir():
+        return False
+    try:
+        with path.open("rb") as f:
+            head = f.read(512)
+        text = head.decode("utf-8", errors="ignore")
+    except OSError:
+        return False
+    return SHIM_MARKER_PREFIX in text
+
+
+def _parse_shim_metadata(path: Path) -> ManagedShim | None:
+    """Parse compartment and target info from a bui-managed shim script."""
+    if not is_bui_shim(path):
+        return None
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+
+    meta: dict[str, str] = {}
+    for line in lines:
+        if line.startswith(SHIM_MARKER_PREFIX):
+            rest = line[len(SHIM_MARKER_PREFIX) :].strip()
+            for part in shlex.split(rest):
+                if "=" in part:
+                    k, v = part.split("=", 1)
+                    meta[k] = v
+            break
+
+    compartment = meta.get("compartment")
+    if not compartment:
+        return None
+
+    return ManagedShim(
+        name=path.name,
+        path=path,
+        compartment=compartment,
+        target_binary=meta.get("target", ""),
+        bind_cwd=meta.get("bind_cwd", "true").lower() == "true",
+    )
+
+
+def resolve_target_binary(
+    binary_spec: str,
+    *,
+    compartment_home: Path | None = None,
+    bin_dir: Path | None = None,
+) -> tuple[str, str]:
+    """Resolve ``binary_spec`` to ``(sandbox_exec_path, default_shim_name)``.
+
+    Supports:
+    - Sandbox-local paths (e.g. ``/home/sandbox/.local/bin/claude``)
+    - Explicit host paths (e.g. ``/usr/bin/pi``, ``/opt/tool/bin/tool``)
+    - Bare command names resolved on host ``PATH`` (skipping an existing shim in
+      ``bin_dir`` if possible so wrapping e.g. ``pi`` resolves the real binary)
+    - Bare command names installed inside ``compartment_home`` (``.local/bin``,
+      ``.deno/bin``, ``.cargo/bin``, ``.npm-global/bin``)
+    """
+    if not binary_spec or not binary_spec.strip():
+        raise ShimError("Binary path or name cannot be empty")
+
+    spec = binary_spec.strip()
+
+    # 1. Explicit sandbox-local path under /home/sandbox/ (or /root/)
+    if spec.startswith("/home/sandbox/") or spec.startswith("/root/"):
+        return spec, Path(spec).name
+
+    # 2. Explicit host path containing a slash
+    if "/" in spec:
+        p = Path(spec).expanduser()
+        if not p.exists():
+            raise ShimError(f"Binary not found: {p}")
+        resolved = p.resolve()
+        # If the user passed a path inside the compartment's host home dir, map to /home/sandbox/...
+        if compartment_home is not None and compartment_home.exists():
+            try:
+                rel = resolved.relative_to(compartment_home.resolve())
+                return f"/home/sandbox/{rel}", resolved.name
+            except ValueError:
+                pass
+        if not os.access(resolved, os.X_OK):
+            raise ShimError(f"Path is not executable: {resolved}")
+        return str(resolved), p.name
+
+    # 3. Bare command name: resolve on host PATH (skipping bui shims in bin_dir)
+    path_env = os.environ.get("PATH", "")
+    resolved_host: Path | None = None
+    for dir_str in path_env.split(os.pathsep):
+        if not dir_str:
+            continue
+        candidate = Path(dir_str) / spec
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            if bin_dir is not None:
+                try:
+                    if candidate.resolve().parent == bin_dir.resolve() and is_bui_shim(candidate):
+                        continue
+                except OSError:
+                    pass
+            elif is_bui_shim(candidate):
+                continue
+            resolved_host = candidate.resolve()
+            break
+
+    if resolved_host is not None:
+        return str(resolved_host), spec
+
+    # 4. Bare command name installed inside the compartment's home directory
+    if compartment_home is not None and compartment_home.exists():
+        for subdir in (".local/bin", ".deno/bin", ".cargo/bin", ".npm-global/bin", "bin"):
+            candidate = compartment_home / subdir / spec
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return f"/home/sandbox/{subdir}/{spec}", spec
+
+    raise ShimError(f"Executable {spec!r} not found on host PATH or in compartment home")
+
+
+def render_shim_script(
+    compartment: str,
+    target_binary: str,
+    *,
+    bind_cwd: bool = True,
+    extra_binds: list[Path] | None = None,
+    extra_env: list[str] | None = None,
+    launcher_bin: str = "bui-launch",
+) -> str:
+    """Render the POSIX ``/bin/sh`` shim wrapper script with strict shell quoting."""
+    parts: list[str] = [shlex.quote(launcher_bin), shlex.quote(compartment)]
+    if bind_cwd:
+        parts.append("--bind-cwd")
+    for p in extra_binds or []:
+        parts.extend(["--bind", shlex.quote(str(p))])
+    for env_spec in extra_env or []:
+        parts.extend(["--bind-env", shlex.quote(env_spec)])
+    parts.extend(["--", shlex.quote(target_binary), '"$@"'])
+
+    marker = (
+        f"{SHIM_MARKER_PREFIX} "
+        f"compartment={shlex.quote(compartment)} "
+        f"target={shlex.quote(target_binary)} "
+        f"bind_cwd={'true' if bind_cwd else 'false'}"
+    )
+    return f"#!/bin/sh\n{marker}\nexec {' '.join(parts)}\n"
+
+
+def add_shim(
+    compartment_name: str,
+    binary_spec: str,
+    *,
+    shim_name: str | None = None,
+    bind_cwd: bool = True,
+    extra_binds: list[Path] | None = None,
+    extra_env: list[str] | None = None,
+    force: bool = False,
+    launcher_bin: str = "bui-launch",
+    base_dir: Path | None = None,
+    bin_dir: Path | None = None,
+) -> ManagedShim:
+    """Create a CLI shim in ``bin_dir`` bound to ``compartment_name``."""
+    try:
+        comp = load_compartment(compartment_name, base_dir=base_dir)
+    except CompartmentError as e:
+        raise ShimError(str(e)) from e
+
+    target_bin_dir = bin_dir if bin_dir is not None else BUI_BIN_DIR
+    comp_home = None if comp.disposable else comp.get_home_dir(base_dir)
+
+    target_binary, default_name = resolve_target_binary(
+        binary_spec,
+        compartment_home=comp_home,
+        bin_dir=target_bin_dir,
+    )
+    final_name = validate_shim_name(shim_name or default_name)
+
+    target_bin_dir.mkdir(parents=True, exist_ok=True)
+    shim_path = target_bin_dir / final_name
+
+    # Collision protection: never overwrite an unmanaged binary unless --force
+    if shim_path.exists() or shim_path.is_symlink():
+        if not is_bui_shim(shim_path) and not force:
+            raise ShimError(
+                f"Refusing to overwrite existing non-bui executable at {shim_path}. "
+                "Choose a different name with --as <name> or pass --force."
+            )
+
+    content = render_shim_script(
+        comp.name,
+        target_binary,
+        bind_cwd=bind_cwd,
+        extra_binds=extra_binds,
+        extra_env=extra_env,
+        launcher_bin=launcher_bin,
+    )
+    # Atomic write + os.replace ensures --force replaces a symlink itself rather than
+    # following it and clobbering an unrelated target file.
+    tmp_shim = target_bin_dir / f".{final_name}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        write_file_atomic(tmp_shim, content, 0o755)
+        os.replace(tmp_shim, shim_path)
+    except Exception:
+        tmp_shim.unlink(missing_ok=True)
+        raise
+
+    if final_name not in comp.launchers.shims:
+        comp.launchers.shims.append(final_name)
+        save_compartment(comp, base_dir=base_dir)
+
+    return ManagedShim(
+        name=final_name,
+        path=shim_path,
+        compartment=comp.name,
+        target_binary=target_binary,
+        bind_cwd=bind_cwd,
+    )
+
+
+def list_shims(
+    *,
+    compartment: str | None = None,
+    bin_dir: Path | None = None,
+) -> list[ManagedShim]:
+    """List all bui-managed CLI shims in ``bin_dir``."""
+    target_bin_dir = bin_dir if bin_dir is not None else BUI_BIN_DIR
+    if not target_bin_dir.exists():
+        return []
+
+    shims: list[ManagedShim] = []
+    for entry in sorted(target_bin_dir.iterdir()):
+        if not entry.is_file():
+            continue
+        parsed = _parse_shim_metadata(entry)
+        if parsed is None:
+            continue
+        if compartment is not None and parsed.compartment != compartment:
+            continue
+        shims.append(parsed)
+    return shims
+
+
+def remove_shim(
+    shim_name: str,
+    *,
+    base_dir: Path | None = None,
+    bin_dir: Path | None = None,
+) -> Path:
+    """Remove a bui-managed CLI shim and untrack it from its compartment."""
+    if "/" in shim_name or "\\" in shim_name or shim_name in ("", ".", ".."):
+        raise ShimError(f"Invalid shim name: {shim_name!r}")
+
+    target_bin_dir = bin_dir if bin_dir is not None else BUI_BIN_DIR
+    shim_path = target_bin_dir / shim_name
+
+    if not shim_path.exists() and not shim_path.is_symlink():
+        raise ShimError(f"Shim not found: {shim_path}")
+
+    parsed = _parse_shim_metadata(shim_path)
+    if parsed is None:
+        raise ShimError(f"Refusing to remove non-bui executable: {shim_path}")
+
+    shim_path.unlink()
+
+    try:
+        comp = load_compartment(parsed.compartment, base_dir=base_dir)
+        if shim_name in comp.launchers.shims:
+            comp.launchers.shims.remove(shim_name)
+            save_compartment(comp, base_dir=base_dir)
+    except CompartmentError:
+        pass
+
+    return shim_path

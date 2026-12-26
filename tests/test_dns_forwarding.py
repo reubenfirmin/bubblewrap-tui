@@ -6,12 +6,12 @@ from unittest.mock import Mock
 
 import pytest
 
-from model.network_filter import FilterMode
-from model.serializers import network_to_args
-from net.dns_forward import DNSConfigurationError, read_dns_forwarding
-from net.iptables import generate_iptables_rules
-from net.pasta_args import generate_pasta_args
-from net.pasta_exec import execute_with_pasta
+from bui.core.model.network_filter import FilterMode
+from bui.core.model.serializers import network_to_args
+from bui.core.net.dns_forward import DNSConfigurationError, read_dns_forwarding
+from bui.core.net.iptables import generate_iptables_rules
+from bui.core.net.pasta_args import generate_pasta_args
+from bui.core.net.pasta_exec import execute_with_pasta
 
 
 def forwarding_from_text(tmp_path, content):
@@ -93,7 +93,7 @@ def test_dns_forwarding_does_not_remove_ip_whitelist(tmp_path, untrusted_config)
 
 @pytest.fixture
 def launch(monkeypatch, tmp_path):
-    import net.pasta_exec as execution
+    import bui.core.net.pasta_exec as execution
 
     workdir = tmp_path / "launch"
     workdir.mkdir()
@@ -101,7 +101,7 @@ def launch(monkeypatch, tmp_path):
     monkeypatch.setattr(execution, "validate_filtering_requirements", lambda nf: ("/usr/bin/iptables", "/usr/bin/ip6tables", False))
     run = Mock(return_value=0)
     monkeypatch.setattr(execution, "_run_with_pty", run)
-    monkeypatch.setattr("commandoutput.print_execution_header", Mock())
+    monkeypatch.setattr("bui.core.commandoutput.print_execution_header", Mock())
     return workdir, run
 
 
@@ -114,8 +114,8 @@ def test_launch_mounts_generated_resolver_and_forwards_host_dns(
     tmp_path, monkeypatch, untrusted_config, launch, hostname_filter,
 ):
     dns = forwarding_from_text(tmp_path, "nameserver 127.0.0.53\n")
-    monkeypatch.setattr("net.pasta_exec.read_dns_forwarding", lambda: dns)
-    monkeypatch.setattr("detection.find_dns_paths", lambda: [
+    monkeypatch.setattr("bui.core.net.pasta_exec.read_dns_forwarding", lambda: dns)
+    monkeypatch.setattr("bui.core.detection.find_dns_paths", lambda: [
         "/run/systemd/resolve/stub-resolv.conf", "/etc/resolv.conf",
         "/run/systemd/resolve", "/etc/nsswitch.conf",
     ])
@@ -123,45 +123,66 @@ def test_launch_mounts_generated_resolver_and_forwards_host_dns(
         untrusted_config.network.hostname_mode = "whitelist"
         untrusted_config.network.hostname_hosts = ["example.org"]
 
-    assert execute_with_pasta(untrusted_config, None, build_network_command) == 0
     workdir, run = launch
+    captured: dict[str, object] = {}
+
+    def _inspect_during_run(cmd, **kwargs):
+        resolver = workdir / "resolv.conf"
+        captured["wrapper"] = Path(cmd[-1]).read_text()
+        captured["resolver_text"] = resolver.read_text()
+        captured["resolver_mode"] = resolver.stat().st_mode
+        captured["proxy_exists"] = (workdir / "dns_proxy.py").exists()
+        if captured["proxy_exists"]:
+            captured["proxy_text"] = (workdir / "dns_proxy.py").read_text()
+        return 0
+
+    run.side_effect = _inspect_during_run
+
+    assert execute_with_pasta(untrusted_config, None, build_network_command) == 0
+    # Foreground pasta temp dir cleaned up after exit
+    assert not workdir.exists()
+
     command = run.call_args.args[0]
     assert command[command.index("--dns-host") + 1] == "127.0.0.53"
-    wrapper = Path(command[-1]).read_text()
+    wrapper = str(captured["wrapper"])
     bwrap = shlex.split(next(line for line in wrapper.splitlines() if line.startswith("exec bwrap")))[1:]
     resolver = workdir / "resolv.conf"
     index = bwrap.index(str(resolver))
     assert bwrap[index - 1:index + 2] == ["--ro-bind", str(resolver), "/etc/resolv.conf"]
     assert index < bwrap.index("--")
     assert bwrap.count("/etc/resolv.conf") == 1
+    assert str(workdir) not in bwrap  # tmp_dir itself is NEVER bind-mounted into bwrap
     assert "/run/systemd/resolve/stub-resolv.conf" not in bwrap
     assert "/etc/nsswitch.conf" in bwrap
     assert "--share-net" not in bwrap and "--unshare-net" not in bwrap
-    assert resolver.stat().st_mode & 0o222 == 0
+    assert int(captured["resolver_mode"]) & 0o222 == 0
     address = dns.servers[0][0]
     if hostname_filter:
-        assert "nameserver 127.0.0.1" in resolver.read_text()
-        proxy = (workdir / "dns_proxy.py").read_text()
-        assert f'UPSTREAM_DNS = "{address}"' in proxy
+        assert "nameserver 127.0.0.1" in str(captured["resolver_text"])
+        assert f'UPSTREAM_DNS = "{address}"' in str(captured["proxy_text"])
         assert "--sport 53 -m conntrack --ctstate ESTABLISHED -j ACCEPT" in wrapper
+        # Direct DNS alias access restricted by kernel SO_MARK 0x53 when proxy is active
+        assert f"-d {address} -p udp --dport 53 -m mark --mark 0x53 -j ACCEPT" in wrapper
     else:
-        assert f"nameserver {address}" in resolver.read_text()
-        assert not (workdir / "dns_proxy.py").exists()
+        assert f"nameserver {address}" in str(captured["resolver_text"])
+        assert captured["proxy_exists"] is False
     assert "-A OUTPUT -d 127.0.0.0/8 -j DROP" in wrapper
 
 
 def test_no_dns_forwarding_when_dns_is_disabled(monkeypatch, untrusted_config, launch):
     untrusted_config.network.bind_resolv_conf = False
     read = Mock(side_effect=AssertionError("DNS should not be read"))
-    monkeypatch.setattr("net.pasta_exec.read_dns_forwarding", read)
-    execute_with_pasta(untrusted_config, None, build_network_command)
+    monkeypatch.setattr("bui.core.net.pasta_exec.read_dns_forwarding", read)
     workdir, run = launch
-    assert not (workdir / "resolv.conf").exists()
+    had_resolv = []
+    run.side_effect = lambda cmd, **kwargs: (had_resolv.append((workdir / "resolv.conf").exists()), 0)[1]
+    execute_with_pasta(untrusted_config, None, build_network_command)
+    assert had_resolv == [False]
     assert "--dns-forward" not in run.call_args.args[0]
 
 
 def test_missing_dns_stops_before_launch(monkeypatch, untrusted_config, launch, capsys):
-    monkeypatch.setattr("net.pasta_exec.read_dns_forwarding", Mock(side_effect=DNSConfigurationError("No DNS nameservers configured on host.")))
+    monkeypatch.setattr("bui.core.net.pasta_exec.read_dns_forwarding", Mock(side_effect=DNSConfigurationError("No DNS nameservers configured on host.")))
     with pytest.raises(SystemExit) as exc:
         execute_with_pasta(untrusted_config, None, build_network_command)
     assert exc.value.code == 1
@@ -171,8 +192,8 @@ def test_missing_dns_stops_before_launch(monkeypatch, untrusted_config, launch, 
 
 def test_ipv6_dns_requires_ipv6_firewall(tmp_path, monkeypatch, untrusted_config, launch):
     dns = forwarding_from_text(tmp_path, "nameserver ::1\n")
-    monkeypatch.setattr("net.pasta_exec.read_dns_forwarding", lambda: dns)
-    monkeypatch.setattr("net.pasta_exec.validate_filtering_requirements", lambda nf: ("/usr/bin/iptables", None, False))
+    monkeypatch.setattr("bui.core.net.pasta_exec.read_dns_forwarding", lambda: dns)
+    monkeypatch.setattr("bui.core.net.pasta_exec.validate_filtering_requirements", lambda nf: ("/usr/bin/iptables", None, False))
     with pytest.raises(SystemExit):
         execute_with_pasta(untrusted_config, None, build_network_command)
     launch[1].assert_not_called()

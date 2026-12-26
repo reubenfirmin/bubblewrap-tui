@@ -11,7 +11,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from net.audit import (
+from bui.core.net.audit import (
     AuditResult,
     _format_bytes,
     _is_private_ip,
@@ -265,7 +265,7 @@ class TestParsePcap:
 
         # Mock dpkt import to fail
         with patch.dict("sys.modules", {"dpkt": None}):
-            with patch("net.audit._parse_with_dpkt", side_effect=ImportError):
+            with patch("bui.core.net.audit._parse_with_dpkt", side_effect=ImportError):
                 result = parse_pcap(pcap_file)
                 # Should have parsed the packet via _parse_basic
                 assert "8.8.8.8" in result.dest_ips
@@ -393,7 +393,7 @@ class TestParseDnsResponse:
         mock_dpkt.dns.DNS.return_value = mock_dns
 
         with patch.dict("sys.modules", {"dpkt": mock_dpkt}):
-            from net.audit import _parse_dns_response
+            from bui.core.net.audit import _parse_dns_response
 
             _parse_dns_response(b"mock_data", result)
 

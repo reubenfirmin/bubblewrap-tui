@@ -1,0 +1,483 @@
+"""Low-level process execution runners (PTY, non-PTY, detached) and seccomp FD setup."""
+
+from __future__ import annotations
+
+import io
+import os
+import pty
+import select
+import shlex
+import signal
+import subprocess
+import sys
+import termios
+import time
+import tty
+from pathlib import Path
+from typing import Callable, Sequence
+
+from bui.core.tty import controlling_tty_fd as _controlling_tty_fd
+from bui.core.tty import copy_winsize as _copy_winsize
+
+
+def prepare_seccomp_fd(cmd: list[str], file_map: dict[str, str] | None) -> tuple[list[str], int | None]:
+    """Open seccomp file and add ``--seccomp FD`` to a bwrap command.
+
+    Args:
+        cmd: The bwrap command list
+        file_map: Mapping of dest_path -> source_path for virtual files
+
+    Returns:
+        Tuple of ``(modified_command, fd_to_close_after_exec)``.
+        The fd should be closed after fork in the parent, but inherited by child.
+    """
+    if not file_map or "/seccomp.bpf" not in file_map:
+        return cmd, None
+
+    fd = os.open(file_map["/seccomp.bpf"], os.O_RDONLY)
+    os.set_inheritable(fd, True)
+    new_cmd = [cmd[0], "--seccomp", str(fd)] + cmd[1:]
+    return new_cmd, fd
+
+
+def _get_descendants(pid: int) -> list[int]:
+    """Get all descendant PIDs of ``pid`` in deepest-first order."""
+    from bui.core.runtime.inspector import _collect_descendant_pids
+
+    all_pids = _collect_descendant_pids([pid])
+    descendants = [p for p in all_pids if p != pid]
+    descendants.reverse()
+    return descendants
+
+
+def _write_stdout_bytes(data: bytes) -> None:
+    """Write raw PTY output bytes to stdout."""
+    try:
+        os.write(sys.stdout.fileno(), data)
+    except (io.UnsupportedOperation, OSError):
+        sys.stdout.buffer.write(data)
+        sys.stdout.buffer.flush()
+
+
+def _drain_pty(master_fd: int) -> None:
+    """Flush any remaining buffered child output from a PTY master FD after child exit."""
+    while True:
+        try:
+            r, _, _ = select.select([master_fd], [], [], 0.05)
+        except (select.error, ValueError, OSError):
+            break
+        if not r:
+            break
+        try:
+            data = os.read(master_fd, 4096)
+        except OSError:
+            # EIO is expected on Linux PTY master once the slave side closes and drains
+            break
+        if not data:
+            break
+        _write_stdout_bytes(data)
+
+
+def _run_with_pty(
+    cmd: list[str],
+    seccomp_fd: int | None = None,
+    *,
+    extra_pass_fds: tuple[int, ...] = (),
+    on_spawn: Callable[[int], None] | None = None,
+) -> int:
+    """Run command in a PTY with descendant cleanup and SIGWINCH forwarding."""
+    pid, fd = pty.fork()
+
+    if pid == 0:
+        try:
+            os.execvp(cmd[0], cmd)
+        except OSError as e:
+            os.write(2, f"Error: Failed to execute {cmd[0]}: {e}\n".encode())
+            os._exit(127 if isinstance(e, FileNotFoundError) else 1)
+
+    def cleanup_child() -> int:
+        try:
+            result = os.waitpid(pid, os.WNOHANG)
+            if result[0] != 0:
+                _drain_pty(fd)
+                status = result[1]
+                return os.WEXITSTATUS(status) if os.WIFEXITED(status) else 1
+        except ChildProcessError:
+            _drain_pty(fd)
+            return 0
+
+        descendants = _get_descendants(pid)
+        for desc_pid in descendants:
+            try:
+                os.kill(desc_pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                pass
+        try:
+            os.killpg(pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+        for _ in range(20):
+            time.sleep(0.1)
+            try:
+                result = os.waitpid(pid, os.WNOHANG)
+                if result[0] != 0:
+                    _drain_pty(fd)
+                    status = result[1]
+                    return os.WEXITSTATUS(status) if os.WIFEXITED(status) else 1
+            except ChildProcessError:
+                _drain_pty(fd)
+                return 0
+
+        for desc_pid in descendants:
+            try:
+                os.kill(desc_pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+        try:
+            _, status = os.waitpid(pid, 0)
+            _drain_pty(fd)
+            return os.WEXITSTATUS(status) if os.WIFEXITED(status) else 1
+        except ChildProcessError:
+            _drain_pty(fd)
+            return 0
+
+    for inherited_fd in ((seccomp_fd,) if seccomp_fd is not None else ()) + extra_pass_fds:
+        if inherited_fd is not None:
+            try:
+                os.close(inherited_fd)
+            except OSError:
+                pass
+
+    if on_spawn is not None:
+        on_spawn(pid)
+
+    tty_fd = _controlling_tty_fd()
+    old_winch = None
+    if tty_fd is not None:
+        _copy_winsize(tty_fd, fd)
+        try:
+            old_winch = signal.signal(
+                signal.SIGWINCH, lambda *_: _copy_winsize(tty_fd, fd)
+            )
+        except (ValueError, OSError):
+            old_winch = None
+
+    old_settings = None
+    try:
+        stdin_fd = sys.stdin.fileno()
+        if os.isatty(stdin_fd):
+            old_settings = termios.tcgetattr(stdin_fd)
+            tty.setraw(stdin_fd)
+    except (io.UnsupportedOperation, OSError):
+        stdin_fd = None
+
+    try:
+        while True:
+            result = os.waitpid(pid, os.WNOHANG)
+            if result[0] != 0:
+                _drain_pty(fd)
+                status = result[1]
+                return os.WEXITSTATUS(status) if os.WIFEXITED(status) else 1
+
+            try:
+                read_fds = [fd] if stdin_fd is None else [stdin_fd, fd]
+                r, _, _ = select.select(read_fds, [], [], 0.1)
+            except (select.error, ValueError):
+                break
+
+            if stdin_fd is not None and stdin_fd in r:
+                try:
+                    data = os.read(stdin_fd, 1024)
+                    if data:
+                        os.write(fd, data)
+                    else:
+                        stdin_fd = None
+                except OSError:
+                    break
+
+            if fd in r:
+                try:
+                    data = os.read(fd, 1024)
+                    if data:
+                        _write_stdout_bytes(data)
+                    else:
+                        break
+                except OSError:
+                    break
+    except KeyboardInterrupt:
+        return cleanup_child()
+    finally:
+        if old_winch is not None:
+            try:
+                signal.signal(signal.SIGWINCH, old_winch)
+            except (ValueError, OSError):
+                pass
+        if old_settings is not None and stdin_fd is not None:
+            termios.tcsetattr(stdin_fd, termios.TCSADRAIN, old_settings)
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+    return cleanup_child()
+
+
+def _run_without_pty(
+    cmd: list[str],
+    seccomp_fd: int | None = None,
+    extra_pass_fds: tuple[int, ...] = (),
+    on_spawn: Callable[[int], None] | None = None,
+) -> int:
+    """Run command directly without allocating a PTY."""
+    pass_fds = tuple(
+        fd for fd in ((seccomp_fd,) if seccomp_fd is not None else ()) + extra_pass_fds if fd is not None
+    )
+    try:
+        proc = subprocess.Popen(cmd, pass_fds=pass_fds)
+    except FileNotFoundError as e:
+        print(f"Error: Command not found: {e}", file=sys.stderr)
+        return 127
+    except OSError as e:
+        print(f"Error: Failed to execute {cmd[0]}: {e}", file=sys.stderr)
+        return 1
+    finally:
+        for fd in pass_fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    if on_spawn is not None:
+        on_spawn(proc.pid)
+
+    try:
+        return proc.wait()
+    except KeyboardInterrupt:
+        descendants = _get_descendants(proc.pid)
+        for desc_pid in descendants:
+            try:
+                os.kill(desc_pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                pass
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            for desc_pid in descendants:
+                try:
+                    os.kill(desc_pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            proc.wait()
+        return 130
+
+
+MAX_LAUNCH_LOG_BYTES = 1024 * 1024  # 1 MiB cap per compartment launch.log
+
+
+def _open_bounded_log(
+    log_path: Path,
+    header: str | None = None,
+    details: Sequence[str] | None = None,
+) -> tuple[int, int] | None:
+    """Open ``log_path`` (mode 0600) for appending, trimming if over ``MAX_LAUNCH_LOG_BYTES``.
+
+    Returns ``(fd, offset_after_header)`` or ``None`` if the file cannot be opened.
+    """
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if log_path.exists() and log_path.stat().st_size >= MAX_LAUNCH_LOG_BYTES:
+            try:
+                raw = log_path.read_bytes()
+                tail = raw[-(MAX_LAUNCH_LOG_BYTES // 2) :]
+                nl = tail.find(b"\n")
+                kept = tail[nl + 1 :] if nl != -1 else b""
+                log_path.write_bytes(kept)
+            except OSError:
+                pass
+        fd = os.open(str(log_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+        if header:
+            os.write(fd, f"\n=== {header} ===\n".encode("utf-8", errors="replace"))
+        for line in details or ():
+            if line:
+                os.write(fd, f"{line}\n".encode("utf-8", errors="replace"))
+        offset = os.lseek(fd, 0, os.SEEK_END)
+        return fd, offset
+    except OSError:
+        return None
+
+
+def _append_log_line(log_path: Path | None, line: str) -> None:
+    """Best-effort append of a diagnostic line to ``log_path``."""
+    if log_path is None:
+        return
+    try:
+        with log_path.open("a", encoding="utf-8") as f:
+            f.write(f"{line}\n")
+    except OSError:
+        pass
+
+
+def _format_exit_status(rc: int) -> str:
+    """Format a subprocess returncode with human-readable signal info when applicable."""
+    if rc < 0:
+        sig_num = -rc
+        try:
+            sig_name = signal.Signals(sig_num).name
+            return f"killed by signal {sig_num} ({sig_name})"
+        except ValueError:
+            return f"killed by signal {sig_num}"
+    if 128 < rc < 192:
+        sig_num = rc - 128
+        try:
+            sig_name = signal.Signals(sig_num).name
+            return f"exited with code {rc} (signal {sig_num} / {sig_name})"
+        except ValueError:
+            return f"exited with code {rc}"
+    return f"exited with code {rc}"
+
+
+def _read_log_snippet(log_path: Path, offset: int, *, max_lines: int = 8) -> str:
+    """Read lines written to ``log_path`` since ``offset``."""
+    try:
+        with log_path.open("rb") as f:
+            f.seek(max(0, offset))
+            chunk = f.read(16384)
+    except OSError:
+        return ""
+    text = chunk.decode("utf-8", errors="replace").strip()
+    if not text:
+        return ""
+    lines = [line for line in text.splitlines() if line.strip()]
+    return "\n".join(lines[-max_lines:])
+
+
+def format_file_link(path: Path, *, osc8: bool = False) -> str:
+    """Format a filesystem path as a clickable ``file://`` URI (optionally OSC 8 wrapped)."""
+    uri = path.resolve().as_uri()
+    if osc8:
+        return f"\x1b]8;;{uri}\x1b\\{uri}\x1b]8;;\x1b\\"
+    return uri
+
+
+def _run_detached(
+    cmd: list[str],
+    seccomp_fd: int | None = None,
+    extra_pass_fds: tuple[int, ...] = (),
+    on_spawn: Callable[[int], None] | None = None,
+    *,
+    child_pass_fds: tuple[int, ...] = (),
+    log_path: Path | None = None,
+    log_header: str | None = None,
+    log_details: Sequence[str] | None = None,
+    crash_check_seconds: float = 0.0,
+    cleanup_paths: tuple[str, ...] = (),
+) -> int:
+    """Spawn command detached in a new session, logging output and holding lifecycle FDs."""
+    from bui.core.runtime.detach_holder import spawn_detach_holder
+
+    proc_pass_fds = tuple(
+        fd for fd in ((seccomp_fd,) if seccomp_fd is not None else ()) + child_pass_fds if fd is not None
+    )
+    hold_fds = tuple(fd for fd in extra_pass_fds if fd is not None)
+
+    details_lines = list(log_details or ())
+    if log_path is not None and not any(
+        line.startswith(("[bui] exec:", "[bui] pasta:")) for line in details_lines
+    ):
+        details_lines.append(f"[bui] exec: {shlex.join(cmd)}")
+
+    log_fd: int | None = None
+    log_offset = 0
+    if log_path is not None:
+        opened = _open_bounded_log(log_path, header=log_header, details=details_lines)
+        if opened is not None:
+            log_fd, log_offset = opened
+
+    out_target = log_fd if log_fd is not None else subprocess.DEVNULL
+    proc = None
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=out_target,
+            stderr=out_target,
+            start_new_session=True,
+            close_fds=True,
+            pass_fds=proc_pass_fds,
+        )
+        # Hand lifecycle hold FDs (D-Bus proxy, Wayland security context) and
+        # temp cleanup paths to a dedicated zero-CPU pidfd holder process so
+        # pasta's close_range() and bwrap's FD cleanup cannot tear them down.
+        if hold_fds or cleanup_paths:
+            spawn_detach_holder(
+                proc.pid,
+                hold_fds=hold_fds,
+                cleanup_paths=cleanup_paths,
+                log_path=log_path,
+                min_exit_log_seconds=crash_check_seconds + 0.1,
+            )
+    except FileNotFoundError as e:
+        msg = f"Error: Command not found: {e}"
+        _append_log_line(log_path, f"[bui] {msg}")
+        print(msg, file=sys.stderr)
+        return 127
+    except OSError as e:
+        msg = f"Error: Failed to execute {cmd[0]}: {e}"
+        _append_log_line(log_path, f"[bui] {msg}")
+        print(msg, file=sys.stderr)
+        return 1
+    finally:
+        if log_fd is not None:
+            try:
+                os.close(log_fd)
+            except OSError:
+                pass
+        for fd in proc_pass_fds + hold_fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    if on_spawn is not None and proc is not None:
+        on_spawn(proc.pid)
+
+    if crash_check_seconds > 0 and proc is not None:
+        deadline = time.monotonic() + crash_check_seconds
+        while time.monotonic() < deadline:
+            rc = proc.poll()
+            if rc is not None:
+                status_str = _format_exit_status(rc)
+                snippet = _read_log_snippet(log_path, log_offset) if log_path is not None else ""
+                _append_log_line(log_path, f"[bui] Process {status_str}")
+                if rc != 0:
+                    if snippet:
+                        print(snippet, file=sys.stderr)
+                    else:
+                        _append_log_line(log_path, "[bui] (process produced no stdout/stderr output)")
+                        print(f"Process {status_str} (no output)", file=sys.stderr)
+                    if log_path is not None:
+                        is_tty = bool(getattr(sys.stderr, "isatty", lambda: False)())
+                        link = format_file_link(log_path, osc8=is_tty)
+                        print(f"(See log: {link})", file=sys.stderr)
+                return rc
+            time.sleep(0.025)
+
+    return 0

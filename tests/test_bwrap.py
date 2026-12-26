@@ -9,8 +9,8 @@ from unittest.mock import patch
 
 import pytest
 
-from bwrap import BubblewrapSerializer
-from model import (
+from bui.core.bwrap import BubblewrapSerializer
+from bui.core.model import (
     BoundDirectory,
     OverlayConfig,
     SandboxConfig,
@@ -163,7 +163,7 @@ class TestFilesystemBinds:
     @patch("pathlib.Path.exists", return_value=True)
     def test_system_binds_when_paths_exist(self, mock_exists):
         """System binds are added via bound_dirs (Quick Shortcuts flow)."""
-        from model import BoundDirectory
+        from bui.core.model import BoundDirectory
         # Quick shortcuts now work through bound_dirs, not config.filesystem values
         config = make_config()
         config.bound_dirs.append(BoundDirectory(path=Path("/usr"), readonly=True))
@@ -192,7 +192,7 @@ class TestNetworkIsolation:
         assert "--share-net" in args
         assert "--unshare-net" not in args
 
-    @patch("detection.find_dns_paths")
+    @patch("bui.core.detection.find_dns_paths")
     def test_bind_resolv_conf(self, mock_dns):
         """bind_resolv_conf binds DNS paths."""
         mock_dns.return_value = ["/etc/resolv.conf", "/run/systemd/resolve"]
@@ -201,7 +201,7 @@ class TestNetworkIsolation:
         # Should bind the DNS paths
         assert "/etc/resolv.conf" in args or "/run/systemd/resolve" in args
 
-    @patch("detection.find_ssl_cert_paths")
+    @patch("bui.core.detection.find_ssl_cert_paths")
     def test_bind_ssl_certs(self, mock_certs):
         """bind_ssl_certs binds SSL cert paths."""
         mock_certs.return_value = ["/etc/ssl/certs"]
@@ -479,7 +479,7 @@ class TestEnvironment:
 class TestDesktopIntegration:
     """Test desktop integration arguments."""
 
-    @patch("detection.detect_dbus_session")
+    @patch("bui.core.detection.detect_dbus_session")
     def test_allow_dbus(self, mock_dbus):
         """allow_dbus binds D-Bus paths."""
         mock_dbus.return_value = ["/run/user/1000/bus"]
@@ -487,7 +487,7 @@ class TestDesktopIntegration:
         args = BubblewrapSerializer(config).serialize()
         assert "/run/user/1000/bus" in args
 
-    @patch("detection.detect_dbus_session")
+    @patch("bui.core.detection.detect_dbus_session")
     def test_allow_dbus_raises_when_no_socket_found(self, mock_dbus):
         """allow_dbus raises error when no D-Bus socket found."""
         mock_dbus.return_value = []  # No D-Bus paths found
@@ -497,10 +497,10 @@ class TestDesktopIntegration:
         assert "D-Bus" in str(exc_info.value)
         assert "no D-Bus session socket found" in str(exc_info.value)
 
-    @patch("detection.detect_display_server")
+    @patch("bui.core.detection.detect_display_server")
     def test_allow_display(self, mock_display):
         """allow_display binds display paths."""
-        from detection import DisplayServerInfo
+        from bui.core.detection import DisplayServerInfo
         mock_display.return_value = DisplayServerInfo(
             type="x11",
             paths=["/tmp/.X11-unix"],
@@ -514,7 +514,7 @@ class TestDesktopIntegration:
     @patch("pathlib.Path.home")
     def test_bind_user_config(self, mock_home, mock_exists):
         """bind_user_config binds ~/.config via bound_dirs (Quick Shortcuts flow)."""
-        from model import BoundDirectory
+        from bui.core.model import BoundDirectory
         mock_home.return_value = Path("/home/testuser")
         # Quick shortcuts now work through bound_dirs, not config.desktop values
         config = make_config()

@@ -5,10 +5,10 @@ import copy
 
 import pytest
 
-from model.config_group import ConfigGroup
-from model.network_filter import FilterMode, NetworkFilter, NetworkMode, PortForwarding
-from model.sandbox_config import SandboxConfig
-from model.ui_field import UIField
+from bui.core.model.config_group import ConfigGroup
+from bui.core.model.network_filter import FilterMode, NetworkFilter, NetworkMode, PortForwarding
+from bui.core.model.sandbox_config import SandboxConfig
+from bui.core.model.ui_field import UIField
 
 
 class TestUIFieldDefaultFactory:
@@ -159,7 +159,7 @@ class TestNetworkFilterFields:
 
     def test_network_group_has_filter_fields(self):
         """Network group includes network_mode, hostname, IP, and port fields."""
-        from model.groups import network_group
+        from bui.core.model.groups import network_group
         field_names = [item.name for item in network_group.items]
         assert "network_mode" in field_names
         assert "hostname_mode" in field_names
@@ -194,7 +194,7 @@ class TestProfileLoadPreservesListReferences:
 
     def test_restore_preserves_list_identity(self):
         """After profile restore, the list object in _values is the same instance."""
-        from profiles import _restore_group_values
+        from bui.core.profiles import _restore_group_values
 
         config = SandboxConfig()
         original_list = config._network_group._values["hostname_hosts"]
@@ -215,7 +215,7 @@ class TestProfileLoadPreservesListReferences:
 
     def test_restore_preserves_port_list_identity(self):
         """Port lists are also preserved in-place."""
-        from profiles import _restore_group_values
+        from bui.core.profiles import _restore_group_values
 
         config = SandboxConfig()
         original_ports = config._network_group._values["expose_ports"]
@@ -234,7 +234,7 @@ class TestProfileLoadPreservesListReferences:
 
     def test_restore_clears_old_values(self):
         """In-place mutation clears previous values before adding new ones."""
-        from profiles import _restore_group_values
+        from bui.core.profiles import _restore_group_values
 
         config = SandboxConfig()
         config._network_group._values["hostname_hosts"].extend(["old.com", "stale.com"])
@@ -252,7 +252,7 @@ class TestProfileLoadPreservesListReferences:
 
     def test_non_list_values_still_replaced(self):
         """Non-list values (strings, bools) are still replaced normally."""
-        from profiles import _restore_group_values
+        from bui.core.profiles import _restore_group_values
 
         config = SandboxConfig()
         data = {

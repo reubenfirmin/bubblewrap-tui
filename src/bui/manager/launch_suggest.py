@@ -1,0 +1,332 @@
+"""Fuzzy command & ``.desktop`` application autosuggest for ``LaunchCommandModal`` (T25)."""
+
+from __future__ import annotations
+
+import os
+import shlex
+from dataclasses import dataclass
+from pathlib import Path
+
+from bui.core.compartments import Compartment
+from bui.core.desktop import (
+    discover_host_desktop_entries,
+    list_managed_desktop_entries,
+    list_shims,
+)
+
+# Freedesktop Exec= field codes stripped when building a standalone launch command
+_DESKTOP_FIELD_CODES = frozenset({
+    "%f", "%F", "%u", "%U", "%i", "%c", "%k", "%d", "%D", "%n", "%N", "%v", "%m",
+})
+
+# Common per-user executable directories inside a compartment's persistent $HOME
+_HOME_BIN_RELDIRS: tuple[str, ...] = (
+    ".local/bin",
+    ".cargo/bin",
+    ".deno/bin",
+    ".npm-global/bin",
+    "go/bin",
+    "bin",
+)
+
+_SKIP_HOST_BINARIES = frozenset({"bui", "bui-launch", "bui-manager"})
+
+_SOURCE_PRIORITY: dict[str, int] = {
+    "compartment": 0,
+    "home": 1,
+    "desktop": 2,
+    "path": 3,
+}
+
+
+@dataclass(frozen=True)
+class LaunchSuggestion:
+    """Single ranked launch suggestion for ``LaunchCommandModal``."""
+
+    label: str
+    command: str
+    source: str  # "compartment", "home", "desktop", "path"
+    detail: str = ""
+    terminal: bool = False
+
+
+def clean_desktop_exec(exec_line: str) -> str:
+    """Parse a Freedesktop ``Exec=`` value and strip ``%u``/``%f`` field codes."""
+    try:
+        tokens = shlex.split(exec_line)
+    except ValueError:
+        return exec_line.strip()
+    cleaned = [tok for tok in tokens if tok not in _DESKTOP_FIELD_CODES]
+    return shlex.join(cleaned)
+
+
+def _extract_managed_desktop_command(exec_line: str) -> str:
+    """Extract the inner sandbox command from a ``bui-launch ... -- <cmd>`` Exec line."""
+    try:
+        tokens = shlex.split(exec_line)
+    except ValueError:
+        return clean_desktop_exec(exec_line)
+    if "--" in tokens:
+        idx = tokens.index("--")
+        inner = [tok for tok in tokens[idx + 1 :] if tok not in _DESKTOP_FIELD_CODES]
+        if inner:
+            return shlex.join(inner)
+    return clean_desktop_exec(exec_line)
+
+
+def collect_compartment_suggestions(
+    compartment: Compartment | None,
+    *,
+    base_dir: Path | None = None,
+    applications_dir: Path | None = None,
+    bin_dir: Path | None = None,
+) -> list[LaunchSuggestion]:
+    """Collect fast compartment-local suggestions (managed launchers + persistent $HOME bins)."""
+    if compartment is None:
+        return []
+
+    suggestions: list[LaunchSuggestion] = []
+    seen_commands: set[str] = set()
+
+    # 1a. Managed .desktop entries registered to this compartment
+    try:
+        managed_apps = list_managed_desktop_entries(
+            compartment=compartment.name,
+            applications_dir=applications_dir,
+        )
+    except Exception:
+        managed_apps = []
+
+    for app in managed_apps:
+        cmd = _extract_managed_desktop_command(app.exec_line)
+        if not cmd or cmd in seen_commands:
+            continue
+        seen_commands.add(cmd)
+        # Strip trailing " [compartment]" badge for a cleaner label
+        label = app.name
+        badge = f" [{compartment.name}]"
+        if label.endswith(badge):
+            label = label[: -len(badge)].strip()
+        suggestions.append(
+            LaunchSuggestion(
+                label=label or app.entry_id,
+                command=cmd,
+                source="compartment",
+                detail="compartment app",
+                terminal=False,
+            )
+        )
+
+    # 1b. Managed CLI shims registered to this compartment
+    try:
+        shims = list_shims(compartment=compartment.name, bin_dir=bin_dir)
+    except Exception:
+        shims = []
+
+    for shim in shims:
+        cmd = shim.target_binary.strip()
+        if not cmd or cmd in seen_commands:
+            continue
+        seen_commands.add(cmd)
+        suggestions.append(
+            LaunchSuggestion(
+                label=shim.name,
+                command=cmd,
+                source="compartment",
+                detail=f"shim → {cmd}",
+                terminal=True,
+            )
+        )
+
+    # 2. Executables installed inside the compartment's persistent $HOME
+    if not compartment.disposable:
+        home_dir = compartment.get_home_dir(base_dir)
+        if home_dir.is_dir():
+            for rel in _HOME_BIN_RELDIRS:
+                cand_dir = home_dir / rel
+                if not cand_dir.is_dir():
+                    continue
+                try:
+                    children = sorted(cand_dir.iterdir(), key=lambda p: p.name.lower())
+                except OSError:
+                    continue
+                for child in children:
+                    try:
+                        if child.is_dir() or not os.access(child, os.X_OK):
+                            continue
+                    except OSError:
+                        continue
+                    sandbox_path = f"/home/sandbox/{rel}/{child.name}"
+                    if sandbox_path in seen_commands:
+                        continue
+                    seen_commands.add(sandbox_path)
+                    suggestions.append(
+                        LaunchSuggestion(
+                            label=child.name,
+                            command=sandbox_path,
+                            source="home",
+                            detail=f"~/{rel}/{child.name}",
+                            terminal=True,
+                        )
+                    )
+
+    return suggestions
+
+
+def collect_host_suggestions(
+    *,
+    host_desktop_dirs: list[Path] | tuple[Path, ...] | None = None,
+    path_env: str | None = None,
+) -> list[LaunchSuggestion]:
+    """Collect host ``.desktop`` applications and ``$PATH`` executables (thread-safe)."""
+    suggestions: list[LaunchSuggestion] = []
+
+    # 3. Host .desktop applications
+    try:
+        entries = discover_host_desktop_entries(search_dirs=host_desktop_dirs)
+    except Exception:
+        entries = []
+
+    for entry in entries:
+        cmd = clean_desktop_exec(entry.exec_line)
+        if not cmd:
+            continue
+        detail = entry.comment or entry.desktop_id
+        suggestions.append(
+            LaunchSuggestion(
+                label=entry.name,
+                command=cmd,
+                source="desktop",
+                detail=detail,
+                terminal=entry.terminal,
+            )
+        )
+
+    # 4. Host $PATH executables
+    raw_path = path_env if path_env is not None else os.environ.get("PATH", "")
+    seen_bins: set[str] = set()
+    for part in raw_path.split(os.pathsep):
+        if not part:
+            continue
+        pdir = Path(part)
+        if not pdir.is_dir():
+            continue
+        try:
+            with os.scandir(pdir) as it:
+                for de in it:
+                    name = de.name
+                    if name in seen_bins or name in _SKIP_HOST_BINARIES or name.startswith("."):
+                        continue
+                    try:
+                        if de.is_dir():
+                            continue
+                        if not os.access(de.path, os.X_OK):
+                            continue
+                    except OSError:
+                        continue
+                    seen_bins.add(name)
+                    suggestions.append(
+                        LaunchSuggestion(
+                            label=name,
+                            command=name,
+                            source="path",
+                            detail=de.path,
+                            terminal=True,
+                        )
+                    )
+        except OSError:
+            continue
+
+    return suggestions
+
+
+def _command_binary_name(command: str) -> str:
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        tokens = command.split()
+    if not tokens:
+        return ""
+    # Skip leading `env VAR=val ...` wrappers
+    idx = 0
+    if Path(tokens[0]).name == "env":
+        idx = 1
+        while idx < len(tokens) and ("=" in tokens[idx] or tokens[idx].startswith("-")):
+            idx += 1
+    if idx >= len(tokens):
+        return ""
+    return Path(tokens[idx]).name
+
+
+def _is_subsequence(needle: str, haystack: str) -> bool:
+    it = iter(haystack)
+    return all(ch in it for ch in needle)
+
+
+def filter_launch_suggestions(
+    suggestions: list[LaunchSuggestion],
+    query: str,
+    *,
+    limit: int = 30,
+) -> list[LaunchSuggestion]:
+    """Filter and rank launch suggestions by fuzzy match quality and source priority."""
+    q = query.strip().lower()
+    if not q:
+        # Before typing: show compartment apps, home bins, and top desktop apps (omit raw $PATH noise)
+        ordered = sorted(
+            (s for s in suggestions if s.source != "path"),
+            key=lambda s: (_SOURCE_PRIORITY.get(s.source, 9), s.label.lower()),
+        )
+        deduped: list[LaunchSuggestion] = []
+        seen: set[str] = set()
+        for item in ordered:
+            if item.command in seen:
+                continue
+            seen.add(item.command)
+            deduped.append(item)
+            if len(deduped) >= limit:
+                break
+        return deduped
+
+    # Match against full query or first token when the user has already started typing flags
+    first_token = q.split()[0]
+    scored: list[tuple[int, int, int, str, LaunchSuggestion]] = []
+
+    for item in suggestions:
+        label_l = item.label.lower()
+        cmd_l = item.command.lower()
+        bin_l = _command_binary_name(item.command).lower()
+        detail_l = item.detail.lower()
+
+        rank: int | None = None
+        if label_l == q or bin_l == q or cmd_l == q:
+            rank = 0
+        elif label_l.startswith(q) or bin_l.startswith(q):
+            rank = 1
+        elif q in label_l or q in bin_l:
+            rank = 2
+        elif q in cmd_l or q in detail_l:
+            rank = 3
+        elif first_token != q and (label_l == first_token or bin_l == first_token):
+            rank = 2
+        elif first_token != q and (label_l.startswith(first_token) or bin_l.startswith(first_token)):
+            rank = 3
+        elif len(q) >= 2 and (_is_subsequence(q, label_l) or _is_subsequence(q, bin_l)):
+            rank = 4
+
+        if rank is not None:
+            src_prio = _SOURCE_PRIORITY.get(item.source, 9)
+            scored.append((rank, src_prio, len(item.label), label_l, item))
+
+    scored.sort(key=lambda tup: (tup[0], tup[1], tup[2], tup[3]))
+
+    result: list[LaunchSuggestion] = []
+    seen_cmds: set[str] = set()
+    for _, _, _, _, item in scored:
+        if item.command in seen_cmds:
+            continue
+        seen_cmds.add(item.command)
+        result.append(item)
+        if len(result) >= limit:
+            break
+    return result

@@ -11,7 +11,7 @@ from unittest.mock import MagicMock, call, patch
 
 import pytest
 
-from model.network_filter import (
+from bui.core.model.network_filter import (
     AuditConfig,
     FilterMode,
     HostnameFilter,
@@ -20,9 +20,9 @@ from model.network_filter import (
     NetworkMode,
     PortForwarding,
 )
-from model.sandbox_config import SandboxConfig
-from net.filtering import validate_filtering_requirements
-from net.pasta_args import prepare_bwrap_command
+from bui.core.model.sandbox_config import SandboxConfig
+from bui.core.net.filtering import validate_filtering_requirements
+from bui.core.net.pasta_args import prepare_bwrap_command
 
 
 class TestGetDescendants:
@@ -30,14 +30,14 @@ class TestGetDescendants:
 
     def test_returns_empty_for_nonexistent_pid(self):
         """Returns empty list for a PID that doesn't exist."""
-        from command_execution import _get_descendants
+        from bui.core.command_execution import _get_descendants
 
         result = _get_descendants(99999999)
         assert result == []
 
     def test_handles_permission_errors(self):
         """Handles processes we can't read gracefully."""
-        from command_execution import _get_descendants
+        from bui.core.command_execution import _get_descendants
 
         # PID 1 (init) may not be readable depending on system config
         result = _get_descendants(1)
@@ -45,7 +45,7 @@ class TestGetDescendants:
 
     def test_returns_children_in_reverse_order(self):
         """Returns deepest descendants first for safe termination."""
-        from command_execution import _get_descendants
+        from bui.core.command_execution import _get_descendants
 
         # Test with current process - should return empty since we have no children
         result = _get_descendants(os.getpid())
@@ -55,7 +55,7 @@ class TestGetDescendants:
     @patch("pathlib.Path.read_text")
     def test_parses_children_file_correctly(self, mock_read, mock_exists):
         """Correctly parses space-separated PIDs from /proc children file."""
-        from command_execution import _get_descendants
+        from bui.core.command_execution import _get_descendants
 
         # First call for the root pid returns children, subsequent calls return empty
         call_count = [0]
@@ -81,7 +81,7 @@ class TestGetDescendants:
     @patch("pathlib.Path.read_text")
     def test_handles_empty_children_file(self, mock_read, mock_exists):
         """Handles empty children file (process with no children)."""
-        from command_execution import _get_descendants
+        from bui.core.command_execution import _get_descendants
 
         mock_exists.return_value = True
         mock_read.return_value = ""
@@ -92,7 +92,7 @@ class TestGetDescendants:
     @patch("pathlib.Path.exists")
     def test_handles_missing_children_file(self, mock_exists):
         """Handles missing children file (process exited)."""
-        from command_execution import _get_descendants
+        from bui.core.command_execution import _get_descendants
 
         mock_exists.return_value = False
 
@@ -105,7 +105,7 @@ class TestCheckPortAvailability:
 
     def test_passes_when_ports_are_free(self):
         """Does not exit when ports are available."""
-        from net.pasta_exec import _check_port_availability
+        from bui.core.net.pasta_exec import _check_port_availability
 
         nf = NetworkFilter(
             mode=NetworkMode.FILTER,
@@ -118,7 +118,7 @@ class TestCheckPortAvailability:
         """Exits with error when an expose port is already bound."""
         import socket
 
-        from net.pasta_exec import _check_port_availability
+        from bui.core.net.pasta_exec import _check_port_availability
 
         # Bind a port to simulate conflict
         blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -140,7 +140,7 @@ class TestCheckPortAvailability:
         """host_ports (-T) are NOT checked — they forward existing host services."""
         import socket
 
-        from net.pasta_exec import _check_port_availability
+        from bui.core.net.pasta_exec import _check_port_availability
 
         # Bind a port to simulate an existing host service
         blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -159,7 +159,7 @@ class TestCheckPortAvailability:
 
     def test_no_check_when_no_ports(self):
         """No error when no port forwarding is configured."""
-        from net.pasta_exec import _check_port_availability
+        from bui.core.net.pasta_exec import _check_port_availability
 
         nf = NetworkFilter(mode=NetworkMode.FILTER)
         _check_port_availability(nf)
@@ -168,7 +168,7 @@ class TestCheckPortAvailability:
 class TestValidateFilteringRequirements:
     """Tests for validate_filtering_requirements function."""
 
-    @patch("net.iptables.find_iptables")
+    @patch("bui.core.net.iptables.find_iptables")
     def test_exits_when_iptables_missing(self, mock_find_iptables):
         """Calls sys.exit when iptables not found."""
         mock_find_iptables.return_value = (None, None, False)
@@ -178,7 +178,7 @@ class TestValidateFilteringRequirements:
             validate_filtering_requirements(nf)
         assert exc_info.value.code == 1
 
-    @patch("net.iptables.find_iptables")
+    @patch("bui.core.net.iptables.find_iptables")
     def test_exits_when_ip6tables_missing_but_needed(self, mock_find_iptables):
         """Exits when IPv6 filtering needed but no ip6tables."""
         mock_find_iptables.return_value = ("/usr/bin/iptables", None, False)
@@ -195,7 +195,7 @@ class TestValidateFilteringRequirements:
             validate_filtering_requirements(nf)
         assert exc_info.value.code == 1
 
-    @patch("net.iptables.find_iptables")
+    @patch("bui.core.net.iptables.find_iptables")
     def test_returns_paths_when_all_available(self, mock_find_iptables):
         """Returns (iptables, ip6tables, is_multicall) when all available."""
         mock_find_iptables.return_value = (
@@ -211,7 +211,7 @@ class TestValidateFilteringRequirements:
         assert result[1] == "/usr/bin/ip6tables"
         assert result[2] is False
 
-    @patch("net.iptables.find_iptables")
+    @patch("bui.core.net.iptables.find_iptables")
     def test_allows_missing_ip6tables_for_ipv4_only(self, mock_find_iptables):
         """Doesn't require ip6tables for IPv4-only filters."""
         mock_find_iptables.return_value = ("/usr/bin/iptables", None, False)
@@ -236,12 +236,20 @@ class TestPrepareBwrapCommand:
         result = prepare_bwrap_command(cmd, "/tmp/test")
         assert "--unshare-net" not in result
 
-    def test_adds_tmp_dir_bind(self):
-        """Adds --bind for temp directory."""
+    def test_does_not_bind_tmp_dir_and_mounts_only_resolv_conf(self, tmp_path):
+        """Never bind-mounts tmp_dir RW into bwrap; mounts only resolv.conf RO when present."""
         cmd = ["bwrap", "--ro-bind", "/usr", "/usr", "--", "bash"]
-        result = prepare_bwrap_command(cmd, "/tmp/bui-net-xyz")
-        assert "--bind" in result
-        assert "/tmp/bui-net-xyz" in result
+        result_no_resolv = prepare_bwrap_command(cmd, str(tmp_path))
+        assert "--bind" not in result_no_resolv
+        assert str(tmp_path) not in result_no_resolv
+
+        resolv = tmp_path / "resolv.conf"
+        resolv.write_text("nameserver 127.0.0.1\n")
+        result_with_resolv = prepare_bwrap_command(cmd, str(tmp_path))
+        assert "--bind" not in result_with_resolv
+        assert str(tmp_path) not in result_with_resolv
+        idx = result_with_resolv.index(str(resolv))
+        assert result_with_resolv[idx - 1 : idx + 2] == ["--ro-bind", str(resolv), "/etc/resolv.conf"]
 
     def test_keeps_unshare_user(self):
         """Keeps --unshare-user in command (needed for --disable-userns)."""
@@ -302,9 +310,9 @@ class TestExecuteWithPasta:
 
         return build_fn
 
-    @patch("net.pasta_exec._run_with_pty")
-    @patch("commandoutput.print_execution_header")
-    @patch("net.pasta_exec.validate_filtering_requirements")
+    @patch("bui.core.net.pasta_exec._run_with_pty")
+    @patch("bui.core.commandoutput.print_execution_header")
+    @patch("bui.core.net.pasta_exec.validate_filtering_requirements")
     def test_validates_requirements_before_execution(
         self,
         mock_validate,
@@ -321,16 +329,16 @@ class TestExecuteWithPasta:
         )
         mock_run_pty.return_value = 0
 
-        from net.pasta_exec import execute_with_pasta
+        from bui.core.net.pasta_exec import execute_with_pasta
 
         execute_with_pasta(minimal_config, None, mock_build_command)
 
         mock_validate.assert_called_once_with(minimal_config.network_filter)
 
-    @patch("net.pasta_exec._run_with_pty")
-    @patch("commandoutput.print_execution_header")
-    @patch("net.pasta_exec.validate_filtering_requirements")
-    def test_creates_wrapper_script(
+    @patch("bui.core.net.pasta_exec._run_with_pty")
+    @patch("bui.core.commandoutput.print_execution_header")
+    @patch("bui.core.net.pasta_exec.validate_filtering_requirements")
+    def test_creates_wrapper_script_and_cleans_up_on_foreground_exit(
         self,
         mock_validate,
         mock_print_header,
@@ -339,29 +347,36 @@ class TestExecuteWithPasta:
         mock_build_command,
         tmp_path,
     ):
-        """Creates wrapper script in temp directory."""
+        """Creates wrapper script in temp directory during run and cleans it up on exit."""
         mock_validate.return_value = (
             "/usr/bin/iptables",
             "/usr/bin/ip6tables",
             False,
         )
-        mock_run_pty.return_value = 0
+        run_dir = tmp_path / "bui-net-run"
+        run_dir.mkdir()
+        saw_wrapper = []
 
-        from net.pasta_exec import execute_with_pasta
+        def _capture_run(cmd, **kwargs):
+            saw_wrapper.append((run_dir / "wrapper.sh").exists())
+            return 0
 
-        with patch("tempfile.mkdtemp", return_value=str(tmp_path)):
+        mock_run_pty.side_effect = _capture_run
+
+        from bui.core.net.pasta_exec import execute_with_pasta
+
+        with patch("tempfile.mkdtemp", return_value=str(run_dir)):
             execute_with_pasta(minimal_config, None, mock_build_command)
 
-        # Wrapper script should be created
-        wrapper_path = tmp_path / "wrapper.sh"
-        assert wrapper_path.exists()
+        assert saw_wrapper == [True]
+        assert not run_dir.exists()
 
-    @patch("net.pasta_exec.validate_filtering_requirements")
+    @patch("bui.core.net.pasta_exec.validate_filtering_requirements")
     def test_handles_hostname_resolution_error(
         self, mock_validate, minimal_config, mock_build_command
     ):
         """Exits cleanly on DNS failure."""
-        from net.utils import HostnameResolutionError
+        from bui.core.net.utils import HostnameResolutionError
 
         mock_validate.return_value = (
             "/usr/bin/iptables",
@@ -369,10 +384,10 @@ class TestExecuteWithPasta:
             False,
         )
 
-        from net.pasta_exec import execute_with_pasta
+        from bui.core.net.pasta_exec import execute_with_pasta
 
         # Mock create_wrapper_script to raise HostnameResolutionError
-        with patch("net.pasta_exec.create_wrapper_script") as mock_create:
+        with patch("bui.core.net.pasta_exec.create_wrapper_script") as mock_create:
             mock_create.side_effect = HostnameResolutionError(
                 "Failed to resolve 'bad.hostname'"
             )
@@ -402,10 +417,10 @@ class TestExecuteWithAudit:
         return build_fn
 
     @patch("sys.exit")
-    @patch("net.audit.print_audit_summary")
-    @patch("net.audit.parse_pcap")
+    @patch("bui.core.net.audit.print_audit_summary")
+    @patch("bui.core.net.audit.parse_pcap")
     @patch("subprocess.run")
-    @patch("commandoutput.print_audit_header")
+    @patch("bui.core.commandoutput.print_audit_header")
     @patch("tempfile.mkdtemp")
     def test_creates_pcap_directory(
         self,
@@ -424,16 +439,16 @@ class TestExecuteWithAudit:
         mock_run.return_value = MagicMock(returncode=0)
         mock_parse_pcap.return_value = MagicMock(dest_ips={})
 
-        from net.pasta_exec import execute_with_audit
+        from bui.core.net.pasta_exec import execute_with_audit
 
         execute_with_audit(audit_config, None, mock_build_command)
         mock_mkdtemp.assert_called_once()
 
     @patch("sys.exit")
-    @patch("net.audit.print_audit_summary")
-    @patch("net.audit.parse_pcap")
+    @patch("bui.core.net.audit.print_audit_summary")
+    @patch("bui.core.net.audit.parse_pcap")
     @patch("subprocess.run")
-    @patch("commandoutput.print_audit_header")
+    @patch("bui.core.commandoutput.print_audit_header")
     @patch("tempfile.mkdtemp")
     def test_passes_pcap_path_to_pasta(
         self,
@@ -452,7 +467,7 @@ class TestExecuteWithAudit:
         mock_run.return_value = MagicMock(returncode=0)
         mock_parse_pcap.return_value = MagicMock(dest_ips={})
 
-        from net.pasta_exec import execute_with_audit
+        from bui.core.net.pasta_exec import execute_with_audit
 
         execute_with_audit(audit_config, None, mock_build_command)
 
@@ -461,10 +476,10 @@ class TestExecuteWithAudit:
         assert "--pcap" in call_args
 
     @patch("sys.exit")
-    @patch("net.audit.print_audit_summary")
-    @patch("net.audit.parse_pcap")
+    @patch("bui.core.net.audit.print_audit_summary")
+    @patch("bui.core.net.audit.parse_pcap")
     @patch("subprocess.run")
-    @patch("commandoutput.print_audit_header")
+    @patch("bui.core.commandoutput.print_audit_header")
     @patch("tempfile.mkdtemp")
     def test_parses_pcap_after_execution(
         self,
@@ -487,17 +502,17 @@ class TestExecuteWithAudit:
         pcap_path = tmp_path / "audit.pcap"
         pcap_path.write_bytes(b"fake pcap")
 
-        from net.pasta_exec import execute_with_audit
+        from bui.core.net.pasta_exec import execute_with_audit
 
         execute_with_audit(audit_config, None, mock_build_command)
 
         mock_parse_pcap.assert_called_once()
 
     @patch("sys.exit")
-    @patch("net.audit.print_audit_summary")
-    @patch("net.audit.parse_pcap")
+    @patch("bui.core.net.audit.print_audit_summary")
+    @patch("bui.core.net.audit.parse_pcap")
     @patch("subprocess.run")
-    @patch("commandoutput.print_audit_header")
+    @patch("bui.core.commandoutput.print_audit_header")
     @patch("tempfile.mkdtemp")
     def test_prints_audit_summary(
         self,
@@ -521,7 +536,7 @@ class TestExecuteWithAudit:
         pcap_path = tmp_path / "audit.pcap"
         pcap_path.write_bytes(b"fake pcap")
 
-        from net.pasta_exec import execute_with_audit
+        from bui.core.net.pasta_exec import execute_with_audit
 
         execute_with_audit(audit_config, None, mock_build_command)
 
@@ -529,7 +544,7 @@ class TestExecuteWithAudit:
 
     @patch("sys.exit")
     @patch("subprocess.run")
-    @patch("commandoutput.print_audit_header")
+    @patch("bui.core.commandoutput.print_audit_header")
     @patch("tempfile.mkdtemp")
     def test_handles_keyboard_interrupt(
         self,
@@ -545,17 +560,17 @@ class TestExecuteWithAudit:
         mock_mkdtemp.return_value = str(tmp_path)
         mock_run.side_effect = KeyboardInterrupt()
 
-        from net.pasta_exec import execute_with_audit
+        from bui.core.net.pasta_exec import execute_with_audit
 
         exit_code = execute_with_audit(audit_config, None, mock_build_command)
 
         assert exit_code == 130
 
     @patch("sys.exit")
-    @patch("net.audit.print_audit_summary")
-    @patch("net.audit.parse_pcap")
+    @patch("bui.core.net.audit.print_audit_summary")
+    @patch("bui.core.net.audit.parse_pcap")
     @patch("subprocess.run")
-    @patch("commandoutput.print_audit_header")
+    @patch("bui.core.commandoutput.print_audit_header")
     def test_temp_directory_has_secure_permissions(
         self,
         mock_print_header,
@@ -572,7 +587,7 @@ class TestExecuteWithAudit:
         mock_run.return_value = MagicMock(returncode=0)
         mock_parse_pcap.return_value = MagicMock(dest_ips={})
 
-        from net.pasta_exec import execute_with_audit
+        from bui.core.net.pasta_exec import execute_with_audit
 
         # Track the temp directory created
         created_dirs = []
@@ -596,7 +611,7 @@ class TestExecuteWithAudit:
             assert mode == 0o700, f"Expected 0o700 but got {oct(mode)}"
 
     @patch("subprocess.run")
-    @patch("commandoutput.print_audit_header")
+    @patch("bui.core.commandoutput.print_audit_header")
     @patch("tempfile.mkdtemp")
     def test_handles_file_not_found_error(
         self,
@@ -611,14 +626,14 @@ class TestExecuteWithAudit:
         mock_mkdtemp.return_value = str(tmp_path)
         mock_run.side_effect = FileNotFoundError("pasta: command not found")
 
-        from net.pasta_exec import execute_with_audit
+        from bui.core.net.pasta_exec import execute_with_audit
 
         exit_code = execute_with_audit(audit_config, None, mock_build_command)
 
         assert exit_code == 127
 
     @patch("subprocess.run")
-    @patch("commandoutput.print_audit_header")
+    @patch("bui.core.commandoutput.print_audit_header")
     @patch("tempfile.mkdtemp")
     def test_handles_os_error(
         self,
@@ -633,7 +648,7 @@ class TestExecuteWithAudit:
         mock_mkdtemp.return_value = str(tmp_path)
         mock_run.side_effect = OSError("Resource temporarily unavailable")
 
-        from net.pasta_exec import execute_with_audit
+        from bui.core.net.pasta_exec import execute_with_audit
 
         exit_code = execute_with_audit(audit_config, None, mock_build_command)
 
@@ -650,7 +665,7 @@ class TestFindIptables:
         mock_which.side_effect = lambda x: f"/usr/bin/{x}" if x in ["iptables", "ip6tables"] else None
         mock_realpath.side_effect = lambda x: x
 
-        from net.iptables import find_iptables
+        from bui.core.net.iptables import find_iptables
 
         v4, v6, multicall = find_iptables()
         assert v4 == "/usr/bin/iptables"
@@ -664,7 +679,7 @@ class TestFindIptables:
         mock_which.side_effect = lambda x: "/usr/bin/iptables" if x in ["iptables", "ip6tables"] else None
         mock_realpath.return_value = "/usr/lib/xtables-nft-multi"
 
-        from net.iptables import find_iptables
+        from bui.core.net.iptables import find_iptables
 
         v4, v6, multicall = find_iptables()
         assert "multi" in v4
@@ -675,7 +690,7 @@ class TestFindIptables:
         """Returns None when iptables not installed."""
         mock_which.return_value = None
 
-        from net.iptables import find_iptables
+        from bui.core.net.iptables import find_iptables
 
         v4, v6, multicall = find_iptables()
         assert v4 is None
@@ -686,20 +701,20 @@ class TestFindIptables:
 class TestCheckIptables:
     """Tests for check_iptables function."""
 
-    @patch("net.iptables.find_iptables")
+    @patch("bui.core.net.iptables.find_iptables")
     def test_returns_true_when_available(self, mock_find):
         """Returns True when iptables is available."""
         mock_find.return_value = ("/usr/bin/iptables", "/usr/bin/ip6tables", False)
 
-        from net.iptables import check_iptables
+        from bui.core.net.iptables import check_iptables
 
         assert check_iptables() is True
 
-    @patch("net.iptables.find_iptables")
+    @patch("bui.core.net.iptables.find_iptables")
     def test_returns_false_when_not_available(self, mock_find):
         """Returns False when iptables not available."""
         mock_find.return_value = (None, None, False)
 
-        from net.iptables import check_iptables
+        from bui.core.net.iptables import check_iptables
 
         assert check_iptables() is False

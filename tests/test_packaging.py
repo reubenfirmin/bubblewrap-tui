@@ -1,0 +1,131 @@
+"""Tests for package structure, entrypoints, defaults, and import boundaries."""
+
+import ast
+import os
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+
+import pytest
+
+PROJECT_ROOT = Path(__file__).parent.parent
+SRC_ROOT = PROJECT_ROOT / "src"
+CORE_ROOT = SRC_ROOT / "bui" / "core"
+
+FORBIDDEN_CORE_PREFIXES = ("textual", "bui.tui", "bui.manager")
+
+
+def _run_python(code: str, extra_args: list[str] | None = None) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    existing = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{SRC_ROOT}{os.pathsep}{existing}" if existing else str(SRC_ROOT)
+    cmd = [sys.executable, "-c", code, *(extra_args or [])]
+    return subprocess.run(cmd, cwd=PROJECT_ROOT, env=env, capture_output=True, text=True, timeout=30)
+
+
+class TestImportBoundaries:
+    """Enforce architectural boundary: bui.core must never import UI packages."""
+
+    def test_core_files_have_no_forbidden_ast_imports(self):
+        """Static AST check across all bui.core modules (top-level and deferred)."""
+        violations: list[str] = []
+
+        for py_file in sorted(CORE_ROOT.rglob("*.py")):
+            tree = ast.parse(py_file.read_text(), filename=str(py_file))
+            rel = py_file.relative_to(PROJECT_ROOT)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if any(
+                            alias.name == prefix or alias.name.startswith(f"{prefix}.")
+                            for prefix in FORBIDDEN_CORE_PREFIXES
+                        ):
+                            violations.append(f"{rel}:{node.lineno}: import {alias.name}")
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    if any(
+                        node.module == prefix or node.module.startswith(f"{prefix}.")
+                        for prefix in FORBIDDEN_CORE_PREFIXES
+                    ):
+                        violations.append(f"{rel}:{node.lineno}: from {node.module} import ...")
+
+        assert violations == [], "bui.core must not import UI packages:\n" + "\n".join(violations)
+
+    def test_importing_all_core_modules_never_loads_ui_packages(self):
+        """Runtime check: importing every module in bui.core keeps textual/tui/manager unloaded."""
+        code = """
+import importlib
+import pkgutil
+import sys
+import bui.core
+
+for info in pkgutil.walk_packages(bui.core.__path__, prefix="bui.core."):
+    if info.name.endswith(".dns_proxy_script"):
+        continue
+    importlib.import_module(info.name)
+
+bad = [
+    m for m in sys.modules
+    if m in ("textual", "bui.tui", "bui.manager")
+    or m.startswith(("textual.", "bui.tui.", "bui.manager."))
+]
+assert not bad, f"Forbidden modules loaded by bui.core: {bad}"
+"""
+        result = _run_python(code)
+        assert result.returncode == 0, f"Core import boundary check failed:\n{result.stderr}"
+
+    def test_bui_launch_help_does_not_import_textual(self):
+        """bui-launch --help runs headlessly without importing textual."""
+        code = """
+import sys
+from bui.core.launch import main
+
+try:
+    main(["--help"])
+except SystemExit as exc:
+    assert exc.code == 0
+
+bad = [m for m in sys.modules if m == "textual" or m.startswith("textual.")]
+assert not bad, f"bui-launch imported textual: {bad}"
+"""
+        result = _run_python(code)
+        assert result.returncode == 0, f"bui-launch check failed:\n{result.stderr}"
+
+
+class TestPackagingMetadata:
+    """Verify pyproject.toml metadata, scripts, resources, and defaults."""
+
+    def test_pyproject_scripts_and_version_match(self):
+        """pyproject.toml defines all 3 entrypoints and matches bui.__version__."""
+        import bui
+
+        pyproject = tomllib.loads((PROJECT_ROOT / "pyproject.toml").read_text())
+        assert pyproject["project"]["version"] == bui.__version__
+        assert bui.BUI_VERSION == bui.__version__
+
+        scripts = pyproject["project"]["scripts"]
+        assert scripts["bui"] == "bui.cli:main"
+        assert scripts["bui-launch"] == "bui.core.launch:main"
+        assert scripts["bui-manager"] == "bui.manager.app:main"
+
+    def test_entrypoints_show_help(self):
+        """bui, bui-launch, and bui-manager --help exit 0 cleanly."""
+        for module in ("bui.cli", "bui.core.launch", "bui.manager.app"):
+            code = f"import sys; sys.argv = ['prog', '--help']; from {module} import main; main()"
+            result = _run_python(code)
+            assert result.returncode == 0, f"{module} --help failed:\n{result.stderr}"
+            assert "usage:" in result.stdout.lower() or "bubblewrap" in result.stdout.lower()
+
+    def test_package_resources_load(self):
+        """Packaged non-code assets (styles.css, dns_proxy_script.py) load cleanly."""
+        from bui.core.net.dns_proxy import DNS_PROXY_SCRIPT
+        from bui.tui.app import APP_CSS
+
+        assert len(DNS_PROXY_SCRIPT) > 100
+        assert len(APP_CSS) > 100
+
+    def test_etc_default_is_false(self):
+        """bind_etc should default to False (unchecked)."""
+        from bui.core.model.fields.system_paths import bind_etc
+
+        assert bind_etc.default is False

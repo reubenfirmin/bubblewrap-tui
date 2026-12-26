@@ -1,0 +1,461 @@
+"""Tests for interactive `bui shell` picker, shell tab-completion, and default compartment bind_cwd."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+from textual.widgets import Input, OptionList
+
+from bui import cli
+from bui.cli.completion import complete_words, generate_completion_script
+from bui.core import launch
+from bui.core.compartments import create_compartment
+from bui.core.default_profiles import ensure_profiles_initialized
+from bui.core.profiles import Profile
+from bui.core.runtime import RunningInstance, register_running_instance
+from bui.manager.picker import CompartmentPickerApp, filter_compartments
+
+
+class TestDefaultCompartmentBindCwd:
+    """Verify --bind-cwd is default for compartments unless profile disables or CWD is $HOME//."""
+
+    def test_compartment_auto_binds_project_cwd_and_sets_chdir(self, tmp_path, untrusted_config, monkeypatch):
+        comp_root = tmp_path / "compartments"
+        project_dir = tmp_path / "code" / "tuneconsole"
+        project_dir.mkdir(parents=True)
+        create_compartment("tuneconsole", policy="untrusted", base_dir=comp_root)
+        monkeypatch.chdir(project_dir)
+
+        with patch("bui.core.launch.load_profile", return_value=untrusted_config), \
+             patch("bui.core.launch.validate_network_filter", return_value=True), \
+             patch("bui.core.launch.execute_sandbox") as mock_exec:
+            launch.run_compartment_command("tuneconsole", ["/bin/bash"], base_dir=comp_root)
+
+        cfg = mock_exec.call_args[0][0]
+        assert any(bd.path == project_dir and not bd.readonly for bd in cfg.bound_dirs)
+        assert cfg.process.chdir == str(project_dir)
+
+    def test_profile_bind_cwd_false_disables_auto_bind(self, tmp_path, monkeypatch):
+        profiles_dir = tmp_path / "profiles"
+        ensure_profiles_initialized(profiles_dir)
+
+        browser_cfg, _ = Profile(profiles_dir / "browser.json").load(["/usr/bin/true"])
+        assert browser_cfg._process_group.get("bind_cwd") is False
+
+        comp_root = tmp_path / "compartments"
+        project_dir = tmp_path / "code" / "tuneconsole"
+        project_dir.mkdir(parents=True)
+        create_compartment("web", policy="browser", base_dir=comp_root)
+        monkeypatch.chdir(project_dir)
+
+        with patch("bui.core.launch.load_profile", return_value=browser_cfg), \
+             patch("bui.core.launch.validate_network_filter", return_value=True), \
+             patch("bui.core.launch.execute_sandbox") as mock_exec:
+            launch.run_compartment_command("web", ["/usr/bin/true"], base_dir=comp_root)
+
+        cfg = mock_exec.call_args[0][0]
+        assert all(bd.path != project_dir for bd in cfg.bound_dirs)
+
+    def test_safety_guard_shows_banner_for_home_and_allows_explicit_override(
+        self, tmp_path, untrusted_config, monkeypatch, capsys
+    ):
+        comp_root = tmp_path / "compartments"
+        fake_home = tmp_path / "real-home"
+        fake_home.mkdir()
+        create_compartment("tuneconsole", policy="untrusted", base_dir=comp_root)
+        monkeypatch.setenv("HOME", str(fake_home))
+        monkeypatch.chdir(fake_home)
+
+        with patch("bui.core.launch.load_profile", return_value=untrusted_config), \
+             patch("bui.core.launch.validate_network_filter", return_value=True), \
+             patch("bui.core.launch.execute_sandbox") as mock_exec:
+            launch.run_compartment_command("tuneconsole", ["/bin/bash"], base_dir=comp_root)
+
+        cfg = mock_exec.call_args[0][0]
+        assert all(bd.path != fake_home for bd in cfg.bound_dirs)
+        err = capsys.readouterr().err
+        assert "CWD not auto-mounted" in err
+        assert "--bind-cwd" in err
+
+        # Explicit bind_cwd=True overrides the safety guard
+        with patch("bui.core.launch.load_profile", return_value=untrusted_config), \
+             patch("bui.core.launch.validate_network_filter", return_value=True), \
+             patch("bui.core.launch.execute_sandbox") as mock_exec2:
+            launch.run_compartment_command(
+                "tuneconsole", ["/bin/bash"], bind_cwd=True, base_dir=comp_root
+            )
+        assert any(bd.path == fake_home and not bd.readonly for bd in mock_exec2.call_args[0][0].bound_dirs)
+
+    def test_no_bind_cwd_flag_disables_auto_bind(self, tmp_path, untrusted_config, monkeypatch):
+        comp_root = tmp_path / "compartments"
+        project_dir = tmp_path / "proj"
+        project_dir.mkdir()
+        create_compartment("tuneconsole", policy="untrusted", base_dir=comp_root)
+        monkeypatch.chdir(project_dir)
+
+        with patch("bui.core.launch.load_profile", return_value=untrusted_config), \
+             patch("bui.core.launch.validate_network_filter", return_value=True), \
+             patch("bui.core.launch.execute_sandbox") as mock_exec:
+            launch.run_compartment_command("tuneconsole", ["/bin/bash"], bind_cwd=False, base_dir=comp_root)
+
+        cfg = mock_exec.call_args[0][0]
+        assert all(bd.path != project_dir for bd in cfg.bound_dirs)
+
+
+class TestCompartmentPickerAndShellMenu:
+    """Verify interactive fuzzy compartment picker with overflow scrolling and `bui shell`."""
+
+    def test_fuzzy_autosuggest_ranking(self, tmp_path):
+        comps = [
+            create_compartment("alpha-dev", policy="ai-cli", base_dir=tmp_path),
+            create_compartment("tuneconsole", policy="ai-cli", description="Music console", base_dir=tmp_path),
+            create_compartment("work-browser", policy="browser", base_dir=tmp_path),
+        ]
+        assert [c.name for c in filter_compartments(comps, "tc")] == ["tuneconsole"]
+        assert [c.name for c in filter_compartments(comps, "music")] == ["tuneconsole"]
+        assert [c.name for c in filter_compartments(comps, "work")] == ["work-browser"]
+
+    @pytest.mark.asyncio
+    async def test_picker_app_filters_navigates_overflow_and_selects(self, tmp_path):
+        comps = [
+            create_compartment(f"box-{i:02d}", policy="ai-cli", base_dir=tmp_path)
+            for i in range(15)
+        ]
+        comps.append(create_compartment("tuneconsole", policy="ai-cli", color="green", base_dir=tmp_path))
+
+        app = CompartmentPickerApp(compartments=comps, running_names={"tuneconsole"})
+        async with app.run_test(size=(80, 18)) as pilot:
+            await pilot.pause()
+            opt_list = app.query_one("#picker-list", OptionList)
+            assert opt_list.option_count == 16
+
+            # Type fuzzy subsequence "tc" -> autosuggests tuneconsole
+            app.query_one("#picker-input", Input).value = "tc"
+            await pilot.pause()
+            assert opt_list.option_count == 1
+            await pilot.press("enter")
+            await pilot.pause()
+        assert app.return_value == "tuneconsole"
+
+        # Verify arrow navigation & escape cancellation
+        app2 = CompartmentPickerApp(compartments=comps)
+        async with app2.run_test(size=(80, 18)) as pilot:
+            await pilot.pause()
+            await pilot.press("down")
+            await pilot.press("enter")
+            await pilot.pause()
+        assert app2.return_value == "box-01"
+
+        app3 = CompartmentPickerApp(compartments=comps)
+        async with app3.run_test(size=(80, 18)) as pilot:
+            await pilot.pause()
+            await pilot.press("escape")
+            await pilot.pause()
+        assert app3.return_value is None
+
+    def test_shell_without_compartment_uses_picker_on_tty_and_lists_on_non_tty(self, tmp_path, capsys):
+        comp_root = tmp_path / "compartments"
+        create_compartment("tuneconsole", policy="ai-cli", base_dir=comp_root)
+
+        # TTY -> opens picker and launches selected compartment
+        with patch("sys.stdin.isatty", return_value=True), \
+             patch("sys.stdout.isatty", return_value=True), \
+             patch("bui.manager.picker.pick_compartment", return_value="tuneconsole") as mock_pick, \
+             patch("bui.cli.run_compartment_command") as mock_run:
+            cli.handle_shell_command([], [], base_dir=comp_root)
+            mock_pick.assert_called_once()
+            mock_run.assert_called_once()
+            assert mock_run.call_args.kwargs["compartment_name"] == "tuneconsole"
+            assert mock_run.call_args.kwargs["bind_cwd"] is None
+
+        # Non-TTY -> prints available compartments and exits 1
+        with patch("sys.stdin.isatty", return_value=False), \
+             patch("sys.stdout.isatty", return_value=False):
+            with pytest.raises(SystemExit) as exc:
+                cli.handle_shell_command([], [], base_dir=comp_root)
+            assert exc.value.code == 1
+            assert "tuneconsole" in capsys.readouterr().err
+
+
+class TestShellCompletion:
+    """Verify fast dynamic completion for `bui` and `bui-launch` across bash/zsh/fish."""
+
+    def test_complete_words_suggests_compartments_and_running_targets(self, tmp_path):
+        comp_root = tmp_path / "compartments"
+        rdir = tmp_path / "running"
+        rdir.mkdir()
+        create_compartment("tuneconsole", base_dir=comp_root)
+        create_compartment("work", base_dir=comp_root)
+        register_running_instance(
+            RunningInstance(
+                instance_id="run1",
+                compartment="tuneconsole",
+                command=["agy"],
+                root_pid=os.getpid(),
+            ),
+            running_dir=rdir,
+        )
+
+        # `bui shell <Tab>` and `bui shell tu<Tab>`
+        assert complete_words(["bui", "shell", ""], 2, base_dir=comp_root, running_dir=rdir) == ["tuneconsole", "work"]
+        assert complete_words(["bui", "shell", "tu"], 2, base_dir=comp_root, running_dir=rdir) == ["tuneconsole"]
+        assert "--no-bind-cwd" in complete_words(["bui", "shell", "--"], 2, base_dir=comp_root, running_dir=rdir)
+
+        # `bui shell --join <Tab>` and `bui net cut <Tab>` -> running targets only
+        assert complete_words(["bui", "shell", "--join", ""], 3, base_dir=comp_root, running_dir=rdir) == ["tuneconsole", "run1"]
+        assert complete_words(["bui", "net", "cut", ""], 3, base_dir=comp_root, running_dir=rdir) == ["tuneconsole", "run1"]
+
+        # `bui-launch <Tab>` -> compartment names
+        assert complete_words(["bui-launch", ""], 1, base_dir=comp_root, running_dir=rdir) == ["tuneconsole", "work"]
+        # After `--` -> stops completing bui args
+        assert complete_words(["bui-launch", "tuneconsole", "--", ""], 3, base_dir=comp_root, running_dir=rdir) == []
+
+    @pytest.mark.parametrize("shell", ["bash", "zsh", "fish"])
+    def test_generate_completion_scripts(self, shell, capsys):
+        script = generate_completion_script(shell)
+        assert "bui __complete" in script
+        assert "bui-launch" in script
+        cli.handle_completion_command([shell])
+        assert "bui __complete" in capsys.readouterr().out
+
+
+class TestInteractiveUserShellAndPrompt:
+    """Verify `bui shell` uses the user's $SHELL and injects a compartment prompt badge."""
+
+    def test_resolve_user_shell_prefers_executable_env_and_falls_back(self, tmp_path, monkeypatch):
+        from bui.core.shell import resolve_user_shell
+
+        fake_fish = tmp_path / "fish"
+        fake_fish.write_text("#!/bin/sh\n")
+        fake_fish.chmod(0o755)
+        monkeypatch.setenv("SHELL", str(fake_fish))
+        assert resolve_user_shell() == str(fake_fish)
+
+        monkeypatch.setenv("SHELL", str(tmp_path / "does-not-exist"))
+        fallback = resolve_user_shell()
+        assert Path(fallback).name in ("bash", "sh")
+
+    def test_build_interactive_shell_command_per_shell(self, tmp_path):
+        from bui.core.shell import build_interactive_shell_command
+
+        for name in ("fish", "bash", "zsh", "dash"):
+            exe = tmp_path / name
+            exe.write_text("#!/bin/sh\n")
+            exe.chmod(0o755)
+
+        fish_cmd, fish_env = build_interactive_shell_command(
+            "tuneconsole", color="green", shell_path=str(tmp_path / "fish")
+        )
+        assert fish_cmd[0] == str(tmp_path / "fish")
+        assert fish_cmd[1] == "--init-command"
+        assert "set_color --bold green" in fish_cmd[2]
+        assert "$BUI_COMPARTMENT" in fish_cmd[2]
+        assert fish_env["BUI_COMPARTMENT"] == "tuneconsole"
+        assert fish_env["BUI_COLOR"] == "green"
+        assert fish_env["SHELL"] == str(tmp_path / "fish")
+
+        bash_cmd, bash_env = build_interactive_shell_command(
+            "tuneconsole", color="red", shell_path=str(tmp_path / "bash")
+        )
+        assert bash_cmd == [str(tmp_path / "bash")]
+        assert "[bui:tuneconsole]" in bash_env["PS1"]
+        assert "1;31m" in bash_env["PS1"]
+
+        zsh_cmd, zsh_env = build_interactive_shell_command(
+            "tuneconsole", color="purple", shell_path=str(tmp_path / "zsh")
+        )
+        assert zsh_cmd == [str(tmp_path / "zsh")]
+        assert "%F{magenta}[bui:tuneconsole]%f" in zsh_env["PROMPT"]
+
+        dash_cmd, dash_env = build_interactive_shell_command(
+            "tuneconsole", color="blue", shell_path=str(tmp_path / "dash")
+        )
+        assert dash_cmd == [str(tmp_path / "dash")]
+        assert dash_env["PS1"] == "[bui:tuneconsole] $ "
+
+    def test_compartment_sets_env_metadata_and_hostname(self, tmp_path, untrusted_config):
+        from bui.core.compartments import apply_compartment_to_config
+
+        comp = create_compartment("tuneconsole", policy="ai-cli", color="green", base_dir=tmp_path)
+        apply_compartment_to_config(untrusted_config, comp, base_dir=tmp_path)
+
+        assert untrusted_config.environment.custom_env_vars["BUI_COMPARTMENT"] == "tuneconsole"
+        assert untrusted_config.environment.custom_env_vars["BUI_COLOR"] == "green"
+        assert untrusted_config._hostname_group.get("custom_hostname") == "tuneconsole"
+
+
+class TestHostPathBinding:
+    """Verify safe read-only host $PATH discovery and mounting."""
+
+    def test_discovers_user_bins_and_narrow_symlink_targets_without_leaking_parent_state(self, tmp_path):
+        import socket
+        from bui.core.host_path import discover_host_path_binds
+
+        home = tmp_path / "home"
+        local_bin = home / ".local" / "bin"
+        local_bin.mkdir(parents=True)
+        (local_bin / "agy").write_text("#!/bin/sh\n")
+
+        # Parent state dir ~/.gemini/antigravity-cli holds secrets alongside bin/
+        ag_root = home / ".gemini" / "antigravity-cli"
+        ag_bin = ag_root / "bin"
+        ag_versions = ag_root / "versions" / "1.0"
+        ag_bin.mkdir(parents=True)
+        ag_versions.mkdir(parents=True)
+        (ag_root / "credentials.json").write_text("SECRET")
+        real_bin = ag_versions / "agy-real"
+        real_bin.write_text("#!/bin/sh\n")
+        (ag_bin / "agy-link").symlink_to(real_bin)
+
+        # npm global bin -> ../lib/node_modules/<pkg>/cli.js
+        npm_bin = home / ".npm-global" / "bin"
+        npm_pkg = home / ".npm-global" / "lib" / "node_modules" / "pi"
+        npm_bin.mkdir(parents=True)
+        npm_pkg.mkdir(parents=True)
+        (npm_pkg / "cli.js").write_text("#!/usr/bin/env node\n")
+        (npm_bin / "pi").symlink_to(npm_pkg / "cli.js")
+
+        # uv/pipx venv script via shebang
+        venv_bin = home / ".local" / "share" / "uv" / "tools" / "demo" / "bin"
+        venv_bin.mkdir(parents=True)
+        (venv_bin.parent / "pyvenv.cfg").write_text("home = /usr/bin\n")
+        venv_py = venv_bin / "python"
+        venv_py.write_text("#!/bin/sh\n")
+        (local_bin / "demo-cli").write_text(f"#!{venv_py}\nprint('hi')\n")
+
+        # Sensitive / dangerous PATH entries that MUST be skipped
+        ssh_dir = home / ".ssh"
+        ssh_dir.mkdir()
+        cfg_bin = home / ".config" / "bin"
+        cfg_bin.mkdir(parents=True)
+        sock_dir = home / "sockbin"
+        sock_dir.mkdir()
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.bind(str(sock_dir / "agent.sock"))
+
+            path_env = os.pathsep.join([
+                "",
+                ".",
+                "/",
+                "/tmp",
+                "/etc",
+                str(home),
+                str(ssh_dir),
+                str(cfg_bin),
+                str(sock_dir),
+                str(local_bin),
+                str(ag_bin),
+                str(npm_bin),
+                "/usr/bin",
+            ])
+            ro_binds, path_entries = discover_host_path_binds(path_env, home_dir=home)
+        finally:
+            sock.close()
+
+        # Safe bin dirs included
+        assert str(local_bin) in path_entries
+        assert str(ag_bin) in path_entries
+        assert str(npm_bin) in path_entries
+
+        # Dangerous dirs excluded from both binds and PATH
+        for forbidden in (Path("/"), Path("/tmp"), Path("/etc"), home, ssh_dir, cfg_bin, sock_dir, ag_root):
+            assert forbidden not in ro_binds
+            assert str(forbidden) not in path_entries
+
+        # Narrow symlink/shebang targets included cleanly
+        assert real_bin in ro_binds  # single file only, NOT ag_root or ag_versions
+        assert ag_versions not in ro_binds
+        assert (home / ".npm-global" / "lib" / "node_modules") in ro_binds
+        assert venv_bin.parent in ro_binds
+
+    def test_ai_cli_starter_profile_enables_bind_host_path_and_layers_ro_after_rw(
+        self, tmp_path, monkeypatch
+    ):
+        from bui.core.default_profiles import build_starter_profiles
+        from bui.core.host_path import apply_host_path_binds
+        from bui.core.model import BoundDirectory, SandboxConfig
+
+        starters = build_starter_profiles()
+        assert starters["ai-cli"]["_process_group"]["_values"]["bind_host_path"] is True
+        assert starters["untrusted"]["_process_group"]["_values"]["bind_host_path"] is False
+        assert starters["browser"]["_process_group"]["_values"]["bind_host_path"] is False
+        assert starters["ai-gui-electron"]["_process_group"]["_values"]["bind_host_path"] is False
+
+        home = tmp_path / "home"
+        local_bin = home / ".local" / "bin"
+        local_bin.mkdir(parents=True)
+        (local_bin / "agy").write_text("#!/bin/sh\n")
+
+        # Even if $HOME was explicitly bound RW, apply_host_path_binds overlays local_bin RO AFTER it
+        cfg = SandboxConfig(command=["/usr/bin/fish"])
+        cfg.bound_dirs.append(BoundDirectory(path=home, readonly=False))
+        added = apply_host_path_binds(cfg, host_path_env=f"{local_bin}:/usr/bin", home_dir=home)
+
+        assert added == [str(local_bin)]
+        assert cfg.bound_dirs[-1].path == local_bin
+        assert cfg.bound_dirs[-1].readonly is True
+        assert str(local_bin) in cfg.environment.custom_env_vars["PATH"].split(os.pathsep)
+
+
+class TestColoredCommandOutput:
+    """Verify ANSI color-coded pasta/bwrap formatting and rounded banners."""
+
+    def test_format_command_colored_categorizes_flags_and_respects_no_color(self):
+        from bui.core.commandoutput import format_command_colored
+
+        cmd = [
+            "pasta", "--config-net", "--dns-forward", "169.254.53.53", "--",
+            "bwrap",
+            "--unshare-pid", "--hostname", "tuneconsole",
+            "--ro-bind", "/usr", "/usr",
+            "--bind", "/home/u/proj", "/home/u/proj",
+            "--setenv", "HOME", "/home/sandbox",
+            "--",
+            "/usr/bin/fish", "--init-command", "echo hi",
+        ]
+
+        plain = format_command_colored(cmd, color=False)
+        assert "\033[" not in plain
+        assert "pasta --config-net" in plain
+        assert "--bind /home/u/proj /home/u/proj" in plain
+
+        colored = format_command_colored(cmd, color=True)
+        # pasta/bwrap bold cyan, pasta flags magenta, isolation blue, RO green, RW bold yellow, env dim cyan, cmd bold
+        assert "\033[1;36mpasta\033[0m" in colored
+        assert "\033[35m--dns-forward 169.254.53.53\033[0m" in colored
+        assert "\033[1;36mbwrap\033[0m" in colored
+        assert "\033[34m--hostname tuneconsole\033[0m" in colored
+        assert "\033[32m--ro-bind /usr /usr\033[0m" in colored
+        assert "\033[1;33m--bind /home/u/proj /home/u/proj\033[0m" in colored
+        assert "\033[2;36m--setenv HOME /home/sandbox\033[0m" in colored
+        assert "\033[1m/usr/bin/fish --init-command 'echo hi'\033[0m" in colored
+
+    def test_notice_box_and_execution_header_honor_force_and_no_color(self, monkeypatch, capsys):
+        from bui.core.commandoutput import print_execution_header, print_notice_box
+
+        monkeypatch.delenv("NO_COLOR", raising=False)
+        monkeypatch.setenv("FORCE_COLOR", "1")
+        print_notice_box("CWD not auto-mounted (/home/u)", "pass --bind-cwd")
+        err = capsys.readouterr().err
+        assert "╭─" in err and "╰" in err
+        assert "\033[1;33m" in err
+        assert "\033[1;36m--bind-cwd\033[0m" in err
+
+        print_execution_header(
+            ["bwrap", "--ro-bind", "/usr", "/usr", "--bind", "/p", "/p", "--", "/usr/bin/fish"],
+            sandbox_name="tuneconsole",
+            overlay_dirs=["/tmp/home"],
+        )
+        out = capsys.readouterr().out
+        assert "Legend:" in out
+        assert "\033[1;33m--bind /p /p\033[0m" in out
+
+        monkeypatch.setenv("NO_COLOR", "1")
+        print_notice_box("CWD not auto-mounted (/home/u)", "pass --bind-cwd")
+        err_plain = capsys.readouterr().err
+        assert "\033[" not in err_plain
+        assert "CWD not auto-mounted" in err_plain

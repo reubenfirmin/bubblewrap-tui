@@ -5,12 +5,12 @@ from pathlib import Path
 
 import pytest
 
-from model import (
+from bui.core.model import (
     BoundDirectory,
     OverlayConfig,
     SandboxConfig,
 )
-from profiles import (
+from bui.core.profiles import (
     Profile,
     ProfileError,
     ProfileValidationError,
@@ -364,9 +364,7 @@ class TestValidateConfig:
         assert config.overlays[0].mode == "tmpfs"
 
     def test_persistent_overlay_without_write_dir_is_valid(self):
-        """Persistent overlay without write_dir is valid (computed at runtime)."""
-        # Persistent overlays without write_dir are valid - write_dir is computed
-        # at runtime from --sandbox name in apply_sandbox_to_overlays()
+        """Persistent overlay without write_dir is valid (resolved by compartments or ephemeral profile runs)."""
         config = make_config(
             overlays=[
                 OverlayConfig(source="/src", dest="/dest", mode="persistent", write_dir="")

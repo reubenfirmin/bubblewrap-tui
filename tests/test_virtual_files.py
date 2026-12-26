@@ -7,8 +7,8 @@ from unittest.mock import patch
 
 import pytest
 
-from model import SandboxConfig
-from virtual_files import VirtualFile, VirtualFileManager, create_virtual_files
+from bui.core.model import SandboxConfig
+from bui.core.virtual_files import VirtualFile, VirtualFileManager, create_virtual_files
 
 
 class TestVirtualFile:
@@ -222,7 +222,7 @@ class TestVirtualFileManagerCleanup:
         assert os.path.isdir(tmp_dir)
 
         # Mock write_file_atomic to raise OSError
-        with patch("virtual_files.write_file_atomic", side_effect=OSError("Disk full")):
+        with patch("bui.core.virtual_files.write_file_atomic", side_effect=OSError("Disk full")):
             with pytest.raises(OSError):
                 manager.add_file("content", "/etc/passwd", "Test")
 
@@ -233,6 +233,20 @@ class TestVirtualFileManagerCleanup:
         """OSError is re-raised after cleanup."""
         manager = VirtualFileManager()
 
-        with patch("virtual_files.write_file_atomic", side_effect=OSError("Permission denied")):
+        with patch("bui.core.virtual_files.write_file_atomic", side_effect=OSError("Permission denied")):
             with pytest.raises(OSError, match="Permission denied"):
                 manager.add_file("content", "/etc/passwd", "Test")
+
+    def test_add_binary_file_is_atomic_readonly_and_exclusive(self):
+        """add_binary_file uses O_CREAT|O_EXCL mode 0o444 and cleans up on collision."""
+        manager = VirtualFileManager()
+        try:
+            path = Path(manager.add_binary_file(b"\x01\x02\x03", "/seccomp.bpf", "BPF"))
+            assert path.read_bytes() == b"\x01\x02\x03"
+            assert (path.stat().st_mode & 0o777) == 0o444
+
+            with pytest.raises(FileExistsError):
+                manager.add_binary_file(b"\x04", "/seccomp.bpf", "Duplicate")
+            assert not os.path.exists(manager.tmp_dir)
+        finally:
+            manager.cleanup()
