@@ -43,8 +43,10 @@ Organize CLI tools, AI coding agents, browsers, and untrusted apps into color-co
 
 ## Installation
 
+Install the latest released, CI-tested & dogfooded build from GitHub (`@release` only advances on tagged releases after tests pass, never on unreleased `main` commits):
+
 ```bash
-uv tool install git+https://github.com/reubenfirmin/bubblewrap-tui
+uv tool install git+https://github.com/reubenfirmin/bubblewrap-tui@release
 ```
 
 This installs two commands into `~/.local/bin`:
@@ -52,10 +54,18 @@ This installs two commands into `~/.local/bin`:
 - `bui` — Unified CLI and Qubes-style Compartment Manager TUI (default when invoked with no arguments; automatically registers `bui.desktop` on first launch when `~/Desktop` exists)
 - `bui-launch` — Fast headless launcher used by `.desktop` entries and CLI shims (zero Textual import overhead)
 
-Upgrade to the latest version:
+Upgrade to the latest released version:
 
 ```bash
 uv tool upgrade bubblewrap-tui
+```
+
+`bui` checks GitHub Releases at most once every 24 hours (cached in `$XDG_CACHE_HOME/bui/update_check.json`) and prints an upgrade banner on `stderr` when a newer release is available. Set `BUI_NO_UPDATE_CHECK=1` to disable update checks (headless `bui-launch`, `--json`, and `--quiet` skip it automatically).
+
+To pin a specific release tag instead (or install a prebuilt wheel with `SHA256SUMS` from [GitHub Releases](https://github.com/reubenfirmin/bubblewrap-tui/releases)):
+
+```bash
+uv tool install git+https://github.com/reubenfirmin/bubblewrap-tui@v<version>
 ```
 
 Starter profiles are seeded automatically on first run into `~/.config/bui/profiles/`. On upgrades, `bui` silently 3-way merges updated defaults into untouched fields of starter profiles while preserving all user edits and respecting deleted starter profiles.

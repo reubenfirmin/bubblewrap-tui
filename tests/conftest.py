@@ -18,6 +18,12 @@ from bui.core.model import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _disable_update_check_by_default(monkeypatch):
+    """Keep tests offline and deterministic; test_update_check opts in explicitly."""
+    monkeypatch.setenv("BUI_NO_UPDATE_CHECK", "1")
+
+
 @pytest.fixture
 def untrusted_config(tmp_path):
     """Load the real seeded default profile, not a hand-written profile fixture."""

@@ -36,6 +36,11 @@ def get_xdg_data_home() -> Path:
     return _resolve_xdg_dir("XDG_DATA_HOME", Path.home() / ".local" / "share")
 
 
+def get_xdg_cache_home() -> Path:
+    """Return ``$XDG_CACHE_HOME`` or ``~/.cache``."""
+    return _resolve_xdg_dir("XDG_CACHE_HOME", Path.home() / ".cache")
+
+
 def get_config_dir() -> Path:
     """Return bui's config root (``$XDG_CONFIG_HOME/bui``)."""
     return get_xdg_config_home() / "bui"
@@ -49,6 +54,11 @@ def get_profiles_dir() -> Path:
 def get_state_dir() -> Path:
     """Return bui's state root (``$XDG_STATE_HOME/bui``)."""
     return get_xdg_state_home() / "bui"
+
+
+def get_cache_dir() -> Path:
+    """Return bui's cache root (``$XDG_CACHE_HOME/bui``)."""
+    return get_xdg_cache_home() / "bui"
 
 
 def get_compartments_dir() -> Path:
@@ -79,12 +89,14 @@ def get_bin_dir() -> Path:
 __all__ = [
     "get_applications_dir",
     "get_bin_dir",
+    "get_cache_dir",
     "get_compartments_dir",
     "get_config_dir",
     "get_icons_dir",
     "get_log_file_path",
     "get_profiles_dir",
     "get_state_dir",
+    "get_xdg_cache_home",
     "get_xdg_config_home",
     "get_xdg_data_home",
     "get_xdg_state_home",

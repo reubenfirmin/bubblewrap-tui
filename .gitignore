@@ -30,3 +30,6 @@ Thumbs.db
 
 # Claude
 CLAUDE.md
+
+# Promo website (separate git repository)
+site/

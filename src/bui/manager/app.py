@@ -25,6 +25,7 @@ from bui.core.net import NetControlError, connect_instance_net_control
 from bui.core.default_profiles import list_available_profile_names
 from bui.core.fileutils import dir_usage
 from bui.core.profiles import BUI_PROFILES_DIR
+from bui.core.update_check import format_update_status_line
 from bui.core.runtime import (
     CpuRateTracker,
     InstanceSnapshot,
@@ -124,6 +125,7 @@ class CompartmentManagerApp(App):
         icons_dir: Path | None = None,
         host_desktop_dirs: list[Path] | tuple[Path, ...] | None = None,
         refresh_interval: float = 2.0,
+        update_available: str | None = None,
     ) -> None:
         super().__init__()
         self.base_dir = base_dir
@@ -135,6 +137,7 @@ class CompartmentManagerApp(App):
         self.icons_dir = icons_dir
         self.host_desktop_dirs = host_desktop_dirs
         self.refresh_interval = refresh_interval
+        self._update_available = update_available
 
         self._rows: dict[str, CompartmentRowData] = {}
         self._row_order: list[str] = []
@@ -162,7 +165,12 @@ class CompartmentManagerApp(App):
             yield Button("Stop", id="btn-stop", variant="error", disabled=True)
             yield Static("│", id="action-divider")
             yield Button("Destroy", id="btn-destroy", variant="error", disabled=True)
-        yield Static("Ready", id="status-bar")
+        initial_status = (
+            format_update_status_line(BUI_VERSION, self._update_available)
+            if self._update_available
+            else "Ready"
+        )
+        yield Static(initial_status, id="status-bar")
         yield Footer()
 
     def _configure_table_columns(self, *, compact: bool) -> None:

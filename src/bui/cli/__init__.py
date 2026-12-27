@@ -341,8 +341,54 @@ def execute_bwrap(config: SandboxConfig) -> None:
         sys.exit(1)
 
 
+_CLI_SUBCOMMANDS = frozenset(
+    {
+        "compartment",
+        "profile",
+        "desktop",
+        "shim",
+        "ps",
+        "top",
+        "pause",
+        "resume",
+        "kill",
+        "shell",
+        "logs",
+        "net",
+        "secret",
+        "completion",
+        "__complete",
+    }
+)
+
+
+def _is_tui_invocation(argv: list[str]) -> bool:
+    """Return True if ``argv`` will open a full-screen Textual TUI."""
+    own_args = argv[: argv.index("--")] if "--" in argv else list(argv)
+    if any(flag in own_args for flag in ("-h", "--help", "--version", "-V", "--list-profiles", "--clean")):
+        return False
+    if not own_args:
+        # `bui` (manager) or `bui -- <cmd>` (BubblewrapTUI)
+        return True
+    subcmd = own_args[0]
+    if subcmd == "profile":
+        # `bui profile` / `bui profile <name>` opens ProfileEditorApp; list/show/delete are CLI.
+        rest = own_args[1:]
+        return not (rest and rest[0] in ("list", "show", "delete"))
+    if subcmd in _CLI_SUBCOMMANDS:
+        return False
+    if any(a == "--profile" or a.startswith("--profile=") or a == "--compartment" or a.startswith("--compartment=") for a in own_args):
+        return False
+    if "--refresh" in own_args or any(a.startswith("--refresh=") for a in own_args):
+        return True
+    # Bare `bui <cmd>` without --profile/--compartment opens BubblewrapTUI.
+    return "--" in argv or not own_args[0].startswith("-")
+
+
 def main() -> None:
     """Main entry point for ``bui``."""
+    from bui.core.update_check import format_update_banner, maybe_check_and_notify
+
     argv = sys.argv[1:]
     if not (argv and argv[0] == "__complete") and not any(
         flag in argv for flag in ("-h", "--help", "--version", "-V")
@@ -351,67 +397,81 @@ def main() -> None:
 
         ensure_manager_desktop_entry()
 
-    args = parse_args()
+    is_tui = _is_tui_invocation(argv)
+    update_available = maybe_check_and_notify(
+        BUI_VERSION,
+        argv,
+        print_now=not is_tui,
+    )
 
-    if args.open_manager:
-        from bui.manager.app import CompartmentManagerApp
+    try:
+        args = parse_args()
 
-        CompartmentManagerApp(refresh_interval=args.refresh_interval).run()
-        sys.exit(0)
+        if args.open_manager:
+            from bui.manager.app import CompartmentManagerApp
 
-    if args.compartment_name:
-        run_compartment_command(
-            compartment_name=args.compartment_name,
-            command=args.command,
-            profile_override=args.profile_path,
-            bind_cwd=args.bind_cwd_explicit,
-            bind_paths=args.bind_paths,
-            bind_rw_paths=args.bind_rw_paths,
-            bind_env=args.bind_env,
-            detach=args.detach,
-            use_pty=args.use_pty,
-            quiet=args.quiet,
-        )
-        return
+            manager_kwargs: dict[str, object] = {"refresh_interval": args.refresh_interval}
+            if update_available:
+                manager_kwargs["update_available"] = update_available
+            CompartmentManagerApp(**manager_kwargs).run()
+            sys.exit(0)
 
-    if args.profile_path:
-        run_profile_command(
-            profile_path=args.profile_path,
-            command=args.command,
-            bind_cwd=args.bind_cwd,
-            bind_paths=args.bind_paths,
-            bind_rw_paths=args.bind_rw_paths,
-            bind_env=args.bind_env,
-            detach=args.detach,
-            use_pty=args.use_pty,
-            quiet=args.quiet,
-            execute_fn=execute_sandbox,
-        )
-        return
+        if args.compartment_name:
+            run_compartment_command(
+                compartment_name=args.compartment_name,
+                command=args.command,
+                profile_override=args.profile_path,
+                bind_cwd=args.bind_cwd_explicit,
+                bind_paths=args.bind_paths,
+                bind_rw_paths=args.bind_rw_paths,
+                bind_env=args.bind_env,
+                detach=args.detach,
+                use_pty=args.use_pty,
+                quiet=args.quiet,
+            )
+            return
 
-    # Otherwise show TUI for configuration (lazy-import textual only when needed)
-    from bui.tui.app import BubblewrapTUI
+        if args.profile_path:
+            run_profile_command(
+                profile_path=args.profile_path,
+                command=args.command,
+                bind_cwd=args.bind_cwd,
+                bind_paths=args.bind_paths,
+                bind_rw_paths=args.bind_rw_paths,
+                bind_env=args.bind_env,
+                detach=args.detach,
+                use_pty=args.use_pty,
+                quiet=args.quiet,
+                execute_fn=execute_sandbox,
+            )
+            return
 
-    app = BubblewrapTUI(args.command, version=BUI_VERSION)
-    app.run()
+        # Otherwise show TUI for configuration (lazy-import textual only when needed)
+        from bui.tui.app import BubblewrapTUI
 
-    if app._execute_command:
-        if not validate_network_filter(app.config):
-            sys.exit(1)
+        app = BubblewrapTUI(args.command, version=BUI_VERSION)
+        app.run()
 
-        vfiles = setup_virtual_files(app.config)
-        file_map = vfiles.get_file_map()
+        if app._execute_command:
+            if not validate_network_filter(app.config):
+                sys.exit(1)
 
-        execute_sandbox(
-            app.config,
-            file_map if file_map else None,
-            _build_bwrap_command,
-            sandbox_name=None,
-            overlay_dirs=[],
-        )
-    else:
-        print("Cancelled.")
-        sys.exit(0)
+            vfiles = setup_virtual_files(app.config)
+            file_map = vfiles.get_file_map()
+
+            execute_sandbox(
+                app.config,
+                file_map if file_map else None,
+                _build_bwrap_command,
+                sandbox_name=None,
+                overlay_dirs=[],
+            )
+        else:
+            print("Cancelled.")
+            sys.exit(0)
+    finally:
+        if is_tui and update_available:
+            print(format_update_banner(BUI_VERSION, update_available), file=sys.stderr)
 
 
 if __name__ == "__main__":

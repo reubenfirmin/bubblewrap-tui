@@ -1,0 +1,239 @@
+"""Daily GitHub release update check and upgrade notice banner for ``bui``.
+
+Stdlib-only (no Textual imports) so it stays lightweight for all CLI commands.
+Headless ``bui-launch`` does not invoke this module.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+import time
+import urllib.request
+from pathlib import Path
+from typing import Callable, Mapping, Sequence, TextIO
+
+from bui.core.fileutils import ensure_private_dir, sanitize_terminal_text, write_file_atomic
+from bui.core.paths import get_cache_dir
+
+BUI_RELEASES_API_URL = "https://api.github.com/repos/reubenfirmin/bubblewrap-tui/releases/latest"
+BUI_RELEASES_PAGE_URL = "https://github.com/reubenfirmin/bubblewrap-tui/releases/latest#release-notes"
+BUI_UPGRADE_CMD = "uv tool upgrade bubblewrap-tui"
+UPDATE_CHECK_INTERVAL = 86400.0  # 24 hours
+UPDATE_CHECK_TIMEOUT = 2.0  # seconds
+UPDATE_CHECK_DISABLED_ENV = "BUI_NO_UPDATE_CHECK"
+CACHE_FILENAME = "update_check.json"
+
+_VERSION_RE = re.compile(r"^v?(\d+(?:\.\d+){1,3})$")
+_TRUTHY_ENV = frozenset({"1", "true", "yes", "on"})
+_SKIP_SUBCOMMANDS = frozenset({"__complete", "completion"})
+_SKIP_FLAGS = frozenset({"--json", "--quiet", "-q", "--version", "-V"})
+
+
+def parse_version(version: str) -> tuple[int, ...] | None:
+    """Parse a release version like ``'v2.0.0'`` or ``'0.6.7'`` into an integer tuple.
+
+    Returns ``None`` for malformed strings, pre-release suffixes, or untrusted input.
+    """
+    if not isinstance(version, str):
+        return None
+    m = _VERSION_RE.match(version.strip())
+    if not m:
+        return None
+    return tuple(int(part) for part in m.group(1).split("."))
+
+
+def normalize_version(version: str) -> str:
+    """Return a sanitized version string without a leading ``v``."""
+    return sanitize_terminal_text(version).strip().lstrip("v")
+
+
+def is_newer_version(latest: str, current: str) -> bool:
+    """Return True iff ``latest`` parses strictly newer than ``current``."""
+    latest_t = parse_version(latest)
+    current_t = parse_version(current)
+    if latest_t is None or current_t is None:
+        return False
+    width = max(len(latest_t), len(current_t))
+    return latest_t + (0,) * (width - len(latest_t)) > current_t + (0,) * (width - len(current_t))
+
+
+def should_skip_update_check(
+    argv: Sequence[str],
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Return True when the update check should be suppressed for this invocation."""
+    environ = env if env is not None else os.environ
+    if environ.get(UPDATE_CHECK_DISABLED_ENV, "").strip().lower() in _TRUTHY_ENV:
+        return True
+
+    # Only inspect bui's own args before '--' so sandboxed command flags don't interfere.
+    own_args = list(argv)
+    if "--" in own_args:
+        own_args = own_args[: own_args.index("--")]
+
+    if own_args and own_args[0] in _SKIP_SUBCOMMANDS:
+        return True
+    if any(arg in _SKIP_FLAGS for arg in own_args):
+        return True
+    return False
+
+
+def _read_cache(cache_path: Path) -> tuple[float | None, str | None]:
+    """Read ``(checked_at, latest_version)`` from the JSON cache file."""
+    try:
+        raw = json.loads(cache_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return None, None
+        checked_at = raw.get("checked_at")
+        latest = raw.get("latest_version")
+        ts = float(checked_at) if isinstance(checked_at, (int, float)) else None
+        ver = str(latest) if isinstance(latest, str) and parse_version(latest) is not None else None
+        return ts, ver
+    except (OSError, ValueError, TypeError):
+        return None, None
+
+
+def _write_cache(cache_path: Path, checked_at: float, latest_version: str | None) -> None:
+    """Atomically persist the update check cache (best-effort, silent on error)."""
+    try:
+        ensure_private_dir(cache_path.parent)
+        payload = {
+            "checked_at": checked_at,
+            "latest_version": latest_version or "",
+        }
+        write_file_atomic(cache_path, json.dumps(payload, indent=2) + "\n", 0o600)
+    except OSError:
+        pass
+
+
+def _fetch_latest_release_tag(timeout: float = UPDATE_CHECK_TIMEOUT) -> str | None:
+    """Fetch the latest GitHub release tag over HTTPS. Returns None on any error."""
+    try:
+        req = urllib.request.Request(
+            BUI_RELEASES_API_URL,
+            headers={
+                "Accept": "application/vnd.github+json",
+                "User-Agent": "bui-update-check",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read(65536).decode("utf-8", errors="replace"))
+        if not isinstance(data, dict) or data.get("draft") or data.get("prerelease"):
+            return None
+        tag = data.get("tag_name")
+        if isinstance(tag, str) and parse_version(tag) is not None:
+            return normalize_version(tag)
+    except Exception:
+        pass
+    return None
+
+
+def check_for_update(
+    current_version: str,
+    *,
+    cache_dir: Path | None = None,
+    now: float | None = None,
+    interval: float = UPDATE_CHECK_INTERVAL,
+    fetch_fn: Callable[[], str | None] | None = None,
+) -> str | None:
+    """Check whether a newer GitHub release is available.
+
+    Queries GitHub at most once per ``interval`` seconds and caches both the
+    timestamp and the discovered version so subsequent commands can display
+    the upgrade banner with zero network latency until the user upgrades.
+
+    Returns the normalized newer version string (e.g. ``'2.0.0'``) or ``None``.
+    """
+    if parse_version(current_version) is None:
+        return None
+
+    now_ts = time.time() if now is None else float(now)
+    cdir = cache_dir if cache_dir is not None else get_cache_dir()
+    cache_path = cdir / CACHE_FILENAME
+
+    checked_at, cached_latest = _read_cache(cache_path)
+    cache_fresh = checked_at is not None and 0.0 <= (now_ts - checked_at) < interval
+
+    if cache_fresh:
+        latest = cached_latest
+    else:
+        fetcher = fetch_fn if fetch_fn is not None else _fetch_latest_release_tag
+        fetched = fetcher()
+        if isinstance(fetched, str) and parse_version(fetched) is not None:
+            latest = normalize_version(fetched)
+        else:
+            # Record failed check timestamp so offline invocations don't stall repeatedly,
+            # while keeping any previously known latest version.
+            latest = cached_latest
+        _write_cache(cache_path, now_ts, latest)
+
+    if latest and is_newer_version(latest, current_version):
+        return latest
+    return None
+
+
+def format_update_banner(current_version: str, new_version: str) -> str:
+    """Render a clean terminal upgrade-available banner."""
+    cur = normalize_version(current_version)
+    new = normalize_version(new_version)
+    lines = [
+        f"Upgrade available: v{cur} -> v{new}",
+        f"Run: {BUI_UPGRADE_CMD}",
+        f"Notes: {BUI_RELEASES_PAGE_URL}",
+    ]
+    inner_width = max(len(line) for line in lines) + 4
+    top = f"┌{'─' * inner_width}┐"
+    bot = f"└{'─' * inner_width}┘"
+    body = [f"│  {line.ljust(inner_width - 2)}│" for line in lines]
+    return "\n".join([top, *body, bot])
+
+
+def format_update_status_line(current_version: str, new_version: str) -> str:
+    """Render a concise single-line upgrade notice for TUI status bars."""
+    cur = normalize_version(current_version)
+    new = normalize_version(new_version)
+    return f"Upgrade available: v{cur} -> v{new} (run: {BUI_UPGRADE_CMD})"
+
+
+def maybe_check_and_notify(
+    current_version: str,
+    argv: Sequence[str],
+    *,
+    stream: TextIO | None = None,
+    print_now: bool = True,
+    cache_dir: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    fetch_fn: Callable[[], str | None] | None = None,
+) -> str | None:
+    """Check for a newer release and optionally print the banner to ``stderr``."""
+    if should_skip_update_check(argv, env=env):
+        return None
+    newer = check_for_update(current_version, cache_dir=cache_dir, fetch_fn=fetch_fn)
+    if newer and print_now:
+        out = stream if stream is not None else sys.stderr
+        try:
+            print(format_update_banner(current_version, newer), file=out)
+        except OSError:
+            pass
+    return newer
+
+
+__all__ = [
+    "BUI_RELEASES_API_URL",
+    "BUI_RELEASES_PAGE_URL",
+    "BUI_UPGRADE_CMD",
+    "CACHE_FILENAME",
+    "UPDATE_CHECK_DISABLED_ENV",
+    "UPDATE_CHECK_INTERVAL",
+    "check_for_update",
+    "format_update_banner",
+    "format_update_status_line",
+    "is_newer_version",
+    "maybe_check_and_notify",
+    "normalize_version",
+    "parse_version",
+    "should_skip_update_check",
+]

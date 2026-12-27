@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "bubblewrap-tui"
-version = "0.6.7"
+version = "2.0.0"
 description = "A terminal user interface and compartment manager for configuring and launching bubblewrap sandboxes"
 readme = "README.md"
 license = { file = "LICENSE" }
