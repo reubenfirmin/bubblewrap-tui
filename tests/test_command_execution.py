@@ -15,17 +15,17 @@ from bui.core.process_runner import _copy_winsize, _get_descendants, _run_with_p
 
 
 @pytest.mark.parametrize("share_net", [False, True])
-@pytest.mark.parametrize("mode, settings, route", [
+@pytest.mark.parametrize("mode, settings, online_route", [
     ("off", {}, "direct"),
     ("off", {"ip_mode": "blacklist", "ip_cidrs": ["127.0.0.0/8"]}, "direct"),
-    ("filter", {}, "direct"),
+    ("filter", {}, "filter"),
     ("filter", {"ip_mode": "whitelist"}, "filter"),
     ("filter", {"hostname_mode": "whitelist"}, "filter"),
     ("filter", {"host_ports": [18080]}, "filter"),
     ("audit", {}, "audit"),
 ])
-def test_network_launch_matches_generated_isolation(minimal_config, tmp_path, monkeypatch, share_net, mode, settings, route):
-    """Empty filters must not reconnect an offline sandbox through pasta."""
+def test_network_launch_matches_generated_isolation(minimal_config, tmp_path, monkeypatch, share_net, mode, settings, online_route):
+    """share_net=False always runs offline (--unshare-net, direct); empty Filter stays in pasta (#196)."""
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     config = minimal_config
@@ -34,6 +34,7 @@ def test_network_launch_matches_generated_isolation(minimal_config, tmp_path, mo
     for key, value in settings.items():
         setattr(config.network, key, value)
 
+    route = online_route if share_net else "direct"
     command = config.build_command()
     shared = route == "direct" and share_net
     assert ("--share-net" in command) == shared

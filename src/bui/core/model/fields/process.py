@@ -76,8 +76,8 @@ bind_opt_apps = UIField(
 
 protect_git = UIField(
     bool, True, "opt-protect-git",
-    "Protect .git/config & hooks",
-    "Overlay .git/config and .git/hooks read-only on RW mounts to block host git hook traps",
+    "Protect .git (read-only)",
+    "Mount .git directories read-only on RW mounts to block host git config/hook/commondir traps (git status/diff work; in-sandbox git commit disabled)",
     name="protect_git",
 )
 

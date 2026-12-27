@@ -19,5 +19,7 @@ class RuntimeBindings:
     wayland_security_socket: str | None = None
     wayland_sandbox_path: str | None = None
     wayland_display_name: str | None = None
+    pipewire_security_socket: str | None = None
+    pipewire_sandbox_path: str | None = None
     secrets_file: str | None = None
     secrets_keys: list[str] | None = None

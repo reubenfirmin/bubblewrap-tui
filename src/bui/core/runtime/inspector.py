@@ -12,6 +12,7 @@ from bui.core.runtime.registry import (
     list_running_instances,
     read_pid_starttime,
     update_running_instance,
+    validate_cgroup_dir,
 )
 from bui.core.runtime.scope import find_scope_cgroup_path
 
@@ -26,6 +27,7 @@ class ProcessInfo:
     state: str
     cmdline: str
     ns_pid: int | None = None
+    in_inner_pidns: bool = False
     rss_bytes: int = 0
     cpu_ticks: int = 0
     children: list[ProcessInfo] = field(default_factory=list)
@@ -113,8 +115,28 @@ def parse_proc_net_dev(path: Path) -> tuple[int, int] | None:
     return (total_rx, total_tx) if found_iface else None
 
 
-def is_pasta_proc(proc: ProcessInfo) -> bool:
-    """Return True if ``proc`` is the host-side pasta networking helper."""
+def _is_inner_sandbox_proc(proc: ProcessInfo) -> bool:
+    """Return True if kernel ``NSpid`` proves ``proc`` runs inside an inner PID namespace (#200).
+
+    Unlike ``comm`` or ``cmdline``, PID namespace depth in ``/proc/<pid>/status``
+    is kernel-enforced and cannot be spoofed by sandboxed processes.
+    """
+    return proc.in_inner_pidns or (proc.ns_pid is not None and proc.ns_pid != proc.pid)
+
+
+def is_pasta_proc(
+    proc: ProcessInfo,
+    *,
+    proc_root: Path | None = None,
+    host_netns: str | None = None,
+) -> bool:
+    """Return True if ``proc`` is the host-side pasta networking helper (#200)."""
+    if _is_inner_sandbox_proc(proc):
+        return False
+    if proc_root is not None and host_netns is not None:
+        ns = read_netns_link(proc_root / str(proc.pid))
+        if ns is not None and ns != host_netns:
+            return False
     if proc.name == "pasta":
         return True
     first = proc.cmdline.split()[0] if proc.cmdline else ""
@@ -122,15 +144,28 @@ def is_pasta_proc(proc: ProcessInfo) -> bool:
 
 
 def is_dns_proxy_proc(proc: ProcessInfo) -> bool:
-    """Return True if ``proc`` is bui's internal DNS proxy helper."""
+    """Return True if ``proc`` is bui's host-PID-ns internal DNS proxy helper (#200)."""
+    if _is_inner_sandbox_proc(proc):
+        return False
     return ("dns_proxy.py" in proc.cmdline or "dns_proxy_script.py" in proc.cmdline) and (
         "bui-net-" in proc.cmdline or "--config" in proc.cmdline
     )
 
 
-def is_infra_proc(proc: ProcessInfo) -> bool:
-    """Return True if ``proc`` is a bui/sandbox infrastructure helper (pasta, bwrap, DNS/control)."""
-    if is_pasta_proc(proc) or is_dns_proxy_proc(proc) or proc.name == "bwrap":
+def is_infra_proc(
+    proc: ProcessInfo,
+    *,
+    proc_root: Path | None = None,
+    host_netns: str | None = None,
+) -> bool:
+    """Return True if ``proc`` is a host-PID-ns bui/sandbox infrastructure helper (#200)."""
+    if _is_inner_sandbox_proc(proc):
+        return False
+    if (
+        is_pasta_proc(proc, proc_root=proc_root, host_netns=host_netns)
+        or is_dns_proxy_proc(proc)
+        or proc.name == "bwrap"
+    ):
         return True
     return "control_server.py" in proc.cmdline
 
@@ -165,10 +200,10 @@ def read_instance_net_bytes(
     # helpers (control_server.py / dns_proxy_script.py) in the same isolated
     # netns in case an app process sets PR_SET_DUMPABLE=0.
     candidates = sorted(
-        (p for p in processes if not is_pasta_proc(p)),
+        (p for p in processes if not is_pasta_proc(p, proc_root=proc_root, host_netns=host_netns)),
         key=lambda p: (
-            0 if not is_infra_proc(p) else 1,
-            0 if (p.ns_pid is not None and p.ns_pid != p.pid) else 1,
+            0 if not is_infra_proc(p, proc_root=proc_root, host_netns=host_netns) else 1,
+            0 if _is_inner_sandbox_proc(p) else 1,
             p.pid,
         ),
     )
@@ -222,6 +257,7 @@ def read_process_info(pid: int, *, proc_root: Path = Path("/proc")) -> ProcessIn
     state = "?"
     ppid = 0
     ns_pid: int | None = None
+    in_inner_pidns = False
     rss_bytes = 0
 
     for line in status_text.splitlines():
@@ -239,8 +275,10 @@ def read_process_info(pid: int, *, proc_root: Path = Path("/proc")) -> ProcessIn
             vals = [v for v in line.split(":", 1)[1].split() if v.isdigit()]
             if len(vals) >= 2:
                 ns_pid = int(vals[-1])
+                in_inner_pidns = True
             elif len(vals) == 1:
                 ns_pid = int(vals[0])
+                in_inner_pidns = False
         elif line.startswith("VmRSS:"):
             parts = line.split(":", 1)[1].strip().split()
             if parts and parts[0].isdigit():
@@ -276,6 +314,7 @@ def read_process_info(pid: int, *, proc_root: Path = Path("/proc")) -> ProcessIn
         state=state,
         cmdline=cmdline,
         ns_pid=ns_pid,
+        in_inner_pidns=in_inner_pidns,
         rss_bytes=rss_bytes,
         cpu_ticks=cpu_ticks,
     )
@@ -369,10 +408,10 @@ def _resolve_instance_cgroup(
     proc_root: Path = Path("/proc"),
     cgroup_root: Path = Path("/sys/fs/cgroup"),
 ) -> Path | None:
-    """Resolve an instance's cgroup v2 directory, lazily recovering from spawn races."""
+    """Resolve an instance's cgroup v2 directory strictly under ``cgroup_root`` (#203)."""
     if instance.cgroup_path:
-        cg_dir = Path(instance.cgroup_path)
-        if cg_dir.exists():
+        cg_dir = validate_cgroup_dir(instance.cgroup_path, cgroup_root=cgroup_root)
+        if cg_dir is not None:
             return cg_dir
 
     if instance.systemd_unit:
@@ -383,10 +422,21 @@ def _resolve_instance_cgroup(
             proc_root=proc_root,
         )
         if found is not None:
-            instance.cgroup_path = str(found)
-            return found
+            validated = validate_cgroup_dir(found, cgroup_root=cgroup_root)
+            if validated is not None:
+                instance.cgroup_path = str(validated)
+                return validated
 
     return None
+
+
+def _resolve_freeze_cgroup(cgroup_dir: Path) -> Path:
+    """Return the delegated ``payload`` child cgroup if present and non-symlink, else ``cgroup_dir`` (#192)."""
+    payload = cgroup_dir / "payload"
+    freeze_file = payload / "cgroup.freeze"
+    if not payload.is_symlink() and payload.is_dir() and not freeze_file.is_symlink() and freeze_file.exists():
+        return payload
+    return cgroup_dir
 
 
 def get_instance_pids(
@@ -398,13 +448,17 @@ def get_instance_pids(
     """Return exact host PIDs belonging to a running sandbox instance."""
     cg_dir = _resolve_instance_cgroup(instance, proc_root=proc_root, cgroup_root=cgroup_root)
     if cg_dir is not None:
-        procs_file = cg_dir / "cgroup.procs"
-        try:
-            if procs_file.exists():
-                pids = [int(p) for p in procs_file.read_text().split() if p.strip().isdigit()]
-                return sorted(set(pids))
-        except OSError:
-            pass
+        pids: list[int] = []
+        found_procs_file = False
+        for procs_file in (cg_dir / "cgroup.procs", cg_dir / "payload" / "cgroup.procs"):
+            try:
+                if procs_file.exists():
+                    found_procs_file = True
+                    pids.extend(int(p) for p in procs_file.read_text().split() if p.strip().isdigit())
+            except OSError:
+                pass
+        if found_procs_file:
+            return sorted(set(pids))
 
     seeds: list[int] = []
     if instance.root_pid > 0:
@@ -433,6 +487,7 @@ def build_process_tree(processes: list[ProcessInfo]) -> list[ProcessInfo]:
             state=proc.state,
             cmdline=proc.cmdline,
             ns_pid=proc.ns_pid,
+            in_inner_pidns=proc.in_inner_pidns,
             rss_bytes=proc.rss_bytes,
             cpu_ticks=proc.cpu_ticks,
         )
@@ -471,6 +526,16 @@ def _read_cgroup_cpu_usec(cgroup_dir: Path) -> int | None:
 
 
 def _is_cgroup_frozen(cgroup_dir: Path) -> bool | None:
+    """Confirm freeze completion via ``cgroup.events`` (``frozen 1``), falling back to ``cgroup.freeze`` (#191)."""
+    events_file = cgroup_dir / "cgroup.events"
+    try:
+        if events_file.exists():
+            for line in events_file.read_text().splitlines():
+                parts = line.split()
+                if len(parts) == 2 and parts[0] == "frozen" and parts[1] in ("0", "1"):
+                    return parts[1] == "1"
+    except OSError:
+        pass
     try:
         val = (cgroup_dir / "cgroup.freeze").read_text().strip()
         if val in ("0", "1"):
@@ -504,7 +569,7 @@ def inspect_instance(
     if cg_dir is not None:
         memory_bytes = _read_cgroup_memory(cg_dir)
         cpu_usage_usec = _read_cgroup_cpu_usec(cg_dir)
-        frozen = _is_cgroup_frozen(cg_dir)
+        frozen = _is_cgroup_frozen(_resolve_freeze_cgroup(cg_dir))
 
     if memory_bytes is None:
         memory_bytes = sum(p.rss_bytes for p in processes)
@@ -557,6 +622,7 @@ def inspect_all_running(
         prune_stale=prune_stale,
         running_dir=running_dir,
         proc_root=proc_root,
+        cgroup_root=cgroup_root,
     )
     snapshots: list[InstanceSnapshot] = []
     for inst in instances:

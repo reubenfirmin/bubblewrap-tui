@@ -182,14 +182,14 @@ class TestRuntimeRegistry:
             root_pid=99999999,  # non-existent PID, but cgroup still has live procs
             cgroup_path=str(cg_dir),
         )
-        assert is_instance_alive(inst) is True
+        assert is_instance_alive(inst, cgroup_root=tmp_path) is True
 
         procs.write_text("")
-        assert is_instance_alive(inst) is False
+        assert is_instance_alive(inst, cgroup_root=tmp_path) is False
 
         procs.unlink()
         cg_dir.rmdir()
-        assert is_instance_alive(inst) is False
+        assert is_instance_alive(inst, cgroup_root=tmp_path) is False
 
     def test_list_prunes_stale_and_corrupt_entries(self, tmp_path):
         rdir = tmp_path / "running"
@@ -299,7 +299,7 @@ class TestExecuteSandboxRuntimeIntegration:
             captured_cmds.append(cmd)
             if on_spawn:
                 on_spawn(os.getpid())
-            seen_during_run.append(list_running_instances(running_dir=rdir))
+            seen_during_run.append(list_running_instances(running_dir=rdir, cgroup_root=tmp_path))
             return 0
 
         with patch("bui.core.runtime.has_systemd_user_session", return_value=True), \
@@ -359,7 +359,7 @@ class TestExecuteSandboxRuntimeIntegration:
                 )
 
         assert exc.value.code == 0
-        live = list_running_instances(running_dir=rdir)
+        live = list_running_instances(running_dir=rdir, cgroup_root=tmp_path)
         assert len(live) == 1
         assert live[0].compartment == "chrome"
         assert live[0].detached is True
@@ -405,3 +405,70 @@ class TestExecuteSandboxRuntimeIntegration:
         assert rec.child_pid == os.getpid()
         assert rec.namespaces == {"pid": 987654}
         assert list(rdir.glob("*.json")) == []
+
+    def test_delegated_payload_cgroup_freeze_keeps_parent_unfrozen(self, tmp_path):
+        """Regression (#192, #191): pause freezes payload child cgroup; get_instance_pids reads both."""
+        from bui.core.runtime.inspector import get_instance_pids, inspect_instance
+        from bui.core.runtime.lifecycle import pause_instance, resume_instance
+
+        cg = tmp_path / "bui-dev-1.scope"
+        payload = cg / "payload"
+        payload.mkdir(parents=True)
+        (cg / "cgroup.freeze").write_text("0\n")
+        (cg / "cgroup.events").write_text("populated 1\nfrozen 0\n")
+        (cg / "cgroup.procs").write_text("101\n")
+        (payload / "cgroup.freeze").write_text("0\n")
+        (payload / "cgroup.events").write_text("populated 1\nfrozen 0\n")
+        (payload / "cgroup.procs").write_text("202\n")
+
+        inst = RunningInstance(
+            instance_id="dev1",
+            compartment="dev",
+            command=["bash"],
+            root_pid=101,
+            cgroup_path=str(cg),
+        )
+        assert get_instance_pids(inst, cgroup_root=tmp_path) == [101, 202]
+        assert pause_instance(inst, cgroup_root=tmp_path) == "cgroup.freeze"
+        # Parent scope stays unfrozen (control_server.py stays responsive); payload freezes
+        assert (cg / "cgroup.freeze").read_text().strip() == "0"
+        assert (payload / "cgroup.freeze").read_text().strip() == "1"
+
+        # Before kernel confirms frozen 1 in cgroup.events, status is not yet paused
+        snap_pending = inspect_instance(inst, proc_root=tmp_path, cgroup_root=tmp_path)
+        assert snap_pending.status != "paused"
+
+        (payload / "cgroup.events").write_text("populated 1\nfrozen 1\n")
+        snap_frozen = inspect_instance(inst, proc_root=tmp_path, cgroup_root=tmp_path)
+        assert snap_frozen.status == "paused"
+
+        assert resume_instance(inst, cgroup_root=tmp_path) == "cgroup.freeze"
+        assert (payload / "cgroup.freeze").read_text().strip() == "0"
+
+    def test_kill_instance_checks_starttime_and_keeps_registry_on_survivors(self, tmp_path):
+        """Regression (#191): kill_instance never signals reused PID and keeps record if survivors remain."""
+        from bui.core.runtime.lifecycle import RuntimeControlError, kill_instance
+
+        rdir = tmp_path / "running"
+        rdir.mkdir()
+        inst = RunningInstance(instance_id="surv1", compartment="dev", command=["sh"], root_pid=99999)
+        register_running_instance(inst, running_dir=rdir)
+
+        killed: list[tuple[int, int]] = []
+
+        # 1. Starttime mismatch -> treated as already exited (no SIGTERM/SIGKILL sent to reused PID)
+        with patch("bui.core.runtime.lifecycle.get_instance_pids", return_value=[99999]), \
+             patch("bui.core.runtime.lifecycle.read_pid_starttime", side_effect=[111, 222, 222, 222]), \
+             patch("bui.core.runtime.lifecycle.os.kill", side_effect=lambda p, s: killed.append((p, s))):
+            kill_instance(inst, running_dir=rdir, timeout=0.05)
+        assert killed == []
+
+        # 2. Persistent survivor -> raises RuntimeControlError and retains registry file
+        register_running_instance(inst, running_dir=rdir)
+        with patch("bui.core.runtime.lifecycle.get_instance_pids", return_value=[99999]), \
+             patch("bui.core.runtime.lifecycle.read_pid_starttime", return_value=111), \
+             patch("bui.core.runtime.lifecycle._is_pid_alive", return_value=True), \
+             patch("bui.core.runtime.lifecycle.os.kill"):
+            with pytest.raises(RuntimeControlError, match="PIDs still alive"):
+                kill_instance(inst, running_dir=rdir, timeout=0.05)
+        assert (rdir / "surv1.json").exists()

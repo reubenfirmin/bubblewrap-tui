@@ -181,6 +181,7 @@ def test_seeded_untrusted_activates_network_filtering(untrusted_config):
         "fc00::/7",
         "224.0.0.0/4", "255.255.255.255/32", "ff00::/8",
         "64:ff9b::/96", "64:ff9b:1::/48", "::ffff:0.0.0.0/96",
+        "fec0::/10", "2002::/16", "2001::/32",
         "192.0.0.0/24", "198.18.0.0/15", "240.0.0.0/4",
     }
     args = network_to_args(untrusted_config.network, nf)

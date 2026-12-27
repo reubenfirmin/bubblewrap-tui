@@ -769,6 +769,62 @@ class TestExecuteWithAudit:
         assert "--seccomp 10" in captured_script[0]
         assert "--unshare-user" in captured_script[0]
         assert "--cap-drop ALL" in captured_script[0]
+        # Regression (#195): Audit mode must enforce baseline host/LAN/metadata DROP rules
+        assert "-d 10.0.0.0/8 -j DROP" in captured_script[0]
+        assert "-d 169.254.0.0/16 -j DROP" in captured_script[0]
+        assert "-d fc00::/7 -j DROP" in captured_script[0]
+
+    def test_dynamic_host_and_lan_cidr_discovery_and_merge(self):
+        """Regression (#195): parse global IPv6 /64 & host public IPv4 while never blocking default routes."""
+        import json
+
+        from bui.core.net.utils import (
+            _parse_ip_addr_json,
+            _parse_ip_route_json,
+            merge_dynamic_host_lan_cidrs,
+        )
+
+        addr_json = json.dumps([
+            {"ifname": "lo", "addr_info": [{"family": "inet", "local": "127.0.0.1"}, {"family": "inet6", "local": "::1"}]},
+            {
+                "ifname": "wlan0",
+                "addr_info": [
+                    {"family": "inet", "local": "192.168.1.42"},
+                    {"family": "inet", "local": "198.51.100.10"},
+                    {"family": "inet6", "local": "fe80::1"},
+                    {"family": "inet6", "local": "2601:db8:abcd:1234::42"},
+                ],
+            },
+        ])
+        r4_json = json.dumps([
+            {"dst": "default", "gateway": "192.168.1.1", "dev": "wlan0"},
+            {"dst": "192.168.1.0/24", "dev": "wlan0", "protocol": "kernel", "scope": "link"},
+            {"dst": "203.0.113.0/24", "gateway": "192.168.1.1", "dev": "wlan0"},
+        ])
+        r6_json = json.dumps([
+            {"dst": "default", "gateway": "fe80::1", "dev": "wlan0"},
+            {"dst": "2601:db8:abcd:1234::/64", "dev": "wlan0", "protocol": "ra"},
+            {"dst": "fe80::/64", "dev": "wlan0", "protocol": "kernel"},
+        ])
+
+        a4, a6 = _parse_ip_addr_json(addr_json)
+        rt4, _ = _parse_ip_route_json(r4_json, ipv6=False)
+        _, rt6 = _parse_ip_route_json(r6_json, ipv6=True)
+
+        discovered = [str(n) for n in (a4 + rt4 + a6 + rt6)]
+        assert "198.51.100.10/32" in discovered
+        assert "2601:db8:abcd:1234::/64" in discovered
+        assert "203.0.113.0/24" not in discovered  # gateway route excluded
+        assert "0.0.0.0/0" not in discovered
+        assert "::/0" not in discovered
+
+        merged, added = merge_dynamic_host_lan_cidrs(
+            ["192.168.0.0/16", "fc00::/7"],
+            ["192.168.1.0/24", "198.51.100.10/32", "2601:db8:abcd:1234::/64"],
+        )
+        assert "192.168.1.0/24" not in added  # already covered by 192.168.0.0/16
+        assert added == ["198.51.100.10/32", "2601:db8:abcd:1234::/64"]
+        assert "2601:db8:abcd:1234::/64" in merged
 
 
 class TestFindIptables:

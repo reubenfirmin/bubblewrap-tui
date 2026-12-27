@@ -222,8 +222,10 @@ class BubblewrapSerializer:
                 "/bin/sh",
                 "-c",
                 (
-                    f'unset ENV BASH_ENV; set -a; . "{SANDBOX_SECRETS_PATH}"; '
-                    f'set +a; rm -f "{SANDBOX_SECRETS_PATH}" 2>/dev/null || true; exec "$@"'
+                    f'unset ENV BASH_ENV; set -a; . "{SANDBOX_SECRETS_PATH}"; set +a; '
+                    f'command -p rm -f "{SANDBOX_SECRETS_PATH}" && [ ! -e "{SANDBOX_SECRETS_PATH}" ] '
+                    f'|| {{ echo "bui: failed to remove secrets file" >&2; exit 1; }}; '
+                    'exec "$@"'
                 ),
                 "bui-secrets",
                 *target_cmd,
@@ -252,6 +254,8 @@ class BubblewrapSerializer:
             wayland_security_socket=bindings.wayland_security_socket if bindings else None,
             wayland_sandbox_path=bindings.wayland_sandbox_path if bindings else None,
             wayland_display_name=bindings.wayland_display_name if bindings else None,
+            pipewire_security_socket=bindings.pipewire_security_socket if bindings else None,
+            pipewire_sandbox_path=bindings.pipewire_sandbox_path if bindings else None,
         )
 
     def serialize_colored(self) -> str:
@@ -331,7 +335,7 @@ class BubblewrapSerializer:
 
         # Add pasta command if network filtering is active
         nf = self.config.network_filter
-        if nf.requires_pasta():
+        if self.config.network.share_net and nf.requires_pasta():
             from bui.core.net.pasta_args import generate_pasta_args
             color = COLORS[color_idx % len(COLORS)]
             pasta_parts = [f"[bold {color}]pasta[/]"]
@@ -413,7 +417,7 @@ class BubblewrapSummarizer:
 
         # Network filtering
         nf = self.config.network_filter
-        if nf.requires_pasta():
+        if self.config.network.share_net and nf.requires_pasta():
             lines.append("• Network filtering (pasta):")
             for summary_line in nf.get_filtering_summary():
                 lines.append(f"  - {summary_line}")
@@ -532,7 +536,7 @@ class BubblewrapSummarizer:
 
         # Network filtering
         nf = self.config.network_filter
-        if nf.requires_pasta():
+        if self.config.network.share_net and nf.requires_pasta():
             color = COLORS[color_idx % len(COLORS)]
             color_idx += 1
             lines.append(f"[{color}]• Network filtering (pasta):[/]")

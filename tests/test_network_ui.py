@@ -119,6 +119,7 @@ class TestLiveNetworkUI:
                 base_dir=comp_root,
                 running_dir=rdir,
                 proc_root=proc_root,
+                cgroup_root=tmp_path,
                 profiles_dir=tmp_path / "profiles",
                 refresh_interval=0,
             )
@@ -185,6 +186,7 @@ class TestLiveNetworkUI:
                 base_dir=comp_root,
                 running_dir=rdir,
                 proc_root=proc_root,
+                cgroup_root=tmp_path,
                 profiles_dir=tmp_path / "profiles",
                 refresh_interval=0,
             )
@@ -398,6 +400,7 @@ class TestLiveNetworkUI:
                     base_dir=comp_root,
                     running_dir=rdir,
                     proc_root=proc_root,
+                    cgroup_root=tmp_path,
                     profiles_dir=tmp_path / "profiles",
                     refresh_interval=0,
                 )
@@ -511,6 +514,7 @@ class TestLiveNetworkUI:
             base_dir=comp_root,
             running_dir=rdir,
             proc_root=proc_root,
+            cgroup_root=tmp_path,
             profiles_dir=tmp_path / "profiles",
             refresh_interval=0,
         )
@@ -587,6 +591,7 @@ class TestLiveNetworkUI:
                 base_dir=comp_root,
                 running_dir=rdir,
                 proc_root=proc_root,
+                cgroup_root=tmp_path,
                 profiles_dir=tmp_path / "profiles",
                 refresh_interval=0,
             )

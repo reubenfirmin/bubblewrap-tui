@@ -100,6 +100,8 @@ class NetworkOverrides:
     network_mode: str | None = None  # "off", "filter", "audit"
     hostname_mode: str | None = None  # "off", "whitelist", "blacklist"
     extra_hosts: list[str] = field(default_factory=list)
+    deny_hosts: list[str] = field(default_factory=list)
+    replace_hosts: bool = False
     ip_mode: str | None = None  # "off", "whitelist", "blacklist"
     extra_cidrs: list[str] = field(default_factory=list)
     allow_loopback: bool | None = None  # True=allow lo, False=block lo, None=inherit policy
@@ -107,7 +109,7 @@ class NetworkOverrides:
     host_ports: list[int] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        result: dict[str, Any] = {
             "share_net": self.share_net,
             "network_mode": self.network_mode,
             "hostname_mode": self.hostname_mode,
@@ -118,6 +120,11 @@ class NetworkOverrides:
             "expose_ports": list(self.expose_ports),
             "host_ports": list(self.host_ports),
         }
+        if self.deny_hosts:
+            result["deny_hosts"] = list(self.deny_hosts)
+        if self.replace_hosts:
+            result["replace_hosts"] = True
+        return result
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> NetworkOverrides:
@@ -153,11 +160,17 @@ class NetworkOverrides:
             except ValueError as e:
                 raise CompartmentValidationError(f"Invalid expose_ports entry {raw_port!r}: {e}") from e
 
+        replace_hosts = data.get("replace_hosts", False)
+        if not isinstance(replace_hosts, bool):
+            raise CompartmentValidationError("network.replace_hosts must be a boolean")
+
         return cls(
             share_net=share_net,
             network_mode=network_mode,
             hostname_mode=hostname_mode,
             extra_hosts=[str(h) for h in data.get("extra_hosts", [])],
+            deny_hosts=[str(h) for h in data.get("deny_hosts", [])],
+            replace_hosts=replace_hosts,
             ip_mode=ip_mode,
             extra_cidrs=[str(c) for c in data.get("extra_cidrs", [])],
             allow_loopback=allow_loopback,

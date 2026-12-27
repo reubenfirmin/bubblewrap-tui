@@ -35,8 +35,28 @@ MAX_COMPRESSION_DEPTH = 10  # Limit recursion to prevent DoS from pointer loops
 MAX_LOG_BYTES = 1024 * 1024  # 1 MiB cap to prevent host /tmp disk exhaustion
 MAX_INFLIGHT_QUERIES = 64  # Bound concurrent packets to prevent UDP flood OOM
 MAX_DYNAMIC_ALLOW_IPS = 1024  # Cap dynamic BUI_DNS_ALLOW entries per family
+MIN_DYNAMIC_TTL_SECONDS = 15
+MAX_DYNAMIC_TTL_SECONDS = 3600
+DEFAULT_DYNAMIC_TTL_SECONDS = 300
 SO_MARK = 36  # Linux SOL_SOCKET SO_MARK (requires CAP_NET_ADMIN in netns)
 DNS_PROXY_MARK = 0x53  # Kernel-enforced mark distinguishing proxy from sandboxed apps
+
+
+def _is_non_public_ip(ip_obj: Any) -> bool:
+    """Return True if ``ip_obj`` is private, loopback, link-local, multicast, unspecified, or reserved."""
+    if (
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_unspecified
+        or ip_obj.is_reserved
+    ):
+        return True
+    mapped = getattr(ip_obj, "ipv4_mapped", None)
+    if mapped is not None:
+        return _is_non_public_ip(mapped)
+    return False
 
 
 def _compile_blocked_networks(cidrs: list[str]) -> tuple[list[Any], list[Any]]:
@@ -121,64 +141,161 @@ def parse_qname(
     return hostname, offset, True
 
 
-def parse_query(data: bytes) -> tuple[str, bool]:
-    """Validate and extract the single question hostname from a DNS query packet."""
+def parse_query_question(data: bytes) -> tuple[str, int, int, bool]:
+    """Validate and extract ``(qname, qtype, qclass, is_valid)`` from a DNS query."""
     if len(data) < 12:
-        return "", False
+        return "", 0, 0, False
     flags, qdcount = struct.unpack("!HH", data[2:6])
     # Must be a query (QR=0) with exactly 1 question
     if (flags & 0x8000) != 0 or qdcount != 1:
-        return "", False
+        return "", 0, 0, False
     qname, next_off, ok = parse_qname(data, 12)
     if not ok or next_off + 4 > len(data):
-        return "", False
-    return qname, True
+        return "", 0, 0, False
+    qtype, qclass = struct.unpack("!HH", data[next_off : next_off + 4])
+    return qname, qtype, qclass, True
 
 
-def extract_response_ips(response: bytes) -> tuple[list[str], list[str]]:
-    """Extract A (IPv4) and AAAA (IPv6) record addresses from a DNS response."""
+def parse_query(data: bytes) -> tuple[str, bool]:
+    """Validate and extract the single question hostname from a DNS query packet."""
+    qname, _qtype, _qclass, ok = parse_query_question(data)
+    return qname, ok
+
+
+def validate_response(query: bytes, response: bytes) -> bool:
+    """Strictly verify that ``response`` matches ``query`` (TXID, QR=1, single matching question)."""
+    if len(query) < 12 or len(response) < 12:
+        return False
+    if response[0:2] != query[0:2]:
+        return False
+    qname, qtype, qclass, q_ok = parse_query_question(query)
+    if not q_ok:
+        return False
+    rflags, rqdcount = struct.unpack("!HH", response[2:6])
+    if (rflags & 0x8000) == 0 or rqdcount != 1:
+        return False
+    rname, roff, r_ok = parse_qname(response, 12)
+    if not r_ok or roff + 4 > len(response):
+        return False
+    rtype, rclass = struct.unpack("!HH", response[roff : roff + 4])
+    return (
+        rname.lower().rstrip(".") == qname.lower().rstrip(".")
+        and rtype == qtype
+        and rclass == qclass
+    )
+
+
+def _parse_response_answers(
+    response: bytes,
+    *,
+    expected_qname: str | None = None,
+    deny_hosts: list[str] | None = None,
+) -> tuple[list[str], list[str], bool, dict[str, int], dict[str, int]]:
+    """Parse answer RRs following only the queried name's CNAME chain.
+
+    Returns ``(ipv4s, ipv6s, hit_denied_cname, v4_ttls, v6_ttls)``.
+    Unrelated answer records not owned by the queried name or its CNAME chain
+    are ignored. If any CNAME target matches ``deny_hosts``, returns
+    ``([], [], True, {}, {})``.
+    """
     ipv4s: list[str] = []
     ipv6s: list[str] = []
+    v4_ttls: dict[str, int] = {}
+    v6_ttls: dict[str, int] = {}
     if len(response) < 12:
-        return ipv4s, ipv6s
+        return ipv4s, ipv6s, False, v4_ttls, v6_ttls
 
     flags, qdcount, ancount = struct.unpack("!HHH", response[2:8])
-    if (flags & 0x8000) == 0 or (flags & 0x000F) != 0:
-        return ipv4s, ipv6s
+    if (flags & 0x8000) == 0 or (flags & 0x000F) != 0 or qdcount != 1:
+        return ipv4s, ipv6s, False, v4_ttls, v6_ttls
 
-    offset = 12
-    for _ in range(min(qdcount, 16)):
-        _, offset, ok = parse_qname(response, offset)
-        if not ok or offset + 4 > len(response):
-            return ipv4s, ipv6s
-        offset += 4
+    qname_raw, offset, ok = parse_qname(response, 12)
+    if not ok or offset + 4 > len(response):
+        return ipv4s, ipv6s, False, v4_ttls, v6_ttls
+    offset += 4
+
+    qname = qname_raw.lower().rstrip(".")
+    if expected_qname is not None and qname != expected_qname.lower().rstrip("."):
+        return ipv4s, ipv6s, False, v4_ttls, v6_ttls
+
+    cnames: dict[str, list[str]] = {}
+    a_records: list[tuple[str, str, int]] = []
+    aaaa_records: list[tuple[str, str, int]] = []
 
     for _ in range(min(ancount, 64)):
         if offset >= len(response):
             break
         if response[offset] == 0:
+            owner = ""
             offset += 1
         else:
-            _, offset, ok = parse_qname(response, offset)
+            rr_name, offset, ok = parse_qname(response, offset)
             if not ok:
                 break
+            owner = rr_name.lower().rstrip(".")
         if offset + 10 > len(response):
             break
-        rtype, rclass, _ttl, rdlength = struct.unpack("!HHIH", response[offset : offset + 10])
+        rtype, rclass, ttl, rdlength = struct.unpack("!HHIH", response[offset : offset + 10])
         offset += 10
         if offset + rdlength > len(response):
             break
+        rdata_offset = offset
         rdata = response[offset : offset + rdlength]
         offset += rdlength
-        if rclass == 1 and rtype == 1 and rdlength == 4:
-            ip = socket.inet_ntop(socket.AF_INET, rdata)
+        if rclass != 1 or not owner:
+            continue
+        if rtype == 5:
+            cname_target, cname_end, cname_ok = parse_qname(response, rdata_offset)
+            if cname_ok and cname_end == rdata_offset + rdlength:
+                cnames.setdefault(owner, []).append(cname_target.lower().rstrip("."))
+        elif rtype == 1 and rdlength == 4:
+            a_records.append((owner, socket.inet_ntop(socket.AF_INET, rdata), int(ttl)))
+        elif rtype == 28 and rdlength == 16:
+            aaaa_records.append((owner, socket.inet_ntop(socket.AF_INET6, rdata), int(ttl)))
+
+    # Walk CNAME chain starting strictly from qname (bounded to prevent cycles/amplification)
+    authorized_names: set[str] = {qname}
+    frontier: list[str] = [qname]
+    max_chain_nodes = 16
+    deny_patterns = deny_hosts or []
+
+    while frontier and len(authorized_names) < max_chain_nodes:
+        cur = frontier.pop(0)
+        for target in cnames.get(cur, ()):
+            if any(matches_pattern(target, pat) for pat in deny_patterns):
+                return [], [], True, {}, {}
+            if target not in authorized_names:
+                authorized_names.add(target)
+                frontier.append(target)
+                if len(authorized_names) >= max_chain_nodes:
+                    break
+
+    for owner, ip, ttl in a_records:
+        if owner in authorized_names:
             if ip not in ipv4s:
                 ipv4s.append(ip)
-        elif rclass == 1 and rtype == 28 and rdlength == 16:
-            ip = socket.inet_ntop(socket.AF_INET6, rdata)
+            v4_ttls[ip] = min(v4_ttls[ip], ttl) if ip in v4_ttls else ttl
+    for owner, ip, ttl in aaaa_records:
+        if owner in authorized_names:
             if ip not in ipv6s:
                 ipv6s.append(ip)
+            v6_ttls[ip] = min(v6_ttls[ip], ttl) if ip in v6_ttls else ttl
 
+    return ipv4s, ipv6s, False, v4_ttls, v6_ttls
+
+
+def extract_response_ips(
+    response: bytes,
+    *,
+    expected_qname: str | None = None,
+    deny_hosts: list[str] | None = None,
+) -> tuple[list[str], list[str]]:
+    """Extract A (IPv4) and AAAA (IPv6) record addresses along the queried name's CNAME chain."""
+    ipv4s, ipv6s, _hit_denied, _v4_ttls, _v6_ttls = _parse_response_answers(
+        response,
+        expected_qname=expected_qname,
+        deny_hosts=deny_hosts,
+    )
     return ipv4s, ipv6s
 
 
@@ -236,6 +353,7 @@ class DnsProxy:
         ip6tables_path: str = "",
         is_multicall: bool = False,
         blocked_cidrs: list[str] | None = None,
+        allowed_cidrs: list[str] | None = None,
         max_log_bytes: int = MAX_LOG_BYTES,
     ) -> None:
         self.upstream_dns = str(upstream_dns)
@@ -249,6 +367,7 @@ class DnsProxy:
         self.ip6tables_path = str(ip6tables_path or "")
         self.is_multicall = bool(is_multicall)
         self.blocked_cidrs: list[str] = [str(c) for c in (blocked_cidrs or [])]
+        self.allowed_cidrs: list[str] = [str(c) for c in (allowed_cidrs or [])]
         self.max_log_bytes = int(max_log_bytes)
 
         self._state_lock = threading.Lock()
@@ -256,9 +375,10 @@ class DnsProxy:
         self._allow_lock = threading.Lock()
         self._reload_event = threading.Event()
         self._inflight_sem = threading.Semaphore(MAX_INFLIGHT_QUERIES)
-        self._allowed_v4: OrderedDict[str, None] = OrderedDict()
-        self._allowed_v6: OrderedDict[str, None] = OrderedDict()
+        self._allowed_v4: OrderedDict[str, float] = OrderedDict()
+        self._allowed_v6: OrderedDict[str, float] = OrderedDict()
         self._blocked_nets_v4, self._blocked_nets_v6 = _compile_blocked_networks(self.blocked_cidrs)
+        self._allowed_nets_v4, self._allowed_nets_v6 = _compile_blocked_networks(self.allowed_cidrs)
 
     @classmethod
     def from_config_dict(cls, cfg: dict[str, Any]) -> "DnsProxy":
@@ -274,6 +394,7 @@ class DnsProxy:
             ip6tables_path=str(cfg.get("ip6tables_path") or ""),
             is_multicall=bool(cfg.get("is_multicall", False)),
             blocked_cidrs=list(cfg.get("blocked_cidrs") or []),
+            allowed_cidrs=list(cfg.get("allowed_cidrs") or []),
         )
 
     def _ipt_base_cmd(self, ipv6: bool) -> list[str] | None:
@@ -285,19 +406,20 @@ class DnsProxy:
             return None
         return [self.iptables_path, "iptables"] if self.is_multicall else [self.iptables_path]
 
-    def _run_ipt(self, ipv6: bool, args: list[str]) -> None:
+    def _run_ipt(self, ipv6: bool, args: list[str]) -> bool:
         base = self._ipt_base_cmd(ipv6)
         if base is None:
-            return
+            return False
         try:
-            subprocess.run(
+            res = subprocess.run(
                 [*base, *args],
                 check=False,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
+            return res is None or getattr(res, "returncode", 0) == 0
         except OSError:
-            pass
+            return False
 
     def flush_dynamic_allowlist(self) -> None:
         """Clear BUI_DNS_ALLOW rules and in-memory cache (called on rule reload)."""
@@ -309,20 +431,50 @@ class DnsProxy:
 
     def _is_ip_blacklisted(self, ip_obj: Any) -> bool:
         with self._state_lock:
-            nets = self._blocked_nets_v6 if ip_obj.version == 6 else self._blocked_nets_v4
-        return any(ip_obj in net for net in nets)
+            blocked_nets = self._blocked_nets_v6 if ip_obj.version == 6 else self._blocked_nets_v4
+            allowed_nets = self._allowed_nets_v6 if ip_obj.version == 6 else self._allowed_nets_v4
+        if any(ip_obj in net for net in blocked_nets):
+            return True
+        # Reject private/loopback/link-local/metadata/multicast/reserved IPs even when
+        # ip_mode != "blacklist" (prevents DNS rebinding in whitelist-only mode, #193),
+        # unless explicitly whitelisted by allowed_cidrs.
+        if _is_non_public_ip(ip_obj) and not any(ip_obj in net for net in allowed_nets):
+            return True
+        return False
 
-    def allow_resolved_ips(self, ipv4s: list[str], ipv6s: list[str]) -> None:
-        """Insert approved, non-blacklisted resolved IPs into BUI_DNS_ALLOW."""
+    def _prune_expired_locked(self, is_v6: bool, now: float) -> None:
+        cache = self._allowed_v6 if is_v6 else self._allowed_v4
+        suffix = "/128" if is_v6 else "/32"
+        expired = [ip for ip, exp in cache.items() if exp <= now]
+        for old_ip in expired:
+            cache.pop(old_ip, None)
+            self._run_ipt(
+                is_v6,
+                ["-D", DNS_ALLOW_CHAIN, "-d", f"{old_ip}{suffix}", "-j", "ACCEPT"],
+            )
+
+    def allow_resolved_ips(
+        self,
+        ipv4s: list[str],
+        ipv6s: list[str],
+        *,
+        v4_ttls: dict[str, int] | None = None,
+        v6_ttls: dict[str, int] | None = None,
+        now: float | None = None,
+    ) -> None:
+        """Insert approved, non-blacklisted public IPs into BUI_DNS_ALLOW with TTL expiry."""
         with self._state_lock:
             if self.mode != "whitelist":
                 return
 
-        for is_v6, ips in ((False, ipv4s), (True, ipv6s)):
+        ts = time.monotonic() if now is None else now
+        for is_v6, ips, ttls in ((False, ipv4s, v4_ttls or {}), (True, ipv6s, v6_ttls or {})):
             if self._ipt_base_cmd(is_v6) is None:
                 continue
             cache = self._allowed_v6 if is_v6 else self._allowed_v4
             suffix = "/128" if is_v6 else "/32"
+            with self._allow_lock:
+                self._prune_expired_locked(is_v6, ts)
             for raw_ip in ips:
                 try:
                     ip_obj = ipaddress.ip_address(raw_ip)
@@ -333,12 +485,20 @@ class DnsProxy:
                 if self._is_ip_blacklisted(ip_obj):
                     continue
                 norm = str(ip_obj)
+                raw_ttl = ttls.get(raw_ip, ttls.get(norm, DEFAULT_DYNAMIC_TTL_SECONDS))
+                clamped_ttl = max(MIN_DYNAMIC_TTL_SECONDS, min(int(raw_ttl), MAX_DYNAMIC_TTL_SECONDS))
+                expires_at = ts + clamped_ttl
                 with self._allow_lock:
                     if norm in cache:
+                        cache[norm] = max(cache[norm], expires_at)
                         cache.move_to_end(norm)
                         continue
-                    self._run_ipt(is_v6, ["-A", DNS_ALLOW_CHAIN, "-d", f"{norm}{suffix}", "-j", "ACCEPT"])
-                    cache[norm] = None
+                    if not self._run_ipt(
+                        is_v6,
+                        ["-A", DNS_ALLOW_CHAIN, "-d", f"{norm}{suffix}", "-j", "ACCEPT"],
+                    ):
+                        continue
+                    cache[norm] = expires_at
                     while len(cache) > MAX_DYNAMIC_ALLOW_IPS:
                         old_ip, _ = cache.popitem(last=False)
                         self._run_ipt(
@@ -347,7 +507,12 @@ class DnsProxy:
                         )
 
     def forward(self, query: bytes) -> bytes:
-        """Forward DNS query to upstream server without leaking sockets."""
+        """Forward DNS query to upstream server over a connected UDP socket.
+
+        Calling ``connect()`` instructs the kernel to reject datagrams from any
+        source IP/port other than ``(self.upstream_dns, self.upstream_port)``,
+        preventing local netns loopback spoofing into ``BUI_DNS_ALLOW`` (#187).
+        """
         family = socket.AF_INET6 if ":" in self.upstream_dns else socket.AF_INET
         try:
             with socket.socket(family, socket.SOCK_DGRAM) as sock:
@@ -356,11 +521,70 @@ class DnsProxy:
                 except OSError:
                     pass
                 sock.settimeout(5.0)
-                sock.sendto(query, (self.upstream_dns, self.upstream_port))
-                response, _ = sock.recvfrom(4096)
+                sock.connect((self.upstream_dns, self.upstream_port))
+                sock.send(query)
+                response = sock.recv(4096)
+                if not validate_response(query, response):
+                    return b""
                 return response
         except (OSError, TimeoutError):
             return b""
+
+    def forward_tcp(self, query: bytes) -> bytes:
+        """Forward a DNS query over TCP/53 with ``SO_MARK`` for truncated/large responses (#201)."""
+        family = socket.AF_INET6 if ":" in self.upstream_dns else socket.AF_INET
+        try:
+            with socket.socket(family, socket.SOCK_STREAM) as sock:
+                try:
+                    sock.setsockopt(socket.SOL_SOCKET, SO_MARK, DNS_PROXY_MARK)
+                except OSError:
+                    pass
+                sock.settimeout(5.0)
+                sock.connect((self.upstream_dns, self.upstream_port))
+                sock.sendall(struct.pack("!H", len(query)) + query)
+                len_buf = self._recv_exact(sock, 2)
+                if len(len_buf) < 2:
+                    return b""
+                resp_len = struct.unpack("!H", len_buf)[0]
+                if resp_len < 12 or resp_len > 65535:
+                    return b""
+                response = self._recv_exact(sock, resp_len)
+                if len(response) != resp_len or not validate_response(query, response):
+                    return b""
+                return response
+        except (OSError, TimeoutError):
+            return b""
+
+    @staticmethod
+    def _recv_exact(sock: socket.socket, size: int) -> bytes:
+        chunks: list[bytes] = []
+        remaining = size
+        while remaining > 0:
+            chunk = sock.recv(remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks)
+
+    _LAN_RECON_SUFFIXES: tuple[str, ...] = (
+        ".local",
+        ".in-addr.arpa",
+        ".ip6.arpa",
+        ".home.arpa",
+    )
+    _LAN_RECON_EXACT: frozenset[str] = frozenset({
+        "local",
+        "in-addr.arpa",
+        "ip6.arpa",
+        "home.arpa",
+    })
+
+    @classmethod
+    def _is_lan_recon_hostname(cls, hostname: str) -> bool:
+        return hostname in cls._LAN_RECON_EXACT or any(
+            hostname.endswith(sfx) for sfx in cls._LAN_RECON_SUFFIXES
+        )
 
     def should_block(self, hostname: str) -> bool:
         """Check if hostname should be blocked.
@@ -369,6 +593,8 @@ class DnsProxy:
         - Empty/malformed hostnames ALWAYS fail closed (blocked).
         - Explicit ``deny_hosts`` are evaluated BEFORE allowlist rules so blocking a
           subdomain overrides a whitelisted parent domain.
+        - Local-network mDNS / reverse-DNS suffixes (``*.local``, ``*.in-addr.arpa``,
+          ``*.ip6.arpa``, ``*.home.arpa``) are blocked unless explicitly whitelisted (#201).
         """
         hostname = hostname.lower().rstrip(".")
         if not hostname:
@@ -383,6 +609,15 @@ class DnsProxy:
             if matches_pattern(hostname, pattern):
                 return True
 
+        if mode == "whitelist":
+            for pattern in hosts:
+                if matches_pattern(hostname, pattern):
+                    return False
+            return True
+
+        if self._is_lan_recon_hostname(hostname):
+            return True
+
         if mode == "off":
             return False
 
@@ -390,7 +625,7 @@ class DnsProxy:
             if matches_pattern(hostname, pattern):
                 return mode == "blacklist"
 
-        return mode == "whitelist"
+        return False
 
     def reload_rules(self, *_args: Any) -> None:
         """Reload mode, hosts, deny_hosts, and blocked_cidrs atomically from ``rules_file``."""
@@ -403,6 +638,8 @@ class DnsProxy:
             new_hosts = data.get("hosts")
             new_deny = data.get("deny_hosts")
             new_blocked_cidrs = data.get("blocked_cidrs")
+            new_allowed_cidrs = data.get("allowed_cidrs")
+            generation = data.get("generation")
             if new_mode in ("off", "whitelist", "blacklist") and isinstance(new_hosts, list):
                 with self._state_lock:
                     self.mode = new_mode
@@ -414,7 +651,19 @@ class DnsProxy:
                         self._blocked_nets_v4, self._blocked_nets_v6 = _compile_blocked_networks(
                             self.blocked_cidrs
                         )
+                    if isinstance(new_allowed_cidrs, list):
+                        self.allowed_cidrs = [str(c) for c in new_allowed_cidrs]
+                        self._allowed_nets_v4, self._allowed_nets_v6 = _compile_blocked_networks(
+                            self.allowed_cidrs
+                        )
                 self.flush_dynamic_allowlist()
+                if generation is not None:
+                    ack_path = f"{self.rules_file}.ack"
+                    try:
+                        with open(ack_path, "w", encoding="utf-8") as af:
+                            af.write(str(generation))
+                    except OSError:
+                        pass
         except (OSError, json.JSONDecodeError, ValueError):
             pass
 
@@ -448,37 +697,100 @@ class DnsProxy:
         except OSError:
             pass
 
+    def _process_query(self, data: bytes, *, use_tcp: bool = False) -> bytes:
+        """Validate, filter, forward (UDP or TCP), and update ``BUI_DNS_ALLOW`` for one DNS query."""
+        if len(data) < 12:
+            return b""
+        qname, valid = parse_query(data)
+        if not valid:
+            self.log_query("<malformed>", True)
+            return make_error_response(data, rcode=1)
+
+        blocked = self.should_block(qname)
+        self.log_query(qname, blocked)
+
+        if blocked:
+            return make_nxdomain(data)
+
+        response = self.forward_tcp(data) if use_tcp else self.forward(data)
+        if not response:
+            return b""
+        if not validate_response(data, response):
+            return b""
+
+        with self._state_lock:
+            deny_patterns = list(self.deny_hosts)
+            if self.mode == "blacklist":
+                deny_patterns.extend(self.hosts)
+        ipv4s, ipv6s, hit_denied, v4_ttls, v6_ttls = _parse_response_answers(
+            response,
+            expected_qname=qname,
+            deny_hosts=deny_patterns,
+        )
+        if hit_denied:
+            self.log_query(qname, True)
+            return make_nxdomain(data)
+        if ipv4s or ipv6s:
+            self.allow_resolved_ips(ipv4s, ipv6s, v4_ttls=v4_ttls, v6_ttls=v6_ttls)
+        return response
+
     def handle_packet(self, sock: socket.socket, data: bytes, addr: tuple[Any, ...]) -> None:
         """Process one DNS UDP datagram concurrently without stalling other queries."""
         try:
-            if len(data) < 12:
-                return
-            qname, valid = parse_query(data)
-            if not valid:
-                self.log_query("<malformed>", True)
-                response = make_error_response(data, rcode=1)
-                if response:
-                    sock.sendto(response, addr)
-                return
-
-            blocked = self.should_block(qname)
-            self.log_query(qname, blocked)
-
-            if blocked:
-                response = make_nxdomain(data)
-            else:
-                response = self.forward(data)
-                if response:
-                    ipv4s, ipv6s = extract_response_ips(response)
-                    if ipv4s or ipv6s:
-                        self.allow_resolved_ips(ipv4s, ipv6s)
-
+            response = self._process_query(data, use_tcp=False)
             if response:
                 sock.sendto(response, addr)
         except (OSError, ValueError, struct.error):
             pass
         finally:
             self._inflight_sem.release()
+
+    def handle_tcp_client(self, conn: socket.socket) -> None:
+        """Process one DNS-over-TCP connection on ``127.0.0.1:53`` (#201)."""
+        try:
+            conn.settimeout(5.0)
+            len_buf = self._recv_exact(conn, 2)
+            if len(len_buf) < 2:
+                return
+            query_len = struct.unpack("!H", len_buf)[0]
+            if query_len < 12 or query_len > 4096:
+                return
+            data = self._recv_exact(conn, query_len)
+            if len(data) != query_len:
+                return
+            response = self._process_query(data, use_tcp=True)
+            if response:
+                conn.sendall(struct.pack("!H", len(response)) + response)
+        except (OSError, TimeoutError, ValueError, struct.error):
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+            self._inflight_sem.release()
+
+    def _tcp_accept_loop(self, tcp_sock: socket.socket, pool: ThreadPoolExecutor) -> None:
+        """Accept incoming TCP/53 DNS connections and dispatch to the shared worker pool."""
+        while True:
+            try:
+                conn, _addr = tcp_sock.accept()
+            except OSError:
+                continue
+            if not self._inflight_sem.acquire(blocking=False):
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                continue
+            try:
+                pool.submit(self.handle_tcp_client, conn)
+            except RuntimeError:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                self._inflight_sem.release()
 
     def _handle_sighup(self, *_args: Any) -> None:
         """Async-signal-safe SIGHUP handler that wakes the reload worker thread."""
@@ -492,7 +804,7 @@ class DnsProxy:
             self.reload_rules()
 
     def serve_forever(self) -> None:
-        """Bind ``127.0.0.1:53`` and serve DNS requests indefinitely."""
+        """Bind UDP and TCP ``127.0.0.1:53`` and serve DNS requests indefinitely."""
         if self.rules_file:
             self.reload_rules()
             threading.Thread(target=self._reload_worker, daemon=True).start()
@@ -513,6 +825,20 @@ class DnsProxy:
             print(f"DNS proxy: Failed to bind: {e}", file=sys.stderr)
             sys.exit(1)
 
+        tcp_sock: socket.socket | None = None
+        try:
+            tcp_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            tcp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            tcp_sock.bind(("127.0.0.1", 53))
+            tcp_sock.listen(32)
+        except OSError:
+            if tcp_sock is not None:
+                try:
+                    tcp_sock.close()
+                except OSError:
+                    pass
+                tcp_sock = None
+
         try:
             os.write(3, b"ready\n")
             os.close(3)
@@ -520,6 +846,12 @@ class DnsProxy:
             pass
 
         with ThreadPoolExecutor(max_workers=8) as pool:
+            if tcp_sock is not None:
+                threading.Thread(
+                    target=self._tcp_accept_loop,
+                    args=(tcp_sock, pool),
+                    daemon=True,
+                ).start()
             while True:
                 try:
                     data, addr = sock.recvfrom(4096)

@@ -34,17 +34,56 @@ def is_valid_scope_unit(unit: str | None) -> bool:
     return isinstance(unit, str) and bool(_SCOPE_UNIT_RE.match(unit))
 
 
-def _validate_optional_path(value: Any, field_name: str) -> str | None:
+def _validate_optional_path(value: Any, field_name: str, *, require_absolute: bool = False) -> str | None:
     if value is None:
         return None
     if not isinstance(value, str):
         raise ValueError(f"{field_name} must be a string")
     if "\x00" in value or "\n" in value or "\r" in value:
         raise ValueError(f"Invalid control character in {field_name}")
-    parts = Path(value).parts
+    path = Path(value)
+    if require_absolute and not path.is_absolute():
+        raise ValueError(f"{field_name} must be an absolute path: {value!r}")
+    parts = path.parts
     if ".." in parts:
         raise ValueError(f"Path traversal rejected in {field_name}: {value!r}")
     return value
+
+
+def validate_cgroup_dir(
+    cgroup_path: str | Path | None,
+    *,
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
+) -> Path | None:
+    """Validate that ``cgroup_path`` resolves strictly beneath ``cgroup_root`` without symlinks (#203).
+
+    Returns the resolved cgroup directory ``Path`` if valid and existing as a
+    non-symlink directory strictly inside ``cgroup_root``, else ``None``.
+    """
+    if not cgroup_path:
+        return None
+    try:
+        raw = str(cgroup_path)
+        _validate_optional_path(raw, "cgroup_path", require_absolute=True)
+        p = Path(raw)
+        if p.is_symlink():
+            return None
+        root_resolved = cgroup_root.resolve()
+        resolved = p.resolve()
+        if resolved == root_resolved or not resolved.is_relative_to(root_resolved):
+            return None
+        # Reject any symlink component between cgroup_root and resolved
+        rel = p.relative_to(cgroup_root) if p.is_relative_to(cgroup_root) else resolved.relative_to(root_resolved)
+        cur = root_resolved
+        for part in rel.parts:
+            cur = cur / part
+            if cur.is_symlink():
+                return None
+        if not resolved.is_dir():
+            return None
+        return resolved
+    except (OSError, ValueError):
+        return None
 
 
 def read_pid_starttime(pid: int, *, proc_root: Path = Path("/proc")) -> int | None:
@@ -63,6 +102,26 @@ def read_pid_starttime(pid: int, *, proc_root: Path = Path("/proc")) -> int | No
     # After comm: fields[0] = state (field 3), so field 22 (starttime) is index 19.
     if len(fields) > 19 and fields[19].isdigit():
         return int(fields[19])
+    return None
+
+
+def _find_existing_running_dir(running_dir: Path | None = None) -> Path | None:
+    """Locate an existing runtime registry directory without creating dirs on read-only queries."""
+    if running_dir is not None:
+        return running_dir if running_dir.exists() else None
+
+    try:
+        candidate = get_runtime_dir() / "bui" / "running"
+        if candidate.exists():
+            return candidate
+    except (RuntimeDirError, OSError, PermissionError):
+        pass
+
+    from bui.core.paths import get_state_dir
+
+    fallback = get_state_dir() / "running"
+    if fallback.exists():
+        return fallback
     return None
 
 
@@ -104,7 +163,7 @@ class RunningInstance:
             raise ValueError(f"Invalid runtime instance_id: {self.instance_id!r}")
         if self.systemd_unit is not None and not is_valid_scope_unit(self.systemd_unit):
             raise ValueError(f"Invalid systemd scope unit name: {self.systemd_unit!r}")
-        self.cgroup_path = _validate_optional_path(self.cgroup_path, "cgroup_path")
+        self.cgroup_path = _validate_optional_path(self.cgroup_path, "cgroup_path", require_absolute=True)
         self.dbus_proxy_socket = _validate_optional_path(self.dbus_proxy_socket, "dbus_proxy_socket")
         self.net_control_socket = _validate_optional_path(self.net_control_socket, "net_control_socket")
 
@@ -240,19 +299,25 @@ def is_instance_alive(
     instance: RunningInstance,
     *,
     proc_root: Path = Path("/proc"),
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
 ) -> bool:
     """Check whether a registered sandbox instance still has live processes."""
     # Prefer cgroup v2 membership when available (authoritative across sessions/PID ns)
     if instance.cgroup_path:
-        cgroup_dir = Path(instance.cgroup_path)
-        procs_file = cgroup_dir / "cgroup.procs"
-        if not cgroup_dir.exists():
+        cgroup_dir = validate_cgroup_dir(instance.cgroup_path, cgroup_root=cgroup_root)
+        if cgroup_dir is None:
             return False
-        try:
-            pids = [int(p) for p in procs_file.read_text().split() if p.strip().isdigit()]
-            return len(pids) > 0
-        except OSError:
-            return False
+        for procs_file in (cgroup_dir / "cgroup.procs", cgroup_dir / "payload" / "cgroup.procs"):
+            try:
+                if procs_file.is_symlink():
+                    continue
+                if procs_file.exists():
+                    pids = [int(p) for p in procs_file.read_text().split() if p.strip().isdigit()]
+                    if pids:
+                        return True
+            except OSError:
+                continue
+        return False
 
     # Fallback: check recorded host PIDs with starttime anti-reuse guard
     if instance.child_pid is not None and _is_pid_alive(
@@ -273,10 +338,11 @@ def list_running_instances(
     prune_stale: bool = True,
     running_dir: Path | None = None,
     proc_root: Path = Path("/proc"),
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
 ) -> list[RunningInstance]:
     """List live running sandbox instances, optionally pruning dead/corrupt records."""
-    rdir = get_running_dir(running_dir)
-    if not rdir.exists():
+    rdir = _find_existing_running_dir(running_dir)
+    if rdir is None or not rdir.exists():
         return []
 
     live: list[RunningInstance] = []
@@ -289,7 +355,7 @@ def list_running_instances(
                 entry.unlink(missing_ok=True)
             continue
 
-        if is_instance_alive(inst, proc_root=proc_root):
+        if is_instance_alive(inst, proc_root=proc_root, cgroup_root=cgroup_root):
             live.append(inst)
         elif prune_stale:
             entry.unlink(missing_ok=True)
@@ -303,9 +369,16 @@ def get_running_instances_for(
     *,
     prune_stale: bool = True,
     running_dir: Path | None = None,
+    proc_root: Path = Path("/proc"),
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
 ) -> list[RunningInstance]:
     """Find running instances matching an exact ``instance_id`` or ``compartment`` name."""
-    instances = list_running_instances(prune_stale=prune_stale, running_dir=running_dir)
+    instances = list_running_instances(
+        prune_stale=prune_stale,
+        running_dir=running_dir,
+        proc_root=proc_root,
+        cgroup_root=cgroup_root,
+    )
     exact = [i for i in instances if i.instance_id == target]
     if exact:
         return exact

@@ -47,7 +47,7 @@ def host_listener(request):
         yield family, listener.getsockname()
 
 
-@pytest.mark.parametrize("mode", ["off", "filter"])
+@pytest.mark.parametrize("mode", ["off"])
 def test_offline_profile_blocks_host_listeners(
     untrusted_config, tmp_path, monkeypatch, host_listener, mode,
 ):

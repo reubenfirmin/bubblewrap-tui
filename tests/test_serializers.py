@@ -157,7 +157,7 @@ class TestNetworkToSummary:
 
     @pytest.mark.parametrize("share_net", [False, True])
     def test_filtered_access_with_pasta(self, share_net):
-        """When network_filter requires pasta, shows filtered access."""
+        """share_net=False always reports offline; share_net=True + filter reports pasta."""
         group = self._make_network_group(share_net=share_net)
         nf = NetworkFilter()
         nf.mode = NetworkMode.FILTER
@@ -167,31 +167,43 @@ class TestNetworkToSummary:
         summary = network_to_summary(group, nf)
 
         assert summary is not None
-        assert "Filtered access" in summary
-        assert "pasta" in summary
-        assert "Full access" not in summary
+        if share_net:
+            assert "Filtered access" in summary
+            assert "pasta" in summary
+            assert "Full access" not in summary
+        else:
+            assert "Completely offline" in summary
 
     @pytest.mark.parametrize("share_net", [False, True])
     def test_audit_access_with_pasta(self, share_net):
-        """Audit provides connectivity and capture without filtering."""
+        """Audit with share_net=True captures traffic with baseline host/LAN blocking; share_net=False stays offline."""
         group = self._make_network_group(share_net=share_net)
         nf = NetworkFilter(mode=NetworkMode.AUDIT)
 
         summary = network_to_summary(group, nf)
 
-        assert "Audited access" in summary
-        assert "pasta" in summary
-        assert "without filtering" in summary
+        if share_net:
+            assert "Audited access" in summary
+            assert "pasta" in summary
+            assert "host/LAN/metadata" in summary
+        else:
+            assert "Completely offline" in summary
 
     @pytest.mark.parametrize("share_net", [False, True])
-    def test_filter_without_rules_uses_direct_network_setting(self, share_net):
+    def test_filter_without_rules_stays_isolated_via_pasta(self, share_net):
+        """Empty Filter mode stays in pasta when online and offline when share_net=False (#196)."""
         group = self._make_network_group(share_net=share_net, bind_resolv_conf=True)
         nf = NetworkFilter(mode=NetworkMode.FILTER)
 
         summary = network_to_summary(group, nf)
 
-        assert ("Full access" if share_net else "Completely offline") in summary
-        assert "pasta" not in summary
+        if share_net:
+            assert "Filtered access" in summary
+            assert "pasta" in summary
+            assert "Full access" not in summary
+        else:
+            assert "Completely offline" in summary
+            assert "pasta" not in summary
 
     def test_offline_with_empty_filter(self):
         """When network_filter doesn't require pasta, shows offline."""

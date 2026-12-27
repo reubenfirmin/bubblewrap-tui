@@ -93,6 +93,7 @@ class TestCompartmentInspectorUI:
             base_dir=comp_root,
             running_dir=running_dir,
             proc_root=proc_root,
+            cgroup_root=tmp_path,
             profiles_dir=tmp_path / "profiles",
             applications_dir=tmp_path / "apps",
             bin_dir=tmp_path / "bin",
@@ -203,6 +204,7 @@ class TestCompartmentInspectorUI:
             base_dir=comp_root,
             running_dir=running_dir,
             proc_root=proc_root,
+            cgroup_root=tmp_path,
             profiles_dir=profiles_dir,
             applications_dir=tmp_path / "apps",
             bin_dir=tmp_path / "bin",
@@ -279,6 +281,7 @@ class TestCompartmentInspectorUI:
             base_dir=comp_root,
             running_dir=running_dir,
             proc_root=proc_root,
+            cgroup_root=tmp_path,
             profiles_dir=profiles_dir,
             refresh_interval=0,
         )
@@ -403,8 +406,10 @@ class TestCompartmentInspectorUI:
         async with app_wide.run_test(size=(120, 35)) as pilot:
             await pilot.pause()
             table = app_wide.query_one("#compartments-table", DataTable)
-            assert len(table.columns) == 12
-            assert "Disk" in [str(c.label) for c in table.columns.values()]
+            assert len(table.columns) == 13
+            col_labels = [str(c.label) for c in table.columns.values()]
+            assert "Disk" in col_labels
+            assert "Media" in col_labels
             assert not app_wide.screen.has_class("narrow")
 
     @pytest.mark.asyncio
@@ -430,6 +435,7 @@ class TestCompartmentInspectorUI:
             base_dir=comp_root,
             running_dir=running_dir,
             proc_root=proc_root,
+            cgroup_root=tmp_path,
             profiles_dir=profiles_dir,
             refresh_interval=0,
         )

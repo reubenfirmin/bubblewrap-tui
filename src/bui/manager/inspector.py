@@ -19,6 +19,16 @@ from textual.widgets import Button, Footer, Header, Static, TabbedContent, TabPa
 
 from bui.core.compartments import Compartment, CompartmentError, load_compartment
 from bui.core.desktop import COLOR_HEX
+from bui.core.desktop.pipewire_media import (
+    MEDIA_CLASSES,
+    MediaPolicyStatus,
+    MediaState,
+    PipeWireMediaError,
+    check_media_policy_status,
+    install_wireplumber_policy,
+    read_media_state,
+    set_media_permission,
+)
 from bui.core.runtime import (
     InstanceSnapshot,
     ProcessInfo,
@@ -37,6 +47,15 @@ from bui.manager.inspector_modals import (
     SandboxAppPickerModal,
     SetSecretModal,
 )
+from bui.manager.media_ui import (
+    MEDIA_LABELS,
+    SETUP_CONFIRM_BODY,
+    SETUP_CONFIRM_TITLE,
+    can_offer_wireplumber_setup,
+    format_global_hint,
+    format_media_button,
+)
+from bui.manager.modals import ConfirmActionModal
 from bui.manager.models import format_status_text
 from bui.manager.tabs import (
     AppsTab,
@@ -93,6 +112,8 @@ class CompartmentInspectorScreen(Screen):
         self._compartment: Compartment | None = None
         self._snapshots: list[InstanceSnapshot] = []
         self._restart_required: bool = False
+        self._media_status: MediaPolicyStatus = MediaPolicyStatus()
+        self._media_state: MediaState = MediaState()
 
     @property
     def manager_app(self) -> CompartmentManagerApp:
@@ -113,6 +134,12 @@ class CompartmentInspectorScreen(Screen):
     def compose(self) -> ComposeResult:
         yield Header()
         yield Static("", id="inspector-header")
+        with Horizontal(id="inspector-media-bar"):
+            yield Static("Media (PipeWire):", id="inspector-media-label", classes="media-label")
+            yield Button("🔊 Setup", id="btn-insp-speaker", classes="media-btn")
+            yield Button("📷 Setup", id="btn-insp-camera", classes="media-btn")
+            yield Button("🎤 Setup", id="btn-insp-mic", classes="media-btn")
+            yield Static("", id="inspector-media-hint", classes="media-hint")
         with Horizontal(id="restart-banner", classes="hidden"):
             yield Static(
                 "⚠ Policy/mount changes saved — Restart required to apply to running instance(s).",
@@ -181,6 +208,7 @@ class CompartmentInspectorScreen(Screen):
             prune_stale=True,
             running_dir=self.manager_app.running_dir,
             proc_root=self.manager_app.proc_root,
+            cgroup_root=self.manager_app.cgroup_root,
         )
         self.manager_app._cpu_tracker.apply_to_snapshots(all_snaps)
         self.manager_app._net_tracker.apply_to_snapshots(all_snaps)
@@ -227,9 +255,95 @@ class CompartmentInspectorScreen(Screen):
         )
         self.query_one("#inspector-header", Static).update(header)
 
+    def _render_media_bar(self) -> None:
+        ready = self._media_status.ready
+        c_perms = self._media_state.compartment_perms(self.compartment_name)
+        c_eff = self._media_state.effective(self.compartment_name)
+        for mclass in MEDIA_CLASSES:
+            btn = self.query_one(f"#btn-insp-{mclass}", Button)
+            label, variant = format_media_button(
+                mclass,
+                ready=ready,
+                enabled=c_perms.get(mclass),
+                effective=c_eff.get(mclass),
+            )
+            btn.label = label
+            btn.variant = variant  # type: ignore[assignment]
+        self.query_one("#inspector-media-hint", Static).update(
+            format_global_hint(self._media_status, self._media_state)
+        )
+
+    def _toggle_inspector_media(self, media_class: str) -> None:
+        if not self._media_status.ready:
+            if not can_offer_wireplumber_setup(self._media_status):
+                self._set_status(f"PipeWire media unavailable: {self._media_status.reason}")
+                return
+
+            def _on_confirm(confirmed: bool) -> None:
+                if not confirmed:
+                    return
+                try:
+                    _conf, _lua, status = install_wireplumber_policy(restart_service=True)
+                except PipeWireMediaError as e:
+                    self._set_status(f"Media setup failed: {e}")
+                    return
+                self._media_status = status
+                if not status.ready:
+                    self._set_status(f"Media policy not active yet: {status.reason}")
+                    self._render_media_bar()
+                    return
+                try:
+                    self._media_state = set_media_permission(self.compartment_name, media_class, True)
+                except PipeWireMediaError as e:
+                    self._set_status(f"Media policy installed, toggle failed: {e}")
+                    self._render_media_bar()
+                    return
+                self._render_media_bar()
+                eff = self._media_state.effective(self.compartment_name).get(media_class)
+                note = (
+                    f" (muted while Global {MEDIA_LABELS[media_class]} is OFF)"
+                    if not eff
+                    else ""
+                )
+                self._set_status(
+                    f"WirePlumber media policy activated — '{self.compartment_name}' "
+                    f"{MEDIA_LABELS[media_class]}: ON{note}"
+                )
+
+            self.app.push_screen(
+                ConfirmActionModal(
+                    SETUP_CONFIRM_TITLE,
+                    SETUP_CONFIRM_BODY,
+                    confirm_label="Install & Reload",
+                    confirm_variant="primary",
+                ),
+                _on_confirm,
+            )
+            return
+
+        current = self._media_state.compartment_perms(self.compartment_name).get(media_class)
+        new_val = not current
+        try:
+            self._media_state = set_media_permission(self.compartment_name, media_class, new_val)
+        except PipeWireMediaError as e:
+            self._set_status(f"Error: {e}")
+            return
+        self._render_media_bar()
+        label = "ON" if new_val else "OFF"
+        eff = self._media_state.effective(self.compartment_name).get(media_class)
+        note = (
+            f" (muted while Global {MEDIA_LABELS[media_class]} is OFF)"
+            if (new_val and not eff)
+            else ""
+        )
+        self._set_status(f"'{self.compartment_name}' {MEDIA_LABELS[media_class]}: {label}{note}")
+
     def _poll_live_views(self) -> None:
         self._reload_snapshots()
+        self._media_status = check_media_policy_status()
+        self._media_state = read_media_state() if self._media_status.policy_active else MediaState()
         self._render_header()
+        self._render_media_bar()
         self.query_one("#processes-tab-widget", ProcessesTab).render_snapshots(self._snapshots)
         self.query_one("#network-tab-widget", NetworkTab).render_state(self._compartment, self._snapshots)
         self._update_restart_banner()
@@ -240,6 +354,7 @@ class CompartmentInspectorScreen(Screen):
             prune_stale=True,
             running_dir=self.manager_app.running_dir,
             proc_root=self.manager_app.proc_root,
+            cgroup_root=self.manager_app.cgroup_root,
         )
         self.manager_app._cpu_tracker.apply_to_snapshots(all_snaps)
         self.manager_app._net_tracker.apply_to_snapshots(all_snaps)
@@ -249,19 +364,28 @@ class CompartmentInspectorScreen(Screen):
             proc_root=self.manager_app.proc_root,
             running_dir=self.manager_app.running_dir,
         )
-        self.app.call_from_thread(self._apply_live_poll, snaps, net_data)
+        media_status = check_media_policy_status()
+        media_state = read_media_state() if media_status.policy_active else MediaState()
+        self.app.call_from_thread(self._apply_live_poll, snaps, net_data, media_status, media_state)
 
     def _apply_live_poll(
         self,
         snaps: list[InstanceSnapshot],
         net_data: NetworkPollData,
+        media_status: MediaPolicyStatus | None = None,
+        media_state: MediaState | None = None,
     ) -> None:
         if not self.is_mounted:
             return
         self._snapshots = snaps
+        if media_status is not None:
+            self._media_status = media_status
+        if media_state is not None:
+            self._media_state = media_state
         if not self._snapshots:
             self._restart_required = False
         self._render_header()
+        self._render_media_bar()
         self.query_one("#processes-tab-widget", ProcessesTab).render_snapshots(self._snapshots)
         self.query_one("#network-tab-widget", NetworkTab).render_state(
             self._compartment,
@@ -282,7 +406,10 @@ class CompartmentInspectorScreen(Screen):
             return
 
         self._reload_snapshots()
+        self._media_status = check_media_policy_status()
+        self._media_state = read_media_state() if self._media_status.policy_active else MediaState()
         self._render_header()
+        self._render_media_bar()
         self.query_one("#processes-tab-widget", ProcessesTab).render_snapshots(self._snapshots)
         self.query_one("#network-tab-widget", NetworkTab).render_state(self._compartment, self._snapshots)
         self.query_one("#apps-tab-widget", AppsTab).render_launchers()
@@ -344,6 +471,18 @@ class CompartmentInspectorScreen(Screen):
     def action_net_toggle_cut(self) -> None:
         self.query_one("#network-tab-widget", NetworkTab).toggle_cut()
 
+    @on(Button.Pressed, "#btn-insp-speaker")
+    def _on_btn_insp_speaker(self) -> None:
+        self._toggle_inspector_media("speaker")
+
+    @on(Button.Pressed, "#btn-insp-camera")
+    def _on_btn_insp_camera(self) -> None:
+        self._toggle_inspector_media("camera")
+
+    @on(Button.Pressed, "#btn-insp-mic")
+    def _on_btn_insp_mic(self) -> None:
+        self._toggle_inspector_media("mic")
+
     @on(Button.Pressed, "#btn-restart-compartment")
     def _on_restart_compartment(self) -> None:
         restartable = [s for s in self._snapshots if s.instance.detached and s.instance.command]
@@ -357,6 +496,7 @@ class CompartmentInspectorScreen(Screen):
                 snap.instance,
                 running_dir=self.manager_app.running_dir,
                 proc_root=self.manager_app.proc_root,
+                cgroup_root=self.manager_app.cgroup_root,
             )
         has_attached = any(not s.instance.detached for s in self._snapshots)
         self._restart_required = has_attached

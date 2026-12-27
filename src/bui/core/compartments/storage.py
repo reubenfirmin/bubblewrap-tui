@@ -120,18 +120,81 @@ def list_compartments(base_dir: Path | None = None) -> list[Compartment]:
     return compartments
 
 
-def _ignore_special_files(directory: str, names: list[str]) -> set[str]:
-    """Skip FIFOs, sockets, and device nodes so cloning a compartment home never hangs."""
-    ignored: set[str] = set()
-    for name in names:
+def _safe_copy_tree_fd(src_dir: Path, dst_dir: Path) -> None:
+    """Copy a directory tree using ``dir_fd`` + ``O_NOFOLLOW`` so symlinks are never dereferenced (#191).
+
+    Preserves symlinks verbatim, skips special files (FIFOs, sockets, devices),
+    and guards against TOCTOU symlink-swap races.
+    """
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+
+    def _copy_dir(src_fd: int, dst_fd: int) -> None:
+        with os.scandir(src_fd) as it:
+            entries = sorted(it, key=lambda e: e.name)
+        for entry in entries:
+            name = entry.name
+            try:
+                st = os.lstat(name, dir_fd=src_fd)
+            except FileNotFoundError:
+                continue
+            mode = st.st_mode
+            if stat.S_ISLNK(mode):
+                target = os.readlink(name, dir_fd=src_fd)
+                os.symlink(target, name, dir_fd=dst_fd)
+            elif stat.S_ISDIR(mode):
+                child_src_fd = os.open(name, os.O_RDONLY | o_dir | o_nofollow, dir_fd=src_fd)
+                try:
+                    os.mkdir(name, 0o700, dir_fd=dst_fd)
+                    child_dst_fd = os.open(name, os.O_RDONLY | o_dir | o_nofollow, dir_fd=dst_fd)
+                    try:
+                        _copy_dir(child_src_fd, child_dst_fd)
+                        try:
+                            os.fchmod(child_dst_fd, stat.S_IMODE(mode) | 0o700)
+                        except OSError:
+                            pass
+                    finally:
+                        os.close(child_dst_fd)
+                finally:
+                    os.close(child_src_fd)
+            elif stat.S_ISREG(mode):
+                in_fd = os.open(name, os.O_RDONLY | o_nofollow, dir_fd=src_fd)
+                try:
+                    out_fd = os.open(
+                        name,
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow,
+                        stat.S_IMODE(mode) | 0o600,
+                        dir_fd=dst_fd,
+                    )
+                    try:
+                        while True:
+                            chunk = os.read(in_fd, 65536)
+                            if not chunk:
+                                break
+                            view = memoryview(chunk)
+                            written = 0
+                            while written < len(view):
+                                written += os.write(out_fd, view[written:])
+                        try:
+                            os.fchmod(out_fd, stat.S_IMODE(mode))
+                        except OSError:
+                            pass
+                    finally:
+                        os.close(out_fd)
+                finally:
+                    os.close(in_fd)
+            # FIFOs, sockets, and device nodes are skipped safely.
+
+    dst_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    src_fd = os.open(str(src_dir), os.O_RDONLY | o_dir | o_nofollow)
+    try:
+        dst_fd = os.open(str(dst_dir), os.O_RDONLY | o_dir | o_nofollow)
         try:
-            mode = os.lstat(os.path.join(directory, name)).st_mode
-        except OSError:
-            ignored.add(name)
-            continue
-        if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode) or stat.S_ISLNK(mode)):
-            ignored.add(name)
-    return ignored
+            _copy_dir(src_fd, dst_fd)
+        finally:
+            os.close(dst_fd)
+    finally:
+        os.close(src_fd)
 
 
 def _stop_running_compartment_instances(
@@ -139,20 +202,28 @@ def _stop_running_compartment_instances(
     *,
     running_dir: Path | None = None,
 ) -> None:
-    """Stop any live running instances of ``name`` before destructive reset/destroy."""
+    """Stop any live running instances of ``name`` before destructive reset/destroy.
+
+    Fails closed by raising ``CompartmentError`` if instance state cannot be
+    verified or if running instances cannot be stopped (#191).
+    """
     from bui.core.detection import RuntimeDirError
     from bui.core.runtime.lifecycle import RuntimeControlError, kill_instance
     from bui.core.runtime.registry import get_running_instances_for
 
     try:
         matches = get_running_instances_for(name, running_dir=running_dir)
-    except (OSError, RuntimeDirError):
-        return
+    except (OSError, RuntimeDirError, ValueError) as e:
+        raise CompartmentError(
+            f"Cannot verify running instances for compartment '{name}': {e}"
+        ) from e
     for inst in matches:
         try:
             kill_instance(inst, running_dir=running_dir)
-        except (RuntimeControlError, OSError):
-            pass
+        except (RuntimeControlError, OSError) as e:
+            raise CompartmentError(
+                f"Failed to stop running instance '{inst.instance_id}' of '{name}': {e}"
+            ) from e
 
 
 def clone_compartment(
@@ -161,18 +232,43 @@ def clone_compartment(
     *,
     copy_home: bool = True,
     base_dir: Path | None = None,
+    running_dir: Path | None = None,
 ) -> Compartment:
-    """Clone an existing compartment (policy, overrides, and optionally home data).
+    """Clone an existing compartment atomically (policy, overrides, and optionally home data).
 
-    Tracked launchers (``.desktop`` entries and CLI shims) are intentionally NOT
-    copied so the clone does not collide with the source's host launcher files.
-    Special files (FIFOs, sockets, device nodes) are skipped so cloning never hangs.
+    Refuses to copy the home directory of a running compartment (preventing live
+    sandbox TOCTOU symlink races) and stages all files in a hidden temporary
+    directory using ``dir_fd`` + ``O_NOFOLLOW`` before publishing (#191).
     """
+    import tempfile
+
+    from bui.core.detection import RuntimeDirError
+    from bui.core.runtime.registry import get_running_instances_for
+
     src = load_compartment(src_name, base_dir=base_dir)
     validate_compartment_name(dst_name)
 
-    dst = create_compartment(
-        dst_name,
+    root = resolve_base_dir(base_dir)
+    dst_dir = root / dst_name
+    if dst_dir.exists() or dst_dir.is_symlink():
+        raise CompartmentExistsError(f"Compartment '{dst_name}' already exists")
+
+    copying_home = copy_home and not src.disposable
+    if copying_home:
+        try:
+            live = get_running_instances_for(src.name, running_dir=running_dir)
+        except (OSError, RuntimeDirError, ValueError) as e:
+            raise CompartmentError(
+                f"Cannot verify running instances of '{src.name}' before cloning home: {e}"
+            ) from e
+        if live:
+            raise CompartmentError(
+                f"Compartment '{src.name}' has {len(live)} running instance(s). "
+                "Stop running instances before cloning its home directory (or clone without home)."
+            )
+
+    dst = Compartment(
+        name=dst_name,
         policy=src.policy,
         color=src.color,
         disposable=src.disposable,
@@ -183,20 +279,25 @@ def clone_compartment(
         dbus_own=list(src.dbus_own),
         dbus_see=list(src.dbus_see),
         description=src.description,
-        base_dir=base_dir,
     )
 
-    if copy_home and not src.disposable:
-        src_home = src.get_home_dir(base_dir)
-        dst_home = dst.get_home_dir(base_dir)
-        if src_home.exists():
-            shutil.copytree(
-                src_home,
-                dst_home,
-                symlinks=True,
-                dirs_exist_ok=True,
-                ignore=_ignore_special_files,
-            )
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    stage_dir = Path(tempfile.mkdtemp(prefix=f".clone-{dst_name}-", dir=str(root)))
+    try:
+        os.chmod(stage_dir, 0o700)
+        if not dst.disposable:
+            stage_home = stage_dir / "home"
+            stage_home.mkdir(mode=0o700)
+            if copy_home:
+                src_home = src.get_home_dir(base_dir)
+                if src_home.exists():
+                    _safe_copy_tree_fd(src_home, stage_home)
+
+        atomic_write_json(stage_dir / "compartment.json", dst.to_dict(), mode=0o600)
+        os.rename(stage_dir, dst_dir)
+    except Exception:
+        safe_rmtree(stage_dir)
+        raise
 
     return dst
 
@@ -230,7 +331,9 @@ def destroy_compartment(
     running_dir: Path | None = None,
 ) -> dict[str, list[str]]:
     """Destroy a compartment, stopping running instances and removing launchers and state."""
-    from bui.core.desktop.shims import is_bui_shim
+    from bui.core.desktop.entries import DesktopEntryError, parse_desktop_file
+    from bui.core.desktop.parser import section_to_dict
+    from bui.core.desktop.shims import _parse_shim_metadata
 
     compartment = load_compartment(name, base_dir=base_dir)
     _stop_running_compartment_instances(compartment.name, running_dir=running_dir)
@@ -243,7 +346,10 @@ def destroy_compartment(
         if "/" in shim_name or "\\" in shim_name or shim_name in ("", ".", ".."):
             continue
         shim_path = bin_root / shim_name
-        if shim_path.exists() and is_bui_shim(shim_path):
+        if not shim_path.exists() or shim_path.is_symlink():
+            continue
+        parsed_shim = _parse_shim_metadata(shim_path)
+        if parsed_shim is not None and parsed_shim.compartment == compartment.name:
             shim_path.unlink()
             removed_shims.append(str(shim_path))
 
@@ -255,13 +361,22 @@ def destroy_compartment(
         filename = desktop_id if desktop_id.endswith(".desktop") else f"{desktop_id}.desktop"
         stem = filename[:-8]
         desktop_path = apps_root / filename
-        if desktop_path.exists() or desktop_path.is_symlink():
+        owned_desktop = False
+        if desktop_path.is_file() and not desktop_path.is_symlink():
+            try:
+                sections = parse_desktop_file(desktop_path)
+                main_items = next((items for sname, items in sections if sname == "Desktop Entry"), None)
+                if main_items and section_to_dict(main_items).get("X-Bui-Compartment") == compartment.name:
+                    owned_desktop = True
+            except (DesktopEntryError, OSError):
+                pass
+        if owned_desktop:
             desktop_path.unlink()
             removed_desktop.append(str(desktop_path))
-        icon_path = icons_root / f"{stem}.svg"
-        if icon_path.exists() or icon_path.is_symlink():
-            icon_path.unlink()
-            removed_icons.append(str(icon_path))
+            icon_path = icons_root / f"{stem}.svg"
+            if icon_path.is_file() and not icon_path.is_symlink():
+                icon_path.unlink()
+                removed_icons.append(str(icon_path))
 
     comp_dir = compartment.get_dir(base_dir)
     safe_rmtree(comp_dir)

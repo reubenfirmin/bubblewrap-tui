@@ -69,6 +69,7 @@ def build_dns_proxy_config(
     ip6tables_path: str = "",
     is_multicall: bool = False,
     blocked_cidrs: list[str] | None = None,
+    allowed_cidrs: list[str] | None = None,
 ) -> dict[str, Any]:
     """Build a JSON-serializable configuration dict for ``dns_proxy_script.py``."""
     from bui.core.model.network_filter import FilterMode
@@ -90,19 +91,21 @@ def build_dns_proxy_config(
         upstream_dns = nameservers[0]
 
     upstream_dns = _validate_dns_server(upstream_dns)
+    effective_deny = list(deny_hosts) if deny_hosts is not None else list(hostname_filter.deny_hosts)
 
     return {
         "upstream_dns": upstream_dns,
         "upstream_port": int(upstream_port),
         "mode": mode,
         "hosts": list(hostname_filter.hosts),
-        "deny_hosts": list(deny_hosts or []),
+        "deny_hosts": effective_deny,
         "rules_file": rules_file,
         "log_file": log_file,
         "iptables_path": iptables_path or "",
         "ip6tables_path": ip6tables_path or "",
         "is_multicall": bool(is_multicall),
         "blocked_cidrs": list(blocked_cidrs or []),
+        "allowed_cidrs": list(allowed_cidrs or []),
     }
 
 

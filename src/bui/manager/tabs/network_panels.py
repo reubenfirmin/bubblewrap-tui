@@ -11,6 +11,7 @@ from textual.containers import Horizontal, Vertical
 from textual.coordinate import Coordinate
 from textual.widgets import Button, DataTable, Static
 
+from bui.core.fileutils import sanitize_terminal_text
 from bui.core.runtime import InstanceSnapshot
 from bui.manager.tabs.network_models import PortRow, format_exposure_cell
 
@@ -70,11 +71,11 @@ class ListeningPortsPanel(Vertical):
             (
                 prow,
                 (
-                    prow.proto,
-                    prow.sandbox_display,
-                    prow.process_label,
+                    Text(sanitize_terminal_text(prow.proto)),
+                    Text(sanitize_terminal_text(prow.sandbox_display)),
+                    Text(sanitize_terminal_text(prow.process_label)),
                     format_exposure_cell(prow),
-                    prow.instance_id,
+                    Text(sanitize_terminal_text(prow.instance_id)),
                 ),
             )
             for prow in self.rows
@@ -82,11 +83,11 @@ class ListeningPortsPanel(Vertical):
         new_sig = [
             (
                 prow.row_key,
-                cells[0],
-                cells[1],
-                cells[2],
+                cells[0].plain if isinstance(cells[0], Text) else str(cells[0]),
+                cells[1].plain if isinstance(cells[1], Text) else str(cells[1]),
+                cells[2].plain if isinstance(cells[2], Text) else str(cells[2]),
                 cells[3].plain if isinstance(cells[3], Text) else str(cells[3]),
-                cells[4],
+                cells[4].plain if isinstance(cells[4], Text) else str(cells[4]),
             )
             for prow, cells in port_cells
         ]
@@ -199,21 +200,21 @@ class DnsLogPanel(Vertical):
                 empty.update("No DNS queries recorded yet. Waiting for sandbox network activity...")
             return
 
-        rows_data: list[tuple[str, str, Text, str, str]] = []
+        rows_data: list[tuple[str, Text, Text, Text, Text]] = []
         new_sig: list[tuple[Any, ...]] = []
         for snap, entry in self.entries:
             ts_val = float(entry.get("ts", 0.0))
             ts_str = datetime.fromtimestamp(ts_val).strftime("%H:%M:%S") if ts_val > 0 else "-"
-            hostname = str(entry.get("hostname", ""))
+            hostname = sanitize_terminal_text(str(entry.get("hostname", "")))
             action = str(entry.get("action", "allow"))
             status_cell = (
                 Text("✗ blocked", style="bold #EF4444")
                 if action == "block"
                 else Text("✓ allowed", style="bold #22C55E")
             )
-            mode = str(entry.get("mode", "off"))
-            iid = snap.instance.instance_id
-            rows_data.append((ts_str, hostname, status_cell, mode, iid))
+            mode = sanitize_terminal_text(str(entry.get("mode", "off")))
+            iid = sanitize_terminal_text(snap.instance.instance_id)
+            rows_data.append((ts_str, Text(hostname), status_cell, Text(mode), Text(iid)))
             new_sig.append((ts_val, hostname, action, mode, iid))
 
         empty.add_class("hidden")

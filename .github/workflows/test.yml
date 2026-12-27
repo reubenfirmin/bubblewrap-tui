@@ -28,7 +28,7 @@ jobs:
         uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
 
       - name: Sync dependencies
-        run: uv sync --dev
+        run: uv sync --dev --locked
 
       - name: Run tests
         run: uv run pytest tests/ -v --cov=bui --cov-report=term-missing
@@ -39,3 +39,45 @@ jobs:
         with:
           fail_ci_if_error: false
         continue-on-error: true
+
+  live-sandbox:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.4.0
+        with:
+          python-version: '3.12'
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+
+      - name: Install sandbox system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap passt iptables xdg-dbus-proxy
+
+      - name: Enable unprivileged user namespaces
+        run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+
+      - name: Sync dependencies
+        run: uv sync --dev --locked
+
+      - name: Run live bubblewrap and network isolation tests
+        env:
+          BUI_TEST_NETWORK: "1"
+        run: |
+          uv run pytest \
+            tests/test_git_protect_and_limits.py \
+            tests/test_batch6_security.py \
+            tests/test_final_audit_cleanup.py \
+            tests/test_live_network.py \
+            tests/test_live_dns.py \
+            -v

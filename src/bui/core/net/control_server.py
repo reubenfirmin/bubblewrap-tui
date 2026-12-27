@@ -126,11 +126,15 @@ class LiveNetController:
         self.applied_commands: list[list[str]] = []
         self.applied_restore_rules: list[tuple[list[str], str]] = []
         self._log_count_cache: tuple[int, int, int] | None = None  # (mtime_ns, size, count)
+        self._dns_generation: int = 0
 
         state = initial_state or {}
         self.cut: bool = bool(state.get("cut", False))
         self.ip_mode: str = str(state.get("ip_mode", "off"))
         self.ip_cidrs: list[str] = [str(c) for c in state.get("ip_cidrs", [])]
+        self.dynamic_host_lan_cidrs: list[str] = [
+            str(c) for c in state.get("dynamic_host_lan_cidrs", [])
+        ]
         self.dns_mode: str = str(state.get("dns_mode", "off"))
         self.dns_hosts: list[str] = [str(h) for h in state.get("dns_hosts", [])]
         self.dns_deny_hosts: list[str] = [str(h) for h in state.get("dns_deny_hosts", [])]
@@ -169,11 +173,23 @@ class LiveNetController:
         found = shutil.which("iptables-restore")
         return [found] if found else None
 
+    _MAX_LIVE_HISTORY = 256
+
+    def _record_applied_command(self, cmd: list[str]) -> None:
+        self.applied_commands.append(cmd)
+        if not self.dry_run and len(self.applied_commands) > self._MAX_LIVE_HISTORY:
+            del self.applied_commands[: len(self.applied_commands) - self._MAX_LIVE_HISTORY]
+
+    def _record_applied_restore(self, cmd: list[str], ruleset: str) -> None:
+        self.applied_restore_rules.append((cmd, ruleset))
+        if not self.dry_run and len(self.applied_restore_rules) > self._MAX_LIVE_HISTORY:
+            del self.applied_restore_rules[: len(self.applied_restore_rules) - self._MAX_LIVE_HISTORY]
+
     def _run_ipt(self, ipv6: bool, args: list[str], *, check: bool = True) -> None:
         cmd = self._ipt_cmd(ipv6, args)
         if cmd is None:
             return
-        self.applied_commands.append(cmd)
+        self._record_applied_command(cmd)
         if self.dry_run:
             return
         subprocess.run(cmd, check=check, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
@@ -182,8 +198,8 @@ class LiveNetController:
         cmd = self._ipt_restore_cmd(ipv6)
         if cmd is None:
             return False
-        self.applied_restore_rules.append((cmd, ruleset))
-        self.applied_commands.append(cmd)
+        self._record_applied_restore(cmd, ruleset)
+        self._record_applied_command(cmd)
         if self.dry_run:
             return True
         subprocess.run(
@@ -195,27 +211,43 @@ class LiveNetController:
         )
         return True
 
-    def _signal_dns_proxy_reload(self) -> None:
+    def _signal_dns_proxy_reload(self, expected_generation: int | None = None) -> None:
         if self.dns_pid_file is not None and self.dns_pid_file.exists():
             try:
                 pid = int(self.dns_pid_file.read_text().strip())
                 if pid > 0:
                     os.kill(pid, signal.SIGHUP)
             except (OSError, ValueError):
-                pass
+                return
+            if expected_generation is not None and self.dns_rules_file is not None and not self.dry_run:
+                ack_path = Path(f"{self.dns_rules_file}.ack")
+                deadline = time.monotonic() + 0.5
+                while time.monotonic() < deadline:
+                    try:
+                        if ack_path.exists() and ack_path.read_text(encoding="utf-8").strip() == str(expected_generation):
+                            break
+                    except OSError:
+                        pass
+                    time.sleep(0.01)
 
     def _write_dns_rules_and_reload(self) -> None:
+        gen: int | None = None
         if self.dns_rules_file is not None:
+            self._dns_generation += 1
+            gen = self._dns_generation
             self.dns_rules_file.parent.mkdir(parents=True, exist_ok=True)
             blocked_cidrs = list(self.ip_cidrs) if self.ip_mode == "blacklist" else []
+            allowed_cidrs = list(self.ip_cidrs) if self.ip_mode == "whitelist" else []
             fd, tmp = tempfile.mkstemp(dir=str(self.dns_rules_file.parent), prefix=".dns-rules-")
             try:
                 os.fchmod(fd, 0o600)
                 payload = json.dumps({
+                    "generation": gen,
                     "mode": self.dns_mode,
                     "hosts": self.dns_hosts,
                     "deny_hosts": self.dns_deny_hosts,
                     "blocked_cidrs": blocked_cidrs,
+                    "allowed_cidrs": allowed_cidrs,
                 }).encode()
                 os.write(fd, payload)
                 os.close(fd)
@@ -228,16 +260,16 @@ class LiveNetController:
                 Path(tmp).unlink(missing_ok=True)
                 raise
 
-        self._signal_dns_proxy_reload()
+        self._signal_dns_proxy_reload(expected_generation=gen)
 
     def _build_family_rules(self, ipv6: bool) -> list[list[str]]:
         """Build ordered filter-table rule argument lists matching ``iptables.py``."""
         rules: list[list[str]] = []
+        rules.append(["-A", "INPUT", "-j", KILLSWITCH_CHAIN])
         rules.append(["-A", "INPUT", "-i", "lo", "-j", "ACCEPT"])
         if self.cut:
             rules.append(["-A", KILLSWITCH_CHAIN, "-j", "DROP"])
         rules.append(["-A", "OUTPUT", "-j", KILLSWITCH_CHAIN])
-        rules.append(["-A", "OUTPUT", "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"])
 
         dns_proxy_active = self.dns_rules_file is not None
         mark_args = ["-m", "mark", "--mark", "0x53"] if dns_proxy_active else []
@@ -278,9 +310,19 @@ class LiveNetController:
             _overlaps_loopback(c, ipv6) for c in family_cidrs
         )
 
+        loopback_blocks: list[str] = []
         if self.ip_mode == "blacklist":
             for cidr in family_cidrs:
-                rules.append(["-A", "OUTPUT", "-d", cidr, "-j", "DROP"])
+                if _overlaps_loopback(cidr, ipv6):
+                    loopback_blocks.append(cidr)
+                else:
+                    rules.append(["-A", "OUTPUT", "-d", cidr, "-j", "DROP"])
+
+        lo_dst = "::1/128" if ipv6 else "127.0.0.0/8"
+        rules.append(["-A", "OUTPUT", "-d", lo_dst, "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"])
+
+        for cidr in loopback_blocks:
+            rules.append(["-A", "OUTPUT", "-d", cidr, "-j", "DROP"])
 
         if not blocks_loopback:
             rules.append(["-A", "OUTPUT", "-o", "lo", "-j", "ACCEPT"])
@@ -330,19 +372,18 @@ class LiveNetController:
             if self._run_ipt_restore(ipv6, ruleset):
                 continue
 
-            # Fail-closed fallback when iptables-restore is unavailable
+            # Fail-closed fallback when iptables-restore is unavailable:
+            # keep OUTPUT policy at DROP unless every replacement rule installs cleanly (#196).
             self._run_ipt(ipv6, ["-P", "OUTPUT", "DROP"])
-            try:
-                self._run_ipt(ipv6, ["-N", KILLSWITCH_CHAIN], check=False)
-                self._run_ipt(ipv6, ["-F", KILLSWITCH_CHAIN])
-                self._run_ipt(ipv6, ["-N", DNS_ALLOW_CHAIN], check=False)
-                self._run_ipt(ipv6, ["-F", DNS_ALLOW_CHAIN])
-                self._run_ipt(ipv6, ["-F", "INPUT"])
-                self._run_ipt(ipv6, ["-F", "OUTPUT"])
-                for rule_args in self._build_family_rules(ipv6):
-                    self._run_ipt(ipv6, rule_args)
-            finally:
-                self._run_ipt(ipv6, ["-P", "OUTPUT", "ACCEPT"])
+            self._run_ipt(ipv6, ["-N", KILLSWITCH_CHAIN], check=False)
+            self._run_ipt(ipv6, ["-F", KILLSWITCH_CHAIN])
+            self._run_ipt(ipv6, ["-N", DNS_ALLOW_CHAIN], check=False)
+            self._run_ipt(ipv6, ["-F", DNS_ALLOW_CHAIN])
+            self._run_ipt(ipv6, ["-F", "INPUT"])
+            self._run_ipt(ipv6, ["-F", "OUTPUT"])
+            for rule_args in self._build_family_rules(ipv6):
+                self._run_ipt(ipv6, rule_args)
+            self._run_ipt(ipv6, ["-P", "OUTPUT", "ACCEPT"])
 
         # Keep dns_proxy's blocked_cidrs and in-memory BUI_DNS_ALLOW cache synced
         if self.dns_rules_file is not None:
@@ -401,6 +442,7 @@ class LiveNetController:
             "firewall": {
                 "ip_mode": self.ip_mode,
                 "ip_cidrs": list(self.ip_cidrs),
+                "dynamic_host_lan_cidrs": list(self.dynamic_host_lan_cidrs),
             },
             "dns": {
                 "mode": self.dns_mode,
@@ -454,12 +496,21 @@ class LiveNetController:
                 if not isinstance(raw_cidrs, list):
                     return {"ok": False, "error": "ip_cidrs must be a list"}
                 validated = [_validate_cidr(str(c)) for c in raw_cidrs]
+                prev_ip_mode = self.ip_mode
+                prev_ip_cidrs = list(self.ip_cidrs)
                 self.ip_mode = mode
                 self.ip_cidrs = validated
-                self._apply_firewall()
+                try:
+                    self._apply_firewall()
+                except Exception:
+                    self.ip_mode = prev_ip_mode
+                    self.ip_cidrs = prev_ip_cidrs
+                    raise
                 return self.status_dict()
 
             if cmd == "dns.reload":
+                if self.dns_rules_file is None:
+                    return {"ok": False, "error": "DNS proxy is not active for this instance"}
                 mode = str(req.get("mode", "off"))
                 if mode not in ("off", "whitelist", "blacklist"):
                     return {"ok": False, "error": f"Invalid dns mode: {mode!r}"}
@@ -470,16 +521,26 @@ class LiveNetController:
                 if not isinstance(raw_deny, list):
                     return {"ok": False, "error": "deny_hosts must be a list"}
                 prev_mode = self.dns_mode
+                prev_hosts = list(self.dns_hosts)
+                prev_deny = list(self.dns_deny_hosts)
                 self.dns_mode = mode
                 self.dns_hosts = [_validate_host(str(h)) for h in raw_hosts]
                 self.dns_deny_hosts = [_validate_host(str(h)) for h in raw_deny]
-                if (prev_mode == "whitelist") != (self.dns_mode == "whitelist"):
-                    self._apply_firewall()
-                else:
-                    self._write_dns_rules_and_reload()
+                try:
+                    if (prev_mode == "whitelist") != (self.dns_mode == "whitelist"):
+                        self._apply_firewall()
+                    else:
+                        self._write_dns_rules_and_reload()
+                except Exception:
+                    self.dns_mode = prev_mode
+                    self.dns_hosts = prev_hosts
+                    self.dns_deny_hosts = prev_deny
+                    raise
                 return self.status_dict()
 
             if cmd == "dns.allow":
+                if self.dns_rules_file is None:
+                    return {"ok": False, "error": "DNS proxy is not active for this instance"}
                 host = _validate_host(str(req.get("host", "")))
                 self.dns_deny_hosts = [h for h in self.dns_deny_hosts if h != host]
                 if self.dns_mode == "whitelist":
@@ -491,6 +552,8 @@ class LiveNetController:
                 return self.status_dict()
 
             if cmd == "dns.block":
+                if self.dns_rules_file is None:
+                    return {"ok": False, "error": "DNS proxy is not active for this instance"}
                 host = _validate_host(str(req.get("host", "")))
                 if self.dns_mode == "off":
                     self.dns_mode = "blacklist"

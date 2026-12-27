@@ -14,6 +14,7 @@ from rich.text import Text
 
 from bui.core.compartments import Compartment
 from bui.core.desktop import COLOR_HEX
+from bui.core.desktop.pipewire_media import MediaPermissions
 from bui.core.runtime import InstanceSnapshot
 
 
@@ -24,8 +25,18 @@ class CompartmentRowData:
     compartment: Compartment
     snapshots: list[InstanceSnapshot] = field(default_factory=list)
     net_cut: bool = False
+    net_cut_count: int = 0
+    net_total_count: int = 0
     has_net_control: bool = False
     disk_bytes: int | None = None
+    media_ready: bool = False
+    media_perms: MediaPermissions = field(default_factory=MediaPermissions)
+    media_effective: MediaPermissions = field(default_factory=MediaPermissions)
+
+    @property
+    def net_partial_cut(self) -> bool:
+        """True when some (but not all) non-offline instances have network cut (#192)."""
+        return 0 < self.net_cut_count < self.net_total_count
 
     @property
     def status(self) -> str:
@@ -135,12 +146,11 @@ def spawn_compartment_launcher(
     Returns ``(ok, status_message)``.
     """
     launcher = shutil.which("bui-launch")
-    base_cmd = [launcher] if launcher else [sys.executable, "-m", "bui.core.launch"]
+    base_cmd = [launcher] if launcher else [sys.executable, "-I", "-m", "bui.core.launch"]
     full_cmd = [*base_cmd, compartment]
     if detach:
         full_cmd.append("--detach")
-    if bind_cwd:
-        full_cmd.append("--bind-cwd")
+    full_cmd.append("--bind-cwd" if bind_cwd else "--no-bind-cwd")
     full_cmd.extend(["--", *command])
 
     if detach:

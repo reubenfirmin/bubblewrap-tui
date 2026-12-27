@@ -217,7 +217,9 @@ class TestLegacyMigrationStub:
         )
         assert proc.returncode == 0
         assert "non-backwards-compatible upgrade" in proc.stdout
-        assert "uv tool install --force git+https://github.com/reubenfirmin/bubblewrap-tui@release" in proc.stdout
+        assert "was NOT modified" in proc.stdout
+        assert "uv tool install --force git+https://github.com/reubenfirmin/bubblewrap-tui@v2.0.0" in proc.stdout
+        assert "@release" not in proc.stdout
         assert BUI_UPGRADE_CMD in proc.stdout
 
     def test_legacy_stub_bare_invocation_exits_nonzero_on_stderr(self):
@@ -230,4 +232,6 @@ class TestLegacyMigrationStub:
         )
         assert proc.returncode == 1
         assert "non-backwards-compatible upgrade" in proc.stderr
-        assert "uv tool install --force git+https://github.com/reubenfirmin/bubblewrap-tui@release" in proc.stderr
+        assert "replaced ~/.local/bin/bui with this notice" in proc.stderr
+        assert "uv tool install --force git+https://github.com/reubenfirmin/bubblewrap-tui@v2.0.0" in proc.stderr
+        assert "@release" not in proc.stderr

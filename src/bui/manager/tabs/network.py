@@ -83,7 +83,7 @@ class NetworkTab(Vertical):
             yield Button("Refresh", id="btn-net-refresh", variant="default")
 
     def _controllable_snapshots(self) -> list[InstanceSnapshot]:
-        return [s for s in self._snapshots if s.instance.net_control_socket and s.status != "paused"]
+        return [s for s in self._snapshots if s.instance.net_control_socket]
 
     def _snapshot_for_instance(self, instance_id: str) -> InstanceSnapshot | None:
         for snap in self._snapshots:
@@ -162,6 +162,8 @@ class NetworkTab(Vertical):
             return
         self._compartment.network.hostname_mode = str(dns_state.get("mode", "off"))
         self._compartment.network.extra_hosts = [str(h) for h in dns_state.get("hosts", [])]
+        self._compartment.network.deny_hosts = [str(h) for h in dns_state.get("deny_hosts", [])]
+        self._compartment.network.replace_hosts = True
         save_compartment(self._compartment, base_dir=self.manager_app.base_dir)
 
     def _persist_expose_spec(self, spec: ExposePortSpec) -> None:

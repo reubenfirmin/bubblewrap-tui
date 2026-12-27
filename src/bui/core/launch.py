@@ -8,7 +8,9 @@ with zero TUI dependency overhead.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
+import re
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable
@@ -21,13 +23,14 @@ from bui.core.compartments import (
     get_secrets_path,
     list_compartment_secret_keys,
     load_compartment,
+    write_scoped_secrets_file,
 )
 from bui.core.default_profiles import (
     ensure_profiles_initialized,
     get_builtin_profile_data,
 )
 from bui.core.detection import bind_command_executable
-from bui.core.git_protect import apply_git_protection
+from bui.core.git_protect import GitProtectionError, apply_git_protection
 from bui.core.host_path import apply_host_path_binds
 from bui.core.model import BoundDirectory
 from bui.core.net import check_pasta, get_install_instructions
@@ -127,6 +130,8 @@ def _convert_unbacked_overlays_ephemeral(config: SandboxConfig) -> None:
 
 def validate_network_filter(config: SandboxConfig) -> bool:
     """Validate network filtering requirements."""
+    if not config.network.share_net:
+        return True
     nf = config.network_filter
     if not nf.requires_pasta():
         return True
@@ -164,6 +169,48 @@ def _bind_command_if_host_binary(config: SandboxConfig) -> None:
     bind_command_executable(config, allow_opt_bundle=allow_opt_bundle)
 
 
+def _apply_git_protection_or_exit(config: SandboxConfig) -> None:
+    """Apply ``.git`` read-only protection, exiting cleanly on fail-closed errors."""
+    if not config.process.protect_git:
+        return
+    try:
+        apply_git_protection(config)
+    except GitProtectionError as e:
+        print_error_box(
+            "Git protection failed (fail-closed)",
+            str(e),
+            "",
+            "Fix the repository layout or disable protect_git in the profile if trusted.",
+        )
+        sys.exit(1)
+
+
+def prepare_ephemeral_config(config: SandboxConfig) -> list[Path]:
+    """Run shared security & runtime preparation for ephemeral/interactive launches.
+
+    Applies ``validate_config()``, ``.git`` read-only protection, host ``$PATH``
+    binds, and unbacked-overlay conversion so interactive TUI launches enforce
+    the exact same invariants as ``run_profile_command()``.
+    """
+    try:
+        warnings = validate_config(config)
+    except ProfileValidationError as e:
+        print(f"Profile validation error: {e}", file=sys.stderr)
+        sys.exit(1)
+    for warning in warnings:
+        print(f"Warning: {warning}", file=sys.stderr)
+
+    _apply_git_protection_or_exit(config)
+
+    if config.process.bind_host_path:
+        apply_host_path_binds(config)
+
+    _convert_unbacked_overlays_ephemeral(config)
+    return [
+        Path(ov.write_dir) for ov in config.overlays if ov.mode == "persistent" and ov.write_dir
+    ]
+
+
 def run_profile_command(
     profile_path: str,
     command: list[str],
@@ -190,8 +237,7 @@ def run_profile_command(
         cwd = Path(os.getcwd())
         config.bound_dirs.append(BoundDirectory(path=cwd, readonly=False))
 
-    if config.process.protect_git:
-        apply_git_protection(config)
+    _apply_git_protection_or_exit(config)
 
     if config.process.bind_host_path:
         apply_host_path_binds(config)
@@ -282,6 +328,42 @@ def _is_same_or_descendant(path: Path, ancestor: Path) -> bool:
     return path == ancestor or ancestor in path.parents
 
 
+def _dynamic_unsafe_xdg_roots() -> list[Path]:
+    """Return resolved host XDG/bui config, data, state, cache, and runtime roots."""
+    from bui.core.paths import (
+        get_cache_dir,
+        get_config_dir,
+        get_state_dir,
+        get_xdg_cache_home,
+        get_xdg_config_home,
+        get_xdg_data_home,
+        get_xdg_state_home,
+    )
+
+    roots: list[Path] = []
+    candidates: list[Path] = [
+        get_xdg_config_home(),
+        get_xdg_data_home(),
+        get_xdg_state_home(),
+        get_xdg_cache_home(),
+        get_config_dir(),
+        get_state_dir(),
+        get_cache_dir(),
+    ]
+    raw_runtime = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if raw_runtime:
+        rt_path = Path(raw_runtime)
+        if rt_path.is_absolute():
+            candidates.append(rt_path)
+
+    for cand in candidates:
+        try:
+            roots.append(cand.resolve())
+        except OSError:
+            continue
+    return roots
+
+
 def _is_unsafe_auto_cwd(cwd: Path) -> bool:
     """Return True if ``cwd`` is a sensitive host directory that must not be auto-bound."""
     resolved = cwd.resolve()
@@ -290,6 +372,8 @@ def _is_unsafe_auto_cwd(cwd: Path) -> bool:
         return True
     if any(_is_same_or_descendant(resolved, d) for d in _UNSAFE_SYSTEM_SUBTREES):
         return True
+    if any(_is_same_or_descendant(resolved, d) for d in _dynamic_unsafe_xdg_roots()):
+        return True
 
     try:
         home_resolved = Path.home().resolve()
@@ -297,6 +381,8 @@ def _is_unsafe_auto_cwd(cwd: Path) -> bool:
         home_resolved = None
 
     if home_resolved is not None:
+        if resolved == home_resolved:
+            return True
         for parts in _UNSAFE_HOME_EXACT_SUBDIRS:
             target = home_resolved.joinpath(*parts) if parts else home_resolved
             if resolved == target:
@@ -305,6 +391,17 @@ def _is_unsafe_auto_cwd(cwd: Path) -> bool:
             target = home_resolved.joinpath(*parts)
             if _is_same_or_descendant(resolved, target):
                 return True
+        # Block ~/bin, entire ~/.local subtree, and any top-level hidden dotdir ($HOME/.*)
+        if _is_same_or_descendant(resolved, home_resolved / "bin"):
+            return True
+        if _is_same_or_descendant(resolved, home_resolved / ".local"):
+            return True
+        try:
+            rel = resolved.relative_to(home_resolved)
+            if rel.parts and rel.parts[0].startswith("."):
+                return True
+        except ValueError:
+            pass
 
     return False
 
@@ -334,6 +431,8 @@ def run_compartment_command(
     detach: bool = False,
     use_pty: bool = True,
     quiet: bool = False,
+    no_secrets: bool = False,
+    secret_names: list[str] | None = None,
 ) -> None:
     """Load a compartment and its base policy, apply overrides, and execute.
 
@@ -373,14 +472,26 @@ def run_compartment_command(
                 should_bind_cwd = True
 
     if should_bind_cwd:
-        if not any(bd.path == cwd and not bd.readonly for bd in config.bound_dirs):
+        cwd_resolved = cwd.resolve()
+
+        def _matches_cwd(bd: BoundDirectory) -> bool:
+            try:
+                return (bd.dest or bd.path).resolve() == cwd_resolved
+            except OSError:
+                return (bd.dest or bd.path) == cwd
+
+        if bind_cwd is None:
+            # Auto-CWD must never override an explicit RO (or RW) bind of CWD (#186).
+            already_bound = any(_matches_cwd(bd) for bd in config.bound_dirs)
+        else:
+            already_bound = any(_matches_cwd(bd) and not bd.readonly for bd in config.bound_dirs)
+        if not already_bound:
             config.bound_dirs.append(BoundDirectory(path=cwd, readonly=False))
         if not config.process.chdir:
             config.process.chdir = str(cwd)
 
     # Apply read-only protections AFTER RW mounts so they layer strictly RO.
-    if config.process.protect_git:
-        apply_git_protection(config)
+    _apply_git_protection_or_exit(config)
 
     if config.process.bind_host_path:
         apply_host_path_binds(config)
@@ -392,29 +503,75 @@ def run_compartment_command(
             var, value = env_spec.split("=", 1)
             config.environment.custom_env_vars[var] = value
 
-    # Configure any remaining non-home persistent overlays under the compartment dir
+    # Configure any remaining non-home persistent overlays under the compartment dir (#202)
+    # Use collision-free destination slugs and a dedicated workdir per overlay mount
+    # while reusing any existing legacy directory on disk.
     overlay_dirs: list[Path] = [host_home_dir] if host_home_dir is not None else []
-    non_home_work_dir = compartment.get_dir(base_dir) / ".overlay-work"
-    has_non_home_overlay = False
-    for overlay in config.overlays:
+    overlays_base = compartment.get_dir(base_dir) / "overlays"
+    work_base = compartment.get_dir(base_dir) / ".overlay-work"
+    claimed_write_dirs: set[Path] = set()
+    for idx, overlay in enumerate(config.overlays):
         if overlay.mode == "persistent" and not overlay.write_dir:
-            dest_slug = overlay.dest.strip("/").replace("/", "-") or "root"
-            write_dir = compartment.get_dir(base_dir) / "overlays" / dest_slug
+            norm_dest = os.path.normpath(overlay.dest)
+            digest = hashlib.sha256(norm_dest.encode("utf-8")).hexdigest()[:12]
+            safe_prefix = re.sub(r"[^a-zA-Z0-9._-]+", "-", norm_dest.strip("/")) or "root"
+            unique_slug = f"{safe_prefix[:40]}-{digest}"
+
+            legacy_slug = overlay.dest.strip("/").replace("/", "-") or "root"
+            legacy_dir = overlays_base / legacy_slug
+            if legacy_dir.exists() and legacy_dir not in claimed_write_dirs:
+                write_dir = legacy_dir
+            else:
+                write_dir = overlays_base / unique_slug
+            claimed_write_dirs.add(write_dir)
             write_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+            overlay_work_dir = work_base / f"{unique_slug}-{idx}"
+            overlay_work_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
             overlay.write_dir = str(write_dir)
-            overlay.work_dir = str(non_home_work_dir)
+            overlay.work_dir = str(overlay_work_dir)
             overlay_dirs.append(write_dir)
-            has_non_home_overlay = True
-    if has_non_home_overlay:
-        non_home_work_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+    # Re-validate the final merged config after compartment and CLI overrides (#203)
+    try:
+        validate_config(config, profile_name=compartment.name)
+    except ProfileValidationError as e:
+        print(f"Profile validation error: {e}", file=sys.stderr)
+        sys.exit(1)
 
     if not validate_network_filter(config):
+        sys.exit(1)
+
+    if no_secrets and secret_names:
+        print("Error: --no-secrets and --secret cannot be combined.", file=sys.stderr)
         sys.exit(1)
 
     vfiles = setup_virtual_files(config)
     file_map = vfiles.get_file_map()
 
-    secret_keys = list_compartment_secret_keys(compartment.name, base_dir=base_dir)
+    secrets_file: str | None = None
+    secret_keys: list[str] | None = None
+    if no_secrets:
+        secrets_file = None
+        secret_keys = None
+    elif secret_names:
+        try:
+            scoped_path, scoped_keys = write_scoped_secrets_file(
+                compartment.name,
+                secret_names,
+                base_dir=base_dir,
+            )
+        except CompartmentError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            sys.exit(1)
+        secrets_file = str(scoped_path)
+        secret_keys = scoped_keys
+    else:
+        all_keys = list_compartment_secret_keys(compartment.name, base_dir=base_dir)
+        if all_keys:
+            secrets_file = str(get_secrets_path(compartment.name, base_dir=base_dir))
+            secret_keys = all_keys
+
     execute_sandbox(
         config,
         file_map if file_map else None,
@@ -424,8 +581,8 @@ def run_compartment_command(
         detach=detach,
         use_pty=use_pty,
         quiet=quiet,
-        secrets_file=str(get_secrets_path(compartment.name, base_dir=base_dir)) if secret_keys else None,
-        secret_keys=secret_keys or None,
+        secrets_file=secrets_file,
+        secret_keys=secret_keys,
         log_path=compartment.get_log_path(base_dir) if detach else None,
     )
 
@@ -484,6 +641,18 @@ def add_common_launch_args(
         action="append",
         default=[],
         help=_h("Set environment variable inside compartment (repeatable)"),
+    )
+    parser.add_argument(
+        "--no-secrets",
+        action="store_true",
+        help=_h("Do not inject stored compartment secrets into this launch"),
+    )
+    parser.add_argument(
+        "--secret",
+        metavar="KEY",
+        action="append",
+        default=[],
+        help=_h("Inject only the named compartment secret key (repeatable)"),
     )
     parser.add_argument(
         "--detach",
@@ -575,8 +744,13 @@ def main(argv: list[str] | None = None) -> None:
             detach=args.detach,
             use_pty=use_pty,
             quiet=args.quiet,
+            no_secrets=args.no_secrets,
+            secret_names=args.secret,
         )
     else:
+        if args.secret:
+            print("Error: --secret requires a compartment.", file=sys.stderr)
+            sys.exit(1)
         run_profile_command(
             profile_path=args.profile or "untrusted",
             command=command,

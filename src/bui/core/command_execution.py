@@ -5,11 +5,12 @@ from __future__ import annotations
 import os
 import shlex
 import shutil
+import signal
 import sys
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any, Callable, Sequence
 
 from bui.core.fileutils import utc_now_iso
 from bui.core.process_runner import (
@@ -39,6 +40,8 @@ class _DesktopSessions:
     dbus_session: Any = None
     wayland_sec_session: Any = None
     wayland_raw_fallback: bool = False
+    pipewire_session: Any = None
+    media_unavailable_reason: str = ""
 
     def handover_fds(self) -> tuple[int, ...]:
         """Transfer ownership of helper hold FDs to a detached child."""
@@ -53,11 +56,22 @@ class _DesktopSessions:
                 fds.append(wl_hold_fd)
         return tuple(fds)
 
+    def handover_terminate_pids(self) -> tuple[int, ...]:
+        """Transfer ownership of helper daemon PIDs (e.g. pw-container) to detach_holder."""
+        pids: list[int] = []
+        if self.pipewire_session is not None:
+            pw_pid = self.pipewire_session.detach_handover()
+            if pw_pid is not None:
+                pids.append(pw_pid)
+        return tuple(pids)
+
     def stop_all(self) -> None:
         if self.dbus_session is not None:
             self.dbus_session.stop()
         if self.wayland_sec_session is not None:
             self.wayland_sec_session.stop()
+        if self.pipewire_session is not None:
+            self.pipewire_session.stop()
 
 
 @dataclass
@@ -136,7 +150,8 @@ def _start_desktop_sessions(
                     print(
                         "Error: Profile requires Wayland wp_security_context_v1, but the compositor "
                         "does not support it (or setup failed). Refusing to fall back to the raw "
-                        "host Wayland socket.",
+                        "host Wayland socket (set require_wayland_security_context=false only if "
+                        "you explicitly accept raw display access).",
                         file=sys.stderr,
                     )
                     sys.exit(1)
@@ -147,20 +162,106 @@ def _start_desktop_sessions(
                         "raw host Wayland socket (set require_wayland_security_context=true to fail closed).",
                         file=sys.stderr,
                     )
+            elif disp_info.type == "x11":
+                if config.desktop.require_wayland_security_context:
+                    sessions.stop_all()
+                    print(
+                        "Error: Profile requires Wayland wp_security_context_v1, but only X11 was "
+                        "detected. X11 provides no display isolation (sandboxed apps can keylog and "
+                        "inject input across host windows). Set require_wayland_security_context=false "
+                        "only if you explicitly accept raw X11 access.",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
+                if not quiet:
+                    print(
+                        "Warning: Running GUI app on raw X11 — X11 provides NO display isolation "
+                        "(sandboxed apps can keylog and inject input into host windows).",
+                        file=sys.stderr,
+                    )
+
+    # 3. Mediated PipeWire SecurityContext media (#209, fail closed) or explicit raw PipeWire opt-in
+    if config.desktop.allow_pipewire_raw and (
+        config.desktop.allow_audio
+        or config.desktop.allow_speaker
+        or config.desktop.allow_camera
+        or config.desktop.allow_mic
+    ):
+        if not quiet:
+            print(
+                "Warning: Raw PipeWire (pipewire-0) socket access is enabled; sandboxed code has "
+                "unrestricted host PipeWire graph, microphone, and webcam control.",
+                file=sys.stderr,
+            )
+    elif config.desktop.wants_mediated_media or (
+        config.desktop.allow_display and not config.desktop.allow_pipewire_raw
+    ):
+        from bui.core.desktop.pipewire_media import (
+            MediaPermissions,
+            PipeWireMediaError,
+            PipeWireMediaSession,
+            check_media_policy_status,
+            seed_compartment_media_defaults,
+        )
+
+        media_status = check_media_policy_status()
+        if media_status.ready:
+            # Ephemeral launches use an 'ephemeral:<id>' app-id (cannot collide with any
+            # valid compartment name because ':' is forbidden by validate_compartment_name).
+            app_id = sandbox_name if sandbox_name else f"ephemeral:{instance_id}"
+            try:
+                sessions.pipewire_session = PipeWireMediaSession.start(
+                    app_id=app_id,
+                    instance_id=instance_id,
+                )
+            except PipeWireMediaError as e:
+                sessions.media_unavailable_reason = str(e)
+                if not quiet and config.desktop.wants_mediated_media:
+                    print(
+                        f"Warning: Mediated PipeWire media unavailable (failing closed, muted): {e}",
+                        file=sys.stderr,
+                    )
+            else:
+                bindings.pipewire_security_socket = str(sessions.pipewire_session.socket_path)
+                bindings.pipewire_sandbox_path = sessions.pipewire_session.sandbox_socket_path
+                if sandbox_name:
+                    seed_compartment_media_defaults(
+                        sandbox_name,
+                        MediaPermissions(
+                            speaker=config.desktop.allow_speaker,
+                            camera=config.desktop.allow_camera,
+                            mic=config.desktop.allow_mic,
+                        ),
+                    )
+        else:
+            sessions.media_unavailable_reason = media_status.reason
+            if not quiet and (
+                config.desktop.allow_speaker
+                or config.desktop.allow_camera
+                or config.desktop.allow_mic
+            ):
+                print(
+                    f"Warning: PipeWire media muted (failing closed): {media_status.reason}",
+                    file=sys.stderr,
+                )
 
     return sessions
 
 
 def _resolve_effective_net_mode(config: "SandboxConfig") -> str:
-    """Classify the effective runtime network mode for tracking and diagnostics."""
+    """Classify the effective runtime network mode for tracking and diagnostics.
+
+    ``share_net=False`` strictly enforces offline (``--unshare-net``, no pasta)
+    regardless of base profile ``network_mode`` (#196).
+    """
+    if not config.network.share_net:
+        return "offline"
     nf = config.network_filter
     if nf.is_audit_mode():
         return "audit"
     if nf.is_filter_mode() and nf.requires_pasta():
         return "filter"
-    if config.network.share_net:
-        return "full"
-    return "offline"
+    return "full"
 
 
 def _make_runtime_callbacks(
@@ -250,19 +351,39 @@ def _build_detach_metadata(
     effective_net_mode: str,
     scope_unit: str | None,
     log_path: Path | None,
+    resource_limits: dict[str, str] | None = None,
+    extra_cleanup_paths: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Build cleanup paths and launch-log metadata for detached execution."""
     meta: dict[str, Any] = {"detach": True}
-    detach_cleanup: list[str] = []
+    detach_cleanup: list[str] = list(extra_cleanup_paths)
     if sessions.dbus_session is not None:
         detach_cleanup.append(str(sessions.dbus_session.proxy_dir))
     if sessions.wayland_sec_session is not None:
         detach_cleanup.append(str(sessions.wayland_sec_session.socket_path))
+    if sessions.pipewire_session is not None:
+        detach_cleanup.append(str(sessions.pipewire_session.socket_path))
+    terminate_pids = sessions.handover_terminate_pids()
+    if terminate_pids:
+        meta["terminate_pids"] = terminate_pids
     if file_map:
         for src in file_map.values():
             parent = Path(src).parent
             if parent.name.startswith("bui-vfiles-"):
                 detach_cleanup.append(str(parent))
+
+    snapshot = getattr(config, "git_protection_snapshot", None)
+    if snapshot is not None:
+        from bui.core.git_protect import GitProtectionSnapshot, write_git_snapshot_file
+
+        if isinstance(snapshot, GitProtectionSnapshot) and snapshot.rw_roots:
+            try:
+                snap_path = write_git_snapshot_file(snapshot)
+                meta["git_snapshot_path"] = str(snap_path)
+                detach_cleanup.append(str(snap_path))
+            except OSError:
+                pass
+
     if detach_cleanup:
         meta["cleanup_paths"] = tuple(dict.fromkeys(detach_cleanup))
 
@@ -281,17 +402,37 @@ def _build_detach_metadata(
             if (config.desktop.allow_dbus and config.desktop.dbus_raw)
             else ("proxy" if sessions.dbus_session is not None else "off")
         )
+        media_state = (
+            "pipewire-raw"
+            if config.desktop.allow_pipewire_raw
+            else (
+                "pipewire-sec"
+                if sessions.pipewire_session is not None
+                else (
+                    "muted-no-policy"
+                    if config.desktop.wants_mediated_media
+                    else "off"
+                )
+            )
+        )
         meta["log_path"] = log_path
         meta["log_header"] = (
             f"[{utc_now_iso()}] launch (id={instance_id}): {shlex.join(config.command)}"
         )
-        meta["log_details"] = [
+        log_details = [
             f"[bui] compartment={sandbox_name or '-'} net={effective_net_mode} "
-            f"display={display_state} dbus={dbus_state} "
+            f"display={display_state} dbus={dbus_state} media={media_state} "
             f"opt_apps={'on' if config.process.bind_opt_apps else 'off'} "
             f"disable_userns={'on' if config.namespace.disable_userns else 'off'} "
             f"scope={scope_unit or 'none'}"
         ]
+        if resource_limits and not scope_unit:
+            limits_str = ", ".join(f"{k}={v}" for k, v in resource_limits.items())
+            log_details.append(
+                f"[bui] Warning: Resource limits ({limits_str}) are NOT enforced "
+                "(no systemd --user session)"
+            )
+        meta["log_details"] = log_details
         meta["crash_check_seconds"] = 0.5
     return meta
 
@@ -365,7 +506,7 @@ def execute_sandbox(
     )
 
     net_control_socket_path: Path | None = None
-    if network_filter.is_filter_mode() and network_filter.requires_pasta():
+    if effective_net_mode == "filter":
         from bui.core.net.control import get_net_control_socket_path
 
         net_control_socket_path = get_net_control_socket_path(instance_id)
@@ -382,6 +523,13 @@ def execute_sandbox(
     )
 
     resource_limits = _extract_resource_limits(config)
+    if resource_limits and not scope_unit:
+        limits_str = ", ".join(f"{k}={v}" for k, v in resource_limits.items())
+        print(
+            f"Warning: Resource limits ({limits_str}) are NOT enforced because no "
+            "systemd --user session is available on this host.",
+            file=sys.stderr,
+        )
     extra_kwargs: dict[str, Any] = {"on_spawn": on_spawn}
     if scope_unit:
         extra_kwargs["scope_unit"] = scope_unit
@@ -389,6 +537,9 @@ def execute_sandbox(
         extra_kwargs["resource_limits"] = resource_limits
     if secret_keys:
         extra_kwargs["secret_keys"] = list(secret_keys)
+    temp_secrets_cleanup: tuple[str, ...] = ()
+    if secrets_file and Path(secrets_file).name.startswith("bui-scoped-secrets-"):
+        temp_secrets_cleanup = (secrets_file,)
     if detach:
         extra_kwargs.update(
             _build_detach_metadata(
@@ -400,6 +551,8 @@ def execute_sandbox(
                 effective_net_mode=effective_net_mode,
                 scope_unit=scope_unit,
                 log_path=log_path,
+                resource_limits=resource_limits,
+                extra_cleanup_paths=temp_secrets_cleanup,
             )
         )
     if not use_pty:
@@ -415,14 +568,14 @@ def execute_sandbox(
     # Foreground PTY mode allocates an isolated PTY via pty.fork(), which already
     # prevents TIOCSTI against the host terminal; omitting --new-session keeps job
     # control working for bash/zsh/fish.
-    pty_isolated = use_pty and not detach and not network_filter.is_audit_mode()
+    pty_isolated = use_pty and not detach and effective_net_mode != "audit"
     prev_new_session = config.process.new_session
     if pty_isolated:
         config.process.new_session = False
 
     exit_code = 0
     try:
-        if network_filter.is_audit_mode():
+        if effective_net_mode == "audit":
             audit_allowed = {
                 "detach",
                 "quiet",
@@ -435,6 +588,8 @@ def execute_sandbox(
                 "log_details",
                 "crash_check_seconds",
                 "cleanup_paths",
+                "terminate_pids",
+                "git_snapshot_path",
             }
             audit_kwargs = {k: v for k, v in extra_kwargs.items() if k in audit_allowed}
             exit_code = execute_with_audit(
@@ -445,7 +600,7 @@ def execute_sandbox(
                 overlay_dirs,
                 **audit_kwargs,
             )
-        elif network_filter.is_filter_mode() and network_filter.requires_pasta():
+        elif effective_net_mode == "filter":
             pasta_kwargs = dict(extra_kwargs)
             if net_control_socket_path is not None:
                 pasta_kwargs["net_control_socket"] = net_control_socket_path
@@ -481,6 +636,53 @@ def execute_sandbox(
             detach=detach,
             exit_code=exit_code,
         )
+        if not detach and temp_secrets_cleanup:
+            for sp in temp_secrets_cleanup:
+                try:
+                    Path(sp).unlink(missing_ok=True)
+                except OSError:
+                    pass
+        if detach and handle.instance is None:
+            # Detached child never spawned (e.g. validation/setup raised); clean up snapshot/temp secrets/helpers
+            for term_pid in extra_kwargs.get("terminate_pids", ()):
+                try:
+                    os.kill(int(term_pid), signal.SIGTERM)
+                except OSError:
+                    pass
+            for path_raw in (extra_kwargs.get("git_snapshot_path"), *temp_secrets_cleanup):
+                if isinstance(path_raw, str):
+                    try:
+                        Path(path_raw).unlink(missing_ok=True)
+                    except OSError:
+                        pass
+        if not detach and getattr(config, "git_protection_snapshot", None) is not None:
+            from bui.core.commandoutput import print_notice_box
+            from bui.core.git_protect import GitProtectionSnapshot, quarantine_new_git_entries
+
+            snapshot = config.git_protection_snapshot
+            if isinstance(snapshot, GitProtectionSnapshot):
+                quarantined = quarantine_new_git_entries(snapshot)
+                if quarantined:
+                    lines: list[str] = [
+                        "The sandbox created new .git entry/entries inside a read-write mount.",
+                        "Renamed before returning to your shell so host git/IDE prompts cannot execute hooks or fsmonitor:",
+                        "",
+                    ]
+                    for orig, q_path, notes in quarantined:
+                        suffix = f"  [{'; '.join(notes)}]" if notes else ""
+                        lines.append(f"  • {orig} -> {q_path.name}{suffix}")
+                    lines.extend([
+                        "",
+                        "Inspect before restoring (e.g., `mv <quarantined> .git`) if you intentionally ran `git init`.",
+                    ])
+                    if quiet:
+                        for orig, q_path, _ in quarantined:
+                            print(
+                                f"Warning: quarantined new .git entry created in sandbox: {orig} -> {q_path}",
+                                file=sys.stderr,
+                            )
+                    else:
+                        print_notice_box("Quarantined new .git created in sandbox", *lines)
 
     sys.exit(exit_code)
 
@@ -507,6 +709,8 @@ def _execute_direct(
     log_details: list[str] | tuple[str, ...] | None = None,
     crash_check_seconds: float = 0.0,
     cleanup_paths: tuple[str, ...] = (),
+    terminate_pids: tuple[int, ...] = (),
+    git_snapshot_path: str | None = None,
 ) -> int:
     """Execute directly without pasta (PTY, non-PTY, or detached)."""
     from bui.core.commandoutput import print_execution_header
@@ -583,6 +787,10 @@ def _execute_direct(
                 run_kwargs["crash_check_seconds"] = crash_check_seconds
             if cleanup_paths:
                 run_kwargs["cleanup_paths"] = cleanup_paths
+            if terminate_pids:
+                run_kwargs["terminate_pids"] = terminate_pids
+            if git_snapshot_path:
+                run_kwargs["git_snapshot_path"] = git_snapshot_path
             return _run_detached(cmd, seccomp_fd, **run_kwargs)
         if not use_pty:
             return _run_without_pty(cmd, seccomp_fd, **run_kwargs)

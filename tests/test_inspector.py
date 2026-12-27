@@ -114,7 +114,7 @@ class TestProcessInspectionAndTree:
             network_mode="filter",
         )
 
-        snap = inspect_instance(inst, proc_root=proc_root)
+        snap = inspect_instance(inst, proc_root=proc_root, cgroup_root=tmp_path)
         assert snap.status == "running"
         assert len(snap.processes) == 3
         assert snap.memory_bytes == 64 * 1024 * 1024
@@ -164,13 +164,13 @@ class TestLifecycleControls:
             cgroup_path=str(cg_dir),
         )
 
-        assert pause_instance(inst, proc_root=proc_root) == "cgroup.freeze"
+        assert pause_instance(inst, proc_root=proc_root, cgroup_root=tmp_path) == "cgroup.freeze"
         assert freeze_file.read_text().strip() == "1"
-        assert inspect_instance(inst, proc_root=proc_root).status == "paused"
+        assert inspect_instance(inst, proc_root=proc_root, cgroup_root=tmp_path).status == "paused"
 
-        assert resume_instance(inst, proc_root=proc_root) == "cgroup.freeze"
+        assert resume_instance(inst, proc_root=proc_root, cgroup_root=tmp_path) == "cgroup.freeze"
         assert freeze_file.read_text().strip() == "0"
-        assert inspect_instance(inst, proc_root=proc_root).status == "running"
+        assert inspect_instance(inst, proc_root=proc_root, cgroup_root=tmp_path).status == "running"
 
     def test_real_process_tree_pause_resume_and_kill(self, tmp_path):
         """Spawn a real parent + child process tree, pause, resume, then kill all."""
@@ -267,7 +267,7 @@ class TestRuntimeCLI:
         register_running_instance(inst, running_dir=rdir)
 
         # bui ps --tree
-        cli.handle_ps_command(["--tree"], running_dir=rdir, proc_root=proc_root)
+        cli.handle_ps_command(["--tree"], running_dir=rdir, proc_root=proc_root, cgroup_root=tmp_path)
         ps_out = capsys.readouterr().out
         assert "abcd" in ps_out
         assert "pi" in ps_out
@@ -275,28 +275,28 @@ class TestRuntimeCLI:
         assert "(ns:1)" in ps_out
 
         # bui ps --json
-        cli.handle_ps_command(["--json"], running_dir=rdir, proc_root=proc_root)
+        cli.handle_ps_command(["--json"], running_dir=rdir, proc_root=proc_root, cgroup_root=tmp_path)
         data = json.loads(capsys.readouterr().out)
         assert len(data) == 1
         assert data[0]["instance"]["compartment"] == "pi"
         assert data[0]["process_count"] == 1
 
         # bui top --once
-        cli.handle_top_command(["--once"], running_dir=rdir, proc_root=proc_root)
+        cli.handle_top_command(["--once"], running_dir=rdir, proc_root=proc_root, cgroup_root=tmp_path)
         assert "pi --chat" in capsys.readouterr().out
 
         # bui pause / resume
-        cli.handle_lifecycle_command("pause", ["pi"], running_dir=rdir, proc_root=proc_root)
+        cli.handle_lifecycle_command("pause", ["pi"], running_dir=rdir, proc_root=proc_root, cgroup_root=tmp_path)
         assert "Paused pi" in capsys.readouterr().out
         assert (cg_dir / "cgroup.freeze").read_text().strip() == "1"
 
-        cli.handle_lifecycle_command("resume", ["pi"], running_dir=rdir, proc_root=proc_root)
+        cli.handle_lifecycle_command("resume", ["pi"], running_dir=rdir, proc_root=proc_root, cgroup_root=tmp_path)
         assert "Resumed pi" in capsys.readouterr().out
         assert (cg_dir / "cgroup.freeze").read_text().strip() == "0"
 
         # bui kill
         with patch("bui.core.runtime.lifecycle.os.kill"):
-            cli.handle_lifecycle_command("kill", ["pi"], running_dir=rdir, proc_root=proc_root)
+            cli.handle_lifecycle_command("kill", ["pi"], running_dir=rdir, proc_root=proc_root, cgroup_root=tmp_path)
         assert "Killed pi" in capsys.readouterr().out
         assert not (rdir / "abcd.json").exists()
 
@@ -398,7 +398,10 @@ class TestRuntimeCLI:
         assert snaps[0].cpu_usage_usec == 3_750_000
         assert snaps[0].memory_bytes == 64 * 1024 * 1024
         # Persisted back to the running record for future polls
-        reloaded = [i for i in list_running_instances(prune_stale=False, running_dir=running_dir) if i.instance_id == "abcd"]
+        reloaded = [
+            i for i in list_running_instances(prune_stale=False, running_dir=running_dir, cgroup_root=cgroup_root)
+            if i.instance_id == "abcd"
+        ]
         assert reloaded and reloaded[0].cgroup_path == str(cg_dir)
 
         # Case 2: No cgroup at all -> falls back to summing /proc/<pid>/stat cpu_ticks

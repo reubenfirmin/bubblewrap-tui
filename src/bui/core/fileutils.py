@@ -272,20 +272,20 @@ def _collect_active_temp_dir_names(
     running_dir: Path | None = None,
     proc_root: Path = Path("/proc"),
 ) -> set[str]:
-    """Return basenames of ``/tmp/bui-*`` directories currently used by live sandboxes."""
-    active: set[str] = set()
-    try:
-        from bui.core.detection import RuntimeDirError
-        from bui.core.runtime.inspector import get_instance_pids
-        from bui.core.runtime.registry import list_running_instances
+    """Return basenames of ``/tmp/bui-*`` directories currently used by live sandboxes.
 
-        instances = list_running_instances(
-            prune_stale=False,
-            running_dir=running_dir,
-            proc_root=proc_root,
-        )
-    except (OSError, RuntimeDirError, ValueError):
-        return active
+    Fails closed by propagating registry-read errors instead of returning an
+    empty set so ``clean_temp_files()`` never deletes live runtime directories (#191).
+    """
+    from bui.core.runtime.inspector import get_instance_pids
+    from bui.core.runtime.registry import list_running_instances
+
+    active: set[str] = set()
+    instances = list_running_instances(
+        prune_stale=False,
+        running_dir=running_dir,
+        proc_root=proc_root,
+    )
 
     for inst in instances:
         for sock_str in (inst.dbus_proxy_socket, inst.net_control_socket):

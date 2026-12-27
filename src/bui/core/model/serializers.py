@@ -37,7 +37,11 @@ def vfs_to_args(section: VfsConfig) -> list[str]:
 
     if section.mount_tmp:
         if section.tmpfs_size:
-            args.extend(["--size", section.tmpfs_size, "--tmpfs", "/tmp"])
+            from bui.core.validators import parse_tmpfs_size_bytes
+
+            size_bytes = parse_tmpfs_size_bytes(section.tmpfs_size)
+            size_arg = str(size_bytes) if size_bytes is not None else section.tmpfs_size
+            args.extend(["--size", size_arg, "--tmpfs", "/tmp"])
         else:
             args.extend(["--tmpfs", "/tmp"])
 
@@ -80,7 +84,7 @@ def network_to_args(section: NetworkConfig, network_filter: NetworkFilter | None
     from bui.core.net import uses_dns_proxy
 
     args: list[str] = []
-    filtering_active = bool(network_filter and network_filter.requires_pasta())
+    filtering_active = bool(section.share_net and network_filter and network_filter.requires_pasta())
 
     if filtering_active:
         args.append("--unshare-net")
@@ -89,9 +93,11 @@ def network_to_args(section: NetworkConfig, network_filter: NetworkFilter | None
     else:
         args.append("--unshare-net")
 
-    dns_proxy_active = bool(network_filter and uses_dns_proxy(network_filter))
+    dns_proxy_active = bool(filtering_active and network_filter and uses_dns_proxy(network_filter))
     generated_resolver = dns_proxy_active or (
-        filtering_active and network_filter is not None and network_filter.is_filter_mode()
+        filtering_active
+        and network_filter is not None
+        and (network_filter.is_filter_mode() or network_filter.is_audit_mode())
     )
     if section.bind_resolv_conf:
         for dns_path in find_dns_paths():
@@ -108,20 +114,34 @@ def network_to_args(section: NetworkConfig, network_filter: NetworkFilter | None
 
 def network_to_summary(section: NetworkConfig, network_filter: NetworkFilter | None = None) -> str | None:
     """Summarize network configuration."""
+    if not section.share_net:
+        return "Network: Completely offline — no network access at all"
     if network_filter and network_filter.requires_pasta():
         if network_filter.is_audit_mode():
-            return "Network: Audited access via pasta — traffic captured without filtering"
-        return "Network: Filtered access via pasta — see filtering rules below"
-    if section.share_net:
-        extras = []
-        if section.bind_resolv_conf:
-            extras.append("DNS config")
-        if section.bind_ssl_certs:
-            extras.append("SSL certs")
-        if extras:
-            return f"Network: Full access — can reach internet and local services ({', '.join(extras)} bound)"
-        return "Network: Full access — WARNING: missing DNS/SSL, connections may fail"
-    return "Network: Completely offline — no network access at all"
+            return (
+                "Network: Audited access via pasta — traffic captured to PCAP "
+                "(host/LAN/metadata IPs auto-blocked at launch)"
+            )
+        if network_filter.ip_filter.mode.value == "blacklist" and network_filter.ip_filter.cidrs:
+            return (
+                "Network: Filtered access via pasta — rules below "
+                "(+ host interface IPs & on-link IPv4/IPv6 LAN subnets auto-blocked at launch)"
+            )
+        return "Network: Filtered access via pasta — isolated network namespace (see filtering rules below)"
+    extras = []
+    if section.bind_resolv_conf:
+        extras.append("DNS config")
+    if section.bind_ssl_certs:
+        extras.append("SSL certs")
+    if extras:
+        return (
+            f"Network: Full access — WARNING: shares host network namespace and abstract Unix sockets "
+            f"({', '.join(extras)} bound)"
+        )
+    return (
+        "Network: Full access — WARNING: shares host network namespace and abstract Unix sockets; "
+        "missing DNS/SSL, connections may fail"
+    )
 
 
 # =============================================================================
@@ -136,6 +156,8 @@ def desktop_to_args(
     wayland_security_socket: str | None = None,
     wayland_sandbox_path: str | None = None,
     wayland_display_name: str | None = None,
+    pipewire_security_socket: str | None = None,
+    pipewire_sandbox_path: str | None = None,
 ) -> list[str]:
     """Serialize desktop integration mounts and env vars (D-Bus, Wayland/X11, GPU, audio, fonts)."""
     from bui.core.detection import (
@@ -190,6 +212,8 @@ def desktop_to_args(
                 set_env_vars.add("DBUS_SESSION_BUS_ADDRESS")
 
     if section.allow_display:
+        from pathlib import Path
+
         display_info = detect_display_server()
         if section.prefer_wayland is not False:
             display_info = filter_display_for_wayland(display_info)
@@ -200,16 +224,47 @@ def desktop_to_args(
             if wayland_display_name:
                 args.extend(["--setenv", "WAYLAND_DISPLAY", wayland_display_name])
                 set_env_vars.add("WAYLAND_DISPLAY")
-            for display_path in display_info.paths:
-                if host_wayland and (
-                    display_path.endswith(f"/{host_wayland}")
-                    or display_path.endswith(f"/{host_wayland}.lock")
-                ):
-                    continue
-                if display_path not in bound_paths:
-                    flag = "--ro-bind" if display_path.endswith((".Xauthority", ".lock")) else "--bind"
-                    args.extend([flag, display_path, display_path])
-                    bound_paths.add(display_path)
+
+            # When Wayland-only, allowlist strictly the security-context socket.
+            # When prefer_wayland=False ("both"), filter out the raw Wayland socket
+            # (handling both relative and absolute WAYLAND_DISPLAY paths, #194).
+            if display_info.type != "wayland":
+                raw_wayland_paths: set[Path] = set()
+                if host_wayland:
+                    hw_path = Path(host_wayland)
+                    if hw_path.is_absolute():
+                        candidates = [hw_path, Path(f"{hw_path}.lock")]
+                    else:
+                        rt_raw = os.environ.get("XDG_RUNTIME_DIR", "")
+                        candidates = (
+                            [Path(rt_raw) / hw_path, Path(rt_raw) / f"{hw_path}.lock"]
+                            if rt_raw
+                            else []
+                        )
+                    for cand in candidates:
+                        raw_wayland_paths.add(cand)
+                        try:
+                            raw_wayland_paths.add(cand.resolve())
+                        except OSError:
+                            pass
+
+                for display_path in display_info.paths:
+                    dp = Path(display_path)
+                    try:
+                        dp_resolved = dp.resolve()
+                    except OSError:
+                        dp_resolved = dp
+                    if dp in raw_wayland_paths or dp_resolved in raw_wayland_paths:
+                        continue
+                    if host_wayland and not Path(host_wayland).is_absolute() and dp.name in (
+                        host_wayland,
+                        f"{host_wayland}.lock",
+                    ):
+                        continue
+                    if display_path not in bound_paths:
+                        flag = "--ro-bind" if display_path.endswith((".Xauthority", ".lock")) else "--bind"
+                        args.extend([flag, display_path, display_path])
+                        bound_paths.add(display_path)
         else:
             for display_path in display_info.paths:
                 if display_path not in bound_paths:
@@ -232,8 +287,27 @@ def desktop_to_args(
                 args.extend(["--ro-bind", sys_path, sys_path])
                 bound_paths.add(sys_path)
 
-    if section.allow_audio:
-        audio_info = detect_audio_server(include_pipewire_raw=bool(section.allow_pipewire_raw))
+    if pipewire_security_socket and pipewire_sandbox_path and not section.allow_pipewire_raw:
+        from pathlib import Path
+
+        from bui.core.desktop.pipewire_media import find_alsa_paths
+
+        if pipewire_sandbox_path not in bound_paths:
+            args.extend(["--bind", pipewire_security_socket, pipewire_sandbox_path])
+            bound_paths.add(pipewire_sandbox_path)
+        pw_dest = Path(pipewire_sandbox_path)
+        if "XDG_RUNTIME_DIR" not in set_env_vars:
+            args.extend(["--setenv", "XDG_RUNTIME_DIR", str(pw_dest.parent)])
+            set_env_vars.add("XDG_RUNTIME_DIR")
+        if "PIPEWIRE_REMOTE" not in set_env_vars:
+            args.extend(["--setenv", "PIPEWIRE_REMOTE", pw_dest.name])
+            set_env_vars.add("PIPEWIRE_REMOTE")
+        for alsa_path in find_alsa_paths():
+            if alsa_path not in bound_paths:
+                args.extend(["--ro-bind", alsa_path, alsa_path])
+                bound_paths.add(alsa_path)
+    elif section.allow_audio and section.allow_pipewire_raw:
+        audio_info = detect_audio_server(include_pipewire_raw=True)
         for audio_path in audio_info.paths:
             if audio_path not in bound_paths:
                 args.extend(["--bind", audio_path, audio_path])
@@ -284,22 +358,32 @@ def desktop_to_summary(section: DesktopConfig) -> str | None:
     if section.allow_gpu:
         lines.append("GPU: Selective /dev/dri access (no full /dev exposure)")
 
-    if section.allow_audio:
-        include_pw = bool(section.allow_pipewire_raw)
-        audio_info = detect_audio_server(include_pipewire_raw=include_pw)
-        if include_pw and audio_info.type in ("both", "pipewire"):
+    if section.allow_pipewire_raw and (
+        section.allow_audio or section.allow_speaker or section.allow_camera or section.allow_mic
+    ):
+        audio_info = detect_audio_server(include_pipewire_raw=True)
+        if audio_info.type == "pipewire":
             lines.append(
-                "Audio: WARNING — Raw PipeWire (pipewire-0) + PulseAudio access "
+                "Audio: WARNING — Raw PipeWire (pipewire-0) access "
                 "(exposes full PipeWire graph/mic/camera control)"
             )
-        elif audio_info.type == "pulse":
-            lines.append("Audio: PulseAudio socket access (pulse/native)")
-        elif audio_info.type == "both":
-            lines.append("Audio: PipeWire + PulseAudio socket access")
-        elif audio_info.type == "pipewire":
-            lines.append("Audio: PipeWire socket access")
         else:
-            lines.append("Audio: Enabled (no PulseAudio socket detected)")
+            lines.append("Audio: Raw PipeWire requested (no pipewire-0 socket detected)")
+    elif section.wants_mediated_media:
+        defaults = [
+            f"Speaker {'ON' if section.allow_speaker else 'OFF'}",
+            f"Camera {'ON' if section.allow_camera else 'OFF'}",
+            f"Mic {'ON' if section.allow_mic else 'OFF'}",
+        ]
+        muted_note = (
+            "Muted by default; "
+            if not (section.allow_speaker or section.allow_camera or section.allow_mic)
+            else ""
+        )
+        lines.append(
+            f"Media (PipeWire): Mediated SecurityContext ({muted_note}{', '.join(defaults)}; "
+            "requires WirePlumber policy, PulseAudio unsupported)"
+        )
 
     if section.bind_fonts:
         lines.append("Fonts: Read-only system fonts and fontconfig")
@@ -389,6 +473,11 @@ def isolation_to_summary(section: IsolationConfig) -> str | None:
 
     if section.disable_userns:
         lines.append(f"Nested sandboxing: DISABLED — {disable_userns.summary}")
+    elif items or section.enable_seccomp or section.seccomp_strict:
+        lines.append(
+            "Nested sandboxing: ALLOWED — required for Chromium/Electron renderer sandbox "
+            "(NETLINK_NETFILTER/XFRM still blocked by seccomp)"
+        )
     if section.enable_seccomp:
         lines.append(f"Syscall filtering: {enable_seccomp.summary}")
     if section.seccomp_strict:

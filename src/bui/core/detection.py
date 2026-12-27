@@ -251,43 +251,31 @@ def find_gpu_paths() -> tuple[list[str], list[str]]:
 
 
 def detect_audio_server(*, include_pipewire_raw: bool = False) -> AudioServerInfo:
-    """Detect PulseAudio (default) and optional raw PipeWire sockets in XDG_RUNTIME_DIR.
+    """Detect PipeWire audio socket in XDG_RUNTIME_DIR (PipeWire-only; PulseAudio removed).
 
-    By default only ``pulse/native`` (provided by PipeWire's ``pipewire-pulse``
-    compatibility daemon or PulseAudio) is exposed. Raw ``pipewire-0`` grants
-    unrestricted PipeWire manager/graph/camera/microphone control and requires
-    explicit opt-in via ``include_pipewire_raw=True``.
+    Raw PulseAudio (``pulse/native``) is intentionally never exposed because
+    same-UID ``SO_PEERCRED`` authentication allows module loading inside the
+    host audio daemon and cross-compartment monitor/microphone capture (#190).
+
+    Raw ``pipewire-0`` grants unrestricted PipeWire manager/graph/camera/mic
+    control and is only returned when explicitly requested via
+    ``include_pipewire_raw=True``. Mediated PipeWire ``SecurityContext`` audio
+    is tracked separately (#209).
     """
     info = AudioServerInfo()
+    if not include_pipewire_raw:
+        return info
+
     try:
         runtime_dir = get_runtime_dir()
     except RuntimeDirError:
         return info
 
-    has_pipewire = False
-    has_pulse = False
-
-    if include_pipewire_raw:
-        pw_sock = runtime_dir / "pipewire-0"
-        if pw_sock.exists():
-            has_pipewire = True
-            info.paths.append(str(pw_sock))
-
-    pulse_sock = runtime_dir / "pulse" / "native"
-    if pulse_sock.exists():
-        has_pulse = True
-        info.paths.append(str(pulse_sock))
-        info.env_vars["PULSE_SERVER"] = f"unix:{pulse_sock}"
-
-    if has_pipewire or has_pulse:
-        info.env_vars["XDG_RUNTIME_DIR"] = str(runtime_dir)
-
-    if has_pipewire and has_pulse:
-        info.type = "both"
-    elif has_pipewire:
+    pw_sock = runtime_dir / "pipewire-0"
+    if pw_sock.exists():
         info.type = "pipewire"
-    elif has_pulse:
-        info.type = "pulse"
+        info.paths.append(str(pw_sock))
+        info.env_vars["XDG_RUNTIME_DIR"] = str(runtime_dir)
 
     return info
 

@@ -25,6 +25,7 @@ from bui.core.compartments.secrets import (
     remove_compartment_secret,
     set_compartment_secret,
     validate_secret_key,
+    write_scoped_secrets_file,
 )
 from bui.core.compartments.storage import (
     clone_compartment,
@@ -74,4 +75,5 @@ __all__ = [
     "validate_compartment_color",
     "validate_compartment_name",
     "validate_secret_key",
+    "write_scoped_secrets_file",
 ]

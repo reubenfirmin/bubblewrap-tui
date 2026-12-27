@@ -405,3 +405,51 @@ class TestUnixControlSocketAndSecurity:
         assert proxy._reload_event.is_set() is False
         proxy._handle_sighup(signal.SIGHUP, None)
         assert proxy._reload_event.is_set() is True
+
+    def test_firewall_reload_rolls_back_state_on_error_and_surfaces_dynamic_host_lan(self):
+        """Regression (#196, #195): failed reload rolls back controller state; UI surfaces dynamic host/LAN CIDRs."""
+        from types import SimpleNamespace
+        from bui.core.net.iptables import generate_iptables_rules
+        from bui.manager.tabs.network_models import format_network_summary
+
+        ctrl = LiveNetController(
+            iptables_path="/sbin/iptables",
+            initial_state={
+                "ip_mode": "blacklist",
+                "ip_cidrs": ["10.0.0.0/8", "2601:db8:1::/64"],
+                "dynamic_host_lan_cidrs": ["2601:db8:1::/64"],
+            },
+            dry_run=True,
+        )
+        status = ctrl.status_dict()
+        assert status["firewall"]["dynamic_host_lan_cidrs"] == ["2601:db8:1::/64"]
+
+        snap = SimpleNamespace(
+            instance=SimpleNamespace(net_control_socket="sock"),
+            status="running",
+            net_rx_bytes=None,
+            net_tx_bytes=None,
+            net_rx_rate=None,
+            net_tx_rate=None,
+        )
+        summary, _ = format_network_summary(
+            compartment=None,
+            snapshots=[snap],
+            net_statuses=[(snap, status)],
+            listening_count=0,
+            exposed_count=0,
+        )
+        assert "auto host/LAN: 2601:db8:1::/64" in str(summary)
+
+        with patch.object(ctrl, "_apply_firewall", side_effect=OSError("boom")):
+            resp = ctrl.handle_request({"cmd": "firewall.reload", "ip_mode": "off", "ip_cidrs": []})
+        assert resp["ok"] is False
+        assert ctrl.ip_mode == "blacklist"
+        assert ctrl.ip_cidrs == ["10.0.0.0/8", "2601:db8:1::/64"]
+
+        bad_nf = NetworkFilter(
+            mode=NetworkMode.FILTER,
+            ip_filter=IPFilter(mode=FilterMode.BLACKLIST, cidrs=["not-a-cidr"]),
+        )
+        with pytest.raises(ValueError, match="Invalid IP/CIDR"):
+            generate_iptables_rules(bad_nf)

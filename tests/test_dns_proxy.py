@@ -27,6 +27,7 @@ from bui.core.net.dns_proxy_script import (
     make_nxdomain,
     parse_qname,
     parse_query,
+    validate_response,
 )
 
 
@@ -338,3 +339,173 @@ class TestDnsProxyHardening:
         assert ["/sbin/iptables", "-A", "BUI_DNS_ALLOW", "-d", "140.82.121.4/32", "-j", "ACCEPT"] in calls
         assert ["/sbin/ip6tables", "-A", "BUI_DNS_ALLOW", "-d", "2606:50c0:8000::153/128", "-j", "ACCEPT"] in calls
         assert not any("127.0.0.1" in arg for cmd in calls for arg in cmd)
+
+    def test_validate_response_checks_txid_qr_and_question(self):
+        """Regression (#187): mismatched TXID, QR=0, QDCOUNT!=1, or wrong question are rejected."""
+        q = build_dns_query("GitHub.COM", qtype=1)
+        question = q[12:]
+        ans = b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 60, 4) + socket.inet_aton("140.82.121.4")
+
+        # Valid 0x20 case-insensitive response
+        valid_q_lower = build_dns_query("github.com", qtype=1)[12:]
+        valid_resp = struct.pack("!HHHHHH", 0x1234, 0x8180, 1, 1, 0, 0) + valid_q_lower + ans
+        assert validate_response(q, valid_resp) is True
+
+        # Wrong TXID
+        bad_txid = struct.pack("!HHHHHH", 0x9999, 0x8180, 1, 1, 0, 0) + question + ans
+        assert validate_response(q, bad_txid) is False
+
+        # QR=0 (query flag instead of response)
+        bad_qr = struct.pack("!HHHHHH", 0x1234, 0x0100, 1, 1, 0, 0) + question + ans
+        assert validate_response(q, bad_qr) is False
+
+        # Wrong QNAME
+        wrong_name = build_dns_query("evil.com", qtype=1)[12:]
+        bad_qname = struct.pack("!HHHHHH", 0x1234, 0x8180, 1, 1, 0, 0) + wrong_name + ans
+        assert validate_response(q, bad_qname) is False
+
+        # Wrong QTYPE (AAAA instead of A)
+        wrong_type = build_dns_query("github.com", qtype=28)[12:]
+        bad_qtype = struct.pack("!HHHHHH", 0x1234, 0x8180, 1, 1, 0, 0) + wrong_type + ans
+        assert validate_response(q, bad_qtype) is False
+
+    def test_cname_chain_follows_legitimate_cdn_ignores_unrelated_and_blocks_denied(self):
+        """Regression (#187): follow valid CNAME chains, drop piggybacked RRs, and block denied CNAMEs."""
+        def _enc_name(host: str) -> bytes:
+            return b"".join(bytes([len(p)]) + p.encode("ascii") for p in host.split(".")) + b"\x00"
+
+        q = build_dns_query("api.github.com")
+        question = q[12:]
+        cdn_wire = _enc_name("lb.cdn.example")
+        evil_wire = _enc_name("piggyback.evil")
+
+        # 1. Legitimate CNAME + A, plus an unrelated piggybacked A record for piggyback.evil
+        rr_cname = _enc_name("api.github.com") + struct.pack("!HHIH", 5, 1, 60, len(cdn_wire)) + cdn_wire
+        rr_cdn_a = cdn_wire + struct.pack("!HHIH", 1, 1, 60, 4) + socket.inet_aton("140.82.121.4")
+        rr_evil_a = evil_wire + struct.pack("!HHIH", 1, 1, 60, 4) + socket.inet_aton("198.51.100.77")
+        resp = struct.pack("!HHHHHH", 0x1234, 0x8180, 1, 3, 0, 0) + question + rr_cname + rr_cdn_a + rr_evil_a
+
+        v4, v6 = extract_response_ips(resp, expected_qname="api.github.com", deny_hosts=["gist.github.com"])
+        assert v4 == ["140.82.121.4"]
+        assert v6 == []
+
+        # 2. CNAME cloaking into a denied host returns no IPs and handle_packet replies NXDOMAIN
+        denied_wire = _enc_name("gist.github.com")
+        rr_denied_cname = _enc_name("api.github.com") + struct.pack("!HHIH", 5, 1, 60, len(denied_wire)) + denied_wire
+        rr_denied_a = denied_wire + struct.pack("!HHIH", 1, 1, 60, 4) + socket.inet_aton("140.82.121.5")
+        resp_cloaked = struct.pack("!HHHHHH", 0x1234, 0x8180, 1, 2, 0, 0) + question + rr_denied_cname + rr_denied_a
+
+        v4_d, v6_d = extract_response_ips(resp_cloaked, expected_qname="api.github.com", deny_hosts=["gist.github.com"])
+        assert v4_d == [] and v6_d == []
+
+        proxy = DnsProxy(
+            upstream_dns="169.254.53.53",
+            mode="whitelist",
+            hosts=["github.com"],
+            deny_hosts=["gist.github.com"],
+            iptables_path="/sbin/iptables",
+        )
+        sent: list[bytes] = []
+        ipt_calls: list[list[str]] = []
+
+        class FakeSock:
+            def sendto(self, payload: bytes, _addr) -> None:
+                sent.append(payload)
+
+        proxy._inflight_sem.acquire()
+        with patch.object(proxy, "forward", return_value=resp_cloaked), \
+             patch.object(dns_proxy_script.subprocess, "run", side_effect=lambda cmd, **kw: ipt_calls.append(cmd)):
+            proxy.handle_packet(FakeSock(), q, ("127.0.0.1", 55555))
+
+        assert len(sent) == 1
+        assert (struct.unpack("!H", sent[0][2:4])[0] & 0x000F) == 3  # NXDOMAIN
+        assert ipt_calls == []
+
+    def test_forward_uses_connected_udp_socket_rejecting_spoofed_peer(self):
+        """Regression (#187): connected UDP socket drops forged replies from a rogue local sender."""
+        import threading
+        import time
+
+        q = build_dns_query("github.com")
+        question = q[12:]
+        forged_resp = (
+            struct.pack("!HHHHHH", 0x1234, 0x8180, 1, 1, 0, 0)
+            + question
+            + b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 60, 4) + socket.inet_aton("198.51.100.99")
+        )
+        real_resp = (
+            struct.pack("!HHHHHH", 0x1234, 0x8180, 1, 1, 0, 0)
+            + question
+            + b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 60, 4) + socket.inet_aton("140.82.121.4")
+        )
+
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as upstream, \
+             socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as rogue:
+            upstream.bind(("127.0.0.1", 0))
+            rogue.bind(("127.0.0.1", 0))
+            upstream_port = upstream.getsockname()[1]
+
+            def server_thread() -> None:
+                upstream.settimeout(2.0)
+                _data, client_addr = upstream.recvfrom(4096)
+                # Rogue local process races a forged reply from a different source port
+                rogue.sendto(forged_resp, client_addr)
+                time.sleep(0.05)
+                # Real upstream responds shortly after
+                upstream.sendto(real_resp, client_addr)
+
+            t = threading.Thread(target=server_thread, daemon=True)
+            t.start()
+
+            proxy = DnsProxy(upstream_dns="127.0.0.1", upstream_port=upstream_port)
+            got = proxy.forward(q)
+            t.join(timeout=2.0)
+
+        assert got == real_resp
+        assert extract_response_ips(got, expected_qname="github.com") == (["140.82.121.4"], [])
+
+    def test_whitelist_only_blocks_private_rebinding_honors_ttl_and_checks_ipt_rc(self):
+        """Regression (#193): reject private/metadata IPs even with empty blocked_cidrs, expire TTLs, check ipt rc."""
+        from types import SimpleNamespace
+
+        proxy = DnsProxy(
+            upstream_dns="169.254.53.53",
+            mode="whitelist",
+            hosts=["github.com"],
+            iptables_path="/sbin/iptables",
+            ip6tables_path="/sbin/ip6tables",
+            blocked_cidrs=[],  # ip_mode="off", hostname_mode="whitelist"
+        )
+        calls: list[list[str]] = []
+
+        def fake_run(cmd, **kw):
+            calls.append(cmd)
+            return SimpleNamespace(returncode=0)
+
+        with patch.object(dns_proxy_script.subprocess, "run", side_effect=fake_run):
+            proxy.allow_resolved_ips(
+                ["169.254.169.254", "192.168.1.1", "127.0.0.1", "140.82.121.4"],
+                ["fc00::1", "::ffff:169.254.169.254", "2606:50c0:8000::153"],
+                v4_ttls={"140.82.121.4": 20},
+                now=1000.0,
+            )
+
+        assert ["/sbin/iptables", "-A", "BUI_DNS_ALLOW", "-d", "140.82.121.4/32", "-j", "ACCEPT"] in calls
+        assert ["/sbin/ip6tables", "-A", "BUI_DNS_ALLOW", "-d", "2606:50c0:8000::153/128", "-j", "ACCEPT"] in calls
+        for forbidden in ("169.254.169.254", "192.168.1.1", "127.0.0.1", "fc00::1"):
+            assert not any(forbidden in arg for cmd in calls for arg in cmd)
+
+        # After TTL expires (t=1025 > 1000 + 20), next insert prunes expired entry with -D
+        calls.clear()
+        with patch.object(dns_proxy_script.subprocess, "run", side_effect=fake_run):
+            proxy.allow_resolved_ips(["140.82.121.5"], [], v4_ttls={"140.82.121.5": 60}, now=1025.0)
+        assert ["/sbin/iptables", "-D", "BUI_DNS_ALLOW", "-d", "140.82.121.4/32", "-j", "ACCEPT"] in calls
+
+        # Failed iptables invocation (returncode != 0) must NOT cache the IP
+        with patch.object(
+            dns_proxy_script.subprocess,
+            "run",
+            return_value=SimpleNamespace(returncode=1),
+        ):
+            proxy.allow_resolved_ips(["140.82.121.9"], [], now=1030.0)
+        assert "140.82.121.9" not in proxy._allowed_v4

@@ -106,9 +106,9 @@ class TestNetworkFilter:
         assert nf.requires_pasta() is False
 
     def test_requires_pasta_enabled_no_rules(self):
-        """requires_pasta returns False when filter mode enabled but no rules."""
+        """requires_pasta returns True in FILTER mode even with no rules so it never silently degrades to --share-net (#196)."""
         nf = NetworkFilter(mode=NetworkMode.FILTER)
-        assert nf.requires_pasta() is False
+        assert nf.requires_pasta() is True
 
     def test_requires_pasta_with_hostname_filter(self):
         """requires_pasta returns True with hostname filter."""

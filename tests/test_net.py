@@ -464,12 +464,15 @@ class TestExposePortSpecAndIptablesHardening:
             port_forwarding=PortForwarding(expose_ports=[5173], host_ports=[5432]),
         )
         v4, v6 = generate_iptables_rules(nf)
-        est_idx = v4.index("iptables -A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT")
         mark_idx = v4.index("iptables -A OUTPUT -m mark --mark 0x54 -j ACCEPT")
         hport_idx = v4.index("iptables -A OUTPUT -o lo -p tcp --dport 5432 -j ACCEPT")
+        drop_lan_idx = v4.index("iptables -A OUTPUT -d 192.168.0.0/16 -j DROP")
+        est_idx = v4.index("iptables -A OUTPUT -d 127.0.0.0/8 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT")
         drop_lo_idx = v4.index("iptables -A OUTPUT -d 127.0.0.0/8 -j DROP")
-        assert est_idx < mark_idx < hport_idx < drop_lo_idx
-        assert "ip6tables -A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT" in v6
+        # Non-loopback blacklist DROPs precede ESTABLISHED,RELATED (#193), while loopback
+        # established replies survive 127.0.0.0/8 DROP for exposed sandbox servers.
+        assert mark_idx < hport_idx < drop_lan_idx < est_idx < drop_lo_idx
+        assert "ip6tables -A OUTPUT -d ::1/128 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT" in v6
         assert "ip6tables -A OUTPUT -m mark --mark 0x54 -j ACCEPT" in v6
         assert "ip6tables -A OUTPUT -o lo -p tcp --dport 5432 -j ACCEPT" in v6
 
@@ -688,7 +691,8 @@ class TestIptablesRuleOrdering:
         # 3. NO general loopback OUTPUT accept (because 127.0.0.0/8 is blocked)
 
         # First rule should be INPUT loopback accept
-        assert "-i lo" in v4[0] and "INPUT" in v4[0]
+        assert "INPUT" in v4[0] and "BUI_KILLSWITCH" in v4[0]
+        assert "-i lo" in v4[1] and "INPUT" in v4[1]
 
         # Should have DROP for 127.0.0.0/8
         assert any("-d 127.0.0.0/8 -j DROP" in r for r in v4)

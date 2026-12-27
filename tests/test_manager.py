@@ -90,6 +90,7 @@ class TestCompartmentManagerDashboard:
             base_dir=comp_root,
             running_dir=running_dir,
             proc_root=proc_root,
+            cgroup_root=tmp_path,
             profiles_dir=tmp_path / "profiles",
             refresh_interval=0,
         )
@@ -192,6 +193,7 @@ class TestCompartmentManagerDashboard:
             base_dir=comp_root,
             running_dir=running_dir,
             proc_root=proc_root,
+            cgroup_root=tmp_path,
             profiles_dir=tmp_path / "profiles",
             applications_dir=tmp_path / "apps",
             bin_dir=tmp_path / "bin",
@@ -405,6 +407,7 @@ async def test_dashboard_live_net_columns_and_inspector_cumulative_details(tmp_p
         base_dir=comp_root,
         running_dir=running_dir,
         proc_root=proc_root,
+        cgroup_root=tmp_path,
         profiles_dir=tmp_path / "profiles",
         refresh_interval=0,
     )

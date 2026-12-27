@@ -373,7 +373,14 @@ class ExposePortModal(ModalScreen[dict[str, Any] | None]):
         with Vertical(classes="manager-modal", id="expose-port-modal"):
             yield Label("Expose Sandbox Port to Host", classes="modal-title")
             if self._process_hint:
-                yield Static(f"Target listener: {self._process_hint}", classes="modal-label")
+                from rich.text import Text
+                from bui.core.fileutils import sanitize_terminal_text
+
+                yield Static(
+                    Text(f"Target listener: {sanitize_terminal_text(self._process_hint)}"),
+                    classes="modal-label",
+                    markup=False,
+                )
             yield Label("Sandbox TCP port (1-65535):", classes="modal-label")
             yield Input(
                 value=str(self._sandbox_port) if self._sandbox_port is not None else "",

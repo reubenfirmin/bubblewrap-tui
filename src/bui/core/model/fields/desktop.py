@@ -35,7 +35,7 @@ prefer_wayland = UIField(
 require_wayland_security_context = UIField(
     bool, False, "opt-require-wayland-sec",
     "Require Wayland security-context",
-    "Fail closed instead of falling back to raw host Wayland socket when wp_security_context_v1 is unavailable",
+    "Fail closed instead of falling back to raw host Wayland or unisolated X11 when wp_security_context_v1 is unavailable",
     name="require_wayland_security_context",
     # enforced in command_execution.py at launch time
 )
@@ -49,15 +49,40 @@ allow_gpu = UIField(
 
 allow_audio = UIField(
     bool, False, "opt-audio",
-    "Audio (PulseAudio)", "Sound access via pulse/native socket (safe PipeWire compat)",
+    "Mediated PipeWire media",
+    "Attach restricted PipeWire SecurityContext socket (Speaker/Camera/Mic start OFF and toggle live in bui; PulseAudio unsupported)",
     name="allow_audio",
     # bwrap_args handled by group's custom to_args
+)
+
+allow_speaker = UIField(
+    bool, False, "opt-speaker",
+    "Speaker (playback default)",
+    "Allow audio output (Audio/Sink, no .monitor capture) by default when Global Speaker is ON",
+    name="allow_speaker",
+    # enforced via PipeWire SecurityContext + WirePlumber policy (#209)
+)
+
+allow_camera = UIField(
+    bool, False, "opt-camera",
+    "Camera (video default)",
+    "Allow webcam capture (Video/Source) by default when Global Camera is ON",
+    name="allow_camera",
+    # enforced via PipeWire SecurityContext + WirePlumber policy (#209)
+)
+
+allow_mic = UIField(
+    bool, False, "opt-mic",
+    "Microphone (input default)",
+    "Allow microphone capture (Audio/Source) by default when Global Mic is ON",
+    name="allow_mic",
+    # enforced via PipeWire SecurityContext + WirePlumber policy (#209)
 )
 
 allow_pipewire_raw = UIField(
     bool, False, "opt-pipewire-raw",
     "Raw PipeWire socket (UNSAFE)",
-    "WARNING: Exposes raw pipewire-0 graph/mic/webcam control; PulseAudio socket is usually sufficient",
+    "WARNING: Exposes raw pipewire-0 graph/mic/webcam control without SecurityContext",
     name="allow_pipewire_raw",
     # bwrap_args handled by group's custom to_args
 )

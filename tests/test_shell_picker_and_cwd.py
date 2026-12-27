@@ -26,9 +26,10 @@ class TestDefaultCompartmentBindCwd:
         comp_root = tmp_path / "compartments"
         project_dir = tmp_path / "code" / "tuneconsole"
         project_dir.mkdir(parents=True)
-        create_compartment("tuneconsole", policy="untrusted", base_dir=comp_root)
+        create_compartment("tuneconsole", policy="ai-cli", base_dir=comp_root)
         monkeypatch.chdir(project_dir)
 
+        untrusted_config.process.bind_cwd = True
         with patch("bui.core.launch.load_profile", return_value=untrusted_config), \
              patch("bui.core.launch.validate_network_filter", return_value=True), \
              patch("bui.core.launch.execute_sandbox") as mock_exec:
@@ -37,6 +38,41 @@ class TestDefaultCompartmentBindCwd:
         cfg = mock_exec.call_args[0][0]
         assert any(bd.path == project_dir and not bd.readonly for bd in cfg.bound_dirs)
         assert cfg.process.chdir == str(project_dir)
+
+    def test_untrusted_and_disposable_compartments_disable_auto_cwd_by_default(self, tmp_path, monkeypatch):
+        """Regression (#186): untrusted starter & all disposable compartments default bind_cwd=False."""
+        profiles_dir = tmp_path / "profiles"
+        ensure_profiles_initialized(profiles_dir)
+
+        untrusted_cfg, _ = Profile(profiles_dir / "untrusted.json").load(["/usr/bin/true"])
+        ai_cli_cfg, _ = Profile(profiles_dir / "ai-cli.json").load(["/usr/bin/true"])
+        assert untrusted_cfg.process.bind_cwd is False
+        assert ai_cli_cfg.process.bind_cwd is True
+
+        comp_root = tmp_path / "compartments"
+        project_dir = tmp_path / "code" / "project"
+        project_dir.mkdir(parents=True)
+        create_compartment("scratch", policy="ai-cli", disposable=True, base_dir=comp_root)
+        monkeypatch.chdir(project_dir)
+
+        # Even with ai-cli (bind_cwd=True), disposable=True disables auto-CWD
+        with patch("bui.core.launch.load_profile", return_value=ai_cli_cfg), \
+             patch("bui.core.launch.validate_network_filter", return_value=True), \
+             patch("bui.core.launch.execute_sandbox") as mock_exec:
+            launch.run_compartment_command("scratch", ["/usr/bin/true"], base_dir=comp_root)
+        assert all(bd.path != project_dir for bd in mock_exec.call_args[0][0].bound_dirs)
+
+        # Explicit RO --bind <cwd> on non-disposable ai-cli must NOT be overridden to RW
+        ai_cli_cfg2, _ = Profile(profiles_dir / "ai-cli.json").load(["/usr/bin/true"])
+        create_compartment("coder", policy="ai-cli", disposable=False, base_dir=comp_root)
+        with patch("bui.core.launch.load_profile", return_value=ai_cli_cfg2), \
+             patch("bui.core.launch.validate_network_filter", return_value=True), \
+             patch("bui.core.launch.execute_sandbox") as mock_exec2:
+            launch.run_compartment_command(
+                "coder", ["/usr/bin/true"], bind_paths=[project_dir], base_dir=comp_root
+            )
+        grants = [bd for bd in mock_exec2.call_args[0][0].bound_dirs if bd.path == project_dir]
+        assert len(grants) == 1 and grants[0].readonly is True
 
     def test_profile_bind_cwd_false_disables_auto_bind(self, tmp_path, monkeypatch):
         profiles_dir = tmp_path / "profiles"
@@ -63,10 +99,21 @@ class TestDefaultCompartmentBindCwd:
         fake_home = tmp_path / "userhome"
         (fake_home / ".ssh").mkdir(parents=True)
         (fake_home / ".config" / "app").mkdir(parents=True)
+        (fake_home / ".local" / "bin").mkdir(parents=True)
+        (fake_home / ".local" / "share" / "applications").mkdir(parents=True)
         (fake_home / ".local" / "state" / "bui" / "compartments").mkdir(parents=True)
+        (fake_home / "bin").mkdir(parents=True)
+        (fake_home / ".claude").mkdir(parents=True)
+        (fake_home / ".gemini").mkdir(parents=True)
+        reloc_cfg = tmp_path / "custom-xdg-config"
+        reloc_cfg.mkdir(parents=True)
+        reloc_rt = tmp_path / "custom-runtime"
+        reloc_rt.mkdir(parents=True)
         project = fake_home / "code" / "myapp"
         project.mkdir(parents=True)
         monkeypatch.setenv("HOME", str(fake_home))
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(reloc_cfg))
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(reloc_rt))
 
         for unsafe in (
             Path("/"),
@@ -80,9 +127,16 @@ class TestDefaultCompartmentBindCwd:
             fake_home / ".config",
             fake_home / ".config" / "app",
             fake_home / ".local",
+            fake_home / ".local" / "bin",
+            fake_home / ".local" / "share" / "applications",
             fake_home / ".local" / "state",
             fake_home / ".local" / "state" / "bui",
             fake_home / ".local" / "state" / "bui" / "compartments",
+            fake_home / "bin",
+            fake_home / ".claude",
+            fake_home / ".gemini",
+            reloc_cfg,
+            reloc_rt,
         ):
             assert launch._is_unsafe_auto_cwd(unsafe) is True, f"Expected unsafe: {unsafe}"
 
@@ -95,10 +149,11 @@ class TestDefaultCompartmentBindCwd:
         comp_root = tmp_path / "compartments"
         fake_home = tmp_path / "real-home"
         fake_home.mkdir()
-        create_compartment("tuneconsole", policy="untrusted", base_dir=comp_root)
+        create_compartment("tuneconsole", policy="ai-cli", base_dir=comp_root)
         monkeypatch.setenv("HOME", str(fake_home))
         monkeypatch.chdir(fake_home)
 
+        untrusted_config.process.bind_cwd = True
         with patch("bui.core.launch.load_profile", return_value=untrusted_config), \
              patch("bui.core.launch.validate_network_filter", return_value=True), \
              patch("bui.core.launch.execute_sandbox") as mock_exec:
@@ -138,10 +193,21 @@ class TestDefaultCompartmentBindCwd:
         fake_home = tmp_path / "userhome"
         (fake_home / ".ssh").mkdir(parents=True)
         (fake_home / ".config" / "app").mkdir(parents=True)
+        (fake_home / ".local" / "bin").mkdir(parents=True)
+        (fake_home / ".local" / "share" / "applications").mkdir(parents=True)
         (fake_home / ".local" / "state" / "bui" / "compartments").mkdir(parents=True)
+        (fake_home / "bin").mkdir(parents=True)
+        (fake_home / ".claude").mkdir(parents=True)
+        (fake_home / ".gemini").mkdir(parents=True)
+        reloc_cfg = tmp_path / "custom-xdg-config"
+        reloc_cfg.mkdir(parents=True)
+        reloc_rt = tmp_path / "custom-runtime"
+        reloc_rt.mkdir(parents=True)
         project = fake_home / "code" / "myapp"
         project.mkdir(parents=True)
         monkeypatch.setenv("HOME", str(fake_home))
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(reloc_cfg))
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(reloc_rt))
 
         for unsafe in (
             Path("/"),
@@ -155,9 +221,16 @@ class TestDefaultCompartmentBindCwd:
             fake_home / ".config",
             fake_home / ".config" / "app",
             fake_home / ".local",
+            fake_home / ".local" / "bin",
+            fake_home / ".local" / "share" / "applications",
             fake_home / ".local" / "state",
             fake_home / ".local" / "state" / "bui",
             fake_home / ".local" / "state" / "bui" / "compartments",
+            fake_home / "bin",
+            fake_home / ".claude",
+            fake_home / ".gemini",
+            reloc_cfg,
+            reloc_rt,
         ):
             assert launch._is_unsafe_auto_cwd(unsafe) is True, f"Expected unsafe: {unsafe}"
 
