@@ -10,10 +10,10 @@ from textual.widgets import Button, Checkbox, Input, Static
 from textual.containers import VerticalScroll
 
 # Import from src modules
-from app import BubblewrapTUI
-from model import SandboxConfig, BoundDirectory
-import ui.ids as ids
-from ui.ids import css
+from bui.tui.app import BubblewrapTUI
+from bui.core.model import SandboxConfig, BoundDirectory
+import bui.tui.ui.ids as ids
+from bui.tui.ui.ids import css
 
 
 class TestDirectoryEvents:
@@ -79,8 +79,8 @@ class TestDirectoryEvents:
 
             # Enter a path
             path_input.value = "/var"
-            # Call the mixin method directly (simulates button click)
-            app._add_path_from_input()
+            # Click the + button to trigger DirectoriesTab handler
+            await pilot.click(css(ids.ADD_PATH_BTN))
             await pilot.pause()
 
             # Check if /var was added
@@ -105,10 +105,10 @@ class TestEnvironmentEvents:
             # Verify initial state
             assert app.config.environment.clear_env is False
 
-            # Simulate button press by calling the handler method
-            from textual.widgets import Button
-            # Create a mock event (the handler doesn't use the event object)
-            app.on_toggle_clear_pressed(Button.Pressed(app.query_one(css(ids.TOGGLE_CLEAR_BTN), Button)))
+            # Switch to Environment tab and click the toggle clear button
+            app.query_one("#config-tabs").active = "env-tab"
+            await pilot.pause()
+            await pilot.click(css(ids.TOGGLE_CLEAR_BTN))
             await pilot.pause()
 
             # Should have toggled to cleared state
@@ -123,14 +123,14 @@ class TestFilesystemEvents:
     async def test_filesystem_checkbox_updates_config(self):
         """Toggling filesystem checkboxes should update config."""
         config = SandboxConfig(command=["bash"])
-        config.filesystem.bind_usr = True
+        config.system_paths.bind_usr = True
 
         app = BubblewrapTUI(command=["bash"], config=config)
 
         async with app.run_test() as pilot:
             # Find the /usr checkbox
             usr_checkbox = app.query_one(css(ids.OPT_USR), Checkbox)
-            initial_value = app.config.filesystem.bind_usr
+            initial_value = app.config.system_paths.bind_usr
             initial_checkbox = usr_checkbox.value
 
             # Toggle it by directly setting value (simulates user click)
@@ -142,7 +142,7 @@ class TestFilesystemEvents:
                 f"Checkbox UI value should have changed from {initial_checkbox}"
 
             # Second check: config should have changed (via Checkbox.Changed event)
-            assert app.config.filesystem.bind_usr != initial_value, \
+            assert app.config.system_paths.bind_usr != initial_value, \
                 f"Config bind_usr should update when checkbox changes from {initial_value} (checkbox is now {usr_checkbox.value})"
 
     @pytest.mark.asyncio
@@ -192,8 +192,8 @@ class TestCheckboxToCommandSync:
             await pilot.pause()
 
             # Check the config value
-            assert app.config.filesystem.bind_etc is False, \
-                f"Default bind_etc should be False, got {app.config.filesystem.bind_etc}"
+            assert app.config.system_paths.bind_etc is False, \
+                f"Default bind_etc should be False, got {app.config.system_paths.bind_etc}"
 
             # Check the command doesn't have /etc
             command = app.config.build_command()
@@ -227,15 +227,15 @@ class TestCheckboxToCommandSync:
             # Verify initial state
             etc_checkbox = app.query_one(css(ids.OPT_ETC), Checkbox)
             assert etc_checkbox.value is False
-            assert app.config.filesystem.bind_etc is False
+            assert app.config.system_paths.bind_etc is False
 
             # Check the checkbox
             etc_checkbox.value = True
             await pilot.pause()
 
             # Config should be updated immediately
-            assert app.config.filesystem.bind_etc is True, \
-                f"Config bind_etc should be True after checking checkbox, got {app.config.filesystem.bind_etc}"
+            assert app.config.system_paths.bind_etc is True, \
+                f"Config bind_etc should be True after checking checkbox, got {app.config.system_paths.bind_etc}"
 
             # And the command should now include /etc
             command = app.config.build_command()
@@ -247,7 +247,7 @@ class TestCheckboxToCommandSync:
     async def test_unchecking_etc_removes_from_command(self):
         """Unchecking /etc checkbox should remove --ro-bind /etc from command."""
         config = SandboxConfig(command=["ls"])
-        config.filesystem.bind_etc = True  # Start with /etc enabled
+        config.system_paths.bind_etc = True  # Start with /etc enabled
 
         app = BubblewrapTUI(command=["ls"], config=config)
 
@@ -278,7 +278,7 @@ class TestCheckboxToCommandSync:
     async def test_checking_etc_adds_to_command(self):
         """Checking /etc checkbox should add --ro-bind /etc to command."""
         config = SandboxConfig(command=["ls"])
-        config.filesystem.bind_etc = False  # Start with /etc disabled
+        config.system_paths.bind_etc = False  # Start with /etc disabled
 
         app = BubblewrapTUI(command=["ls"], config=config)
 
@@ -309,12 +309,12 @@ class TestCheckboxToCommandSync:
         """All filesystem checkboxes should properly affect the generated command."""
         config = SandboxConfig(command=["ls"])
         # Enable all filesystem binds initially
-        config.filesystem.bind_usr = True
-        config.filesystem.bind_bin = True
-        config.filesystem.bind_lib = True
-        config.filesystem.bind_lib64 = True
-        config.filesystem.bind_sbin = True
-        config.filesystem.bind_etc = True
+        config.system_paths.bind_usr = True
+        config.system_paths.bind_bin = True
+        config.system_paths.bind_lib = True
+        config.system_paths.bind_lib64 = True
+        config.system_paths.bind_sbin = True
+        config.system_paths.bind_etc = True
 
         app = BubblewrapTUI(command=["ls"], config=config)
 
@@ -349,7 +349,7 @@ class TestSummaryPreview:
     async def test_preview_updates_on_checkbox_change(self):
         """Command preview should update when checkboxes change."""
         config = SandboxConfig(command=["bash"])
-        config.filesystem.mount_proc = False  # Ensure proc is off initially
+        config.vfs.mount_proc = False  # Ensure proc is off initially
         app = BubblewrapTUI(command=["bash"], config=config)
 
         async with app.run_test() as pilot:
@@ -410,47 +410,68 @@ class TestProfileEvents:
 
             # Verify the modal opened by checking for the modal screen
             # The modal is pushed as a new screen
-            from ui.modals import SaveProfileModal
+            from bui.tui.ui.modals import SaveProfileModal
             screens = list(app.screen_stack)
             modal_found = any(isinstance(s, SaveProfileModal) for s in screens)
             assert modal_found, "SaveProfileModal should be in screen stack"
 
 
-class TestMixinEventInheritance:
-    """Test that mixin event handlers are properly inherited."""
+class TestTabWidgetArchitecture:
+    """Verify BubblewrapTUI composes self-contained tab widgets without mixin forwarding."""
 
     @pytest.mark.asyncio
-    async def test_directory_mixin_handlers_registered(self):
-        """DirectoryEventsMixin handlers should be accessible on BubblewrapTUI."""
-        app = BubblewrapTUI(command=["bash"])
+    async def test_all_six_tab_widgets_mounted_inside_profile_editor(self):
+        from bui.tui.ui import (
+            DirectoriesTab,
+            EnvironmentTab,
+            NetworkConfigTab,
+            OverlaysTab,
+            ProfileEditorTabs,
+            SandboxTab,
+            SummaryTab,
+        )
 
-        # Check that mixin methods exist on the app
-        assert hasattr(app, 'on_add_dir_pressed'), "DirectoryEventsMixin.on_add_dir_pressed not inherited"
-        assert hasattr(app, 'on_path_input_submitted'), "DirectoryEventsMixin.on_path_input_submitted not inherited"
-        assert hasattr(app, 'action_add_directory'), "DirectoryEventsMixin.action_add_directory not inherited"
+        app = BubblewrapTUI(command=["bash"])
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            editor = app.query_one(ProfileEditorTabs)
+            assert isinstance(editor.directories_tab, DirectoriesTab)
+            assert isinstance(editor.environment_tab, EnvironmentTab)
+            assert isinstance(editor.sandbox_tab, SandboxTab)
+            assert isinstance(editor.network_tab, NetworkConfigTab)
+            assert isinstance(editor.overlays_tab, OverlaysTab)
+            assert isinstance(editor.summary_tab, SummaryTab)
 
     @pytest.mark.asyncio
-    async def test_environment_mixin_handlers_registered(self):
-        """EnvironmentEventsMixin handlers should be accessible on BubblewrapTUI."""
-        app = BubblewrapTUI(command=["bash"])
+    async def test_responsive_layout_breakpoints(self):
+        """Narrow, medium, and wide terminals adjust .narrow class and env columns (#17)."""
+        from bui.tui.ui import ProfileEditorTabs
 
-        assert hasattr(app, 'on_toggle_clear_pressed'), "EnvironmentEventsMixin.on_toggle_clear_pressed not inherited"
-        assert hasattr(app, 'on_add_env_pressed'), "EnvironmentEventsMixin.on_add_env_pressed not inherited"
+        # Ultra-narrow: 1 env column + .narrow + compact shortcuts hidden
+        app_narrow = BubblewrapTUI(command=["bash"])
+        async with app_narrow.run_test(size=(64, 24)) as pilot:
+            await pilot.pause()
+            editor = app_narrow.query_one(ProfileEditorTabs)
+            assert editor.has_class("narrow")
+            assert editor.environment_tab.num_columns == 1
+            assert app_narrow.query_one(css(ids.QUICK_SHORTCUTS_SECTION)).has_class("hidden")
 
-    @pytest.mark.asyncio
-    async def test_overlay_mixin_handlers_registered(self):
-        """OverlayEventsMixin handlers should be accessible on BubblewrapTUI."""
-        app = BubblewrapTUI(command=["bash"])
+        # Medium-narrow (80 cols): 2 env columns + .narrow
+        app_mid = BubblewrapTUI(command=["bash"])
+        async with app_mid.run_test(size=(80, 30)) as pilot:
+            await pilot.pause()
+            editor = app_mid.query_one(ProfileEditorTabs)
+            assert editor.has_class("narrow")
+            assert editor.environment_tab.num_columns == 2
 
-        assert hasattr(app, 'on_add_overlay_pressed'), "OverlayEventsMixin.on_add_overlay_pressed not inherited"
-
-    @pytest.mark.asyncio
-    async def test_execute_mixin_handlers_registered(self):
-        """ExecuteEventsMixin handlers should be accessible on BubblewrapTUI."""
-        app = BubblewrapTUI(command=["bash"])
-
-        assert hasattr(app, 'on_execute_pressed'), "ExecuteEventsMixin.on_execute_pressed not inherited"
-        assert hasattr(app, 'on_cancel_pressed'), "ExecuteEventsMixin.on_cancel_pressed not inherited"
+        # Wide (160x45): 4 env columns, no .narrow, quick shortcuts visible
+        app_wide = BubblewrapTUI(command=["bash"])
+        async with app_wide.run_test(size=(160, 45)) as pilot:
+            await pilot.pause()
+            editor = app_wide.query_one(ProfileEditorTabs)
+            assert not editor.has_class("narrow")
+            assert editor.environment_tab.num_columns == 4
+            assert not app_wide.query_one(css(ids.QUICK_SHORTCUTS_SECTION)).has_class("hidden")
 
 
 class TestNetworkFilterSync:
@@ -459,18 +480,18 @@ class TestNetworkFilterSync:
     @pytest.mark.asyncio
     async def test_network_filter_lists_sync_on_profile_load(self):
         """Loading a config with network filter data should display it in widgets."""
-        from ui.widgets.network import FilterList, PortList, FilterModeRadio
+        from bui.tui.ui.widgets.network import FilterList, PortList, FilterModeRadio
 
         # Create config with network filter values
         config = SandboxConfig(command=["bash"])
         config.network.share_net = True
-        config._network_group.set("network_mode", "filter")
-        config._network_group.set("hostname_mode", "whitelist")
-        config._network_group.set("hostname_hosts", ["github.com", "npmjs.org"])
-        config._network_group.set("ip_mode", "blacklist")
-        config._network_group.set("ip_cidrs", ["10.0.0.0/8"])
-        config._network_group.set("expose_ports", [8080])
-        config._network_group.set("host_ports", [5432, 6379])
+        config.network.network_mode = "filter"
+        config.network.hostname_mode = "whitelist"
+        config.network.hostname_hosts = ["github.com", "npmjs.org"]
+        config.network.ip_mode = "blacklist"
+        config.network.ip_cidrs = ["10.0.0.0/8"]
+        config.network.expose_ports = [8080]
+        config.network.host_ports = [5432, 6379]
 
         app = BubblewrapTUI(command=["bash"], config=config)
         async with app.run_test() as pilot:
@@ -503,9 +524,8 @@ class TestNetworkFilterSync:
             assert ip_radio.mode == "blacklist"
 
 
-class TestStatusBarSequenceGuard:
-    """Status updates must be monotonic so a stale update can't clobber a newer
-    one (#94 defense-in-depth)."""
+class TestStatusBar:
+    """Status updates render cleanly into the status bar."""
 
     @pytest.mark.asyncio
     async def test_set_status_displays_message(self):
@@ -518,28 +538,15 @@ class TestStatusBarSequenceGuard:
             assert str(status.render()) == "hello world"
 
     @pytest.mark.asyncio
-    async def test_stale_update_does_not_overwrite_newer(self):
+    async def test_set_status_updates_to_latest_message(self):
         app = BubblewrapTUI(command=["bash"], config=SandboxConfig(command=["bash"]))
         async with app.run_test() as pilot:
             await pilot.pause()
             status = app.query_one(css(ids.STATUS_BAR), Static)
-            app._apply_status("newer", 5)
+            app._set_status("first")
+            app._set_status("second")
             await pilot.pause()
-            assert str(status.render()) == "newer"
-            # An out-of-order (stale) apply with a lower sequence must be ignored.
-            app._apply_status("stale", 3)
-            await pilot.pause()
-            assert str(status.render()) == "newer"
-
-    @pytest.mark.asyncio
-    async def test_set_status_sequence_is_monotonic(self):
-        app = BubblewrapTUI(command=["bash"], config=SandboxConfig(command=["bash"]))
-        async with app.run_test() as pilot:
-            await pilot.pause()
-            app._set_status("a")
-            first = app._status_seq
-            app._set_status("b")
-            assert app._status_seq == first + 1
+            assert str(status.render()) == "second"
 
 
 class TestProfileLoadEnvCheckboxes:
@@ -549,7 +556,7 @@ class TestProfileLoadEnvCheckboxes:
     @pytest.mark.asyncio
     async def test_unchecked_env_var_reflected_after_load(self):
         import os
-        from ui.widgets import EnvVarItem
+        from bui.tui.ui.widgets import EnvVarItem
 
         target = sorted(os.environ.keys())[0]
         app = BubblewrapTUI(command=["bash"])
@@ -578,7 +585,7 @@ class TestProfileLoadEnvCheckboxes:
     @pytest.mark.asyncio
     async def test_kept_env_var_stays_checked_after_load(self):
         import os
-        from ui.widgets import EnvVarItem
+        from bui.tui.ui.widgets import EnvVarItem
 
         target = sorted(os.environ.keys())[0]
         app = BubblewrapTUI(command=["bash"])
@@ -605,7 +612,7 @@ class TestSecurityWarningBanner:
 
     @pytest.mark.asyncio
     async def test_toggling_dev_mode_to_full_shows_warning(self):
-        from ui.widgets import DevModeCard
+        from bui.tui.ui.widgets import DevModeCard
 
         app = BubblewrapTUI(command=["bash"], config=SandboxConfig(command=["bash"]))
         async with app.run_test() as pilot:
@@ -650,12 +657,12 @@ class TestInputNewlineSanitization:
 
     @pytest.mark.asyncio
     async def test_overlay_dest_sanitized(self):
-        from ui.widgets import OverlayItem
+        from bui.tui.ui.widgets import OverlayItem
 
         app = BubblewrapTUI(command=["bash"], config=SandboxConfig(command=["bash"]))
         async with app.run_test() as pilot:
             await pilot.pause()
-            app._add_overlay()
+            app.editor.overlays_tab.add_overlay()
             await pilot.pause()
             item = app.query_one(OverlayItem)
             dest_input = item.query_one(".overlay-dest-input", Input)
@@ -666,12 +673,12 @@ class TestInputNewlineSanitization:
 
     @pytest.mark.asyncio
     async def test_overlay_source_sanitized(self):
-        from ui.widgets import OverlayItem
+        from bui.tui.ui.widgets import OverlayItem
 
         app = BubblewrapTUI(command=["bash"], config=SandboxConfig(command=["bash"]))
         async with app.run_test() as pilot:
             await pilot.pause()
-            app._add_overlay()
+            app.editor.overlays_tab.add_overlay()
             await pilot.pause()
             item = app.query_one(OverlayItem)
             # mode must allow source editing
@@ -684,8 +691,8 @@ class TestInputNewlineSanitization:
 
     @pytest.mark.asyncio
     async def test_add_env_dialog_strips_newlines(self):
-        from ui.widgets import AddEnvDialog
-        from ui.widgets.environment import EnvVarRow
+        from bui.tui.ui.widgets import AddEnvDialog
+        from bui.tui.ui.widgets.environment import EnvVarRow
 
         app = BubblewrapTUI(command=["bash"], config=SandboxConfig(command=["bash"]))
         async with app.run_test() as pilot:
@@ -699,3 +706,33 @@ class TestInputNewlineSanitization:
             await pilot.pause()
             pairs = dialog._get_env_pairs()
             assert pairs == [("FOO", "barbaz")]
+
+
+class TestSafeDefaultsTuiSync:
+    """Fresh TUI launch must sync widgets and visibility to safe defaults."""
+
+    @pytest.mark.asyncio
+    async def test_fresh_tui_syncs_unprivileged_uid_and_cleared_env(self):
+        from textual.containers import Container
+
+        app = BubblewrapTUI(command=["bash"])
+        async with app.run_test() as pilot:
+            await pilot.pause()
+
+            uid_input = app.query_one("#opt-uid", Input)
+            gid_input = app.query_one("#opt-gid", Input)
+            uid_box = app.query_one("#uid-gid-options", Container)
+            env_grid = app.query_one(css(ids.ENV_GRID_SCROLL))
+
+            assert app.config.user.unshare_user is True
+            assert uid_input.value == "1000"
+            assert gid_input.value == "1000"
+            assert not uid_box.has_class("hidden")
+            assert app.config.environment.clear_env is True
+            assert env_grid.has_class("hidden")
+            assert "PATH" in app.config.environment.custom_env_vars
+
+            # Syncing UI back to config must preserve 1000:1000 instead of resetting to 0:0
+            app._sync_config_from_ui()
+            assert app.config.user.uid == 1000
+            assert app.config.user.gid == 1000

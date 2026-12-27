@@ -7,10 +7,10 @@ import sys
 
 import pytest
 
-import cli
-from app import BubblewrapTUI
-from model import BoundDirectory
-from profiles import Profile
+from bui import cli
+from bui.tui.app import BubblewrapTUI
+from bui.core.model import BoundDirectory
+from bui.core.profiles import Profile
 
 
 @pytest.fixture
@@ -70,9 +70,7 @@ def executable_command(request, executable_files):
 @pytest.fixture
 def isolated_cli(tmp_path, monkeypatch):
     # Exercise parsing/loading/launch while keeping real installation state intact.
-    monkeypatch.setattr(cli, "cleanup_orphaned_sandboxes", lambda: None)
-    monkeypatch.setattr(cli, "check_for_updates", lambda version: None)
-    monkeypatch.setattr("virtual_files.tempfile.tempdir", str(tmp_path))
+    monkeypatch.setattr("bui.core.virtual_files.tempfile.tempdir", str(tmp_path))
 
 
 def run_cli(profile_path, command, monkeypatch, extra=()):
@@ -183,19 +181,26 @@ def test_executable_runs_without_implicit_sibling_access(
     profile.save(config)
     results = []
 
-    def run_without_terminal(cmd, seccomp_fd=None):
+    def run_without_terminal(cmd, seccomp_fd=None, extra_pass_fds=(), on_spawn=None):
+        pass_fds = tuple(
+            fd for fd in ((seccomp_fd,) if seccomp_fd is not None else ()) + extra_pass_fds
+            if fd is not None
+        )
         try:
             result = subprocess.run(
                 cmd, capture_output=True, text=True, timeout=15,
-                pass_fds=() if seccomp_fd is None else (seccomp_fd,),
+                pass_fds=pass_fds,
             )
             results.append(result)
             return result.returncode
         finally:
-            if seccomp_fd is not None:
-                os.close(seccomp_fd)
+            for fd in pass_fds:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
 
-    monkeypatch.setattr("command_execution._run_with_pty", run_without_terminal)
+    monkeypatch.setattr("bui.core.command_execution._run_with_pty", run_without_terminal)
     expected = "blocked" if grant == "none" else "allowed"
     code = run_cli(profile.path, [executable_command, expected], monkeypatch, extra)
     result = results[-1]

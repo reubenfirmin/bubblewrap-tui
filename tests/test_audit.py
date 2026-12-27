@@ -11,7 +11,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from net.audit import (
+from bui.core.net.audit import (
     AuditResult,
     _format_bytes,
     _is_private_ip,
@@ -265,7 +265,7 @@ class TestParsePcap:
 
         # Mock dpkt import to fail
         with patch.dict("sys.modules", {"dpkt": None}):
-            with patch("net.audit._parse_with_dpkt", side_effect=ImportError):
+            with patch("bui.core.net.audit._parse_with_dpkt", side_effect=ImportError):
                 result = parse_pcap(pcap_file)
                 # Should have parsed the packet via _parse_basic
                 assert "8.8.8.8" in result.dest_ips
@@ -306,13 +306,31 @@ class TestParseBasic:
         assert "93.184.216.34" in result.dest_ips
 
     def test_filters_private_ips(self, tmp_path):
-        """Doesn't count private IPs in dest_ips."""
+        """Doesn't count private IPs in public dest_ips, but tracks them in local_dest_ips (#171)."""
         pcap_file = tmp_path / "private.pcap"
         pcap_data = _create_minimal_pcap_with_ipv4_packet("192.168.1.1")
         pcap_file.write_bytes(pcap_data)
         result = _parse_basic(pcap_file)
         assert "192.168.1.1" not in result.dest_ips
         assert result.total_connections() == 0
+        assert result.local_dest_ips["192.168.1.1"] == 1
+        assert result.total_local_connections() == 1
+
+    def test_print_audit_summary_shows_local_traffic_and_skips_reverse_dns_by_default(self, capsys):
+        """Regression (#171): local/metadata traffic is reported prominently; reverse DNS is opt-in."""
+        from bui.core.net.audit import print_audit_summary
+
+        result = AuditResult()
+        result.local_dest_ips["169.254.169.254"] = 3
+        result.local_bytes_sent["169.254.169.254"] = 512
+
+        with patch("bui.core.net.audit._reverse_dns_lookup") as mock_rdns:
+            print_audit_summary(result)
+            mock_rdns.assert_not_called()
+
+        out = capsys.readouterr().out
+        assert "LOCAL / PRIVATE NETWORK TRAFFIC" in out
+        assert "169.254.169.254" in out
 
     def test_truncated_packet_header(self, tmp_path):
         """Handles truncated packet header gracefully."""
@@ -393,7 +411,7 @@ class TestParseDnsResponse:
         mock_dpkt.dns.DNS.return_value = mock_dns
 
         with patch.dict("sys.modules", {"dpkt": mock_dpkt}):
-            from net.audit import _parse_dns_response
+            from bui.core.net.audit import _parse_dns_response
 
             _parse_dns_response(b"mock_data", result)
 

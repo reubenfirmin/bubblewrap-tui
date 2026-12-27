@@ -12,9 +12,9 @@ import uuid
 
 import pytest
 
-from command_execution import execute_sandbox
-from profiles import Profile
-from virtual_files import create_virtual_files
+from bui.core.command_execution import execute_sandbox
+from bui.core.profiles import Profile
+from bui.core.virtual_files import create_virtual_files
 
 
 pytestmark = pytest.mark.skipif(
@@ -71,26 +71,33 @@ def test_offline_profile_blocks_host_listeners(
     def unexpected_pasta(*args, **kwargs):
         pytest.fail("A profile without active filters/audit must not launch pasta")
 
-    monkeypatch.setattr("net.execute_with_network_filter", unexpected_pasta)
-    monkeypatch.setattr("net.execute_with_audit", unexpected_pasta)
+    monkeypatch.setattr("bui.core.net.execute_with_pasta", unexpected_pasta)
+    monkeypatch.setattr("bui.core.net.execute_with_audit", unexpected_pasta)
 
     results = []
 
-    def run_without_terminal(cmd, seccomp_fd=None):
+    def run_without_terminal(cmd, seccomp_fd=None, extra_pass_fds=(), on_spawn=None):
         # Exercise real dispatch, argument generation, virtual files and seccomp;
         # replace only terminal transport to bound execution time and capture output.
+        pass_fds = tuple(
+            fd for fd in ((seccomp_fd,) if seccomp_fd is not None else ()) + extra_pass_fds
+            if fd is not None
+        )
         try:
             result = subprocess.run(
                 cmd, capture_output=True, text=True, timeout=15,
-                pass_fds=() if seccomp_fd is None else (seccomp_fd,),
+                pass_fds=pass_fds,
             )
             results.append(result)
             return result.returncode
         finally:
-            if seccomp_fd is not None:
-                os.close(seccomp_fd)
+            for fd in pass_fds:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
 
-    monkeypatch.setattr("command_execution._run_with_pty", run_without_terminal)
+    monkeypatch.setattr("bui.core.command_execution._run_with_pty", run_without_terminal)
     profile = Profile(tmp_path / "network.json")
 
     # Positive and negative controls run identical socket code through bwrap.
@@ -117,15 +124,93 @@ print("CONNECTED" if connected else "ISOLATED", flush=True)
 
         # Keep all generated files in pytest's disposable directory.
         with monkeypatch.context() as scoped:
-            scoped.setattr("virtual_files.tempfile.tempdir", str(tmp_path))
+            scoped.setattr("bui.core.virtual_files.tempfile.tempdir", str(tmp_path))
             vfiles = create_virtual_files(loaded)
         with pytest.raises(SystemExit) as exc:
             execute_sandbox(
                 loaded, vfiles.get_file_map(), lambda cfg, files: cfg.build_command(files),
-                None, [], None,
+                None, [],
             )
         result = results[-1]
         assert exc.value.code == 0, result.stdout + result.stderr
         assert ("CONNECTED" if share_net else "ISOLATED") in result.stdout
 
     host_control()
+
+
+def test_pasta_scoped_auto_binds_after_host_port_released(tmp_path):
+    """Host holds port -> pasta -t 127.0.0.1/<port>,auto launches cleanly -> host frees port -> sandbox binds -> host connects (#183)."""
+    import shutil
+    import sys
+    import time
+
+    from bui.core.model.network_filter import NetworkFilter, NetworkMode, PortForwarding
+    from bui.core.net.pasta_args import generate_pasta_args, pasta_supports_scoped_auto
+
+    if shutil.which("pasta") is None or not pasta_supports_scoped_auto():
+        pytest.skip("pasta with port-scoped ',auto' not installed")
+
+    blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    blocker.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    blocker.bind(("127.0.0.1", 0))
+    blocker.listen(4)
+    port = blocker.getsockname()[1]
+
+    trigger = tmp_path / "start_server"
+    ready = tmp_path / "server_ready"
+    server_code = f"""
+import pathlib, socket, time
+while not pathlib.Path({str(trigger)!r}).exists():
+    time.sleep(0.05)
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", {port}))
+srv.listen(4)
+pathlib.Path({str(ready)!r}).write_text("ok")
+conn, _ = srv.accept()
+with conn:
+    data = conn.recv(64)
+    conn.sendall(b"echo:" + data)
+srv.close()
+"""
+    nf = NetworkFilter(
+        mode=NetworkMode.FILTER,
+        port_forwarding=PortForwarding(expose_ports=[port]),
+    )
+    pasta_cmd = generate_pasta_args(nf, auto_expose=True) + ["--", sys.executable, "-c", server_code]
+    proc = subprocess.Popen(pasta_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        # Pasta must stay alive while the host still holds the port
+        time.sleep(0.5)
+        assert proc.poll() is None, proc.stderr.read().decode()
+
+        # Release the host blocker and start the sandbox listener
+        blocker.close()
+        trigger.write_text("go")
+
+        deadline = time.monotonic() + 5.0
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert ready.exists()
+
+        # Wait up to 4s for pasta's 1s scanner to bind 127.0.0.1:<port>
+        reply = b""
+        deadline = time.monotonic() + 4.0
+        while time.monotonic() < deadline:
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=1.0) as client:
+                    client.settimeout(1.0)
+                    client.sendall(b"hello")
+                    reply = client.recv(64)
+                    if reply:
+                        break
+            except OSError:
+                time.sleep(0.15)
+        assert reply == b"echo:hello"
+    finally:
+        blocker.close()
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()

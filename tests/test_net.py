@@ -4,14 +4,14 @@ from unittest.mock import patch, MagicMock
 
 import pytest
 
-from model.network_filter import (
+from bui.core.model.network_filter import (
     FilterMode,
     HostnameFilter,
     IPFilter,
     NetworkFilter,
     PortForwarding,
 )
-from net import (
+from bui.core.net import (
     HostnameResolutionError,
     check_pasta,
     generate_iptables_rules,
@@ -25,7 +25,7 @@ from net import (
     validate_cidr,
     validate_port,
 )
-from net.iptables import _overlaps_loopback_v4, _overlaps_loopback_v6
+from bui.core.net.iptables import _overlaps_loopback_v4, _overlaps_loopback_v6
 
 
 class TestCheckPasta:
@@ -204,7 +204,9 @@ class TestGenerateIptablesRules:
         assert any("-j DROP" in r and "-d" not in r for r in v4)
 
     def test_blacklist_does_not_add_drop_all(self):
-        """Blacklist mode doesn't add final DROP rule."""
+        """Blacklist mode blocks listed CIDRs without catch-all DROP; blocks external DNS/DoT when proxy/alias active."""
+        from bui.core.net.dns_forward import DNSForwarding
+
         nf = NetworkFilter(
             ip_filter=IPFilter(
                 mode=FilterMode.BLACKLIST,
@@ -212,9 +214,20 @@ class TestGenerateIptablesRules:
             ),
         )
         v4, v6 = generate_iptables_rules(nf)
-        # Should have DROP rule for the CIDR, but not catch-all DROP
-        drop_rules = [r for r in v4 if "-j DROP" in r]
-        assert all("-d" in r for r in drop_rules)
+        # No unconditional catch-all DROP
+        assert "iptables -A OUTPUT -j DROP" not in v4
+        assert "ip6tables -A OUTPUT -j DROP" not in v6
+        # Without DNS proxy or pasta DNS forwarding aliases, unmarked port 53 is not dropped
+        assert "iptables -A OUTPUT -p udp --dport 53 -m mark ! --mark 0x53 -j DROP" not in v4
+
+        # With pasta DNS forwarding aliases (standard runtime), external DNS (:53 without 0x53) and DoT (:853) ARE dropped (#167)
+        dns_fwd = DNSForwarding(servers=(("169.254.53.53", "127.0.0.53"), ("fd00::53", "::1")))
+        v4_fwd, v6_fwd = generate_iptables_rules(nf, dns_forwarding=dns_fwd)
+        assert "iptables -A OUTPUT -j DROP" not in v4_fwd
+        assert "iptables -A OUTPUT -p udp --dport 53 -m mark ! --mark 0x53 -j DROP" in v4_fwd
+        assert "iptables -A OUTPUT -p tcp --dport 53 -m mark ! --mark 0x53 -j DROP" in v4_fwd
+        assert "iptables -A OUTPUT -p tcp --dport 853 -j DROP" in v4_fwd
+        assert "ip6tables -A OUTPUT -p tcp --dport 853 -j DROP" in v6_fwd
 
     def test_whitelist_ip_adds_accept(self):
         """Whitelist IP adds ACCEPT rule."""
@@ -249,10 +262,8 @@ class TestGenerateIptablesRules:
         v4, v6 = generate_iptables_rules(nf)
         assert any("2001:db8::/32" in r for r in v6)
 
-    def test_hostname_filtering_uses_dns_proxy(self):
-        """Hostname filtering uses DNS proxy, not iptables IP rules."""
-        # With DNS proxy active, hostname filtering is handled at DNS layer
-        # so no IP-based iptables rules should be generated for hostnames
+    def test_hostname_filtering_uses_dns_proxy_and_dynamic_allowlist(self):
+        """Hostname whitelist enforces BUI_DNS_ALLOW + default-DROP (Option 1A, #167)."""
         nf = NetworkFilter(
             hostname_filter=HostnameFilter(
                 mode=FilterMode.WHITELIST,
@@ -260,11 +271,37 @@ class TestGenerateIptablesRules:
             ),
         )
         v4, v6 = generate_iptables_rules(nf)
-        # DNS proxy handles filtering, so no hostname IPs in iptables
-        # Only loopback/established rules should exist
+        # No static pre-resolved IP; uses dynamic BUI_DNS_ALLOW chain + default-DROP
         assert not any("93.184.216.34" in r for r in v4)
-        # Should have basic rules (loopback, DNS)
-        assert any("lo" in r for r in v4)
+        assert "iptables -A OUTPUT -j BUI_DNS_ALLOW" in v4
+        assert v4[-1] == "iptables -A OUTPUT -j DROP"
+        assert "ip6tables -A OUTPUT -j BUI_DNS_ALLOW" in v6
+        assert v6[-1] == "ip6tables -A OUTPUT -j DROP"
+
+    def test_empty_hostname_whitelist_fails_closed_even_with_forced_dns_proxy(self):
+        """Regression (#167): empty hostname whitelist must drop all egress even under live control."""
+        nf = NetworkFilter(
+            hostname_filter=HostnameFilter(mode=FilterMode.WHITELIST, hosts=[]),
+        )
+        v4, v6 = generate_iptables_rules(nf, force_dns_proxy=True)
+        assert v4[-1] == "iptables -A OUTPUT -j DROP"
+        assert v6[-1] == "ip6tables -A OUTPUT -j DROP"
+
+    def test_init_script_quotes_binary_paths_and_creates_custom_chains(self):
+        """Regression (#167): iptables paths with spaces/metacharacters are shell-quoted."""
+        nf = NetworkFilter(
+            hostname_filter=HostnameFilter(mode=FilterMode.WHITELIST, hosts=["example.com"]),
+        )
+        script = generate_init_script(
+            nf,
+            "/opt/my bin/iptables;id",
+            "/opt/my bin/ip6tables",
+            is_multicall=False,
+        )
+        assert "'/opt/my bin/iptables;id'" in script
+        assert "'/opt/my bin/ip6tables'" in script
+        assert "-N BUI_KILLSWITCH" in script
+        assert "-N BUI_DNS_ALLOW" in script
 
 
 class TestGenerateInitScript:
@@ -309,57 +346,138 @@ class TestGeneratePastaArgs:
     """Test generate_pasta_args function."""
 
     def test_basic_args(self):
-        """generate_pasta_args returns basic arguments for spawn mode."""
+        """generate_pasta_args returns basic arguments and disables pasta auto port-forwarding."""
         nf = NetworkFilter()
         args = generate_pasta_args(nf)
         assert args[0] == "pasta"
         assert "--config-net" in args
         assert "--quiet" in args
+        # Explicitly disable pasta gateway->host-loopback translation
+        ml_idx = args.index("--map-host-loopback")
+        assert args[ml_idx + 1] == "none"
         # Spawn mode doesn't use --netns
         assert "--netns" not in args
+        # Explicit 'none' overrides pasta's 'auto' defaults for all 4 directions
+        for flag in ("-t", "-u", "-T", "-U"):
+            idx = args.index(flag)
+            assert args[idx + 1] == "none"
 
     def test_port_forwarding(self):
-        """Port forwards are included with -t and -T flags."""
+        """Port forwards bind loopback by default, use port-scoped ,auto when supported, and support remapping."""
+        from bui.core.net.utils import ExposePortSpec
+
         nf = NetworkFilter(
             port_forwarding=PortForwarding(
-                expose_ports=[8080],
+                expose_ports=[8080, "18080:3000", "0.0.0.0:9000:9000"],
                 host_ports=[5432, 6379],
             ),
         )
-        args = generate_pasta_args(nf)
-        # Expose ports use -t
-        assert "-t" in args
-        assert "8080" in args
-        # Host ports use -T
-        assert "-T" in args
-        assert "5432" in args
-        assert "6379" in args
-
-    def test_port_forwarding_includes_loopback_flag(self):
-        """--host-lo-to-ns-lo is added when port forwards are configured."""
-        nf = NetworkFilter(
-            port_forwarding=PortForwarding(expose_ports=[8080]),
+        # Modern pasta (auto_expose=True): emits port-scoped ',auto' specs even if host port is busy
+        args_auto = generate_pasta_args(
+            nf,
+            auto_expose=True,
+            skip_expose_specs={ExposePortSpec(sandbox_port=8080, host_port=8080)},
         )
+        assert "-t" in args_auto
+        assert "127.0.0.1/8080,auto" in args_auto
+        assert "127.0.0.1/18080:3000,auto" in args_auto
+        assert "0.0.0.0/9000,auto" in args_auto
+        # Host ports use -T
+        assert "-T" in args_auto
+        assert "5432" in args_auto
+        assert "6379" in args_auto
+        # UDP directions still explicitly disabled
+        assert args_auto[args_auto.index("-u") + 1] == "none"
+        assert args_auto[args_auto.index("-U") + 1] == "none"
+
+        # Legacy pasta fallback (auto_expose=False): static specs, skipping busy host ports
+        args_legacy = generate_pasta_args(
+            nf,
+            auto_expose=False,
+            skip_expose_specs={ExposePortSpec(sandbox_port=8080, host_port=8080)},
+        )
+        assert "127.0.0.1/8080" not in args_legacy
+        assert "127.0.0.1/18080:3000" in args_legacy
+        assert "0.0.0.0/9000" in args_legacy
+
+        # If all ports are skipped on legacy pasta, fall back cleanly to '-t none'
+        nf_single = NetworkFilter(port_forwarding=PortForwarding(expose_ports=[8080]))
+        args_all_busy = generate_pasta_args(
+            nf_single,
+            auto_expose=False,
+            skip_expose_specs={ExposePortSpec(sandbox_port=8080, host_port=8080)},
+        )
+        assert args_all_busy[args_all_busy.index("-t") + 1] == "none"
+
+    def test_loopback_flag_included_in_non_audit_mode(self):
+        """--host-lo-to-ns-lo is always enabled in non-audit mode."""
+        nf = NetworkFilter()
         args = generate_pasta_args(nf)
         assert "--host-lo-to-ns-lo" in args
 
-    def test_no_loopback_flag_without_ports(self):
-        """--host-lo-to-ns-lo is not added when no port forwards."""
-        nf = NetworkFilter()
-        args = generate_pasta_args(nf)
+    def test_audit_mode_omits_loopback_flag_due_to_no_splice(self, tmp_path):
+        """--host-lo-to-ns-lo is incompatible with --no-splice in audit mode."""
+        from bui.core.model.network_filter import NetworkMode
+
+        nf = NetworkFilter(mode=NetworkMode.AUDIT)
+        args = generate_pasta_args(nf, pcap_path=tmp_path / "out.pcap")
+        assert "--no-splice" in args
         assert "--host-lo-to-ns-lo" not in args
 
-    def test_no_ports_no_T_flag(self):
-        """No -T flag when no ports configured."""
-        nf = NetworkFilter()
-        args = generate_pasta_args(nf)
-        assert "-T" not in args
+
+class TestExposePortSpecAndIptablesHardening:
+    """Tests for T20 expose-port parsing and iptables reply/mark rules."""
+
+    def test_parse_expose_port_spec_variants(self):
+        from bui.core.net import parse_expose_port_spec
+
+        s1 = parse_expose_port_spec(8080)
+        assert (s1.bind_addr, s1.host_port, s1.sandbox_port) == ("127.0.0.1", 8080, 8080)
+        assert s1.to_config_value() == 8080
+        assert s1.to_pasta_spec() == "127.0.0.1/8080"
+
+        s2 = parse_expose_port_spec("18080:5173")
+        assert (s2.bind_addr, s2.host_port, s2.sandbox_port) == ("127.0.0.1", 18080, 5173)
+        assert s2.to_config_value() == "18080:5173"
+        assert s2.to_pasta_spec() == "127.0.0.1/18080:5173"
+
+        s3 = parse_expose_port_spec("0.0.0.0:8080:3000")
+        assert (s3.bind_addr, s3.host_port, s3.sandbox_port) == ("0.0.0.0", 8080, 3000)
+        assert s3.to_config_value() == "0.0.0.0:8080:3000"
+        assert s3.to_pasta_spec() == "0.0.0.0/8080:3000"
+
+        s4 = parse_expose_port_spec("[::1]:8443:443")
+        assert (s4.bind_addr, s4.host_port, s4.sandbox_port) == ("::1", 8443, 443)
+        assert s4.to_config_value() == "[::1]:8443:443"
+        assert s4.to_pasta_spec() == "::1/8443:443"
+
+        for bad in (0, 70000, "", "abc", "999.1.1.1:80", "1:2:3:4", True):
+            with pytest.raises(ValueError):
+                parse_expose_port_spec(bad)  # type: ignore[arg-type]
+
+    def test_iptables_allows_established_replies_mark_and_host_ports_before_loopback_drop(self):
+        nf = NetworkFilter(
+            ip_filter=IPFilter(
+                mode=FilterMode.BLACKLIST,
+                cidrs=["127.0.0.0/8", "::1/128", "192.168.0.0/16"],
+            ),
+            port_forwarding=PortForwarding(expose_ports=[5173], host_ports=[5432]),
+        )
+        v4, v6 = generate_iptables_rules(nf)
+        est_idx = v4.index("iptables -A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT")
+        mark_idx = v4.index("iptables -A OUTPUT -m mark --mark 0x54 -j ACCEPT")
+        hport_idx = v4.index("iptables -A OUTPUT -o lo -p tcp --dport 5432 -j ACCEPT")
+        drop_lo_idx = v4.index("iptables -A OUTPUT -d 127.0.0.0/8 -j DROP")
+        assert est_idx < mark_idx < hport_idx < drop_lo_idx
+        assert "ip6tables -A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT" in v6
+        assert "ip6tables -A OUTPUT -m mark --mark 0x54 -j ACCEPT" in v6
+        assert "ip6tables -A OUTPUT -o lo -p tcp --dport 5432 -j ACCEPT" in v6
 
 
 class TestGetPastaStatus:
     """Test get_pasta_status function."""
 
-    @patch("net.pasta_install.check_pasta")
+    @patch("bui.core.net.pasta_install.check_pasta")
     def test_installed(self, mock_check):
         """Returns installed status when installed."""
         mock_check.return_value = True
@@ -367,8 +485,8 @@ class TestGetPastaStatus:
         assert installed is True
         assert "installed" in message
 
-    @patch("net.pasta_install.check_pasta")
-    @patch("net.pasta_install.get_install_instructions")
+    @patch("bui.core.net.pasta_install.check_pasta")
+    @patch("bui.core.net.pasta_install.get_install_instructions")
     def test_not_installed(self, mock_instructions, mock_check):
         """Returns install instructions when not installed."""
         mock_check.return_value = False

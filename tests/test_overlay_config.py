@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from model import OverlayConfig
+from bui.core.model import OverlayConfig
 
 
 class TestOverlayConfig:

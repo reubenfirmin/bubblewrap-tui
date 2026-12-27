@@ -1,0 +1,393 @@
+"""iptables rule generation for network filtering."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import ipaddress
+import logging
+import os
+import shlex
+import shutil
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from bui.core.model.network_filter import NetworkFilter
+    from bui.core.net.dns_forward import DNSForwarding
+
+logger = logging.getLogger(__name__)
+
+KILLSWITCH_CHAIN = "BUI_KILLSWITCH"
+DNS_ALLOW_CHAIN = "BUI_DNS_ALLOW"
+
+
+# Loopback networks for overlap detection
+IPV4_LOOPBACK = ipaddress.ip_network("127.0.0.0/8")
+IPV6_LOOPBACK = ipaddress.ip_network("::1/128")
+
+
+def _overlaps_loopback_v4(cidr: str) -> bool:
+    """Check if a CIDR overlaps with IPv4 loopback (127.0.0.0/8).
+
+    Args:
+        cidr: IP address or CIDR notation (e.g., "127.0.0.1", "127.0.0.0/24")
+
+    Returns:
+        True if the CIDR overlaps with loopback
+    """
+    try:
+        # Handle bare IP addresses by treating them as /32
+        if "/" not in cidr:
+            network = ipaddress.ip_network(f"{cidr}/32", strict=False)
+        else:
+            network = ipaddress.ip_network(cidr, strict=False)
+        return network.overlaps(IPV4_LOOPBACK)
+    except ValueError:
+        return False
+
+
+def _overlaps_loopback_v6(cidr: str) -> bool:
+    """Check if a CIDR overlaps with IPv6 loopback (::1/128).
+
+    Args:
+        cidr: IP address or CIDR notation (e.g., "::1", "::1/128")
+
+    Returns:
+        True if the CIDR overlaps with loopback
+    """
+    try:
+        # Handle bare IP addresses by treating them as /128
+        if "/" not in cidr:
+            network = ipaddress.ip_network(f"{cidr}/128", strict=False)
+        else:
+            network = ipaddress.ip_network(cidr, strict=False)
+        return network.overlaps(IPV6_LOOPBACK)
+    except ValueError:
+        return False
+
+
+def is_loopback_cidr(cidr: str) -> bool:
+    """Return True if ``cidr`` overlaps IPv4 (127.0.0.0/8) or IPv6 (::1/128) loopback."""
+    return _overlaps_loopback_v4(cidr) or _overlaps_loopback_v6(cidr)
+
+
+def find_iptables() -> tuple[str | None, str | None, bool]:
+    """Find iptables/ip6tables and determine if they're multi-call binaries.
+
+    Returns:
+        Tuple of (iptables_real_path, ip6tables_real_path, is_multicall).
+        Paths are resolved (following symlinks). is_multicall is True if
+        the binary is xtables-nft-multi or similar multi-call binary.
+    """
+
+    def resolve(name: str) -> str | None:
+        path = shutil.which(name)
+        if path is None:
+            return None
+        try:
+            return os.path.realpath(path)
+        except OSError:
+            return path
+
+    iptables = resolve("iptables")
+    ip6tables = resolve("ip6tables")
+
+    # Check if it's a multi-call binary (like xtables-nft-multi)
+    is_multicall = iptables is not None and "multi" in iptables
+
+    return (iptables, ip6tables, is_multicall)
+
+
+def check_iptables() -> bool:
+    """Check if iptables is available."""
+    iptables, _, _ = find_iptables()
+    return iptables is not None
+
+
+@dataclass
+class _FilterTargets:
+    """Validated IPv4/IPv6 allow and block targets collected from a NetworkFilter."""
+
+    v4_allow: list[str] = field(default_factory=list)
+    v6_allow: list[str] = field(default_factory=list)
+    v4_block: list[str] = field(default_factory=list)
+    v6_block: list[str] = field(default_factory=list)
+
+    @property
+    def blocks_loopback_v4(self) -> bool:
+        return any(_overlaps_loopback_v4(ip) for ip in self.v4_block)
+
+    @property
+    def blocks_loopback_v6(self) -> bool:
+        return any(_overlaps_loopback_v6(ip) for ip in self.v6_block)
+
+
+def _safe_ip(ip: str) -> str | None:
+    """Defense-in-depth validation before interpolating an IP/CIDR into shell commands."""
+    from bui.core.net.utils import validate_ip_for_shell
+
+    validated = validate_ip_for_shell(ip)
+    if validated is None:
+        logger.warning(f"Skipping invalid IP for iptables rule: {ip!r}")
+    return validated
+
+
+def _collect_filter_targets(nf: NetworkFilter, *, dns_proxy_active: bool) -> _FilterTargets:
+    """Resolve and partition allow/block IP targets for IPv4 and IPv6."""
+    from bui.core.model.network_filter import FilterMode
+    from bui.core.net.utils import is_ipv6, resolve_hostname
+
+    targets = _FilterTargets()
+
+    # When DNS proxy is active, it handles hostname filtering via DNS interception;
+    # only resolve hostnames into static iptables rules when DNS proxy is inactive.
+    hf = nf.hostname_filter
+    if hf.mode != FilterMode.OFF and not dns_proxy_active:
+        for host in hf.hosts:
+            ipv4s, ipv6s = resolve_hostname(host)
+            if hf.mode == FilterMode.WHITELIST:
+                targets.v4_allow.extend(ipv4s)
+                targets.v6_allow.extend(ipv6s)
+            else:
+                targets.v4_block.extend(ipv4s)
+                targets.v6_block.extend(ipv6s)
+
+    ipf = nf.ip_filter
+    if ipf.mode != FilterMode.OFF:
+        for cidr in ipf.cidrs:
+            if is_ipv6(cidr):
+                (targets.v6_allow if ipf.mode == FilterMode.WHITELIST else targets.v6_block).append(cidr)
+            else:
+                (targets.v4_allow if ipf.mode == FilterMode.WHITELIST else targets.v4_block).append(cidr)
+
+    return targets
+
+
+def _add_base_and_dns_rules(
+    v4_rules: list[str],
+    v6_rules: list[str],
+    nf: NetworkFilter,
+    dns_forwarding: "DNSForwarding | None",
+    *,
+    dns_proxy_active: bool,
+) -> None:
+    """Emit base loopback/conntrack/killswitch rules, DNS proxy/forwarding, and host ports."""
+    from bui.core.model.network_filter import FilterMode
+    from bui.core.net.utils import is_ipv6
+
+    # 1. Always allow loopback INPUT, check live kill switch, and allow replies
+    # to established connections. Allowing ESTABLISHED,RELATED on OUTPUT ensures
+    # replies from exposed sandbox servers survive loopback/RFC1918 blacklists
+    # while NEW sandbox-initiated connections stay blocked.
+    v4_rules.append("iptables -A INPUT -i lo -j ACCEPT")
+    v6_rules.append("ip6tables -A INPUT -i lo -j ACCEPT")
+    v4_rules.append(f"iptables -A OUTPUT -j {KILLSWITCH_CHAIN}")
+    v6_rules.append(f"ip6tables -A OUTPUT -j {KILLSWITCH_CHAIN}")
+    v4_rules.append("iptables -A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT")
+    v6_rules.append("ip6tables -A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT")
+
+    # Pasta translates just these DNS destinations to host resolvers. Permit
+    # UDP and TCP DNS before the blacklist, and reserve every other port on
+    # the alias so it cannot accidentally expose a host or LAN service.
+    # When dns_proxy_active is True, require SO_MARK 0x53 (which requires
+    # CAP_NET_ADMIN in pasta's userns and cannot be forged by sandboxed apps
+    # inside bwrap --unshare-user) so sandboxed code cannot bypass the proxy.
+    if dns_forwarding:
+        mark_clause = " -m mark --mark 0x53" if dns_proxy_active else ""
+        for address, _ in dns_forwarding.servers:
+            rules, tool = (v6_rules, "ip6tables") if is_ipv6(address) else (v4_rules, "iptables")
+            for protocol in ("udp", "tcp"):
+                rules.append(f"{tool} -A OUTPUT -d {address} -p {protocol} --dport 53{mark_clause} -j ACCEPT")
+            rules.append(f"{tool} -A OUTPUT -d {address} -j DROP")
+
+    # 2. Allow trusted live port-forwarder connections dialed by control_server.py
+    # (SO_MARK 0x54 requires CAP_NET_ADMIN in pasta's userns and cannot be forged
+    # by sandboxed processes inside bwrap --unshare-user).
+    v4_rules.append("iptables -A OUTPUT -m mark --mark 0x54 -j ACCEPT")
+    v6_rules.append("ip6tables -A OUTPUT -m mark --mark 0x54 -j ACCEPT")
+
+    # 2b. If DNS proxy is active, allow DNS traffic to loopback AND allow the proxy's
+    # own SO_MARK 0x53 upstream DNS queries before any blacklist/whitelist DROP rules.
+    if dns_proxy_active:
+        v4_rules.append("iptables -A OUTPUT -o lo -p udp --dport 53 -j ACCEPT")
+        v4_rules.append("iptables -A OUTPUT -o lo -p tcp --dport 53 -j ACCEPT")
+        v6_rules.append("ip6tables -A OUTPUT -o lo -p udp --dport 53 -j ACCEPT")
+        v6_rules.append("ip6tables -A OUTPUT -o lo -p tcp --dport 53 -j ACCEPT")
+        for rules, tool in ((v4_rules, "iptables"), (v6_rules, "ip6tables")):
+            for protocol in ("udp", "tcp"):
+                rules.append(
+                    f"{tool} -A OUTPUT -o lo -p {protocol} --sport 53 "
+                    "-m conntrack --ctstate ESTABLISHED -j ACCEPT"
+                )
+        for rules, tool in ((v4_rules, "iptables"), (v6_rules, "ip6tables")):
+            for protocol in ("udp", "tcp"):
+                rules.append(
+                    f"{tool} -A OUTPUT -p {protocol} --dport 53 -m mark --mark 0x53 -j ACCEPT"
+                )
+
+    # 2b-ii. Block direct external DNS (:53 without SO_MARK 0x53) and DNS-over-TLS/QUIC (:853)
+    # whenever a local DNS proxy, pasta DNS forwarding alias, or hostname filter is active.
+    if dns_proxy_active or bool(dns_forwarding and dns_forwarding.servers) or nf.hostname_filter.mode != FilterMode.OFF:
+        for rules, tool in ((v4_rules, "iptables"), (v6_rules, "ip6tables")):
+            for protocol in ("udp", "tcp"):
+                rules.append(f"{tool} -A OUTPUT -p {protocol} --dport 53 -m mark ! --mark 0x53 -j DROP")
+            for protocol in ("tcp", "udp"):
+                rules.append(f"{tool} -A OUTPUT -p {protocol} --dport 853 -j DROP")
+
+    # 2c. Allow explicitly configured host->sandbox forwarded ports (-T) on loopback
+    # even when 127.0.0.0/8 / ::1 are blacklisted.
+    for hport in nf.port_forwarding.host_ports:
+        if isinstance(hport, int) and 1 <= hport <= 65535:
+            v4_rules.append(f"iptables -A OUTPUT -o lo -p tcp --dport {hport} -j ACCEPT")
+            v6_rules.append(f"ip6tables -A OUTPUT -o lo -p tcp --dport {hport} -j ACCEPT")
+
+
+def _add_filter_policy_rules(
+    v4_rules: list[str],
+    v6_rules: list[str],
+    nf: NetworkFilter,
+    targets: _FilterTargets,
+    *,
+    dns_proxy_active: bool,
+) -> None:
+    """Emit blacklist DROP, remaining loopback OUTPUT, whitelist ACCEPT, and default DROP."""
+    from bui.core.model.network_filter import FilterMode
+
+    # 3. Blacklist DROP rules - MUST come before general loopback accept AND before
+    # BUI_DNS_ALLOW so DNS rebinding to private/loopback/metadata IPs is blocked.
+    for ip in targets.v4_block:
+        validated = _safe_ip(ip)
+        if validated:
+            v4_rules.append(f"iptables -A OUTPUT -d {validated} -j DROP")
+    for ip in targets.v6_block:
+        validated = _safe_ip(ip)
+        if validated:
+            v6_rules.append(f"ip6tables -A OUTPUT -d {validated} -j DROP")
+
+    # 4. Allow remaining loopback OUTPUT (only if not blocking loopback entirely)
+    if not targets.blocks_loopback_v4:
+        v4_rules.append("iptables -A OUTPUT -o lo -j ACCEPT")
+    if not targets.blocks_loopback_v6:
+        v6_rules.append("ip6tables -A OUTPUT -o lo -j ACCEPT")
+
+    # 5. Whitelist ACCEPT rules (static CIDRs and dynamic DNS-proxy allowlist)
+    for ip in targets.v4_allow:
+        validated = _safe_ip(ip)
+        if validated:
+            v4_rules.append(f"iptables -A OUTPUT -d {validated} -j ACCEPT")
+    for ip in targets.v6_allow:
+        validated = _safe_ip(ip)
+        if validated:
+            v6_rules.append(f"ip6tables -A OUTPUT -d {validated} -j ACCEPT")
+
+    hostname_whitelist_active = nf.hostname_filter.mode == FilterMode.WHITELIST
+    if hostname_whitelist_active and dns_proxy_active:
+        v4_rules.append(f"iptables -A OUTPUT -j {DNS_ALLOW_CHAIN}")
+        v6_rules.append(f"ip6tables -A OUTPUT -j {DNS_ALLOW_CHAIN}")
+
+    # 6. Default-DROP when IP whitelist OR hostname whitelist is active.
+    if nf.ip_filter.mode == FilterMode.WHITELIST or hostname_whitelist_active:
+        v4_rules.append("iptables -A OUTPUT -j DROP")
+        v6_rules.append("ip6tables -A OUTPUT -j DROP")
+
+
+def generate_iptables_rules(
+    nf: NetworkFilter,
+    dns_forwarding: "DNSForwarding | None" = None,
+    *,
+    force_dns_proxy: bool = False,
+) -> tuple[list[str], list[str]]:
+    """Generate iptables and ip6tables commands from filter config.
+
+    Rule ordering:
+        1. Loopback INPUT, live kill switch, conntrack ESTABLISHED/RELATED
+        2. DNS forwarding/proxy rules, port-forwarder mark, host-forwarded ports
+        3. Blacklist DROP rules (including loopback if configured)
+        4. Remaining loopback OUTPUT (only if not blocking loopback)
+        5. Whitelist ACCEPT rules & dynamic BUI_DNS_ALLOW jump
+        6. Final default DROP (if IP or hostname whitelist mode is active)
+
+    Returns:
+        Tuple of (iptables_rules, ip6tables_rules) as command strings.
+    """
+    from bui.core.net.dns_proxy import needs_dns_proxy
+
+    v4_rules: list[str] = []
+    v6_rules: list[str] = []
+    dns_proxy_active = force_dns_proxy or needs_dns_proxy(nf.hostname_filter)
+    targets = _collect_filter_targets(nf, dns_proxy_active=dns_proxy_active)
+
+    _add_base_and_dns_rules(v4_rules, v6_rules, nf, dns_forwarding, dns_proxy_active=dns_proxy_active)
+    _add_filter_policy_rules(v4_rules, v6_rules, nf, targets, dns_proxy_active=dns_proxy_active)
+
+    return (v4_rules, v6_rules)
+
+
+def _format_tool_cmd(binary_path: str, subcommand: str | None) -> str:
+    quoted = shlex.quote(binary_path)
+    return f"{quoted} {subcommand}" if subcommand else quoted
+
+
+def _render_rule_line(rule: str, tool_name: str, tool_cmd: str) -> str:
+    prefix = f"{tool_name} "
+    if rule.startswith(prefix):
+        return f"{tool_cmd} {rule[len(prefix):]}"
+    return rule
+
+
+def generate_init_script(
+    nf: NetworkFilter,
+    iptables_path: str,
+    ip6tables_path: str | None,
+    is_multicall: bool,
+    dns_forwarding: "DNSForwarding | None" = None,
+    *,
+    force_dns_proxy: bool = False,
+) -> str:
+    """Generate an init script that sets up iptables rules.
+
+    This script is run inside the sandbox before the user command
+    to set up network filtering rules.
+
+    Args:
+        nf: NetworkFilter configuration
+        iptables_path: Resolved path to iptables binary
+        ip6tables_path: Resolved path to ip6tables binary (may be None)
+        is_multicall: True if the binary is a multi-call binary (like xtables-nft-multi)
+
+    Returns:
+        Shell script content as a string.
+    """
+    v4_rules, v6_rules = generate_iptables_rules(
+        nf,
+        dns_forwarding,
+        force_dns_proxy=force_dns_proxy,
+    )
+
+    lines: list[str] = []
+
+    # For multi-call binaries (xtables-nft-multi), invoke as: '/path/to/binary' iptables <args>
+    # Always shell-quote binary paths so spaces/metacharacters cannot inject shell syntax.
+    if is_multicall:
+        v4_cmd = _format_tool_cmd(iptables_path, "iptables")
+        v6_cmd = _format_tool_cmd(ip6tables_path, "ip6tables") if ip6tables_path else None
+    else:
+        v4_cmd = _format_tool_cmd(iptables_path, None)
+        v6_cmd = _format_tool_cmd(ip6tables_path, None) if ip6tables_path else None
+
+    def _emit_family(label: str, tool_name: str, tool_cmd: str, rules: list[str]) -> None:
+        lines.append(f"# {label} rules")
+        lines.append(f"{tool_cmd} -N {KILLSWITCH_CHAIN} 2>/dev/null || true")
+        lines.append(f"{tool_cmd} -F {KILLSWITCH_CHAIN}")
+        if force_dns_proxy or any(DNS_ALLOW_CHAIN in r for r in rules):
+            lines.append(f"{tool_cmd} -N {DNS_ALLOW_CHAIN} 2>/dev/null || true")
+            lines.append(f"{tool_cmd} -F {DNS_ALLOW_CHAIN}")
+        for rule in rules:
+            lines.append(_render_rule_line(rule, tool_name, tool_cmd))
+        lines.append("")
+
+    _emit_family("IPv4", "iptables", v4_cmd, v4_rules)
+
+    if v6_cmd and v6_rules:
+        _emit_family("IPv6", "ip6tables", v6_cmd, v6_rules)
+
+    return "\n".join(lines)

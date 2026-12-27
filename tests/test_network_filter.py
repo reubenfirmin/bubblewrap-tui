@@ -2,7 +2,7 @@
 
 import pytest
 
-from model.network_filter import (
+from bui.core.model.network_filter import (
     FilterMode,
     HostnameFilter,
     IPFilter,

@@ -11,9 +11,9 @@ from pathlib import Path
 
 import pytest
 
-from net.dns_forward import read_dns_forwarding
-from net.filtering import create_wrapper_script, validate_filtering_requirements
-from net.pasta_args import generate_pasta_args
+from bui.core.net.dns_forward import read_dns_forwarding
+from bui.core.net.filtering import create_wrapper_script, validate_filtering_requirements
+from bui.core.net.pasta_args import generate_pasta_args
 
 
 pytestmark = pytest.mark.skipif(

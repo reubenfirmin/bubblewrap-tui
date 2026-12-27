@@ -7,8 +7,8 @@ from unittest.mock import patch
 
 import pytest
 
-from model import SandboxConfig
-from virtual_files import VirtualFile, VirtualFileManager, create_virtual_files
+from bui.core.model import SandboxConfig
+from bui.core.virtual_files import VirtualFile, VirtualFileManager, create_virtual_files
 
 
 class TestVirtualFile:
@@ -140,7 +140,8 @@ class TestCreateVirtualFiles:
         config = SandboxConfig(command=["bash"])
         config.user.synthetic_passwd = False
         # This test isolates user files from the independent seccomp output.
-        config._isolation_group.set("enable_seccomp", False)
+        config.namespace.enable_seccomp = False
+        config.namespace.seccomp_strict = False
 
         manager = create_virtual_files(config)
 
@@ -209,6 +210,41 @@ class TestCreateVirtualFiles:
         assert "gid" in str(exc_info.value)
         assert "testuser" in str(exc_info.value)
 
+    def test_seccomp_fails_closed_when_unavailable_and_cleans_up(self):
+        """Regression (#168): enabled seccomp raises SeccompError when libseccomp is unavailable."""
+        from bui.core.seccomp_filter import SeccompError
+
+        config = SandboxConfig(command=["bash"])
+        config.namespace.enable_seccomp = True
+        config.namespace.seccomp_strict = True
+
+        with patch("bui.core.seccomp_filter.check_seccomp", return_value=False):
+            with pytest.raises(SeccompError, match="libseccomp"):
+                create_virtual_files(config)
+
+    def test_seccomp_exempts_chroot_only_when_disable_userns_false(self):
+        """Regression (#168): chroot is blocked when disable_userns=True, exempted when False (Chromium sandbox)."""
+        captured: list[list[str]] = []
+
+        def fake_gen(blocked=None):
+            captured.append(list(blocked or []))
+            return b"BPF"
+
+        with patch("bui.core.seccomp_filter.check_seccomp", return_value=True), \
+             patch("bui.core.seccomp_filter.generate_seccomp_filter", side_effect=fake_gen):
+            cfg_strict = SandboxConfig(command=["bash"])
+            cfg_strict.namespace.disable_userns = True
+            m1 = create_virtual_files(cfg_strict)
+            m1.cleanup()
+
+            cfg_browser = SandboxConfig(command=["chrome"])
+            cfg_browser.namespace.disable_userns = False
+            m2 = create_virtual_files(cfg_browser)
+            m2.cleanup()
+
+        assert "chroot" in captured[0]
+        assert "chroot" not in captured[1]
+
 
 class TestVirtualFileManagerCleanup:
     """Tests for temp directory cleanup on failure."""
@@ -222,7 +258,7 @@ class TestVirtualFileManagerCleanup:
         assert os.path.isdir(tmp_dir)
 
         # Mock write_file_atomic to raise OSError
-        with patch("virtual_files.write_file_atomic", side_effect=OSError("Disk full")):
+        with patch("bui.core.virtual_files.write_file_atomic", side_effect=OSError("Disk full")):
             with pytest.raises(OSError):
                 manager.add_file("content", "/etc/passwd", "Test")
 
@@ -233,6 +269,20 @@ class TestVirtualFileManagerCleanup:
         """OSError is re-raised after cleanup."""
         manager = VirtualFileManager()
 
-        with patch("virtual_files.write_file_atomic", side_effect=OSError("Permission denied")):
+        with patch("bui.core.virtual_files.write_file_atomic", side_effect=OSError("Permission denied")):
             with pytest.raises(OSError, match="Permission denied"):
                 manager.add_file("content", "/etc/passwd", "Test")
+
+    def test_add_binary_file_is_atomic_readonly_and_exclusive(self):
+        """add_binary_file uses O_CREAT|O_EXCL mode 0o444 and cleans up on collision."""
+        manager = VirtualFileManager()
+        try:
+            path = Path(manager.add_binary_file(b"\x01\x02\x03", "/seccomp.bpf", "BPF"))
+            assert path.read_bytes() == b"\x01\x02\x03"
+            assert (path.stat().st_mode & 0o777) == 0o444
+
+            with pytest.raises(FileExistsError):
+                manager.add_binary_file(b"\x04", "/seccomp.bpf", "Duplicate")
+            assert not os.path.exists(manager.tmp_dir)
+        finally:
+            manager.cleanup()

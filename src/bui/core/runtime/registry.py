@@ -1,0 +1,312 @@
+"""Runtime registry tracking active sandbox instances under ``$XDG_RUNTIME_DIR/bui/running/``."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from bui.core.detection import RuntimeDirError, get_runtime_dir
+from bui.core.fileutils import (
+    atomic_write_json,
+    ensure_private_dir,
+    get_private_runtime_fallback_dir,
+    utc_now_iso,
+)
+
+_now_iso = utc_now_iso
+_atomic_write_json = atomic_write_json
+
+_INSTANCE_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+_SCOPE_UNIT_RE = re.compile(r"^bui-[a-zA-Z0-9_-]+\.scope$")
+
+
+def is_valid_instance_id(instance_id: str) -> bool:
+    """Return True if ``instance_id`` is a safe single-component identifier."""
+    return isinstance(instance_id, str) and bool(_INSTANCE_ID_RE.match(instance_id))
+
+
+def is_valid_scope_unit(unit: str | None) -> bool:
+    """Return True if ``unit`` matches ``^bui-[a-zA-Z0-9_-]+\\.scope$``."""
+    return isinstance(unit, str) and bool(_SCOPE_UNIT_RE.match(unit))
+
+
+def _validate_optional_path(value: Any, field_name: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} must be a string")
+    if "\x00" in value or "\n" in value or "\r" in value:
+        raise ValueError(f"Invalid control character in {field_name}")
+    parts = Path(value).parts
+    if ".." in parts:
+        raise ValueError(f"Path traversal rejected in {field_name}: {value!r}")
+    return value
+
+
+def read_pid_starttime(pid: int, *, proc_root: Path = Path("/proc")) -> int | None:
+    """Read Linux ``/proc/<pid>/stat`` field 22 (``starttime`` in clock ticks)."""
+    if pid <= 0:
+        return None
+    stat_path = proc_root / str(pid) / "stat"
+    try:
+        stat_text = stat_path.read_text()
+    except OSError:
+        return None
+    rparen = stat_text.rfind(")")
+    if rparen == -1:
+        return None
+    fields = stat_text[rparen + 2 :].split()
+    # After comm: fields[0] = state (field 3), so field 22 (starttime) is index 19.
+    if len(fields) > 19 and fields[19].isdigit():
+        return int(fields[19])
+    return None
+
+
+def get_running_dir(running_dir: Path | None = None) -> Path:
+    """Return the runtime registry directory (user-owned, non-symlink, mode ``0o700``)."""
+    if running_dir is not None:
+        return ensure_private_dir(running_dir)
+
+    try:
+        bui_rt = ensure_private_dir(get_runtime_dir() / "bui")
+        return ensure_private_dir(bui_rt / "running")
+    except (RuntimeDirError, OSError, PermissionError):
+        return get_private_runtime_fallback_dir("running")
+
+
+@dataclass
+class RunningInstance:
+    """Metadata for a single active sandbox invocation."""
+
+    instance_id: str
+    compartment: str | None
+    command: list[str]
+    root_pid: int
+    started_at: str = field(default_factory=_now_iso)
+    child_pid: int | None = None
+    root_pid_starttime: int | None = None
+    child_pid_starttime: int | None = None
+    systemd_unit: str | None = None
+    cgroup_path: str | None = None
+    detached: bool = False
+    bound_dirs: list[dict[str, Any]] = field(default_factory=list)
+    network_mode: str = "off"
+    dbus_proxy_socket: str | None = None
+    net_control_socket: str | None = None
+    namespaces: dict[str, int] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if not is_valid_instance_id(self.instance_id):
+            raise ValueError(f"Invalid runtime instance_id: {self.instance_id!r}")
+        if self.systemd_unit is not None and not is_valid_scope_unit(self.systemd_unit):
+            raise ValueError(f"Invalid systemd scope unit name: {self.systemd_unit!r}")
+        self.cgroup_path = _validate_optional_path(self.cgroup_path, "cgroup_path")
+        self.dbus_proxy_socket = _validate_optional_path(self.dbus_proxy_socket, "dbus_proxy_socket")
+        self.net_control_socket = _validate_optional_path(self.net_control_socket, "net_control_socket")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": 1,
+            "instance_id": self.instance_id,
+            "compartment": self.compartment,
+            "command": list(self.command),
+            "root_pid": self.root_pid,
+            "child_pid": self.child_pid,
+            "root_pid_starttime": self.root_pid_starttime,
+            "child_pid_starttime": self.child_pid_starttime,
+            "systemd_unit": self.systemd_unit,
+            "cgroup_path": self.cgroup_path,
+            "started_at": self.started_at,
+            "detached": self.detached,
+            "bound_dirs": list(self.bound_dirs),
+            "network_mode": self.network_mode,
+            "dbus_proxy_socket": self.dbus_proxy_socket,
+            "net_control_socket": self.net_control_socket,
+            "namespaces": dict(self.namespaces),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> RunningInstance:
+        if not isinstance(data, dict):
+            raise ValueError("Runtime instance metadata must be a JSON object")
+        return cls(
+            instance_id=str(data["instance_id"]),
+            compartment=data.get("compartment"),
+            command=[str(c) for c in data.get("command", [])],
+            root_pid=int(data["root_pid"]),
+            child_pid=int(data["child_pid"]) if data.get("child_pid") is not None else None,
+            root_pid_starttime=(
+                int(data["root_pid_starttime"]) if data.get("root_pid_starttime") is not None else None
+            ),
+            child_pid_starttime=(
+                int(data["child_pid_starttime"]) if data.get("child_pid_starttime") is not None else None
+            ),
+            systemd_unit=data.get("systemd_unit"),
+            cgroup_path=data.get("cgroup_path"),
+            started_at=str(data.get("started_at") or _now_iso()),
+            detached=bool(data.get("detached", False)),
+            bound_dirs=list(data.get("bound_dirs", [])),
+            network_mode=str(data.get("network_mode", "off")),
+            dbus_proxy_socket=data.get("dbus_proxy_socket"),
+            net_control_socket=data.get("net_control_socket"),
+            namespaces={str(k): int(v) for k, v in (data.get("namespaces") or {}).items()},
+        )
+
+
+def register_running_instance(
+    instance: RunningInstance,
+    *,
+    running_dir: Path | None = None,
+) -> Path:
+    """Write a running instance record to ``<running_dir>/<instance_id>.json``."""
+    target = get_running_dir(running_dir) / f"{instance.instance_id}.json"
+    _atomic_write_json(target, instance.to_dict())
+    return target
+
+
+def update_running_instance(
+    instance: RunningInstance,
+    *,
+    running_dir: Path | None = None,
+) -> Path:
+    """Update an existing running instance record atomically."""
+    return register_running_instance(instance, running_dir=running_dir)
+
+
+def unregister_running_instance(
+    instance_id: str,
+    *,
+    running_dir: Path | None = None,
+) -> None:
+    """Remove a running instance record if present."""
+    if not is_valid_instance_id(instance_id):
+        return
+    rdir = get_running_dir(running_dir)
+    fwd_sock = rdir / f"{instance_id}.fwd.sock"
+    if fwd_sock.exists():
+        try:
+            from bui.core.net.port_forwarder import PortForwardError, stop_instance_forwarder
+
+            stop_instance_forwarder(instance_id, running_dir=rdir)
+        except (PortForwardError, OSError):
+            fwd_sock.unlink(missing_ok=True)
+    (rdir / f"{instance_id}.json").unlink(missing_ok=True)
+    (rdir / f"{instance_id}.net.sock").unlink(missing_ok=True)
+
+
+def _is_pid_alive(
+    pid: int,
+    proc_root: Path = Path("/proc"),
+    *,
+    expected_starttime: int | None = None,
+) -> bool:
+    """Return True if ``pid`` exists, is not a zombie, and matches ``expected_starttime``."""
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        # Process exists, owned by another user (cannot be ours if starttime expected)
+        if expected_starttime is not None:
+            return False
+        return True
+
+    stat_path = proc_root / str(pid) / "stat"
+    try:
+        stat_text = stat_path.read_text()
+        rparen = stat_text.rfind(")")
+        if rparen != -1:
+            fields = stat_text[rparen + 2 :].split()
+            if fields and fields[0] == "Z":
+                return False
+            if expected_starttime is not None:
+                if len(fields) <= 19 or not fields[19].isdigit():
+                    return False
+                if int(fields[19]) != expected_starttime:
+                    return False
+    except OSError:
+        return False
+
+    return True
+
+
+def is_instance_alive(
+    instance: RunningInstance,
+    *,
+    proc_root: Path = Path("/proc"),
+) -> bool:
+    """Check whether a registered sandbox instance still has live processes."""
+    # Prefer cgroup v2 membership when available (authoritative across sessions/PID ns)
+    if instance.cgroup_path:
+        cgroup_dir = Path(instance.cgroup_path)
+        procs_file = cgroup_dir / "cgroup.procs"
+        if not cgroup_dir.exists():
+            return False
+        try:
+            pids = [int(p) for p in procs_file.read_text().split() if p.strip().isdigit()]
+            return len(pids) > 0
+        except OSError:
+            return False
+
+    # Fallback: check recorded host PIDs with starttime anti-reuse guard
+    if instance.child_pid is not None and _is_pid_alive(
+        instance.child_pid,
+        proc_root=proc_root,
+        expected_starttime=instance.child_pid_starttime,
+    ):
+        return True
+    return _is_pid_alive(
+        instance.root_pid,
+        proc_root=proc_root,
+        expected_starttime=instance.root_pid_starttime,
+    )
+
+
+def list_running_instances(
+    *,
+    prune_stale: bool = True,
+    running_dir: Path | None = None,
+    proc_root: Path = Path("/proc"),
+) -> list[RunningInstance]:
+    """List live running sandbox instances, optionally pruning dead/corrupt records."""
+    rdir = get_running_dir(running_dir)
+    if not rdir.exists():
+        return []
+
+    live: list[RunningInstance] = []
+    for entry in sorted(rdir.glob("*.json")):
+        try:
+            data = json.loads(entry.read_text())
+            inst = RunningInstance.from_dict(data)
+        except (OSError, ValueError, KeyError):
+            if prune_stale:
+                entry.unlink(missing_ok=True)
+            continue
+
+        if is_instance_alive(inst, proc_root=proc_root):
+            live.append(inst)
+        elif prune_stale:
+            entry.unlink(missing_ok=True)
+
+    live.sort(key=lambda i: (i.started_at, i.instance_id))
+    return live
+
+
+def get_running_instances_for(
+    target: str,
+    *,
+    prune_stale: bool = True,
+    running_dir: Path | None = None,
+) -> list[RunningInstance]:
+    """Find running instances matching an exact ``instance_id`` or ``compartment`` name."""
+    instances = list_running_instances(prune_stale=prune_stale, running_dir=running_dir)
+    exact = [i for i in instances if i.instance_id == target]
+    if exact:
+        return exact
+    return [i for i in instances if i.compartment == target]

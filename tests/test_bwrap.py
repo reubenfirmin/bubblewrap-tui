@@ -9,8 +9,8 @@ from unittest.mock import patch
 
 import pytest
 
-from bwrap import BubblewrapSerializer
-from model import (
+from bui.core.bwrap import BubblewrapSerializer
+from bui.core.model import (
     BoundDirectory,
     OverlayConfig,
     SandboxConfig,
@@ -39,10 +39,11 @@ def make_config(
         drop_caps=drop_caps or set(),
     )
 
-    # Apply filesystem settings
+    # Apply VFS / system_paths settings
     if filesystem:
         for key, value in filesystem.items():
-            setattr(config.filesystem, key, value)
+            target = config.vfs if key in ("dev_mode", "mount_proc", "mount_tmp", "mount_shm", "tmpfs_size") else config.system_paths
+            setattr(target, key, value)
 
     # Apply network settings
     if network:
@@ -163,7 +164,7 @@ class TestFilesystemBinds:
     @patch("pathlib.Path.exists", return_value=True)
     def test_system_binds_when_paths_exist(self, mock_exists):
         """System binds are added via bound_dirs (Quick Shortcuts flow)."""
-        from model import BoundDirectory
+        from bui.core.model import BoundDirectory
         # Quick shortcuts now work through bound_dirs, not config.filesystem values
         config = make_config()
         config.bound_dirs.append(BoundDirectory(path=Path("/usr"), readonly=True))
@@ -192,7 +193,7 @@ class TestNetworkIsolation:
         assert "--share-net" in args
         assert "--unshare-net" not in args
 
-    @patch("detection.find_dns_paths")
+    @patch("bui.core.detection.find_dns_paths")
     def test_bind_resolv_conf(self, mock_dns):
         """bind_resolv_conf binds DNS paths."""
         mock_dns.return_value = ["/etc/resolv.conf", "/run/systemd/resolve"]
@@ -201,7 +202,7 @@ class TestNetworkIsolation:
         # Should bind the DNS paths
         assert "/etc/resolv.conf" in args or "/run/systemd/resolve" in args
 
-    @patch("detection.find_ssl_cert_paths")
+    @patch("bui.core.detection.find_ssl_cert_paths")
     def test_bind_ssl_certs(self, mock_certs):
         """bind_ssl_certs binds SSL cert paths."""
         mock_certs.return_value = ["/etc/ssl/certs"]
@@ -404,12 +405,40 @@ class TestOverlays:
 class TestCapabilities:
     """Test capability drop arguments."""
 
+    def test_always_drops_all_capabilities_by_default(self, minimal_config):
+        """Regression (#163): --cap-drop ALL is always emitted."""
+        args = BubblewrapSerializer(minimal_config).serialize()
+        cap_drop_indices = [i for i, x in enumerate(args) if x == "--cap-drop"]
+        dropped_caps = {args[i + 1] for i in cap_drop_indices}
+        assert "ALL" in dropped_caps
+
+    def test_sandbox_config_and_tui_safe_defaults(self, monkeypatch):
+        """Regression (#163): SandboxConfig and BubblewrapTUI start with safe isolation defaults."""
+        from bui.tui.app import BubblewrapTUI
+
+        monkeypatch.setenv("BUI_TEST_SECRET_TOKEN", "super-secret")
+        monkeypatch.setenv("TERM", "xterm-256color")
+
+        cfg = SandboxConfig(command=["bash"])
+        assert cfg.user.unshare_user is True
+        assert cfg.user.uid == 1000
+        assert cfg.user.gid == 1000
+        assert cfg.namespace.disable_userns is True
+        assert cfg.namespace.seccomp_strict is True
+        assert cfg.environment.clear_env is True
+        assert cfg.process.protect_git is True
+
+        app = BubblewrapTUI(command=["bash"])
+        assert "BUI_TEST_SECRET_TOKEN" not in app.config.environment.keep_env_vars
+        assert "TERM" in app.config.environment.keep_env_vars
+
     def test_drop_caps(self):
         """Dropping capabilities produces --cap-drop."""
         config = make_config(drop_caps={"CAP_NET_RAW", "CAP_SYS_ADMIN"})
         args = BubblewrapSerializer(config).serialize()
         cap_drop_indices = [i for i, x in enumerate(args) if x == "--cap-drop"]
         dropped_caps = {args[i + 1] for i in cap_drop_indices}
+        assert "ALL" in dropped_caps
         assert "CAP_NET_RAW" in dropped_caps
         assert "CAP_SYS_ADMIN" in dropped_caps
 
@@ -479,7 +508,7 @@ class TestEnvironment:
 class TestDesktopIntegration:
     """Test desktop integration arguments."""
 
-    @patch("detection.detect_dbus_session")
+    @patch("bui.core.detection.detect_dbus_session")
     def test_allow_dbus(self, mock_dbus):
         """allow_dbus binds D-Bus paths."""
         mock_dbus.return_value = ["/run/user/1000/bus"]
@@ -487,7 +516,7 @@ class TestDesktopIntegration:
         args = BubblewrapSerializer(config).serialize()
         assert "/run/user/1000/bus" in args
 
-    @patch("detection.detect_dbus_session")
+    @patch("bui.core.detection.detect_dbus_session")
     def test_allow_dbus_raises_when_no_socket_found(self, mock_dbus):
         """allow_dbus raises error when no D-Bus socket found."""
         mock_dbus.return_value = []  # No D-Bus paths found
@@ -497,10 +526,10 @@ class TestDesktopIntegration:
         assert "D-Bus" in str(exc_info.value)
         assert "no D-Bus session socket found" in str(exc_info.value)
 
-    @patch("detection.detect_display_server")
+    @patch("bui.core.detection.detect_display_server")
     def test_allow_display(self, mock_display):
         """allow_display binds display paths."""
-        from detection import DisplayServerInfo
+        from bui.core.detection import DisplayServerInfo
         mock_display.return_value = DisplayServerInfo(
             type="x11",
             paths=["/tmp/.X11-unix"],
@@ -514,7 +543,7 @@ class TestDesktopIntegration:
     @patch("pathlib.Path.home")
     def test_bind_user_config(self, mock_home, mock_exists):
         """bind_user_config binds ~/.config via bound_dirs (Quick Shortcuts flow)."""
-        from model import BoundDirectory
+        from bui.core.model import BoundDirectory
         mock_home.return_value = Path("/home/testuser")
         # Quick shortcuts now work through bound_dirs, not config.desktop values
         config = make_config()

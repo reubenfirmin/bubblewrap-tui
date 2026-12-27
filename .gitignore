@@ -2,6 +2,7 @@
 /bui
 
 # Python
+.venv/
 __pycache__/
 *.py[cod]
 *$py.class
@@ -29,3 +30,6 @@ Thumbs.db
 
 # Claude
 CLAUDE.md
+
+# Promo website (separate git repository)
+site/
