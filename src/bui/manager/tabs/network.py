@@ -9,7 +9,7 @@ from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical
 from textual.widgets import Button, Checkbox, Static
 
-from bui.core.compartments import Compartment, CompartmentError, save_compartment
+from bui.core.compartments import Compartment, CompartmentError, update_compartment
 from bui.core.net import (
     ExposePortSpec,
     NetControlError,
@@ -146,6 +146,7 @@ class NetworkTab(Vertical):
             summary_widget.remove_class("net-cut-active")
             cut_btn.label = "Cut Network"
             cut_btn.variant = "error"
+        cut_btn.refresh(layout=True)
 
         self.query_one("#ports-panel", ListeningPortsPanel).update_rows(
             self.port_rows,
@@ -160,47 +161,74 @@ class NetworkTab(Vertical):
     def _persist_dns_state(self, dns_state: dict[str, Any]) -> None:
         if self._compartment is None:
             return
-        self._compartment.network.hostname_mode = str(dns_state.get("mode", "off"))
-        self._compartment.network.extra_hosts = [str(h) for h in dns_state.get("hosts", [])]
-        self._compartment.network.deny_hosts = [str(h) for h in dns_state.get("deny_hosts", [])]
-        self._compartment.network.replace_hosts = True
-        save_compartment(self._compartment, base_dir=self.manager_app.base_dir)
+
+        def _mutate(fresh: Compartment) -> None:
+            fresh.network.hostname_mode = str(dns_state.get("mode", "off"))
+            fresh.network.extra_hosts = [str(h) for h in dns_state.get("hosts", [])]
+            fresh.network.deny_hosts = [str(h) for h in dns_state.get("deny_hosts", [])]
+            fresh.network.replace_hosts = True
+
+        self._compartment = update_compartment(
+            self._compartment.name,
+            _mutate,
+            base_dir=self.manager_app.base_dir,
+            expected_media_id=self._compartment.media_id,
+        )
 
     def _persist_expose_spec(self, spec: ExposePortSpec) -> None:
         if self._compartment is None:
             return
-        cleaned: list[int | str] = []
-        for existing in self._compartment.network.expose_ports:
-            try:
-                ex = parse_expose_port_spec(existing)
-                if (ex.bind_addr == spec.bind_addr and ex.host_port == spec.host_port) or (
-                    ex.sandbox_port == spec.sandbox_port and ex.bind_addr == spec.bind_addr
-                ):
-                    continue
-            except ValueError:
-                pass
-            cleaned.append(existing)
-        cleaned.append(spec.to_config_value())
-        self._compartment.network.expose_ports = cleaned
-        save_compartment(self._compartment, base_dir=self.manager_app.base_dir)
+
+        def _mutate(fresh: Compartment) -> None:
+            cleaned: list[int | str] = []
+            for existing in fresh.network.expose_ports:
+                try:
+                    ex = parse_expose_port_spec(existing)
+                    if (ex.bind_addr == spec.bind_addr and ex.host_port == spec.host_port) or (
+                        ex.sandbox_port == spec.sandbox_port and ex.bind_addr == spec.bind_addr
+                    ):
+                        continue
+                except ValueError:
+                    pass
+                cleaned.append(existing)
+            cleaned.append(spec.to_config_value())
+            fresh.network.expose_ports = cleaned
+
+        self._compartment = update_compartment(
+            self._compartment.name,
+            _mutate,
+            base_dir=self.manager_app.base_dir,
+            expected_media_id=self._compartment.media_id,
+        )
 
     def _unpersist_port(self, sandbox_port: int, *, host_port: int | None = None) -> bool:
         if self._compartment is None:
             return False
-        kept: list[int | str] = []
         removed = False
-        for existing in self._compartment.network.expose_ports:
-            try:
-                ex = parse_expose_port_spec(existing)
-                if ex.sandbox_port == sandbox_port or (host_port is not None and ex.host_port == host_port):
-                    removed = True
-                    continue
-            except ValueError:
-                pass
-            kept.append(existing)
-        if removed:
-            self._compartment.network.expose_ports = kept
-            save_compartment(self._compartment, base_dir=self.manager_app.base_dir)
+
+        def _mutate(fresh: Compartment) -> None:
+            nonlocal removed
+            kept: list[int | str] = []
+            for existing in fresh.network.expose_ports:
+                try:
+                    ex = parse_expose_port_spec(existing)
+                    if ex.sandbox_port == sandbox_port or (
+                        host_port is not None and ex.host_port == host_port
+                    ):
+                        removed = True
+                        continue
+                except ValueError:
+                    pass
+                kept.append(existing)
+            if removed:
+                fresh.network.expose_ports = kept
+
+        self._compartment = update_compartment(
+            self._compartment.name,
+            _mutate,
+            base_dir=self.manager_app.base_dir,
+            expected_media_id=self._compartment.media_id,
+        )
         return removed
 
     def open_expose_port_modal(self) -> None:

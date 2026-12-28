@@ -384,9 +384,13 @@ def test_default_bus_grants_are_scoped():
         "--talk=org.freedesktop.StatusNotifierWatcher",
     }
     assert {arg for arg in args if arg.startswith("--call=")} == {
-        f"--call=org.freedesktop.portal.Desktop=org.freedesktop.{interface}.*"
-        for interface in ("portal.Settings", "portal.FileChooser", "portal.Request", "DBus.Properties")
+        "--call=org.freedesktop.portal.Desktop=org.freedesktop.portal.Settings.*",
+        "--call=org.freedesktop.portal.Desktop=org.freedesktop.portal.FileChooser.*",
+        "--call=org.freedesktop.portal.Desktop=org.freedesktop.portal.Request.*",
+        "--call=org.freedesktop.portal.Desktop=org.freedesktop.DBus.Properties.Get",
+        "--call=org.freedesktop.portal.Desktop=org.freedesktop.DBus.Properties.GetAll",
     }
+    assert not any("DBus.Properties.Set" in arg or "DBus.Properties.*" in arg for arg in args)
     assert not any(arg.startswith(("--own=", "--see=")) for arg in args)
 
 

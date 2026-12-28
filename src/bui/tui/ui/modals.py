@@ -47,14 +47,14 @@ class LoadProfileModal(ModalScreen[Path | None]):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="load-profile-modal"):
-            yield Label("Load Profile", id="modal-title")
+            yield Label("Load Policy", id="modal-title")
             with VerticalScroll(id="modal-profile-list"):
                 names = list_available_profile_names(self._profiles_dir)
                 if names:
                     for name in names:
                         yield ProfileListItem(name, self._profiles_dir)
                 else:
-                    yield Static("No saved profiles", id="no-profiles")
+                    yield Static("No saved policies", id="no-profiles")
             with Horizontal(id="modal-buttons"):
                 yield Button("Cancel", id="cancel-btn", variant="default")
 
@@ -77,10 +77,10 @@ class SaveProfileModal(ModalScreen[str | None]):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="save-profile-modal"):
-            yield Label("Save Profile", id="modal-title")
+            yield Label("Save Policy", id="modal-title")
             yield Input(
                 value=self._initial_name,
-                placeholder="Profile name...",
+                placeholder="Policy name...",
                 id="profile-name-input",
             )
             with Horizontal(id="modal-buttons"):

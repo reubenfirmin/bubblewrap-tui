@@ -205,6 +205,81 @@ def _refresh_desktop_database(applications_dir: Path) -> None:
         pass
 
 
+def _verify_existing_desktop_ownership(
+    desktop_path: Path,
+    *,
+    action: str = "modify",
+    expected_compartment: str | None = None,
+    entry_id: str | None = None,
+    expected_icon_path: Path | None = None,
+) -> tuple[str, Path | None]:
+    """Verify positive, unambiguous compartment ownership of an existing ``.desktop`` file.
+
+    Refuses symlinks, non-regular files, unreadable/malformed files, missing or
+    empty ``[Desktop Entry]`` sections, duplicate/conflicting ``X-Bui-Compartment``
+    or ``X-Bui-Icon`` keys, missing ``X-Bui-Compartment``, compartment owner
+    mismatches, and tampered ``X-Bui-Icon`` paths (#224).
+    """
+    if desktop_path.is_symlink():
+        raise DesktopEntryError(
+            f"Refusing to {action} symlinked desktop entry: {desktop_path}"
+        )
+    if not desktop_path.is_file():
+        raise DesktopEntryError(
+            f"Refusing to {action} non-regular desktop entry: {desktop_path}"
+        )
+
+    sections = parse_desktop_file(desktop_path)
+    seen_groups: set[str] = set()
+    for group_name, _group_items in sections:
+        if group_name in seen_groups:
+            raise DesktopEntryError(
+                f"Refusing to {action} ambiguous desktop entry with duplicate [{group_name}] section: {desktop_path}"
+            )
+        seen_groups.add(group_name)
+    main_sections = [items for name, items in sections if name == "Desktop Entry"]
+    if not main_sections or not main_sections[0]:
+        raise DesktopEntryError(
+            f"Refusing to {action} malformed desktop entry without [Desktop Entry]: {desktop_path}"
+        )
+    main_items = main_sections[0]
+
+    owners = [val.strip() for key, val in main_items if key == "X-Bui-Compartment"]
+    if not owners or not owners[0]:
+        raise DesktopEntryError(
+            f"Refusing to {action} non-bui desktop entry without X-Bui-Compartment: {desktop_path}"
+        )
+    if len(owners) > 1 or any(not o for o in owners):
+        raise DesktopEntryError(
+            f"Refusing to {action} ambiguous desktop entry with multiple X-Bui-Compartment keys: {desktop_path}"
+        )
+    owner = owners[0]
+
+    icons = [val.strip() for key, val in main_items if key == "X-Bui-Icon"]
+    if len(icons) > 1:
+        raise DesktopEntryError(
+            f"Refusing to {action} ambiguous desktop entry with multiple X-Bui-Icon keys: {desktop_path}"
+        )
+
+    if expected_compartment is not None and owner != expected_compartment:
+        label = entry_id or desktop_path.stem
+        raise DesktopEntryError(
+            f"Desktop entry '{label}' is owned by compartment '{owner}', not '{expected_compartment}'."
+        )
+
+    icon_path: Path | None = None
+    if icons and icons[0]:
+        icon_path = Path(icons[0])
+        if expected_icon_path is not None:
+            if icon_path.is_symlink() or icon_path.resolve() != expected_icon_path.resolve():
+                raise DesktopEntryError(
+                    f"Refusing to {action} desktop entry with unexpected X-Bui-Icon target "
+                    f"{icons[0]!r} (expected {expected_icon_path})"
+                )
+
+    return owner, icon_path
+
+
 def add_desktop_entry(
     compartment_name: str,
     app_spec: str,
@@ -234,11 +309,25 @@ def add_desktop_entry(
     entry_id = f"bui-{comp.name}-{app_slug}"
     out_path = apps_dir / f"{entry_id}.desktop"
 
+    import os
+
+    from bui.core.fileutils import write_text_atomic_replace
+
     display_name = custom_name or f"{host_entry.name} [{comp.name}]"
     if any(ch in display_name for ch in ("\n", "\r", "\x00")):
         raise DesktopEntryError(
             f"Invalid desktop entry name {display_name!r}: control/newline characters not allowed"
         )
+
+    # Verify positive ownership of any existing destination BEFORE generating
+    # icons or touching any files on disk (#205, #224).
+    if os.path.lexists(out_path):
+        _verify_existing_desktop_ownership(
+            out_path,
+            expected_compartment=comp.name,
+            entry_id=entry_id,
+        )
+
     detach = not host_entry.terminal
 
     badged_icon_path: Path | None = None
@@ -301,33 +390,8 @@ def add_desktop_entry(
                     out_lines.append(f"{key}={val}")
         out_lines.append("")
 
-    import os
-    import uuid
-    from bui.core.fileutils import write_file_atomic
-
     apps_dir.mkdir(parents=True, exist_ok=True, mode=0o755)
-    # Refuse overwriting a desktop entry owned by a different compartment (#205)
-    if out_path.is_file() and not out_path.is_symlink():
-        try:
-            existing_sections = parse_desktop_file(out_path)
-            existing_main = next((items for sname, items in existing_sections if sname == "Desktop Entry"), None)
-            existing_owner = _section_to_dict(existing_main).get("X-Bui-Compartment") if existing_main else None
-            if existing_owner and existing_owner != comp.name:
-                raise DesktopEntryError(
-                    f"Desktop entry '{entry_id}' is already owned by compartment '{existing_owner}'."
-                )
-        except DesktopEntryError:
-            raise
-        except OSError:
-            pass
-
-    tmp_desktop = apps_dir / f".{entry_id}.{uuid.uuid4().hex[:8]}.tmp"
-    try:
-        write_file_atomic(tmp_desktop, "\n".join(out_lines), 0o644)
-        os.replace(tmp_desktop, out_path)
-    except Exception:
-        tmp_desktop.unlink(missing_ok=True)
-        raise
+    write_text_atomic_replace(out_path, "\n".join(out_lines), 0o644, private_dir=False)
 
     filename = out_path.name
     if filename not in comp.launchers.desktop_entries:
@@ -389,11 +453,14 @@ def list_managed_desktop_entries(
 def remove_desktop_entry(
     entry_id: str,
     *,
+    expected_compartment: str | None = None,
     base_dir: Path | None = None,
     applications_dir: Path | None = None,
     icons_dir: Path | None = None,
 ) -> list[str]:
     """Remove a managed ``.desktop`` entry, its cached icon, and compartment tracking."""
+    import os
+
     if "/" in entry_id or "\\" in entry_id or entry_id in ("", ".", ".."):
         raise DesktopEntryError(f"Invalid desktop entry ID: {entry_id!r}")
 
@@ -403,36 +470,31 @@ def remove_desktop_entry(
     stem = entry_id[:-8] if entry_id.endswith(".desktop") else entry_id
     filename = f"{stem}.desktop"
     desktop_path = apps_dir / filename
-    if not desktop_path.exists():
+    if not os.path.lexists(desktop_path):
         raise DesktopEntryError(f"Managed desktop entry not found: {desktop_path}")
 
-    comp_name: str | None = None
-    icon_to_remove: Path | None = None
-    sections = parse_desktop_file(desktop_path)
-    main_items = next((items for name, items in sections if name == "Desktop Entry"), None)
-    if main_items:
-        fields = _section_to_dict(main_items)
-        comp_name = fields.get("X-Bui-Compartment")
-        if not comp_name:
-            raise DesktopEntryError(
-                f"Refusing to remove non-bui desktop entry: {desktop_path}"
-            )
-        if fields.get("X-Bui-Icon"):
-            icon_to_remove = Path(fields["X-Bui-Icon"])
+    cached_icon = ico_dir / f"{stem}.svg"
+    comp_name, _icon_path = _verify_existing_desktop_ownership(
+        desktop_path,
+        action="remove",
+        expected_compartment=expected_compartment,
+        entry_id=stem,
+        expected_icon_path=cached_icon,
+    )
 
     removed: list[str] = []
     desktop_path.unlink()
     removed.append(str(desktop_path))
 
-    cached_icon = ico_dir / f"{stem}.svg"
-    for ico in {icon_to_remove, cached_icon}:
-        if ico is not None and ico.exists():
-            try:
-                ico.resolve().relative_to(ico_dir.resolve())
-                ico.unlink()
-                removed.append(str(ico))
-            except ValueError:
-                pass
+    if cached_icon.exists() and not cached_icon.is_symlink():
+        try:
+            resolved_icon = cached_icon.resolve()
+            resolved_icon.relative_to(ico_dir.resolve())
+            if resolved_icon == cached_icon.resolve():
+                cached_icon.unlink()
+                removed.append(str(cached_icon))
+        except ValueError:
+            pass
 
     if comp_name:
         try:

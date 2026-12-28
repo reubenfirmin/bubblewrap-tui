@@ -32,9 +32,14 @@ def _create_compartment_parser() -> argparse.ArgumentParser:
 
     p_create = sub.add_parser("create", help="Create a new compartment")
     p_create.add_argument("name", help="Compartment name")
-    p_create.add_argument("--policy", default="untrusted", help="Base policy/profile name (default: untrusted)")
+    p_create.add_argument("--policy", default="untrusted", help="Base policy name (default: untrusted)")
     p_create.add_argument("--color", default="blue", choices=COMPARTMENT_COLORS, help="Color tag (default: blue)")
     p_create.add_argument("--disposable", action="store_true", help="Use tmpfs home wiped on exit")
+    p_create.add_argument(
+        "--compact-header",
+        action="store_true",
+        help="Show a concise compartment reminder instead of full bwrap/pasta commands on launch",
+    )
     p_create.add_argument("--bind", action="append", default=[], metavar="PATH", help="Extra read-only host path")
     p_create.add_argument("--bind-rw", action="append", default=[], metavar="PATH", help="Extra read-write host path")
     p_create.add_argument("--bind-env", action="append", default=[], metavar="VAR=VALUE", help="Extra env var")
@@ -98,6 +103,7 @@ def _cmd_create(args: argparse.Namespace, base_dir: Path | None) -> None:
         policy=args.policy,
         color=args.color,
         disposable=args.disposable,
+        compact_header=args.compact_header,
         bound_dirs=bound_dirs,
         env_vars=env_vars,
         network=network,
@@ -134,6 +140,7 @@ def _cmd_show(args: argparse.Namespace, base_dir: Path | None) -> None:
     print(f"  policy:      {comp.policy}")
     print(f"  color:       {comp.color}")
     print(f"  disposable:  {comp.disposable}")
+    print(f"  header:      {'compact' if comp.compact_header else 'verbose'}")
     if not comp.disposable:
         print(f"  home:        {comp.get_home_dir(base_dir)}")
     if comp.description:
@@ -179,6 +186,8 @@ def _cmd_destroy(args: argparse.Namespace, base_dir: Path | None) -> None:
         + summary["removed_dir"]
     ):
         print(f"Removed: {item}")
+    for skipped in summary.get("skipped_desktop_entries", []):
+        print(f"Warning: skipped unverified desktop entry cleanup: {skipped}", file=sys.stderr)
 
 
 _COMPARTMENT_HANDLERS = {

@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import MISSING, dataclass, field, fields as dc_fields
 from typing import Any, ClassVar
 
+from bui.core.model.network_filter import DEFAULT_MAX_PCAP_BYTES
 from bui.core.model.fields import (
     # Desktop
     allow_audio,
@@ -154,6 +155,14 @@ class SectionBase:
         prefix: str = "",
     ) -> Any:
         from bui.core.profiles import ProfileValidationError
+
+        if self.section_name == "network" and key == "allow_loopback":
+            if value is not None and not isinstance(value, bool):
+                raise ProfileValidationError(
+                    f"{prefix}Field '{self.section_name}.{key}' must be a boolean or null, "
+                    f"got {type(value).__name__} ({value!r})"
+                )
+            return value
 
         if isinstance(template, bool):
             if not isinstance(value, bool):
@@ -480,6 +489,8 @@ class NetworkConfig(SectionBase):
     dns_server: str = ""
     expose_ports: list[int | str] = field(default_factory=list)
     host_ports: list[int] = field(default_factory=list)
+    max_pcap_bytes: int = DEFAULT_MAX_PCAP_BYTES
+    allow_loopback: bool | None = None
 
     def to_args(self) -> list[str]:
         from bui.core.model.serializers import network_to_args

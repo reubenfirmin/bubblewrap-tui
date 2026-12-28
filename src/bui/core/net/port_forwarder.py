@@ -37,6 +37,10 @@ class PortForwardError(Exception):
     """Raised when managing or communicating with a live port forwarder fails."""
 
 
+class PortForwardNotFoundError(PortForwardError):
+    """Raised when no matching active live port forward exists on an instance (#225)."""
+
+
 def _read_pid_starttime(pid: int) -> int | None:
     """Read Linux ``/proc/<pid>/stat`` field 22 (``starttime`` in clock ticks)."""
     if pid <= 0:
@@ -98,32 +102,44 @@ def _query_net_cut_active(net_socket_path: Path, timeout: float = 0.3) -> bool |
         sock.close()
 
 
-def _dial_via_net_socket(
+def recv_scm_rights_socket(
     net_socket_path: Path,
-    sandbox_port: int,
-    sandbox_addr: str = "auto",
+    payload: dict[str, Any],
+    *,
     timeout: float = 3.0,
 ) -> socket.socket:
-    """Ask ``control_server.py`` for a connected sandbox-netns socket FD via SCM_RIGHTS."""
+    """Send a JSON control command and receive exactly one non-inheritable SCM_RIGHTS socket FD.
+
+    Pure stdlib helper shared with ``bui.core.net.control.NetControlClient``.
+    Marks received descriptors non-inheritable (``MSG_CMSG_CLOEXEC`` plus
+    ``os.set_inheritable(fd, False)`` fallback), rejects truncated replies or
+    unexpected FD counts, and closes every received descriptor on any error path.
+    """
     if not net_socket_path.exists():
         raise OSError(f"Network control socket not found: {net_socket_path}")
 
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     sock.settimeout(timeout)
     fds = array.array("i")
+    cmsg_flags = getattr(socket, "MSG_CMSG_CLOEXEC", 0)
     try:
         sock.connect(str(net_socket_path))
-        payload = {"cmd": "port.dial", "addr": sandbox_addr, "port": int(sandbox_port), "proto": "tcp"}
         sock.sendall((json.dumps(payload) + "\n").encode("utf-8"))
-        msg, ancdata, _flags, _addr = sock.recvmsg(
+        msg, ancdata, recv_flags, _addr = sock.recvmsg(
             65536,
-            socket.CMSG_SPACE(fds.itemsize),
+            socket.CMSG_SPACE(fds.itemsize * 8),
+            cmsg_flags,
         )
         for cmsg_level, cmsg_type, cmsg_data in ancdata:
             if cmsg_level == socket.SOL_SOCKET and cmsg_type == socket.SCM_RIGHTS:
                 usable = len(cmsg_data) - (len(cmsg_data) % fds.itemsize)
                 fds.frombytes(cmsg_data[:usable])
-    except OSError:
+        for fd in fds:
+            try:
+                os.set_inheritable(fd, False)
+            except OSError:
+                pass
+    except BaseException:
         for fd in fds:
             try:
                 os.close(fd)
@@ -133,34 +149,61 @@ def _dial_via_net_socket(
     finally:
         sock.close()
 
-    line = msg.split(b"\n", 1)[0].decode("utf-8", errors="replace").strip()
-    if not line:
-        for fd in fds:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        raise OSError("Empty response from network control server")
+    try:
+        if recv_flags & getattr(socket, "MSG_CTRUNC", 0):
+            raise OSError("Truncated ancillary data from network control server")
+        if recv_flags & getattr(socket, "MSG_TRUNC", 0):
+            raise OSError("Truncated response from network control server")
+        if b"\n" not in msg:
+            raise OSError("Empty or truncated response from network control server")
 
-    resp = json.loads(line)
-    if not resp.get("ok"):
-        for fd in fds:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        raise OSError(resp.get("error") or "Sandbox port dial failed")
+        line = msg.split(b"\n", 1)[0].decode("utf-8", errors="replace").strip()
+        if not line:
+            raise OSError("Empty response from network control server")
 
-    if not fds:
-        raise OSError("Network control server did not return a socket FD")
-
-    fd = fds[0]
-    for extra in fds[1:]:
         try:
-            os.close(extra)
-        except OSError:
-            pass
-    return socket.socket(fileno=fd)
+            resp = json.loads(line)
+        except json.JSONDecodeError as e:
+            raise OSError(f"Invalid JSON response: {e}") from e
+
+        if not isinstance(resp, dict):
+            raise OSError("Invalid JSON response: expected object")
+
+        if not resp.get("ok"):
+            raise OSError(resp.get("error") or "Sandbox port dial failed")
+
+        if len(fds) == 0:
+            raise OSError("Network control server did not return a socket FD")
+        if len(fds) != 1:
+            raise OSError(f"Network control server returned unexpected FD count: {len(fds)}")
+
+        connected = socket.socket(fileno=fds[0])
+        fds.pop(0)
+        try:
+            if connected.get_inheritable():
+                connected.set_inheritable(False)
+        except BaseException:
+            connected.close()
+            raise
+        return connected
+    except BaseException:
+        for fd in fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        raise
+
+
+def _dial_via_net_socket(
+    net_socket_path: Path,
+    sandbox_port: int,
+    sandbox_addr: str = "auto",
+    timeout: float = 3.0,
+) -> socket.socket:
+    """Ask ``control_server.py`` for a connected sandbox-netns socket FD via SCM_RIGHTS."""
+    payload = {"cmd": "port.dial", "addr": sandbox_addr, "port": int(sandbox_port), "proto": "tcp"}
+    return recv_scm_rights_socket(net_socket_path, payload, timeout=timeout)
 
 
 def _format_host_label(host_addr: str, host_port: int) -> str:
@@ -260,16 +303,20 @@ class HostPortForwarderServer:
         for entry in list(self._forwards.values()):
             if want_suspended:
                 entry.suspended = True
-                if entry.server is not None:
-                    srv = entry.server
+                srv = entry.server
+                if srv is not None:
                     entry.server = None
                     srv.close()
+                tasks = list(entry.active_tasks)
+                for task in tasks:
+                    task.cancel()
+                if tasks:
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                if srv is not None:
                     try:
                         await srv.wait_closed()
                     except (OSError, asyncio.CancelledError):
                         pass
-                for task in list(entry.active_tasks):
-                    task.cancel()
             elif entry.server is None:
                 await self._bind_entry_server(entry)
 
@@ -308,6 +355,8 @@ class HostPortForwarderServer:
     ) -> None:
         backend_writer: asyncio.StreamWriter | None = None
         backend_sock: socket.socket | None = None
+        t1: asyncio.Task[Any] | None = None
+        t2: asyncio.Task[Any] | None = None
         loop = asyncio.get_running_loop()
         try:
             backend_sock = await loop.run_in_executor(
@@ -326,6 +375,9 @@ class HostPortForwarderServer:
         except (OSError, asyncio.CancelledError):
             pass
         finally:
+            for half in (t1, t2):
+                if half is not None and not half.done():
+                    half.cancel()
             if backend_sock is not None:
                 try:
                     backend_sock.close()
@@ -471,8 +523,11 @@ class HostPortForwarderServer:
             removed.append(entry.to_dict())
             if entry.server is not None:
                 entry.server.close()
-            for task in list(entry.active_tasks):
+            tasks = list(entry.active_tasks)
+            for task in tasks:
                 task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
             if entry.server is not None:
                 try:
                     await entry.server.wait_closed()
@@ -589,8 +644,11 @@ class HostPortForwarderServer:
             for entry in list(self._forwards.values()):
                 if entry.server is not None:
                     entry.server.close()
-                for task in list(entry.active_tasks):
+                tasks = list(entry.active_tasks)
+                for task in tasks:
                     task.cancel()
+                if tasks:
+                    await asyncio.gather(*tasks, return_exceptions=True)
                 if entry.server is not None:
                     try:
                         await entry.server.wait_closed()
@@ -689,7 +747,12 @@ class PortForwardClient:
             payload["host_port"] = int(host_port)
         if host_addr is not None:
             payload["host_addr"] = host_addr
-        resp = self.request(payload)
+        try:
+            resp = self.request(payload)
+        except PortForwardError as exc:
+            if "No matching active port forward found" in str(exc):
+                raise PortForwardNotFoundError(str(exc)) from exc
+            raise
         return list(resp.get("removed", []))
 
     def pause_forwards(self) -> None:
@@ -733,6 +796,7 @@ def ensure_port_forwarder(
         watch_start = _read_pid_starttime(instance.root_pid)
     cmd = [
         sys.executable,
+        "-I",
         str(Path(__file__).resolve()),
         "--socket",
         str(fwd_sock),
@@ -815,7 +879,7 @@ def unexpose_instance_port(
     """Remove an active live host forward for ``instance``."""
     fwd_sock = get_port_forward_socket_path(instance.instance_id, running_dir=running_dir)
     if not fwd_sock.exists():
-        raise PortForwardError("No active live port forwards for this instance")
+        raise PortForwardNotFoundError("No active live port forwards for this instance")
     client = PortForwardClient(fwd_sock)
     return client.unexpose(
         sandbox_port=sandbox_port,

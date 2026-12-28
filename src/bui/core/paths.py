@@ -46,9 +46,19 @@ def get_config_dir() -> Path:
     return get_xdg_config_home() / "bui"
 
 
-def get_profiles_dir() -> Path:
-    """Return bui's profiles directory (``$XDG_CONFIG_HOME/bui/profiles``)."""
+def get_policies_dir() -> Path:
+    """Return bui's policies directory (``$XDG_CONFIG_HOME/bui/policies``)."""
+    return get_config_dir() / "policies"
+
+
+def get_legacy_profiles_dir() -> Path:
+    """Return bui's legacy 1.x/alpha profiles directory (``$XDG_CONFIG_HOME/bui/profiles``)."""
     return get_config_dir() / "profiles"
+
+
+def get_profiles_dir() -> Path:
+    """Backwards-compatible alias for :func:`get_policies_dir`."""
+    return get_policies_dir()
 
 
 def get_state_dir() -> Path:
@@ -93,7 +103,9 @@ __all__ = [
     "get_compartments_dir",
     "get_config_dir",
     "get_icons_dir",
+    "get_legacy_profiles_dir",
     "get_log_file_path",
+    "get_policies_dir",
     "get_profiles_dir",
     "get_state_dir",
     "get_xdg_cache_home",

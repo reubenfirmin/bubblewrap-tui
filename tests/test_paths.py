@@ -17,7 +17,9 @@ def test_xdg_env_vars_override_defaults(tmp_path, monkeypatch):
 
     assert paths.get_xdg_config_home() == cfg
     assert paths.get_config_dir() == cfg / "bui"
-    assert paths.get_profiles_dir() == cfg / "bui" / "profiles"
+    assert paths.get_policies_dir() == cfg / "bui" / "policies"
+    assert paths.get_profiles_dir() == cfg / "bui" / "policies"
+    assert paths.get_legacy_profiles_dir() == cfg / "bui" / "profiles"
 
     assert paths.get_xdg_state_home() == state
     assert paths.get_state_dir() == state / "bui"

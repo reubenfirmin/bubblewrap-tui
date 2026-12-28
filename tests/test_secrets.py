@@ -279,15 +279,15 @@ class TestSecretsInspectorTabUI:
             }
             table = app.screen.query_one("#secrets-table", DataTable)
             assert table.row_count == 1
-            assert table.get_row("GH_TOKEN") == ["GH_TOKEN", "••••••••"]
+            assert [c.plain if hasattr(c, "plain") else c for c in table.get_row("GH_TOKEN")] == ["GH_TOKEN", "••••••••"]
 
             # Test eyeball Reveal / Hide toggle in SecretsTab table
             await pilot.click("#btn-toggle-reveal-secret")
             await pilot.pause(0.35)
-            assert table.get_row("GH_TOKEN") == ["GH_TOKEN", "ghp_ui_secret_123"]
+            assert [c.plain if hasattr(c, "plain") else c for c in table.get_row("GH_TOKEN")] == ["GH_TOKEN", "ghp_ui_secret_123"]
             await pilot.click("#btn-toggle-reveal-secret")
             await pilot.pause(0.35)
-            assert table.get_row("GH_TOKEN") == ["GH_TOKEN", "••••••••"]
+            assert [c.plain if hasattr(c, "plain") else c for c in table.get_row("GH_TOKEN")] == ["GH_TOKEN", "••••••••"]
 
             # 2. Import from host env via checkbox
             await pilot.click("#btn-add-secret")

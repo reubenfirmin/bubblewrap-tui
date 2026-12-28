@@ -14,6 +14,7 @@ from bui.core.compartments.model import (
     get_compartment_dir,
     get_compartment_log_path,
     new_media_id,
+    slugify_compartment_name,
     validate_compartment_color,
     validate_compartment_name,
     validate_media_id,
@@ -40,6 +41,7 @@ from bui.core.compartments.storage import (
     load_compartment,
     reset_compartment,
     save_compartment,
+    update_compartment,
 )
 from bui.core.fileutils import (
     atomic_write_json as _atomic_write_json,
@@ -77,10 +79,12 @@ __all__ = [
     "load_compartment",
     "load_compartment_secrets",
     "new_media_id",
+    "update_compartment",
     "remove_compartment_secret",
     "reset_compartment",
     "save_compartment",
     "set_compartment_secret",
+    "slugify_compartment_name",
     "validate_compartment_color",
     "validate_compartment_name",
     "validate_media_id",

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from rich.text import Text
 from textual import on
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical
@@ -61,14 +62,14 @@ class AppsTab(Vertical):
             applications_dir=self.manager_app.applications_dir,
         ):
             self.launcher_rows.append(("desktop", item.entry_id))
-            table.add_row(".desktop", item.entry_id, item.name)
+            table.add_row(".desktop", Text(item.entry_id), Text(item.name))
 
         for shim in list_shims(
             compartment=self.compartment_name,
             bin_dir=self.manager_app.bin_dir,
         ):
             self.launcher_rows.append(("shim", shim.name))
-            table.add_row("CLI shim", shim.name, shim.target_binary)
+            table.add_row("CLI shim", Text(shim.name), Text(shim.target_binary))
 
         if self.launcher_rows:
             empty.add_class("hidden")
@@ -138,6 +139,7 @@ class AppsTab(Vertical):
             if kind == "desktop":
                 remove_desktop_entry(
                     item_id,
+                    expected_compartment=self.compartment_name,
                     base_dir=self.manager_app.base_dir,
                     applications_dir=self.manager_app.applications_dir,
                     icons_dir=self.manager_app.icons_dir,
@@ -145,6 +147,7 @@ class AppsTab(Vertical):
             else:
                 remove_shim(
                     item_id,
+                    expected_compartment=self.compartment_name,
                     base_dir=self.manager_app.base_dir,
                     bin_dir=self.manager_app.bin_dir,
                 )

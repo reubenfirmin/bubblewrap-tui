@@ -197,6 +197,8 @@ class LiveNetController:
         self.dns_deny_hosts: list[str] = [str(h) for h in state.get("dns_deny_hosts", [])]
         self.host_ports: list[int] = [int(p) for p in state.get("host_ports", []) if 1 <= int(p) <= 65535]
         self.static_expose_ports: list[int | str] = list(state.get("expose_ports", []))
+        raw_lo = state.get("allow_loopback")
+        self.allow_loopback: bool | None = raw_lo if isinstance(raw_lo, bool) else None
 
     def _ipt_cmd(self, ipv6: bool, args: list[str]) -> list[str] | None:
         if ipv6:
@@ -541,12 +543,27 @@ class LiveNetController:
                     rules.append(["-A", "OUTPUT", "-d", cidr, "-j", "DROP"])
 
         lo_dst = "::1/128" if ipv6 else "127.0.0.0/8"
+        lo_net = _LOOPBACK_V6 if ipv6 else _LOOPBACK_V4
         rules.append(["-A", "OUTPUT", "-d", lo_dst, "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"])
+
+        if self.allow_loopback is True:
+            rules.append(["-A", "OUTPUT", "-o", "lo", "-j", "ACCEPT"])
+        elif self.allow_loopback is False:
+            has_pure_lo = False
+            for c in loopback_blocks:
+                try:
+                    if ipaddress.ip_network(c, strict=False).subnet_of(lo_net):
+                        has_pure_lo = True
+                        break
+                except ValueError:
+                    pass
+            if not has_pure_lo:
+                rules.append(["-A", "OUTPUT", "-d", lo_dst, "-j", "DROP"])
 
         for cidr in loopback_blocks:
             rules.append(["-A", "OUTPUT", "-d", cidr, "-j", "DROP"])
 
-        if not blocks_loopback:
+        if self.allow_loopback is None and not blocks_loopback:
             rules.append(["-A", "OUTPUT", "-o", "lo", "-j", "ACCEPT"])
 
         if self.ip_mode == "whitelist":

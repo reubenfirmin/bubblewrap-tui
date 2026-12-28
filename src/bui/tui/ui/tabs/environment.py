@@ -89,6 +89,7 @@ class EnvironmentTab(Vertical):
                 grid_scroll.remove_class("hidden")
                 btn.label = "Clear Sandbox Env"
                 btn.variant = "error"
+            btn.refresh(layout=True)
         except NoMatches:
             log.debug("Environment button or grid scroll not found")
 

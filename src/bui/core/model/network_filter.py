@@ -52,11 +52,15 @@ class PortForwarding:
     host_ports: list[int] = field(default_factory=list)
 
 
+DEFAULT_MAX_PCAP_BYTES = 100 * 1024 * 1024  # Recording & analysis cap (100 MiB)
+
+
 @dataclass
 class AuditConfig:
     """Configuration for network traffic auditing."""
 
     pcap_path: Path | None = None  # Auto-generated temp file if None
+    max_pcap_bytes: int = DEFAULT_MAX_PCAP_BYTES  # Recording & analysis cap (100 MiB)
 
 
 @dataclass
@@ -77,6 +81,7 @@ class NetworkFilter:
     port_forwarding: PortForwarding = field(default_factory=PortForwarding)
     audit: AuditConfig = field(default_factory=AuditConfig)
     dns_server: str = ""  # Optional explicit upstream DNS IP (bypasses host /etc/resolv.conf, #201)
+    allow_loopback: bool | None = None  # Independent loopback override (True=allow, False=block, #216)
 
     @property
     def enabled(self) -> bool:

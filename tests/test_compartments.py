@@ -33,6 +33,7 @@ from bui.core.compartments import (
     load_compartment,
     reset_compartment,
     save_compartment,
+    slugify_compartment_name,
     validate_compartment_color,
     validate_compartment_name,
 )
@@ -65,6 +66,73 @@ class TestValidation:
     def test_invalid_names_rejected(self, bad_name):
         with pytest.raises(CompartmentValidationError):
             validate_compartment_name(bad_name)
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ("new compartment", "new-compartment"),
+            ("  My Work / AI!!  ", "My-Work-AI"),
+            ("foo..bar", "foo.bar"),
+            ("---hello---", "hello"),
+            ("a" * 80, "a" * 64),
+            ("   / !@#  ", ""),
+            ("work-agents", "work-agents"),
+            ("my_app.v2", "my_app.v2"),
+            ("Antigravity", "Antigravity"),
+        ],
+    )
+    def test_slugify_compartment_name(self, raw, expected):
+        slug = slugify_compartment_name(raw)
+        assert slug == expected
+        if slug:
+            assert validate_compartment_name(slug) == slug
+
+    def test_validation_error_suggests_slug(self):
+        with pytest.raises(CompartmentValidationError, match="Try 'new-compartment'"):
+            validate_compartment_name("new compartment")
+        with pytest.raises(CompartmentValidationError, match="Try 'foo.bar'"):
+            validate_compartment_name("foo..bar")
+
+    def test_compact_header_persistence_validation_clone_and_cli(self, tmp_path, capsys):
+        # Default False, strict bool validation, preserved on clone, honored by CLI create/show
+        comp = create_compartment("hdr-default", base_dir=tmp_path)
+        assert comp.compact_header is False
+        assert load_compartment("hdr-default", base_dir=tmp_path).compact_header is False
+
+        with pytest.raises(CompartmentValidationError, match="compact_header"):
+            Compartment.from_dict({"name": "bad-hdr", "compact_header": "yes"})
+
+        cli.handle_compartment_command(
+            ["create", "hdr-compact", "--compact-header"],
+            base_dir=tmp_path,
+        )
+        capsys.readouterr()
+        loaded = load_compartment("hdr-compact", base_dir=tmp_path)
+        assert loaded.compact_header is True
+
+        cloned = clone_compartment("hdr-compact", "hdr-clone", base_dir=tmp_path)
+        assert cloned.compact_header is True
+
+        cli.handle_compartment_command(["show", "hdr-compact"], base_dir=tmp_path)
+        assert "header:      compact" in capsys.readouterr().out
+
+        # run_compartment_command uses compartment.compact_header and honors explicit CLI override
+        with (
+            patch(
+                "bui.core.launch.load_profile",
+                return_value=SandboxConfig(command=["true"]),
+            ),
+            patch("bui.core.launch.execute_sandbox") as mock_exec,
+        ):
+            launch.run_compartment_command(
+                "hdr-compact", ["true"], base_dir=tmp_path, bind_cwd=False
+            )
+            assert mock_exec.call_args.kwargs.get("compact_header") is True
+
+            launch.run_compartment_command(
+                "hdr-compact", ["true"], base_dir=tmp_path, bind_cwd=False, compact_header=False
+            )
+            assert not mock_exec.call_args.kwargs.get("compact_header", False)
 
     def test_valid_and_invalid_colors(self):
         for color in COMPARTMENT_COLORS:

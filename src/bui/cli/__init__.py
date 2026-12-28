@@ -105,6 +105,7 @@ class ParsedArgs:
     quiet: bool = False
     no_secrets: bool = False
     secret_names: list[str] = field(default_factory=list)
+    compact_header: bool | None = None
     open_manager: bool = False
     refresh_interval: float = 2.0
 
@@ -120,12 +121,12 @@ class BuiHelpFormatter(argparse.RawDescriptionHelpFormatter):
             "Core:",
             "  bui [--refresh SEC]                   Open Qubes-style Compartment Manager TUI",
             "  bui shell [compartment]               Open a shell in a compartment (picker if omitted)",
-            "  bui profile [name|list|show|delete]   Open Profile Editor TUI or manage profiles",
+            "  bui policy [name|list|show|delete]    Open Policy Editor TUI or manage policies",
             "  bui -- <command> [args...]            Open interactive policy TUI for an ephemeral command",
             "",
-            "Compartment & Profile Execution:",
+            "Compartment & Policy Execution:",
             "  bui --compartment <name> -- <cmd>     Run command inside a named compartment",
-            "  bui --profile <name> -- <command>     Run ephemeral command using a saved/built-in profile",
+            "  bui --policy <name> -- <command>      Run ephemeral command using a saved/built-in policy",
             "  bui --bind[-dir] <path>               Bind host path read-only (repeatable)",
             "  bui --bind-rw <path>                  Bind host path read-write (repeatable)",
             "  bui --bind-cwd                        Bind CWD read-write (default for compartments)",
@@ -135,7 +136,7 @@ class BuiHelpFormatter(argparse.RawDescriptionHelpFormatter):
             "  bui --secret <KEY>                    Inject only the named compartment secret (repeatable)",
             "  bui --detach, -d                      Launch detached without PTY (for GUI apps)",
             "  bui --no-pty                          Run foreground without allocating a PTY",
-            "  bui --list-profiles                   List available profiles (alias for `bui profile list`)",
+            "  bui --list-policies                   List available policies (alias for `bui policy list`)",
             "  bui --clean                           Remove temporary runtime files in /tmp",
             "",
             "Compartment Management:",
@@ -173,7 +174,7 @@ class BuiHelpFormatter(argparse.RawDescriptionHelpFormatter):
             "  bui net expose|unexpose <t> <port>    Live host port forwarding (--host-port, --bind, --persist)",
             "  bui media status|setup|set ...        PipeWire-only Speaker/Camera/Mic controls (OFF by default)",
             "",
-            "Built-in Starter Profiles:",
+            "Built-in Starter Policies:",
             "  untrusted         General-purpose isolated CLI policy blocking localhost/private networks",
             "  ai-cli            Coding agents (host PATH bins, terminal colors, .git protection)",
             "  ai-gui-electron   Electron/Chromium desktop apps (Wayland, GPU, audio, filtered D-Bus)",
@@ -186,8 +187,8 @@ class BuiHelpFormatter(argparse.RawDescriptionHelpFormatter):
             "  # Open an interactive shell inside a compartment (shows picker if no name given)",
             "  bui shell work-ai",
             "",
-            "  # Open the standalone Profile Editor TUI to inspect or customize the 'browser' profile",
-            "  bui profile browser",
+            "  # Open the standalone Policy Editor TUI to inspect or customize the 'browser' policy",
+            "  bui policy browser",
             "",
             "  # Create a persistent compartment with its own home dir under ~/.local/state/bui/compartments/work-ai",
             "  bui compartment create work-ai --policy ai-cli --color purple",
@@ -202,8 +203,8 @@ class BuiHelpFormatter(argparse.RawDescriptionHelpFormatter):
             "  # (appears in your app menu as 'Google Chrome [chrome]' with an orange-badged icon, Exec=bui-launch chrome ...)",
             "  bui desktop add chrome google-chrome.desktop",
             "",
-            "  # Run a quick one-off command using a profile with an ephemeral in-memory home",
-            "  bui --profile untrusted -- bash",
+            "  # Run a quick one-off command using a policy with an ephemeral in-memory home",
+            "  bui --policy untrusted -- bash",
         ]
         return "\n".join(lines) + "\n"
 
@@ -221,7 +222,13 @@ def create_parser() -> argparse.ArgumentParser:
 
     parser.add_argument("--version", action="version", version=f"bui {BUI_VERSION}", help=argparse.SUPPRESS)
     parser.add_argument("--refresh", type=float, default=None, metavar="SECONDS", help=argparse.SUPPRESS)
-    parser.add_argument("--list-profiles", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--list-policies",
+        "--list-profiles",
+        dest="list_profiles",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
     parser.add_argument("--clean", action="store_true", help=argparse.SUPPRESS)
 
     parser.add_argument("command", nargs="*", help=argparse.SUPPRESS)
@@ -256,7 +263,7 @@ def parse_args() -> ParsedArgs:
         if subcmd == "compartment":
             handle_compartment_command(bui_args[1:])
             sys.exit(0)
-        if subcmd == "profile":
+        if subcmd in ("policy", "profile"):
             handle_profile_command(bui_args[1:])
             sys.exit(0)
         if subcmd == "desktop":
@@ -338,6 +345,7 @@ def parse_args() -> ParsedArgs:
         quiet=args.quiet,
         no_secrets=args.no_secrets,
         secret_names=args.secret,
+        compact_header=getattr(args, "compact_header", None),
     )
 
 
@@ -350,7 +358,7 @@ def execute_bwrap(config: SandboxConfig) -> None:
     try:
         validate_config(config)
     except ProfileValidationError as e:
-        print(f"Profile validation error: {e}", file=sys.stderr)
+        print(f"Policy validation error: {e}", file=sys.stderr)
         sys.exit(1)
 
     if config.process.protect_git:
@@ -383,6 +391,7 @@ def execute_bwrap(config: SandboxConfig) -> None:
 _CLI_SUBCOMMANDS = frozenset(
     {
         "compartment",
+        "policy",
         "profile",
         "desktop",
         "shim",
@@ -405,19 +414,23 @@ _CLI_SUBCOMMANDS = frozenset(
 def _is_tui_invocation(argv: list[str]) -> bool:
     """Return True if ``argv`` will open a full-screen Textual TUI."""
     own_args = argv[: argv.index("--")] if "--" in argv else list(argv)
-    if any(flag in own_args for flag in ("-h", "--help", "--version", "-V", "--list-profiles", "--clean")):
+    if any(flag in own_args for flag in ("-h", "--help", "--version", "-V", "--list-policies", "--list-profiles", "--clean")):
         return False
     if not own_args:
         # `bui` (manager) or `bui -- <cmd>` (BubblewrapTUI)
         return True
     subcmd = own_args[0]
-    if subcmd == "profile":
-        # `bui profile` / `bui profile <name>` opens ProfileEditorApp; list/show/delete are CLI.
+    if subcmd in ("policy", "profile"):
+        # `bui policy` / `bui policy <name>` opens Policy Editor TUI; list/show/delete are CLI.
         rest = own_args[1:]
         return not (rest and rest[0] in ("list", "show", "delete"))
     if subcmd in _CLI_SUBCOMMANDS:
         return False
-    if any(a == "--profile" or a.startswith("--profile=") or a == "--compartment" or a.startswith("--compartment=") for a in own_args):
+    if any(
+        a in ("--policy", "--profile", "--compartment")
+        or a.startswith(("--policy=", "--profile=", "--compartment="))
+        for a in own_args
+    ):
         return False
     if "--refresh" in own_args or any(a.startswith("--refresh=") for a in own_args):
         return True
@@ -457,20 +470,23 @@ def main() -> None:
             sys.exit(0)
 
         if args.compartment_name:
-            run_compartment_command(
-                compartment_name=args.compartment_name,
-                command=args.command,
-                profile_override=args.profile_path,
-                bind_cwd=args.bind_cwd_explicit,
-                bind_paths=args.bind_paths,
-                bind_rw_paths=args.bind_rw_paths,
-                bind_env=args.bind_env,
-                detach=args.detach,
-                use_pty=args.use_pty,
-                quiet=args.quiet,
-                no_secrets=args.no_secrets,
-                secret_names=args.secret_names,
-            )
+            comp_kwargs: dict[str, object] = {
+                "compartment_name": args.compartment_name,
+                "command": args.command,
+                "profile_override": args.profile_path,
+                "bind_cwd": args.bind_cwd_explicit,
+                "bind_paths": args.bind_paths,
+                "bind_rw_paths": args.bind_rw_paths,
+                "bind_env": args.bind_env,
+                "detach": args.detach,
+                "use_pty": args.use_pty,
+                "quiet": args.quiet,
+                "no_secrets": args.no_secrets,
+                "secret_names": args.secret_names,
+            }
+            if args.compact_header is not None:
+                comp_kwargs["compact_header"] = args.compact_header
+            run_compartment_command(**comp_kwargs)  # type: ignore[arg-type]
             return
 
         if args.secret_names:

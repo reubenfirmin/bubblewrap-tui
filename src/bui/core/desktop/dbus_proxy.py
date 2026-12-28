@@ -17,6 +17,14 @@ wildcard ``--talk=org.freedesktop.portal.*`` is NEVER granted by default, and
 privileged portal interfaces (``Flatpak``, ``Documents``, ``Background``,
 ``DynamicLauncher``, ``OpenURI``, ``RemoteDesktop``, ``InputCapture``,
 ``Screenshot``, ``ScreenCast``, ``Secret``, ``Trash``) are excluded.
+
+Note on ``org.freedesktop.portal.FileChooser`` and ``DBus.Properties``:
+- ``DBus.Properties`` is restricted to read-only ``Get`` and ``GetAll``
+  (``Set`` is excluded).
+- Without Flatpak ``/.flatpak-info``, ``FileChooser`` returns real host file
+  paths rather than Document Portal paths when the user interactively picks a
+  file; bubblewrap's mount namespace still restricts which paths the sandboxed
+  process can actually open.
 """
 
 from __future__ import annotations
@@ -25,6 +33,8 @@ import logging
 import os
 import re
 import shutil
+import socket
+import stat
 import subprocess
 import tempfile
 import time
@@ -57,7 +67,8 @@ DEFAULT_DBUS_CALL: tuple[str, ...] = (
     "org.freedesktop.portal.Desktop=org.freedesktop.portal.Settings.*",
     "org.freedesktop.portal.Desktop=org.freedesktop.portal.FileChooser.*",
     "org.freedesktop.portal.Desktop=org.freedesktop.portal.Request.*",
-    "org.freedesktop.portal.Desktop=org.freedesktop.DBus.Properties.*",
+    "org.freedesktop.portal.Desktop=org.freedesktop.DBus.Properties.Get",
+    "org.freedesktop.portal.Desktop=org.freedesktop.DBus.Properties.GetAll",
 )
 
 # Valid D-Bus well-known name or prefix wildcard (e.g., org.freedesktop.Notifications)
@@ -126,6 +137,31 @@ def get_upstream_dbus_address() -> tuple[str, str]:
         upstream_addr = f"unix:path={socket_path}"
 
     return upstream_addr, socket_path
+
+
+def _verify_upstream_dbus_ready(upstream_address: str) -> None:
+    """Verify the upstream D-Bus Unix socket exists and accepts connections before spawning proxy."""
+    if not upstream_address.startswith("unix:path="):
+        return
+    raw_path = upstream_address[len("unix:path=") :].split(",", 1)[0]
+    p = Path(raw_path)
+    if not p.exists():
+        raise DBusProxyError(f"Upstream D-Bus socket not found: {raw_path}")
+    try:
+        st = p.stat()
+    except OSError as e:
+        raise DBusProxyError(f"Cannot inspect upstream D-Bus socket ({raw_path}): {e}") from e
+    if stat.S_ISSOCK(st.st_mode):
+        probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        probe.settimeout(0.5)
+        try:
+            probe.connect(raw_path)
+        except OSError as e:
+            raise DBusProxyError(
+                f"Upstream D-Bus socket is not accepting connections ({raw_path}): {e}"
+            ) from e
+        finally:
+            probe.close()
 
 
 def validate_dbus_call_rule(rule: str) -> str:
@@ -268,6 +304,7 @@ class DBusProxySession:
     ) -> DBusProxySession:
         """Spawn a filtered ``xdg-dbus-proxy`` and wait until its socket is ready."""
         upstream_address, sandbox_socket_path = get_upstream_dbus_address()
+        _verify_upstream_dbus_ready(upstream_address)
         proxy_dir = _create_proxy_dir()
         socket_path = proxy_dir / "bus"
 

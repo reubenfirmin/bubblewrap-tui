@@ -63,26 +63,26 @@ class ProfileManager:
             if warnings:
                 self._on_status(f"Loaded {profile.name} ({len(warnings)} warning(s))")
             else:
-                self._on_status(f"Loaded profile: {profile.name}")
+                self._on_status(f"Loaded policy: {profile.name}")
         except ProfileValidationError as e:
-            self._on_status(f"Profile invalid: {e}")
+            self._on_status(f"Policy invalid: {e}")
         except (ProfileError, OSError) as e:
-            self._on_status(f"Error loading profile: {e}")
+            self._on_status(f"Error loading policy: {e}")
 
     def save_profile(self, name: str, sync_config: Callable[[], None]) -> None:
-        """Save current config as a profile.
+        """Save current config as a policy.
 
         Args:
-            name: Profile name
+            name: Policy name
             sync_config: Callback to sync config from UI before saving
         """
         if not name:
-            self._on_status("Enter a profile name")
+            self._on_status("Enter a policy name")
             return
         try:
             safe_name = validate_profile_name(name)
         except ProfileValidationError as e:
-            self._on_status(f"Invalid profile name: {e}")
+            self._on_status(f"Invalid policy name: {e}")
             return
         # Sync config from UI first
         sync_config()
@@ -90,6 +90,6 @@ class ProfileManager:
         try:
             profile = Profile(self.profiles_dir / f"{safe_name}.json")
             profile.save(self._get_config())
-            self._on_status(f"Saved profile: {safe_name}")
+            self._on_status(f"Saved policy: {safe_name}")
         except ProfileError as e:
-            self._on_status(f"Error saving profile: {e}")
+            self._on_status(f"Error saving policy: {e}")

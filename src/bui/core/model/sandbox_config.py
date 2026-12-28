@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 
 from bui.core.model.bound_directory import BoundDirectory
 from bui.core.model.network_filter import (
+    AuditConfig,
     FilterMode,
     HostnameFilter,
     IPFilter,
@@ -27,6 +28,22 @@ from bui.core.model.sections import (
     VfsConfig,
 )
 from bui.core.runtime_bindings import RuntimeBindings
+
+
+class _BackedAuditConfig(AuditConfig):
+    """``AuditConfig`` view backed by ``NetworkConfig.max_pcap_bytes`` (#219)."""
+
+    def __init__(self, network: NetworkConfig) -> None:
+        self._network = network
+        self.pcap_path = None
+
+    @property  # type: ignore[override]
+    def max_pcap_bytes(self) -> int:
+        return self._network.max_pcap_bytes
+
+    @max_pcap_bytes.setter
+    def max_pcap_bytes(self, value: int) -> None:
+        self._network.max_pcap_bytes = value
 
 
 @dataclass
@@ -73,7 +90,9 @@ class SandboxConfig:
                 expose_ports=self.network.expose_ports,
                 host_ports=self.network.host_ports,
             ),
+            audit=_BackedAuditConfig(self.network),
             dns_server=self.network.dns_server,
+            allow_loopback=self.network.allow_loopback,
         )
 
     def persisted_sections(self) -> list[SectionBase]:

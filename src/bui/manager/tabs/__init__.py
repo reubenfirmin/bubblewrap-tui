@@ -1,6 +1,7 @@
 """Self-contained tab widgets for CompartmentInspectorScreen."""
 
 from bui.manager.tabs.apps import AppsTab
+from bui.manager.tabs.media import MediaTab
 from bui.manager.tabs.messages import (
     CompartmentUpdated,
     InspectorStatus,
@@ -19,6 +20,7 @@ __all__ = [
     "CompartmentUpdated",
     "InspectorStatus",
     "LivePollRequested",
+    "MediaTab",
     "NetworkPollData",
     "NetworkTab",
     "PolicyTab",

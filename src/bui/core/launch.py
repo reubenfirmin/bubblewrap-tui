@@ -37,10 +37,13 @@ from bui.core.model import BoundDirectory
 from bui.core.net import check_pasta, get_install_instructions
 from bui.core.profiles import (
     BUI_PROFILES_DIR,
+    LegacyPolicyMigrationError,
     Profile,
     ProfileError,
     ProfileValidationError,
     deserialize,
+    repair_managed_profile_permissions,
+    resolve_legacy_policy_path,
     validate_config,
 )
 
@@ -56,13 +59,24 @@ def load_profile(profile_name: str, command: list[str]) -> SandboxConfig:
     profiles are seeded once before resolving bare profile names.
     """
     is_bare_name = "/" not in profile_name and "\\" not in profile_name
+    managed_dir_for_repair = BUI_PROFILES_DIR
     if is_bare_name:
-        ensure_profiles_initialized(BUI_PROFILES_DIR)
+        try:
+            ensure_profiles_initialized(BUI_PROFILES_DIR)
+        except LegacyPolicyMigrationError as e:
+            print_error_box("Policy directory migration failed", str(e))
+            sys.exit(1)
         bare_stem = profile_name[:-5] if profile_name.endswith(".json") else profile_name
         path = BUI_PROFILES_DIR / f"{bare_stem}.json"
     else:
         bare_stem = ""
         path = Path(profile_name).expanduser().resolve()
+
+    if not path.exists() and is_bare_name:
+        legacy_path = resolve_legacy_policy_path(BUI_PROFILES_DIR, bare_stem)
+        if legacy_path is not None:
+            path = legacy_path
+            managed_dir_for_repair = legacy_path.parent
 
     if not path.exists():
         if is_bare_name and not (BUI_PROFILES_DIR / ".defaults" / f"{bare_stem}.json").exists():
@@ -73,29 +87,42 @@ def load_profile(profile_name: str, command: list[str]) -> SandboxConfig:
                 try:
                     config = deserialize(SandboxConfig, builtin_data, command=command)
                     warnings = validate_config(config, profile_name=bare_stem)
-                    for warning in warnings:
-                        print(f"Warning: {warning}", file=sys.stderr)
+                    if warnings:
+                        print_notice_box("Policy warning", *warnings)
                     return config
                 except ProfileValidationError as e:
-                    print(f"Profile validation error: {e}", file=sys.stderr)
+                    print(f"Policy validation error: {e}", file=sys.stderr)
                     sys.exit(1)
-        print(f"Error: Profile not found: {path}", file=sys.stderr)
+        print(f"Error: Policy not found: {path}", file=sys.stderr)
         sys.exit(1)
+
+    repair_errors: list[str] = []
+    if is_bare_name and path.parent == managed_dir_for_repair and os.path.lexists(path):
+        repaired, repair_errors = repair_managed_profile_permissions(
+            path,
+            managed_profiles_dir=managed_dir_for_repair,
+        )
+        if repaired:
+            print_notice_box("Policy permissions repaired", *repaired)
+        if repair_errors:
+            print_notice_box("Policy permission repair failed", *repair_errors)
 
     try:
         profile = Profile(path)
         config, warnings = profile.load(command)
-        for warning in warnings:
-            print(f"Warning: {warning}", file=sys.stderr)
+        if repair_errors:
+            warnings = [w for w in warnings if "overly permissive mode" not in w]
+        if warnings:
+            print_notice_box("Policy warning", *warnings)
         return config
     except ProfileValidationError as e:
-        print(f"Profile validation error: {e}", file=sys.stderr)
+        print(f"Policy validation error: {e}", file=sys.stderr)
         sys.exit(1)
     except ProfileError as e:
-        print(f"Profile error: {e}", file=sys.stderr)
+        print(f"Policy error: {e}", file=sys.stderr)
         sys.exit(1)
     except OSError as e:
-        print(f"Error loading profile: {e}", file=sys.stderr)
+        print(f"Error loading policy: {e}", file=sys.stderr)
         sys.exit(1)
 
 
@@ -142,7 +169,7 @@ def validate_network_filter(config: SandboxConfig) -> bool:
             "Network filtering requires pasta",
             f"Install with: {get_install_instructions()}",
             "",
-            "Or disable network filtering in the profile.",
+            "Or disable network filtering in the policy.",
         )
         return False
 
@@ -181,7 +208,7 @@ def _apply_git_protection_or_exit(config: SandboxConfig) -> None:
             "Git protection failed (fail-closed)",
             str(e),
             "",
-            "Fix the repository layout or disable protect_git in the profile if trusted.",
+            "Fix the repository layout or disable protect_git in the policy if trusted.",
         )
         sys.exit(1)
 
@@ -196,7 +223,7 @@ def prepare_ephemeral_config(config: SandboxConfig) -> list[Path]:
     try:
         warnings = validate_config(config)
     except ProfileValidationError as e:
-        print(f"Profile validation error: {e}", file=sys.stderr)
+        print(f"Policy validation error: {e}", file=sys.stderr)
         sys.exit(1)
     for warning in warnings:
         print(f"Warning: {warning}", file=sys.stderr)
@@ -512,6 +539,7 @@ def run_compartment_command(
     quiet: bool = False,
     no_secrets: bool = False,
     secret_names: list[str] | None = None,
+    compact_header: bool | None = None,
 ) -> None:
     """Load a compartment and its base policy, apply overrides, and execute.
 
@@ -632,7 +660,7 @@ def run_compartment_command(
         try:
             validate_config(config, profile_name=compartment.name)
         except ProfileValidationError as e:
-            print(f"Profile validation error: {e}", file=sys.stderr)
+            print(f"Policy validation error: {e}", file=sys.stderr)
             sys.exit(1)
 
         if not validate_network_filter(config):
@@ -669,6 +697,12 @@ def run_compartment_command(
                 secrets_file = str(get_secrets_path(compartment.name, base_dir=base_dir))
                 secret_keys = all_keys
 
+        effective_compact_header = (
+            compartment.compact_header if compact_header is None else bool(compact_header)
+        )
+        exec_extra: dict[str, Any] = {}
+        if effective_compact_header:
+            exec_extra["compact_header"] = True
         try:
             execute_sandbox(
                 config,
@@ -685,6 +719,7 @@ def run_compartment_command(
                 compartment_base_dir=base_dir,
                 media_app_id=compartment.media_id,
                 on_registered=_release_lock,
+                **exec_extra,
             )
         except SystemExit as exc:
             if scoped_path is not None and (not detach or exc.code != 0):
@@ -713,10 +748,12 @@ def add_common_launch_args(
         help=_h("Named compartment to run inside (uses its policy, home, and overrides)"),
     )
     parser.add_argument(
+        "--policy",
         "--profile",
+        dest="profile",
         metavar="NAME",
         default=None,
-        help=_h("Profile name or path (default: compartment's policy, or 'untrusted' for ephemeral runs)"),
+        help=_h("Policy name or path (default: compartment's policy, or 'untrusted' for ephemeral runs)"),
     )
     parser.add_argument(
         "--bind",
@@ -737,7 +774,7 @@ def add_common_launch_args(
         "--bind-cwd",
         action="store_true",
         default=None,
-        help=_h("Bind current working directory read-write (default for compartments unless disabled by profile)"),
+        help=_h("Bind current working directory read-write (default for compartments unless disabled by policy)"),
     )
     parser.add_argument(
         "--no-bind-cwd",
@@ -765,6 +802,19 @@ def add_common_launch_args(
         help=_h("Inject only the named compartment secret key (repeatable)"),
     )
     parser.add_argument(
+        "--compact-header",
+        dest="compact_header",
+        action="store_true",
+        default=None,
+        help=_h("Print a concise compartment reminder instead of full bwrap/pasta commands"),
+    )
+    parser.add_argument(
+        "--verbose-header",
+        dest="compact_header",
+        action="store_false",
+        help=_h("Print the full bwrap/pasta command header (overrides compartment compact_header)"),
+    )
+    parser.add_argument(
         "--detach",
         "-d",
         action="store_true",
@@ -788,7 +838,7 @@ def create_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="bui-launch",
         usage="bui-launch [compartment] [options] -- <command> [args...]",
-        description="Fast headless launcher for bui compartments and profiles.",
+        description="Fast headless launcher for bui compartments and policies.",
         allow_abbrev=False,
     )
     parser.add_argument(

@@ -358,6 +358,10 @@ class DnsProxy:
         max_log_bytes: int = MAX_LOG_BYTES,
         expiry_interval: float = 2.0,
         ready_file: str = "",
+        ready_fd: int | None = 3,
+        upstream_timeout: float = 5.0,
+        bind_host: str = "127.0.0.1",
+        bind_port: int = 53,
     ) -> None:
         self.upstream_dns = str(upstream_dns)
         self.upstream_port = int(upstream_port)
@@ -374,6 +378,10 @@ class DnsProxy:
         self.max_log_bytes = int(max_log_bytes)
         self.expiry_interval = max(0.05, float(expiry_interval))
         self.ready_file = str(ready_file or "")
+        self.ready_fd = ready_fd
+        self.upstream_timeout = max(0.05, float(upstream_timeout))
+        self.bind_host = str(bind_host or "127.0.0.1")
+        self.bind_port = int(bind_port)
 
         self._state_lock = threading.Lock()
         self._log_lock = threading.Lock()
@@ -382,6 +390,10 @@ class DnsProxy:
         self._log_writer_start_lock = threading.Lock()
         self._allow_lock = threading.Lock()
         self._reload_event = threading.Event()
+        self._stop_event = threading.Event()
+        self._udp_sock: socket.socket | None = None
+        self._tcp_sock: socket.socket | None = None
+        self.bound_port: int | None = None
         self._inflight_sem = threading.Semaphore(MAX_INFLIGHT_QUERIES)
         self._tcp_inflight_sem = threading.BoundedSemaphore(4)
         self._generation: int = 0
@@ -411,6 +423,10 @@ class DnsProxy:
             blocked_cidrs=list(cfg.get("blocked_cidrs") or []),
             allowed_cidrs=list(cfg.get("allowed_cidrs") or []),
             ready_file=str(cfg.get("ready_file") or ""),
+            ready_fd=cfg.get("ready_fd", 3),
+            upstream_timeout=float(cfg.get("upstream_timeout", 5.0)),
+            bind_host=str(cfg.get("bind_host", "127.0.0.1")),
+            bind_port=int(cfg.get("bind_port", 53)),
         )
 
     def _ipt_base_cmd(self, ipv6: bool) -> list[str] | None:
@@ -597,8 +613,7 @@ class DnsProxy:
                 self._prune_expired_locked(is_v6, ts)
 
     def _expiry_worker(self) -> None:
-        while True:
-            time.sleep(self.expiry_interval)
+        while not self._stop_event.wait(self.expiry_interval):
             self.prune_expired()
 
     def allow_resolved_ips(
@@ -784,7 +799,7 @@ class DnsProxy:
                     sock.setsockopt(socket.SOL_SOCKET, SO_MARK, DNS_PROXY_MARK)
                 except OSError:
                     pass
-                sock.settimeout(5.0)
+                sock.settimeout(self.upstream_timeout)
                 sock.connect((self.upstream_dns, self.upstream_port))
                 sock.send(query)
                 response = sock.recv(4096)
@@ -797,7 +812,7 @@ class DnsProxy:
     def forward_tcp(self, query: bytes, *, deadline: float | None = None) -> bytes:
         """Forward a DNS query over TCP/53 with ``SO_MARK`` and a single absolute deadline (#201)."""
         family = socket.AF_INET6 if ":" in self.upstream_dns else socket.AF_INET
-        effective_deadline = deadline if deadline is not None else (time.monotonic() + 5.0)
+        effective_deadline = deadline if deadline is not None else (time.monotonic() + self.upstream_timeout)
         try:
             with socket.socket(family, socket.SOCK_STREAM) as sock:
                 try:
@@ -1109,9 +1124,10 @@ class DnsProxy:
         finally:
             self._inflight_sem.release()
 
-    def handle_tcp_client(self, conn: socket.socket, *, total_timeout: float = 5.0) -> None:
+    def handle_tcp_client(self, conn: socket.socket, *, total_timeout: float | None = None) -> None:
         """Process one DNS-over-TCP connection on ``127.0.0.1:53`` with a total deadline (#201)."""
-        deadline = time.monotonic() + total_timeout
+        timeout = self.upstream_timeout if total_timeout is None else total_timeout
+        deadline = time.monotonic() + timeout
         try:
             len_buf = self._recv_exact(conn, 2, deadline=deadline)
             if len(len_buf) < 2:
@@ -1138,12 +1154,28 @@ class DnsProxy:
                 pass
             self._tcp_inflight_sem.release()
 
+    def stop(self) -> None:
+        """Signal the proxy loop and workers to exit cleanly and close listener sockets."""
+        self._stop_event.set()
+        self._reload_event.set()
+        for s in (self._udp_sock, self._tcp_sock):
+            if s is not None:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+
     def _tcp_accept_loop(self, tcp_sock: socket.socket, pool: ThreadPoolExecutor) -> None:
         """Accept incoming TCP/53 DNS connections on a pool isolated from UDP DNS (#201)."""
-        while True:
+        tcp_sock.settimeout(0.25)
+        while not self._stop_event.is_set():
             try:
                 conn, _addr = tcp_sock.accept()
+            except TimeoutError:
+                continue
             except OSError:
+                if self._stop_event.is_set():
+                    break
                 continue
             if not self._tcp_inflight_sem.acquire(blocking=False):
                 try:
@@ -1166,8 +1198,10 @@ class DnsProxy:
 
     def _reload_worker(self) -> None:
         """Apply queued rule reloads off the signal handler to prevent lock deadlocks."""
-        while True:
+        while not self._stop_event.is_set():
             self._reload_event.wait()
+            if self._stop_event.is_set():
+                break
             self._reload_event.clear()
             self.reload_rules()
 
@@ -1188,8 +1222,19 @@ class DnsProxy:
             except OSError:
                 pass
 
-    def serve_forever(self, *, bind_host: str = "127.0.0.1", bind_port: int = 53) -> None:
-        """Bind UDP and TCP ``bind_host:bind_port`` and serve DNS requests indefinitely."""
+    def serve_forever(self, *, bind_host: str | None = None, bind_port: int | None = None) -> None:
+        """Bind UDP and TCP ``bind_host:bind_port`` and serve DNS requests until stopped."""
+        host = self.bind_host if bind_host is None else bind_host
+        port = self.bind_port if bind_port is None else bind_port
+        self._stop_event.clear()
+
+        if threading.current_thread() is threading.main_thread():
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                try:
+                    signal.signal(sig, lambda *_args: self.stop())
+                except (OSError, ValueError, AttributeError):
+                    pass
+
         if self.rules_file:
             self.reload_rules()
             threading.Thread(target=self._reload_worker, daemon=True).start()
@@ -1198,23 +1243,36 @@ class DnsProxy:
             except (OSError, ValueError, AttributeError):
                 pass
 
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        family = socket.AF_INET6 if ":" in host else socket.AF_INET
+        sock = socket.socket(family, socket.SOCK_DGRAM)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if family == socket.AF_INET6 and hasattr(socket, "IPV6_V6ONLY"):
+            try:
+                sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+            except OSError:
+                pass
 
         try:
-            sock.bind((bind_host, bind_port))
+            sock.bind((host, port))
         except PermissionError:
-            print(f"DNS proxy: Permission denied binding UDP port {bind_port}", file=sys.stderr)
+            sock.close()
+            print(f"DNS proxy: Permission denied binding UDP port {port}", file=sys.stderr)
             sys.exit(1)
         except OSError as e:
+            sock.close()
             print(f"DNS proxy: Failed to bind UDP: {e}", file=sys.stderr)
             sys.exit(1)
 
         actual_port = sock.getsockname()[1]
-        tcp_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        tcp_sock = socket.socket(family, socket.SOCK_STREAM)
         tcp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if family == socket.AF_INET6 and hasattr(socket, "IPV6_V6ONLY"):
+            try:
+                tcp_sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+            except OSError:
+                pass
         try:
-            tcp_sock.bind((bind_host, actual_port))
+            tcp_sock.bind((host, actual_port))
             tcp_sock.listen(32)
         except OSError as e:
             try:
@@ -1228,32 +1286,62 @@ class DnsProxy:
             print(f"DNS proxy: Failed to bind TCP port {actual_port}: {e}", file=sys.stderr)
             sys.exit(1)
 
+        self._udp_sock = sock
+        self._tcp_sock = tcp_sock
+        self.bound_port = actual_port
+
         threading.Thread(target=self._expiry_worker, daemon=True).start()
 
-        with ThreadPoolExecutor(max_workers=8) as udp_pool, ThreadPoolExecutor(max_workers=4) as tcp_pool:
-            threading.Thread(
-                target=self._tcp_accept_loop,
-                args=(tcp_sock, tcp_pool),
-                daemon=True,
-            ).start()
+        udp_pool = ThreadPoolExecutor(max_workers=8)
+        tcp_pool = ThreadPoolExecutor(max_workers=4)
+        tcp_thread = threading.Thread(
+            target=self._tcp_accept_loop,
+            args=(tcp_sock, tcp_pool),
+            daemon=True,
+        )
+        try:
+            tcp_thread.start()
             # Signal readiness ONLY after BOTH UDP and TCP listeners are bound & listening (#207)
             self._write_ready_file_atomic()
-            try:
-                os.write(3, b"ready\n")
-                os.close(3)
-            except OSError:
-                pass
-            while True:
+            if self.ready_fd is not None:
+                try:
+                    os.write(self.ready_fd, b"ready\n")
+                    os.close(self.ready_fd)
+                except OSError:
+                    pass
+            sock.settimeout(0.25)
+            while not self._stop_event.is_set():
                 try:
                     data, addr = sock.recvfrom(4096)
-                    if not self._inflight_sem.acquire(blocking=False):
-                        continue
-                    try:
-                        udp_pool.submit(self.handle_packet, sock, data, addr)
-                    except RuntimeError:
-                        self._inflight_sem.release()
-                except OSError:
+                except TimeoutError:
                     continue
+                except OSError:
+                    if self._stop_event.is_set():
+                        break
+                    continue
+                if not self._inflight_sem.acquire(blocking=False):
+                    continue
+                try:
+                    udp_pool.submit(self.handle_packet, sock, data, addr)
+                except RuntimeError:
+                    self._inflight_sem.release()
+        finally:
+            self._stop_event.set()
+            self._reload_event.set()
+            try:
+                tcp_sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            for s in (tcp_sock, sock):
+                try:
+                    s.close()
+                except OSError:
+                    pass
+            tcp_thread.join(timeout=0.5)
+            udp_pool.shutdown(wait=False, cancel_futures=True)
+            tcp_pool.shutdown(wait=False, cancel_futures=True)
+            self._udp_sock = None
+            self._tcp_sock = None
 
 
 def main(argv: list[str] | None = None) -> None:

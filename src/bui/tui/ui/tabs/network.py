@@ -141,8 +141,11 @@ class NetworkConfigTab(Vertical):
                                 "dynamically discovered on-link IPv6 LANs), and cloud "
                                 "metadata (169.254.169.254) stay blocked by default while "
                                 "public internet traffic is allowed and recorded.\n\n"
-                                "When the process exits, traffic will be analyzed and a "
-                                "summary of contacted hosts and IPs will be displayed.",
+                                "When the process exits, foreground and interrupted runs "
+                                "print an analyzed summary of contacted hosts and IPs. "
+                                "Detached runs retain the private (0600) capture file "
+                                "without an automatic exit summary (skipped by bui --clean). "
+                                "Capture size is capped while recording (default 100 MiB).",
                                 classes="audit-info-text",
                             )
 
@@ -272,11 +275,31 @@ class NetworkConfigTab(Vertical):
         sync_section_from_ui(self, self._config.network)
 
     def _on_hostname_mode_change(self, mode: str) -> None:
+        prev_mode = self._config.network.hostname_mode
         self._config.network.hostname_mode = mode
+        if prev_mode != mode and mode in ("blacklist", "whitelist") and self._config.network.hostname_hosts:
+            # Clear inherited/inactive entries when entering an active mode with new semantics (#216).
+            self._config.network.hostname_hosts.clear()
+            try:
+                self.query_one(css(ids.HOSTNAME_LIST), FilterList).refresh_items(
+                    self._config.network.hostname_hosts
+                )
+            except NoMatches:
+                pass
         self.post_message(ConfigChanged())
 
     def _on_ip_mode_change(self, mode: str) -> None:
+        prev_mode = self._config.network.ip_mode
         self._config.network.ip_mode = mode
+        if prev_mode != mode and mode in ("blacklist", "whitelist") and self._config.network.ip_cidrs:
+            # Clear inherited/inactive entries when entering an active mode with new semantics (#216).
+            self._config.network.ip_cidrs.clear()
+            try:
+                self.query_one(css(ids.CIDR_LIST), FilterList).refresh_items(
+                    self._config.network.ip_cidrs
+                )
+            except NoMatches:
+                pass
         self.post_message(ConfigChanged())
 
     def _on_list_mutated(self, _value) -> None:

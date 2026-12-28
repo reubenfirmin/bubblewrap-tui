@@ -16,7 +16,7 @@ from bui.core.runtime import list_running_instances
 
 TOP_LEVEL_SUBCOMMANDS: tuple[str, ...] = (
     "shell",
-    "profile",
+    "policy",
     "compartment",
     "secret",
     "desktop",
@@ -33,7 +33,7 @@ TOP_LEVEL_SUBCOMMANDS: tuple[str, ...] = (
 )
 
 SUBCOMMAND_ACTIONS: dict[str, tuple[str, ...]] = {
-    "profile": ("edit", "list", "show", "delete"),
+    "policy": ("edit", "list", "show", "delete"),
     "compartment": ("create", "list", "show", "clone", "reset", "destroy"),
     "secret": ("set", "list", "remove"),
     "desktop": ("list-host", "add", "list", "remove"),
@@ -52,12 +52,12 @@ SHELL_FLAGS: tuple[str, ...] = (
     "--bind-env",
     "--no-secrets",
     "--secret",
-    "--profile",
+    "--policy",
 )
 
 LAUNCH_FLAGS: tuple[str, ...] = (
     "--compartment",
-    "--profile",
+    "--policy",
     "--bind",
     "--bind-rw",
     "--bind-cwd",
@@ -115,7 +115,7 @@ def complete_words(
 
     if prev in ("--compartment", "-c"):
         return _filter(_compartment_names(base_dir))
-    if prev == "--profile":
+    if prev in ("--policy", "--profile"):
         return _filter(_profile_names(profiles_dir))
 
     # `bui-launch <compartment> ...`
@@ -133,12 +133,12 @@ def complete_words(
             return _filter(
                 (
                     "--compartment",
-                    "--profile",
+                    "--policy",
                     "--bind-cwd",
                     "--no-bind-cwd",
                     "--detach",
                     "--refresh",
-                    "--list-profiles",
+                    "--list-policies",
                     "--clean",
                     "--version",
                     "--help",
@@ -183,10 +183,10 @@ def complete_words(
             return _filter(_running_targets(running_dir))
         return []
 
-    if sub == "profile":
+    if sub in ("policy", "profile"):
         if cword == 2:
-            # Offer both actions (edit/list/show/delete) and profile names (shorthand `bui profile <name>`)
-            candidates = list(dict.fromkeys([*SUBCOMMAND_ACTIONS["profile"], *_profile_names(profiles_dir)]))
+            # Offer both actions (edit/list/show/delete) and policy names (shorthand `bui policy <name>`)
+            candidates = list(dict.fromkeys([*SUBCOMMAND_ACTIONS["policy"], *_profile_names(profiles_dir)]))
             return _filter(candidates)
         action = words[2] if len(words) > 2 else ""
         if action in ("edit", "show", "delete", "rm") and cword == 3:

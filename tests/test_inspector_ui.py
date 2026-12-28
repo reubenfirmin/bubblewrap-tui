@@ -424,7 +424,7 @@ class TestCompartmentInspectorUI:
 
     @pytest.mark.asyncio
     async def test_dashboard_responsive_columns_narrow_vs_wide(self, tmp_path):
-        """Narrow terminals show compact 8 columns; wide terminals show all 12 (#17)."""
+        """Keep the Media shortcut in both compact and wide tables."""
         comp_root = tmp_path / "compartments"
         create_compartment("alpha", policy="untrusted", base_dir=comp_root)
 
@@ -439,7 +439,10 @@ class TestCompartmentInspectorUI:
             await pilot.pause()
             table = app_narrow.query_one("#compartments-table", DataTable)
             assert len(table.columns) == 8
-            assert "Disk" in [str(c.label) for c in table.columns.values()]
+            narrow_labels = [str(c.label) for c in table.columns.values()]
+            assert "Media" in narrow_labels
+            assert "Disk" in narrow_labels
+            assert "Net ↓/↑" in narrow_labels
             assert app_narrow.screen.has_class("narrow")
 
         app_wide = CompartmentManagerApp(
@@ -519,3 +522,262 @@ class TestCompartmentInspectorUI:
             app.screen.query_one("#insp-policy-select", Select).value = "ai-cli"
             await pilot.pause()
             assert loopback_cb.value is True
+
+    @pytest.mark.asyncio
+    async def test_inspector_left_right_arrows_cycle_tabs_and_respect_inputs(self, tmp_path):
+        """Left/right arrows cycle inspector tabs (even from DataTable), wrapping around, while Inputs keep cursor keys."""
+        from textual.widgets import Input, TabbedContent
+
+        comp_root = tmp_path / "compartments"
+        create_compartment("arrows", policy="untrusted", description="hello", base_dir=comp_root)
+        app = CompartmentManagerApp(
+            base_dir=comp_root,
+            running_dir=tmp_path / "running",
+            proc_root=tmp_path / "proc",
+            profiles_dir=tmp_path / "profiles",
+            refresh_interval=0,
+        )
+        async with app.run_test(size=(120, 38)) as pilot:
+            await pilot.pause()
+            await pilot.press("i")
+            await pilot.pause()
+            tc = app.screen.query_one("#inspector-tabs", TabbedContent)
+            assert tc.active == "tab-processes"
+
+            # Works even when a DataTable has focus
+            app.screen.query_one("#proc-table", DataTable).focus()
+            await pilot.pause()
+            await pilot.press("right")
+            await pilot.pause()
+            assert tc.active == "tab-network"
+
+            # Left moves back and wraps around from tab-processes -> tab-policy
+            await pilot.press("left")
+            await pilot.pause()
+            assert tc.active == "tab-processes"
+            await pilot.press("left")
+            await pilot.pause()
+            assert tc.active == "tab-policy"
+
+            # Inside an Input, left/right move the cursor instead of switching tabs
+            desc = app.screen.query_one("#insp-description", Input)
+            desc.focus()
+            await pilot.pause()
+            desc.cursor_position = 5
+            await pilot.press("left")
+            await pilot.pause()
+            assert tc.active == "tab-policy"
+            assert desc.cursor_position == 4
+            await pilot.press("right")
+            await pilot.pause()
+            assert tc.active == "tab-policy"
+            assert desc.cursor_position == 5
+
+    @pytest.mark.asyncio
+    async def test_inspector_compact_header_single_line_in_narrow_mode(self, tmp_path):
+        """Narrow inspector renders a single-line compact header with no wrapping."""
+        comp_root = tmp_path / "compartments"
+        create_compartment("my-project", policy="ai-cli", base_dir=comp_root)
+        app = CompartmentManagerApp(
+            base_dir=comp_root,
+            running_dir=tmp_path / "running",
+            proc_root=tmp_path / "proc",
+            profiles_dir=tmp_path / "profiles",
+            refresh_interval=0,
+        )
+        async with app.run_test(size=(85, 30)) as pilot:
+            await pilot.pause()
+            await pilot.press("i")
+            await pilot.pause()
+            assert app.screen.has_class("narrow")
+            hdr = app.screen.query_one("#inspector-header", Static)
+            assert hdr.outer_size.height == 2
+            assert hdr.content_size.height == 1
+            rendered = hdr.render()
+            assert "\n" not in str(rendered)
+            assert "my-project | ai-cli |" in str(rendered)
+
+    @pytest.mark.asyncio
+    async def test_compact_mode_slims_bottom_buttons_across_inspector_and_modals(self, tmp_path):
+        """All Inspector tabs, modals, and editor screens slim bottom buttons to height 1 in compact mode."""
+        from textual.widgets import Button
+        from bui.manager.inspector_modals import ExposePortModal
+        from bui.manager.modals import ConfirmActionModal, NewCompartmentModal
+        from bui.tui.app import BubblewrapTUI
+        from bui.tui.ui.modals import SaveProfileModal
+
+        comp_root = tmp_path / "compartments"
+        create_compartment("my-project", policy="ai-cli", base_dir=comp_root)
+        app = CompartmentManagerApp(
+            base_dir=comp_root,
+            running_dir=tmp_path / "running",
+            proc_root=tmp_path / "proc",
+            profiles_dir=tmp_path / "profiles",
+            refresh_interval=0,
+        )
+        async with app.run_test(size=(85, 30)) as pilot:
+            await pilot.pause()
+            # Dashboard bottom buttons
+            assert app.query_one("#btn-new", Button).outer_size.height == 1
+
+            # NewCompartmentModal bottom buttons
+            from textual.widgets import Checkbox, Input, Select
+
+            app.push_screen(NewCompartmentModal(["ai-cli"]))
+            await pilot.pause()
+            assert app.screen.has_class("compact")
+            assert app.screen.query_one("#new-comp-create-btn", Button).outer_size.height == 1
+            assert app.screen.query_one("#new-comp-disposable", Checkbox).outer_size.height == 1
+            assert app.screen.query_one("#new-comp-name", Input).outer_size.height == 1
+            assert app.screen.query_one("#new-comp-policy", Select).outer_size.height == 1
+            await pilot.press("escape")
+            await pilot.pause()
+
+            # ConfirmActionModal bottom buttons
+            app.push_screen(ConfirmActionModal("Title", "Body"))
+            await pilot.pause()
+            assert app.screen.has_class("compact")
+            assert app.screen.query_one("#confirm-ok-btn", Button).outer_size.height == 1
+            await pilot.press("escape")
+            await pilot.pause()
+
+            # Inspector tabs bottom buttons
+            await pilot.press("i")
+            await pilot.pause()
+            assert app.screen.has_class("compact")
+            for tab_id, btn_id in (
+                ("tab-processes", "#btn-kill-pid"),
+                ("tab-network", "#btn-net-toggle-cut"),
+                ("tab-apps", "#btn-sandbox-app"),
+                ("tab-storage", "#btn-add-mount"),
+                ("tab-secrets", "#btn-add-secret"),
+                ("tab-policy", "#btn-save-policy"),
+                ("tab-media", "#btn-media-setup"),
+            ):
+                app.screen.query_one("#inspector-tabs").active = tab_id
+                await pilot.pause()
+                assert app.screen.query_one(btn_id, Button).outer_size.height == 1, f"{tab_id} {btn_id}"
+                if tab_id == "tab-network":
+                    assert app.screen.query_one("#net-persist-checkbox", Checkbox).outer_size.height == 1
+                elif tab_id == "tab-policy":
+                    assert app.screen.query_one("#insp-disposable", Checkbox).outer_size.height == 1
+                    assert app.screen.query_one("#insp-allow-loopback", Checkbox).outer_size.height == 1
+                    assert app.screen.query_one("#insp-description", Input).outer_size.height == 1
+                    assert app.screen.query_one("#insp-policy-select", Select).outer_size.height == 1
+
+            # ExposePortModal bottom buttons
+            app.push_screen(ExposePortModal(sandbox_port=8080, host_port=8080))
+            await pilot.pause()
+            assert app.screen.has_class("compact")
+            assert app.screen.query_one("#expose-port-ok-btn", Button).outer_size.height == 1
+
+        # Policy/sandbox editor TUI footer and modal buttons
+        tui_app = BubblewrapTUI(command=["bash"])
+        async with tui_app.run_test(size=(85, 30)) as pilot:
+            await pilot.pause()
+            assert tui_app.screen.has_class("compact")
+            assert tui_app.query_one("#execute-btn", Button).outer_size.height == 1
+            assert tui_app.query_one("#cancel-btn", Button).outer_size.height == 1
+            tui_app.push_screen(SaveProfileModal())
+            await pilot.pause()
+            assert tui_app.screen.has_class("compact")
+            assert tui_app.screen.query_one("#save-btn", Button).outer_size.height == 1
+            assert tui_app.screen.query_one("#cancel-btn", Button).outer_size.height == 1
+            assert tui_app.screen.query_one(Input).outer_size.height == 1
+
+    @pytest.mark.asyncio
+    async def test_policy_editor_buttons_and_rows_slim_in_small_terminal(self, tmp_path):
+        """Policy editor (standalone BubblewrapTUI and PolicyEditorModal) slims controls at 80x24."""
+        from pathlib import Path
+        from textual.widgets import Button, Checkbox
+        from bui.core.model import BoundDirectory, OverlayConfig, SandboxConfig
+        from bui.core.profiles import Profile
+        from bui.manager.inspector_modals import PolicyEditorModal
+        from bui.tui.app import BubblewrapTUI
+        from bui.tui.ui.widgets import BoundDirItem
+
+        cfg = SandboxConfig(
+            command=["/usr/bin/python3", "-m", "http.server", "--directory", "/home/user/very/long/path"],
+            bound_dirs=[BoundDirectory(path=Path("/tmp"), readonly=True)],
+            overlays=[OverlayConfig(mode="persistent", source="/tmp", dest="/tmp", write_dir="/tmp/w")],
+        )
+        tui_app = BubblewrapTUI(command=cfg.command, config=cfg)
+        async with tui_app.run_test(size=(75, 24)) as pilot:
+            await pilot.pause()
+            assert tui_app.query_one("#header-container").outer_size.height == 1
+            assert tui_app.query_one("#header-title").outer_size.height == 1
+            for tab_id, btn_ids in (
+                ("dirs-tab", ("#parent-dir-btn", "#add-dir-btn", "#add-path-btn")),
+                ("env-tab", ("#add-env-btn", "#toggle-clear-btn")),
+                ("sandbox-tab", ("#dev-mode-btn",)),
+                ("overlays-tab", ("#add-overlay-btn",)),
+            ):
+                tui_app.query_one("#config-tabs").active = tab_id
+                await pilot.pause()
+                for btn_id in btn_ids:
+                    assert tui_app.query_one(btn_id, Button).outer_size.height == 1, btn_id
+                if tab_id == "dirs-tab":
+                    assert tui_app.query_one("#path-input").outer_size.height == 1
+                elif tab_id == "sandbox-tab":
+                    cbs = list(tui_app.query("#sandbox-tab OptionCard Checkbox"))
+                    assert cbs and cbs[0].outer_size.height == 1
+                    sb_inputs = list(tui_app.query("#sandbox-tab .options-section Input"))
+                    assert sb_inputs and sb_inputs[0].outer_size.height == 1
+                elif tab_id == "overlays-tab":
+                    mode_btn = tui_app.query_one("#overlays-tab .overlay-mode-btn", Button)
+                    assert mode_btn.outer_size.height == 1
+                    assert mode_btn.content_size.width >= len("persist")
+                    assert "…" not in str(mode_btn.render())
+                    assert "persist" in str(mode_btn.render())
+            tui_app.query_one("#config-tabs").active = "dirs-tab"
+            await pilot.pause()
+            assert tui_app.query_one(BoundDirItem).outer_size.height == 1
+            assert tui_app.query_one("#execute-btn", Button).outer_size.height == 1
+            assert tui_app.query_one("#cancel-btn", Button).outer_size.height == 1
+
+        # PolicyEditorModal inside CompartmentManagerApp at 80x24 + hidden inspector status
+        comp_root = tmp_path / "compartments"
+        profiles_dir = tmp_path / "policies"
+        profiles_dir.mkdir(mode=0o700)
+        profile_path = profiles_dir / "very-long-custom-sandbox-policy-name-for-tight-header-check.json"
+        Profile(profile_path).save(cfg)
+        create_compartment("my-project", policy=profile_path.stem, base_dir=comp_root)
+
+        app = CompartmentManagerApp(
+            base_dir=comp_root,
+            running_dir=tmp_path / "running",
+            proc_root=tmp_path / "proc",
+            profiles_dir=profiles_dir,
+            refresh_interval=0,
+        )
+        async with app.run_test(size=(75, 24)) as pilot:
+            await pilot.pause()
+            await pilot.press("i")
+            await pilot.pause()
+            insp_status = app.screen.query_one("#inspector-status", Static)
+            assert "Ready" not in str(insp_status.render())
+            assert insp_status.has_class("hidden")
+
+            app.push_screen(PolicyEditorModal(profile_path))
+            await pilot.pause()
+            assert app.screen.has_class("compact")
+            assert app.screen.query_one(".modal-title").outer_size.height == 1
+            for tab_id, btn_ids in (
+                ("dirs-tab", ("#parent-dir-btn", "#add-dir-btn", "#add-path-btn")),
+                ("env-tab", ("#add-env-btn", "#toggle-clear-btn")),
+                ("sandbox-tab", ("#dev-mode-btn",)),
+                ("overlays-tab", ("#add-overlay-btn",)),
+            ):
+                app.screen.query_one("#config-tabs").active = tab_id
+                await pilot.pause()
+                for btn_id in btn_ids:
+                    assert app.screen.query_one(btn_id, Button).outer_size.height == 1, btn_id
+                if tab_id == "dirs-tab":
+                    assert app.screen.query_one("#path-input").outer_size.height == 1
+                elif tab_id == "sandbox-tab":
+                    cbs = list(app.screen.query("#sandbox-tab OptionCard Checkbox"))
+                    assert cbs and cbs[0].outer_size.height == 1
+                    sb_inputs = list(app.screen.query("#sandbox-tab .options-section Input"))
+                    assert sb_inputs and sb_inputs[0].outer_size.height == 1
+            assert app.screen.query_one("#policy-editor-cancel-btn", Button).outer_size.height == 1
+            assert app.screen.query_one("#policy-editor-save-btn", Button).outer_size.height == 1

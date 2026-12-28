@@ -17,9 +17,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import stat
 from pathlib import Path
 from typing import Any
 
+from bui.core.fileutils import ensure_private_dir, write_text_atomic_replace
 from bui.core.profiles import BUI_PROFILES_DIR, Profile
 
 
@@ -292,80 +295,242 @@ def _starter_digest(starters: dict[str, dict]) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
-def _sync_single_profile(profile_path: Path, baseline_path: Path, defaults: dict) -> None:
-    """Silently 3-way merge ``defaults`` into an existing starter profile with history."""
-    if not profile_path.exists() or not baseline_path.exists():
-        return
+def _sync_single_profile(profile_path: Path, baseline_path: Path, defaults: dict) -> bool:
+    """Atomically 3-way merge ``defaults`` into an existing starter profile with history.
+
+    Returns ``True`` when the profile is up-to-date (or intentionally deleted by
+    the user), and ``False`` if baseline history is missing or either JSON file
+    is unreadable/malformed so ``.stamp`` is held back for automatic retry (#218).
+    """
+    if not profile_path.exists():
+        return True
+    if not baseline_path.exists():
+        return False
 
     try:
-        current = json.loads(profile_path.read_text())
-        previous = json.loads(baseline_path.read_text())
+        current = json.loads(profile_path.read_text(encoding="utf-8"))
+        previous = json.loads(baseline_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return
+        return False
 
     if not isinstance(current, dict) or not isinstance(previous, dict):
-        return
+        return False
 
     if current == defaults:
         merged = current
     else:
         merged = merge_profile_defaults(previous, current, defaults)
 
-    if merged != current:
-        profile_path.write_text(json.dumps(merged, indent=2))
-    baseline_path.write_text(json.dumps(defaults, indent=2))
+    try:
+        if merged != current:
+            write_text_atomic_replace(profile_path, json.dumps(merged, indent=2), 0o600)
+        write_text_atomic_replace(baseline_path, json.dumps(defaults, indent=2), 0o600)
+    except OSError:
+        return False
+    return True
+
+
+def detect_legacy_starter_security_regressions(
+    profile_path: Path,
+    config: Any,
+) -> list[str]:
+    """Warn when a pre-baseline starter profile misses critical security defaults (#218).
+
+    Only triggers for built-in starter names that have no ``.defaults/<name>.json``
+    history file, preserving deliberate user customizations while flagging legacy
+    installations that missed alpha1/alpha2 hardening defaults.
+    """
+    stem = profile_path.stem
+    starters = build_starter_profiles()
+    if stem not in starters:
+        return []
+    baseline_path = profile_path.parent / ".defaults" / profile_path.name
+    if baseline_path.exists():
+        return []
+
+    issues: list[str] = []
+    if stem == "untrusted":
+        if config.process.bind_cwd:
+            issues.append("bind_cwd is true (shipped default: false)")
+        if not config.process.protect_git:
+            issues.append("protect_git is false (shipped default: true)")
+        if not config.namespace.disable_userns:
+            issues.append("disable_userns is false (shipped default: true)")
+        if not config.namespace.seccomp_strict:
+            issues.append("seccomp_strict is false (shipped default: true)")
+        if config.network.share_net and config.network.ip_mode == "off":
+            issues.append("ip_mode is 'off' (shipped default: private/LAN blacklist)")
+    elif stem == "browser":
+        if config.process.bind_cwd:
+            issues.append("bind_cwd is true (shipped default: false)")
+        if config.desktop.allow_display and not config.desktop.require_wayland_security_context:
+            issues.append("require_wayland_security_context is false (shipped default: true)")
+        if config.desktop.dbus_raw:
+            issues.append("dbus_raw is true (shipped default: false)")
+        if not config.process.protect_git:
+            issues.append("protect_git is false (shipped default: true)")
+        if not config.namespace.seccomp_strict:
+            issues.append("seccomp_strict is false (shipped default: true)")
+    elif stem == "ai-gui-electron":
+        if config.desktop.allow_display and not config.desktop.require_wayland_security_context:
+            issues.append("require_wayland_security_context is false (shipped default: true)")
+        if config.desktop.dbus_raw:
+            issues.append("dbus_raw is true (shipped default: false)")
+        if not config.process.protect_git:
+            issues.append("protect_git is false (shipped default: true)")
+        if not config.namespace.seccomp_strict:
+            issues.append("seccomp_strict is false (shipped default: true)")
+    elif stem == "ai-cli":
+        if not config.process.protect_git:
+            issues.append("protect_git is false (shipped default: true)")
+        if not config.namespace.disable_userns:
+            issues.append("disable_userns is false (shipped default: true)")
+        if not config.namespace.seccomp_strict:
+            issues.append("seccomp_strict is false (shipped default: true)")
+
+    if not issues:
+        return []
+    return [
+        f"Legacy starter policy '{stem}' ({profile_path}) has no .defaults/ baseline "
+        f"and misses shipped security defaults: {'; '.join(issues)}. "
+        "Review and update via 'bui policy' or remove the file and re-run to re-seed defaults."
+    ]
+
+
+def _stamp_value(starters: dict[str, dict]) -> str:
+    """Return a versioned stamp string so pre-alpha2 buggy stamps invalidate once (#218)."""
+    return f"v2:{_starter_digest(starters)}"
+
+
+def _baselines_match_starters(
+    target_dir: Path,
+    defaults_dir: Path,
+    starters: dict[str, dict],
+) -> bool:
+    """Return True iff every existing starter profile has a baseline matching shipped defaults."""
+    for name, defaults in starters.items():
+        profile_path = target_dir / f"{name}.json"
+        if not profile_path.exists():
+            continue
+        baseline_path = defaults_dir / f"{name}.json"
+        if not baseline_path.exists():
+            return False
+        try:
+            stored = json.loads(baseline_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        if stored != defaults:
+            return False
+    return True
+
+
+def _maybe_migrate_legacy_profiles_dir(target_dir: Path) -> bool:
+    """One-time atomic migration from legacy ``profiles/`` to ``policies/`` (#213, #218).
+
+    Never follows symlinks and refuses directories not owned by the current user.
+    Preserves custom JSON files, ``.defaults/``, ``.stamp``, and deleted-starter
+    baselines in place. Raises :class:`LegacyPolicyMigrationError` when a legacy
+    ``profiles/`` entry exists but cannot be safely migrated so callers fail closed
+    instead of silently seeding fresh defaults that may weaken user restrictions.
+    """
+    from bui.core.profiles import LegacyPolicyMigrationError
+
+    if target_dir.name != "policies" or os.path.lexists(target_dir):
+        return False
+    legacy_dir = target_dir.parent / "profiles"
+    if not os.path.lexists(legacy_dir):
+        return False
+    try:
+        st = os.lstat(legacy_dir)
+    except OSError as e:
+        raise LegacyPolicyMigrationError(
+            f"Could not inspect legacy profiles directory {legacy_dir}: {e}. "
+            f"Fix permissions or manually move verified JSON policies into {target_dir}."
+        ) from e
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+        raise LegacyPolicyMigrationError(
+            f"Refusing to migrate untrusted legacy profiles directory {legacy_dir} "
+            "(symlink, non-directory, or not owned by current user). "
+            f"Replace it or manually move verified JSON policies into {target_dir}."
+        )
+    try:
+        os.rename(legacy_dir, target_dir)
+        return True
+    except OSError as e:
+        raise LegacyPolicyMigrationError(
+            f"Failed to migrate legacy profiles directory {legacy_dir} to {target_dir}: {e}. "
+            f"Fix directory permissions or move your policies manually into {target_dir} before retrying."
+        ) from e
 
 
 def ensure_profiles_initialized(profiles_dir: Path | None = None) -> bool:
-    """Seed out-of-the-box profiles on first run, or silently merge new defaults after upgrades.
+    """Seed out-of-the-box policies on first run, or atomically merge new defaults after upgrades.
 
-    - If ``profiles_dir`` does not exist yet: creates it, writes all starter
-      profiles and their ``.defaults/`` baselines, and returns ``True``.
-    - If ``profiles_dir`` already exists and has a ``.defaults/`` baseline dir:
+    - If ``policies_dir`` does not exist yet and a user-owned legacy ``profiles/``
+      sibling exists, atomically migrates it to ``policies/``.
+    - If ``policies_dir`` still does not exist: creates ``0700`` directories, writes
+      all starter policies and their ``.defaults/`` baselines atomically (mode
+      ``0600``), and returns ``True``.
+    - If ``policies_dir`` already exists and has a ``.defaults/`` baseline dir:
       checks ``.defaults/.stamp`` and, only when shipped starter defaults have
-      changed (e.g. after ``uv tool upgrade``), silently 3-way merges untouched
-      fields into existing starter profiles without recreating deleted ones.
+      changed (or a prior sync failed), atomically 3-way merges untouched fields
+      into existing starter policies without recreating deleted ones. Holds back
+      ``.stamp`` if any policy fails to sync so repaired files retry automatically.
     - Never writes to stdout.
     """
     target_dir = profiles_dir if profiles_dir is not None else BUI_PROFILES_DIR
+    _maybe_migrate_legacy_profiles_dir(target_dir)
     defaults_dir = target_dir / ".defaults"
     stamp_path = defaults_dir / ".stamp"
 
     if not target_dir.exists():
         starters = build_starter_profiles()
-        defaults_dir.mkdir(parents=True, exist_ok=True)
+        ensure_private_dir(target_dir)
+        ensure_private_dir(defaults_dir)
         for name, profile_data in starters.items():
             text = json.dumps(profile_data, indent=2)
-            (target_dir / f"{name}.json").write_text(text)
-            (defaults_dir / f"{name}.json").write_text(text)
-        stamp_path.write_text(_starter_digest(starters))
+            write_text_atomic_replace(target_dir / f"{name}.json", text, 0o600)
+            write_text_atomic_replace(defaults_dir / f"{name}.json", text, 0o600)
+        write_text_atomic_replace(stamp_path, _stamp_value(starters), 0o600)
         return True
 
     if not defaults_dir.exists():
         return False
 
     starters = build_starter_profiles()
-    digest = _starter_digest(starters)
+    stamp = _stamp_value(starters)
     try:
-        if stamp_path.exists() and stamp_path.read_text().strip() == digest:
+        if (
+            stamp_path.exists()
+            and stamp_path.read_text(encoding="utf-8").strip() == stamp
+            and _baselines_match_starters(target_dir, defaults_dir, starters)
+        ):
             return False
     except OSError:
         pass
 
+    all_synced = True
     for name, profile_data in starters.items():
         profile_path = target_dir / f"{name}.json"
         baseline_path = defaults_dir / f"{name}.json"
         if not profile_path.exists() and not baseline_path.exists():
             # Newly added built-in starter in an upgrade (never existed before): seed it.
             text = json.dumps(profile_data, indent=2)
-            profile_path.write_text(text)
-            baseline_path.write_text(text)
+            try:
+                ensure_private_dir(target_dir)
+                ensure_private_dir(defaults_dir)
+                write_text_atomic_replace(profile_path, text, 0o600)
+                write_text_atomic_replace(baseline_path, text, 0o600)
+            except OSError:
+                all_synced = False
         else:
-            _sync_single_profile(profile_path, baseline_path, profile_data)
-    try:
-        stamp_path.write_text(digest)
-    except OSError:
-        pass
+            if not _sync_single_profile(profile_path, baseline_path, profile_data):
+                all_synced = False
+    if all_synced:
+        try:
+            write_text_atomic_replace(stamp_path, stamp, 0o600)
+        except OSError:
+            pass
     return False
 
 
@@ -413,16 +578,16 @@ def materialize_builtin_profile(name: str, profiles_dir: Path | None = None) -> 
 
 
 def list_profiles(profiles_dir: Path | None = None) -> None:
-    """Print available profiles (built-in starters + user-saved profiles)."""
+    """Print available policies (built-in starters + user-saved policies)."""
     target_dir = profiles_dir if profiles_dir is not None else BUI_PROFILES_DIR
     names = list_available_profile_names(target_dir)
 
     if not names:
-        print("No profiles found")
-        print(f"(profiles are stored in {target_dir})")
+        print("No policies found")
+        print(f"(policies are stored in {target_dir})")
         return
 
-    print("Profiles:")
+    print("Policies:")
     for name in names:
         print(f"  {name}")
-    print(f"\nProfile directory: {target_dir}")
+    print(f"\nPolicy directory: {target_dir}")

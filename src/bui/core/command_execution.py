@@ -526,6 +526,7 @@ def execute_sandbox(
     compartment_base_dir: Path | None = None,
     media_app_id: str | None = None,
     on_registered: Callable[[], None] | None = None,
+    compact_header: bool = False,
 ) -> None:
     """Execute a sandboxed command, manage helper daemons, and handle cleanup."""
     from bui.core.compartments.secrets import cleanup_scoped_secrets_file, is_scoped_secrets_path
@@ -627,11 +628,20 @@ def execute_sandbox(
         resource_limits = _extract_resource_limits(config)
         if resource_limits and not scope_unit:
             limits_str = ", ".join(f"{k}={v}" for k, v in resource_limits.items())
-            print(
-                f"Warning: Resource limits ({limits_str}) are NOT enforced because no "
-                "systemd --user session is available on this host.",
-                file=sys.stderr,
-            )
+            if quiet:
+                print(
+                    f"Warning: Resource limits ({limits_str}) are NOT enforced because no "
+                    "systemd --user session is available on this host.",
+                    file=sys.stderr,
+                )
+            else:
+                from bui.core.commandoutput import print_notice_box
+
+                print_notice_box(
+                    "Resource limits not enforced",
+                    f"Configured limits ({limits_str}) are NOT enforced because no",
+                    "systemd --user session is available on this host.",
+                )
         extra_kwargs = {"on_spawn": on_spawn}
         if scope_unit:
             extra_kwargs["scope_unit"] = scope_unit
@@ -690,7 +700,10 @@ def execute_sandbox(
                 "terminate_pids",
                 "git_snapshot_path",
                 "on_cleanup_handoff",
+                "compact_header",
             }
+            if compact_header:
+                extra_kwargs["compact_header"] = True
             audit_kwargs = {k: v for k, v in extra_kwargs.items() if k in audit_allowed}
             exit_code = execute_with_audit(
                 config,
@@ -702,6 +715,8 @@ def execute_sandbox(
             )
         elif effective_net_mode == "filter":
             pasta_kwargs = dict(extra_kwargs)
+            if compact_header:
+                pasta_kwargs["compact_header"] = True
             if net_control_socket_path is not None:
                 pasta_kwargs["net_control_socket"] = net_control_socket_path
             exit_code = execute_with_pasta(
@@ -714,6 +729,8 @@ def execute_sandbox(
             )
         else:
             direct_kwargs = dict(extra_kwargs)
+            if compact_header:
+                direct_kwargs["compact_header"] = True
             if not scope_unit:
                 direct_kwargs["use_info_fd"] = True
                 direct_kwargs["on_info"] = on_bwrap_info
@@ -837,6 +854,7 @@ def _execute_direct(
     terminate_pids: tuple[int | str, ...] = (),
     git_snapshot_path: str | None = None,
     on_cleanup_handoff: Callable[[], None] | None = None,
+    compact_header: bool = False,
 ) -> int:
     """Execute directly without pasta (PTY, non-PTY, or detached)."""
     from bui.core.commandoutput import print_execution_header
@@ -879,6 +897,8 @@ def _execute_direct(
                 hdr_kwargs["resource_limits"] = resource_limits
             if secret_keys:
                 hdr_kwargs["secret_keys"] = secret_keys
+            if compact_header:
+                hdr_kwargs["compact"] = True
             print_execution_header(cmd, **hdr_kwargs)
 
         def _combined_on_spawn(pid: int) -> None:

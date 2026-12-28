@@ -65,6 +65,7 @@ class OverlayItem(Container):
         btn = event.button
         btn.label = self.MODE_LABELS.get(mode, mode)
         btn.variant = self.MODE_VARIANTS.get(mode, "default")
+        btn.refresh(layout=True)
 
         # Update source input (disabled for tmpfs)
         src_input = self.query_one(".overlay-src-input", Input)

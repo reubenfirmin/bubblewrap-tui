@@ -74,7 +74,7 @@ def _build_fish_init_command(color: str) -> str:
         "function fish_prompt; "
         "set -l s $status; "
         f"set_color --bold {fish_color}; "
-        'printf "[bui:%s] " "$BUI_COMPARTMENT"; '
+        'printf "[bui:%s]\\n" "$BUI_COMPARTMENT"; '
         "set_color normal; "
         "__bui_st $s; "
         "__bui_orig_prompt; "
@@ -92,8 +92,9 @@ def build_interactive_shell_command(
     """Build ``(argv, extra_env)`` for an interactive ``bui shell`` session.
 
     Uses the user's configured shell (``$SHELL``) and injects a clear
-    ``[bui:<compartment>]`` prompt prefix styled with the compartment's color
-    tag, plus ``SHELL``, ``BUI_COMPARTMENT``, and ``BUI_COLOR`` env vars.
+    ``[bui:<compartment>]`` prompt line (followed by a newline so long paths do
+    not crowd narrow terminals) styled with the compartment's color tag, plus
+    ``SHELL``, ``BUI_COMPARTMENT``, and ``BUI_COLOR`` env vars.
     """
     shell = resolve_user_shell(shell_path)
     shell_name = Path(shell).name
@@ -108,13 +109,13 @@ def build_interactive_shell_command(
 
     if shell_name == "bash":
         ansi = _ANSI_COLORS.get(color, "1;34")
-        extra_env["PS1"] = f"\\[\\033[{ansi}m\\][bui:{compartment_name}]\\[\\033[0m\\] \\w \\$ "
+        extra_env["PS1"] = f"\\[\\033[{ansi}m\\][bui:{compartment_name}]\\[\\033[0m\\] \\w\\n\\$ "
         return [shell], extra_env
 
     if shell_name == "zsh":
         zsh_color = _ZSH_COLORS.get(color, "blue")
-        extra_env["PROMPT"] = f"%F{{{zsh_color}}}[bui:{compartment_name}]%f %~ %# "
+        extra_env["PROMPT"] = f"%F{{{zsh_color}}}[bui:{compartment_name}]%f %~\n%# "
         return [shell], extra_env
 
-    extra_env["PS1"] = f"[bui:{compartment_name}] $ "
+    extra_env["PS1"] = f"[bui:{compartment_name}]\n$ "
     return [shell], extra_env

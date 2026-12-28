@@ -146,12 +146,171 @@ def load_and_lock_compartment_for_launch(
         raise
 
 
+def _resolve_policy_network_modes(policy: str) -> tuple[str | None, str | None]:
+    """Best-effort lookup of ``(hostname_mode, ip_mode)`` for a base profile/policy."""
+    from bui.core.default_profiles import build_starter_profiles
+    from bui.core.profiles import BUI_PROFILES_DIR, resolve_legacy_policy_path
+
+    data: dict[str, Any] | None = None
+    is_bare = "/" not in policy and "\\" not in policy
+    if is_bare:
+        stem = policy[:-5] if policy.endswith(".json") else policy
+        candidate = BUI_PROFILES_DIR / f"{stem}.json"
+        if not candidate.is_file():
+            legacy = resolve_legacy_policy_path(BUI_PROFILES_DIR, stem)
+            if legacy is not None:
+                candidate = legacy
+        if candidate.is_file():
+            try:
+                loaded = json.loads(candidate.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    data = loaded
+            except (OSError, ValueError):
+                pass
+        if data is None:
+            starters = build_starter_profiles()
+            raw = starters.get(stem)
+            if isinstance(raw, dict):
+                data = raw
+    else:
+        candidate = Path(policy).expanduser()
+        if candidate.is_file():
+            try:
+                loaded = json.loads(candidate.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    data = loaded
+            except (OSError, ValueError):
+                pass
+
+    if not data:
+        return None, None
+    net_vals = data.get("_network_group", {}).get("_values", {})
+    if not isinstance(net_vals, dict):
+        return None, None
+    h_mode = net_vals.get("hostname_mode")
+    ip_mode = net_vals.get("ip_mode")
+    return (
+        h_mode if isinstance(h_mode, str) else None,
+        ip_mode if isinstance(ip_mode, str) else None,
+    )
+
+
+def _stamp_one_addition_mode(
+    current_items: list[Any],
+    current_override_mode: str | None,
+    current_replace: bool,
+    current_tag: str | None,
+    current_policy_mode: str | None,
+    *,
+    existing_items: list[Any] | None = None,
+    existing_tag: str | None = None,
+    existing_policy: str | None = None,
+    existing_policy_mode: str | None = None,
+    current_policy: str = "",
+    is_existing_file: bool = False,
+) -> str | None:
+    """Determine the mode tag to persist for inherited ``extra_*`` additions (#216)."""
+    if not current_items:
+        return None
+    if current_override_mode is not None or current_tag is not None:
+        return current_tag
+
+    if not is_existing_file:
+        if current_policy_mode in ("off", "blacklist", "whitelist"):
+            return current_policy_mode
+        return None
+
+    # Existing compartment file could not be parsed: never authorize as whitelist.
+    if existing_items is None:
+        return None
+
+    # Pre-existing untagged entries (e.g. legacy alpha1 or prior off-mode saves):
+    # preserve blacklist/off meaning, never promote untagged entries to whitelist.
+    if existing_items and existing_tag is None:
+        if existing_policy_mode in ("blacklist", "off"):
+            return existing_policy_mode
+        return None
+
+    # Newly added entries on an existing compartment: only stamp whitelist when
+    # the base policy did not change during this save.
+    if current_policy == existing_policy:
+        if current_policy_mode in ("off", "blacklist", "whitelist"):
+            return current_policy_mode
+        return None
+    if current_policy_mode in ("blacklist", "off"):
+        return current_policy_mode
+    return None
+
+
+def _stamp_saved_addition_modes(
+    compartment: Compartment,
+    *,
+    existing: Compartment | None = None,
+    is_existing_file: bool = False,
+) -> None:
+    """Record the base policy's filter mode when saving inherited ``extra_*`` additions (#216)."""
+    net = compartment.network
+    if not net.extra_hosts:
+        net.extra_hosts_mode = None
+    if not net.extra_cidrs:
+        net.extra_cidrs_mode = None
+
+    need_host = (
+        bool(net.extra_hosts)
+        and net.hostname_mode is None
+        and net.extra_hosts_mode is None
+    )
+    need_ip = (
+        bool(net.extra_cidrs)
+        and net.ip_mode is None
+        and net.extra_cidrs_mode is None
+    )
+    if not need_host and not need_ip:
+        return
+
+    h_mode, ip_mode = _resolve_policy_network_modes(compartment.policy)
+    orig_h_mode: str | None = None
+    orig_ip_mode: str | None = None
+    if existing is not None:
+        orig_h_mode, orig_ip_mode = _resolve_policy_network_modes(existing.policy)
+
+    if need_host:
+        net.extra_hosts_mode = _stamp_one_addition_mode(
+            net.extra_hosts,
+            net.hostname_mode,
+            net.replace_hosts,
+            net.extra_hosts_mode,
+            h_mode,
+            existing_items=existing.network.extra_hosts if existing is not None else None,
+            existing_tag=existing.network.extra_hosts_mode if existing is not None else None,
+            existing_policy=existing.policy if existing is not None else None,
+            existing_policy_mode=orig_h_mode,
+            current_policy=compartment.policy,
+            is_existing_file=is_existing_file,
+        )
+    if need_ip:
+        net.extra_cidrs_mode = _stamp_one_addition_mode(
+            net.extra_cidrs,
+            net.ip_mode,
+            net.replace_cidrs,
+            net.extra_cidrs_mode,
+            ip_mode,
+            existing_items=existing.network.extra_cidrs if existing is not None else None,
+            existing_tag=existing.network.extra_cidrs_mode if existing is not None else None,
+            existing_policy=existing.policy if existing is not None else None,
+            existing_policy_mode=orig_ip_mode,
+            current_policy=compartment.policy,
+            is_existing_file=is_existing_file,
+        )
+
+
 def create_compartment(
     name: str,
     *,
     policy: str = "untrusted",
     color: str = "blue",
     disposable: bool = False,
+    compact_header: bool = False,
     bound_dirs: list[BoundDirectory] | None = None,
     env_vars: dict[str, str] | None = None,
     network: NetworkOverrides | None = None,
@@ -167,6 +326,7 @@ def create_compartment(
         policy=policy,
         color=color,
         disposable=disposable,
+        compact_header=compact_header,
         bound_dirs=list(bound_dirs) if bound_dirs else [],
         env_vars=dict(env_vars) if env_vars else {},
         network=copy.deepcopy(network) if network else NetworkOverrides(),
@@ -186,6 +346,7 @@ def create_compartment(
         if not compartment.disposable:
             compartment.get_home_dir(base_dir).mkdir(mode=0o700)
 
+        _stamp_saved_addition_modes(compartment, existing=None, is_existing_file=False)
         atomic_write_json(meta_path, compartment.to_dict())
     return compartment
 
@@ -248,6 +409,25 @@ def load_compartment(name: str, base_dir: Path | None = None) -> Compartment:
     return comp
 
 
+def update_compartment(
+    name: str,
+    mutate: Callable[[Compartment], None],
+    *,
+    base_dir: Path | None = None,
+    expected_media_id: str | None = None,
+) -> Compartment:
+    """Atomically apply field-scoped mutations to the latest compartment record under lock (#225)."""
+    with compartment_lock(name, base_dir=base_dir, shared=False):
+        compartment, _ = _load_compartment_unlocked(name, base_dir=base_dir)
+        if expected_media_id is not None and compartment.media_id != expected_media_id:
+            raise CompartmentError(
+                f"Compartment '{name}' was replaced on disk — refresh before saving"
+            )
+        mutate(compartment)
+        save_compartment(compartment, base_dir=base_dir)
+        return compartment
+
+
 def save_compartment(compartment: Compartment, base_dir: Path | None = None) -> None:
     """Persist changes to an existing compartment."""
     meta_path = compartment.get_metadata_path(base_dir)
@@ -255,6 +435,29 @@ def save_compartment(compartment: Compartment, base_dir: Path | None = None) -> 
         raise CompartmentNotFoundError(f"Compartment '{compartment.name}' not found")
     if not compartment.disposable:
         compartment.get_home_dir(base_dir).mkdir(parents=True, exist_ok=True, mode=0o700)
+    is_existing_file = meta_path.exists()
+    existing: Compartment | None = None
+    if is_existing_file:
+        try:
+            existing_raw = json.loads(meta_path.read_text(encoding="utf-8"))
+            if isinstance(existing_raw, dict):
+                existing = Compartment.from_dict(existing_raw)
+        except (OSError, ValueError, CompartmentError):
+            existing = None
+    if (
+        existing is not None
+        and existing.media_id
+        and compartment.media_id
+        and existing.media_id != compartment.media_id
+    ):
+        raise CompartmentError(
+            f"Refusing to overwrite compartment '{compartment.name}': compartment identity changed on disk"
+        )
+    _stamp_saved_addition_modes(
+        compartment,
+        existing=existing,
+        is_existing_file=is_existing_file,
+    )
     atomic_write_json(meta_path, compartment.to_dict())
 
 
@@ -448,6 +651,7 @@ def clone_compartment(
             policy=src.policy,
             color=src.color,
             disposable=src.disposable,
+            compact_header=src.compact_header,
             bound_dirs=copy.deepcopy(src.bound_dirs),
             env_vars=dict(src.env_vars),
             network=copy.deepcopy(src.network),
@@ -508,8 +712,7 @@ def destroy_compartment(
     running_dir: Path | None = None,
 ) -> dict[str, list[str]]:
     """Destroy a compartment, stopping running instances and removing launchers and state."""
-    from bui.core.desktop.entries import DesktopEntryError, parse_desktop_file
-    from bui.core.desktop.parser import section_to_dict
+    from bui.core.desktop.entries import DesktopEntryError, _verify_existing_desktop_ownership
     from bui.core.desktop.pipewire_media import PipeWireMediaError, clear_compartment_media_permissions
     from bui.core.desktop.shims import _parse_shim_metadata
 
@@ -534,28 +737,32 @@ def destroy_compartment(
 
         removed_desktop: list[str] = []
         removed_icons: list[str] = []
+        skipped_desktop: list[str] = []
         for desktop_id in compartment.launchers.desktop_entries:
             if "/" in desktop_id or "\\" in desktop_id or desktop_id in ("", ".", ".."):
                 continue
             filename = desktop_id if desktop_id.endswith(".desktop") else f"{desktop_id}.desktop"
             stem = filename[:-8]
             desktop_path = apps_root / filename
-            owned_desktop = False
-            if desktop_path.is_file() and not desktop_path.is_symlink():
-                try:
-                    sections = parse_desktop_file(desktop_path)
-                    main_items = next((items for sname, items in sections if sname == "Desktop Entry"), None)
-                    if main_items and section_to_dict(main_items).get("X-Bui-Compartment") == compartment.name:
-                        owned_desktop = True
-                except (DesktopEntryError, OSError):
-                    pass
-            if owned_desktop:
-                desktop_path.unlink()
-                removed_desktop.append(str(desktop_path))
-                icon_path = icons_root / f"{stem}.svg"
-                if icon_path.is_file() and not icon_path.is_symlink():
-                    icon_path.unlink()
-                    removed_icons.append(str(icon_path))
+            if not desktop_path.exists() and not desktop_path.is_symlink():
+                continue
+            icon_path = icons_root / f"{stem}.svg"
+            try:
+                _verify_existing_desktop_ownership(
+                    desktop_path,
+                    action="remove",
+                    expected_compartment=compartment.name,
+                    entry_id=stem,
+                    expected_icon_path=icon_path,
+                )
+            except (DesktopEntryError, OSError) as e:
+                skipped_desktop.append(f"{desktop_path}: {e}")
+                continue
+            desktop_path.unlink()
+            removed_desktop.append(str(desktop_path))
+            if icon_path.is_file() and not icon_path.is_symlink():
+                icon_path.unlink()
+                removed_icons.append(str(icon_path))
 
         comp_dir = compartment.get_dir(base_dir)
         safe_rmtree(comp_dir)
@@ -569,5 +776,6 @@ def destroy_compartment(
         "removed_shims": removed_shims,
         "removed_desktop_entries": removed_desktop,
         "removed_icons": removed_icons,
+        "skipped_desktop_entries": skipped_desktop,
         "removed_dir": [str(comp_dir)],
     }

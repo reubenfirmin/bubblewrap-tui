@@ -497,7 +497,7 @@ class TestProfile:
         profile = Profile(profile_path)
         with pytest.raises(ProfileError) as exc_info:
             profile.load(["bash"])
-        assert "Corrupted profile" in str(exc_info.value)
+        assert "Corrupted policy" in str(exc_info.value)
 
     def test_load_unreadable_file_raises_profile_error(self, tmp_profile):
         """Load raises ProfileError for unreadable file."""
@@ -509,7 +509,7 @@ class TestProfile:
             profile = Profile(profile_path)
             with pytest.raises(ProfileError) as exc_info:
                 profile.load(["bash"])
-            assert "Failed to read profile" in str(exc_info.value)
+            assert "Failed to read policy" in str(exc_info.value)
         finally:
             # Restore permissions for cleanup
             profile_path.chmod(0o644)
@@ -524,7 +524,7 @@ class TestProfile:
             config = SandboxConfig(command=["bash"])
             with pytest.raises(ProfileError) as exc_info:
                 profile.save(config)
-            assert "Failed to save profile" in str(exc_info.value)
+            assert "Failed to save policy" in str(exc_info.value)
         finally:
             # Restore permissions for cleanup
             readonly_dir.chmod(0o755)
@@ -565,7 +565,7 @@ class TestProfileSecurityValidation:
         )
         pm.save_profile("../pwn", lambda: None)
         assert not (tmp_path / "pwn.json").exists()
-        assert any("Invalid profile name" in s for s in statuses)
+        assert any("Invalid policy name" in s for s in statuses)
 
     def test_validate_config_rejects_crafted_profile_fields(self):
         from bui.core.profiles import validate_config

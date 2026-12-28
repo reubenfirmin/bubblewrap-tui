@@ -11,6 +11,9 @@ from textual import events, on, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal
+from textual.css.query import NoMatches
+from textual.message import Message
+from textual.screen import Screen
 from textual.widgets import Button, DataTable, Footer, Header, Static
 
 from bui import BUI_VERSION
@@ -20,19 +23,7 @@ from bui.core.compartments import (
     destroy_compartment,
     list_compartments,
 )
-from bui.core.desktop.pipewire_media import (
-    MEDIA_CLASSES,
-    MediaPermissions,
-    MediaPolicyStatus,
-    MediaReadError,
-    MediaState,
-    PipeWireMediaError,
-    check_media_policy_status,
-    install_wireplumber_policy,
-    read_media_state,
-    set_compartment_media_permission,
-    set_global_media_permission,
-)
+from bui.core.desktop.pipewire_media import MediaPermissions
 from bui.core.model.bound_directory import BoundDirectory
 from bui.core.net import NetControlError, connect_instance_net_control
 from bui.core.default_profiles import list_available_profile_names
@@ -53,14 +44,7 @@ from bui.core.runtime import (
     resume_instance,
 )
 from bui.manager.inspector import CompartmentInspectorScreen
-from bui.manager.media_ui import (
-    MEDIA_LABELS,
-    SETUP_CONFIRM_BODY,
-    SETUP_CONFIRM_TITLE,
-    can_offer_wireplumber_setup,
-    format_media_button,
-    format_media_cell,
-)
+from bui.manager.media_ui import format_media_cell, read_media_snapshot
 from bui.manager.modals import (
     ConfirmActionModal,
     LaunchCommandModal,
@@ -88,6 +72,7 @@ WIDE_COLUMNS: tuple[str, ...] = (
     "Compartment",
     "Policy",
     "Status",
+    "Media",
     "Procs",
     "Memory",
     "Disk",
@@ -95,24 +80,88 @@ WIDE_COLUMNS: tuple[str, ...] = (
     "Net",
     "Net ↓",
     "Net ↑",
-    "Media",
     "Mode",
 )
 COMPACT_COLUMNS: tuple[str, ...] = (
     "",
     "Compartment",
     "Status",
+    "Media",
     "Memory",
     "Disk",
     "CPU",
-    "Net ↓",
-    "Net ↑",
+    "Net ↓/↑",
 )
+
+
+def _format_compact_rate(rate: float | None) -> str:
+    """Format a byte/sec rate compactly for the combined narrow ``Net ↓/↑`` column."""
+    if rate is None:
+        return "…"
+    r = max(0.0, float(rate))
+    if r < 1024.0:
+        return f"{int(r)}B"
+    kib = r / 1024.0
+    if kib < 1024.0:
+        return f"{kib:.0f}K" if kib >= 100.0 else f"{kib:.1f}K"
+    mib = kib / 1024.0
+    if mib < 1024.0:
+        return f"{mib:.0f}M" if mib >= 100.0 else f"{mib:.1f}M"
+    gib = mib / 1024.0
+    return f"{gib:.1f}G"
+
+
+def _format_combined_net_cell(row: CompartmentRowData) -> str | Text:
+    """Render compact combined ``↓<rx> ↑<tx>`` throughput cell for narrow mode."""
+    if not (row.snapshots and row.net_rx_bytes is not None):
+        return "-"
+    if row.net_rx_rate is None and row.net_tx_rate is None:
+        return Text("…", style="dim")
+    rx_str = _format_compact_rate(row.net_rx_rate)
+    tx_str = _format_compact_rate(row.net_tx_rate)
+    cell = Text()
+    cell.append(
+        f"↓{rx_str}",
+        style="#22C55E" if (row.net_rx_rate is not None and row.net_rx_rate > 0) else "dim",
+    )
+    cell.append(" ")
+    cell.append(
+        f"↑{tx_str}",
+        style="#38BDF8" if (row.net_tx_rate is not None and row.net_tx_rate > 0) else "dim",
+    )
+    return cell
 
 __all__ = [
     "CompartmentManagerApp",
     "CompartmentRowData",
 ]
+
+
+class CompartmentTable(DataTable):
+    """Keep row selection everywhere except the single-click media shortcut."""
+
+    class MediaSelected(Message):
+        def __init__(self, name: str) -> None:
+            super().__init__()
+            self.name = name
+
+    def on_click(self, event: events.Click) -> None:
+        meta = event.style.meta
+        row, column = meta.get("row", -1), meta.get("column", -1)
+        if (
+            event.button != 1
+            or meta.get("out_of_bounds")
+            or not 0 <= row < self.row_count
+            or not 0 <= column < len(self.columns)
+            or self.ordered_columns[column].key.value != "media"
+        ):
+            return
+        event.prevent_default()
+        event.stop()
+        self.move_cursor(row=row)
+        name = self.ordered_rows[row].key.value
+        if name is not None:
+            self.post_message(self.MediaSelected(name))
 
 
 class CompartmentManagerApp(App):
@@ -123,7 +172,10 @@ class CompartmentManagerApp(App):
     ENABLE_COMMAND_PALETTE = False
 
     BINDINGS = [
+        Binding("q", "quit", "Quit", show=True),
+        Binding("enter", "inspect_on_enter", "Inspect", show=False, priority=True),
         Binding("i", "inspect_compartment", "Inspect", show=True),
+        Binding("m", "sound_camera", "Sound/Camera", show=False),
         Binding("l", "launch_app", "Launch", show=True),
         Binding("n", "new_compartment", "New", show=True),
         Binding("p", "toggle_pause", "Pause/Resume", show=True),
@@ -132,7 +184,6 @@ class CompartmentManagerApp(App):
         Binding("k", "stop_compartment", "Stop", show=False),
         Binding("d", "destroy_compartment", "Destroy", show=True),
         Binding("r", "refresh", "Refresh", show=True),
-        Binding("q", "quit", "Quit", show=True),
     ]
 
     def __init__(
@@ -169,33 +220,24 @@ class CompartmentManagerApp(App):
         self._cpu_tracker = CpuRateTracker()
         self._net_tracker = NetRateTracker()
         self._compact_table: bool = False
-        self._media_status: MediaPolicyStatus = MediaPolicyStatus()
-        self._media_state: MediaState | None = MediaState()
-        self._media_read_error: str | None = None
 
     def compose(self) -> ComposeResult:
         yield Header()
         yield Static("", id="summary-bar")
-        with Horizontal(id="media-mixer-bar"):
-            yield Static("Global Media:", id="media-global-label", classes="media-label")
-            yield Button("🔊 Setup", id="btn-global-speaker", classes="media-btn")
-            yield Button("📷 Setup", id="btn-global-camera", classes="media-btn")
-            yield Button("🎤 Setup", id="btn-global-mic", classes="media-btn")
-            yield Static("│", id="media-divider")
-            yield Static("Compartment:", id="media-comp-label", classes="media-label")
-            yield Button("🔊 Setup", id="btn-comp-speaker", classes="media-btn", disabled=True)
-            yield Button("📷 Setup", id="btn-comp-camera", classes="media-btn", disabled=True)
-            yield Button("🎤 Setup", id="btn-comp-mic", classes="media-btn", disabled=True)
-        yield DataTable(id="compartments-table", cursor_type="row", zebra_stripes=True)
+        yield CompartmentTable(
+            id="compartments-table", cursor_type="row", zebra_stripes=True,
+            cursor_foreground_priority="renderable",
+        )
         yield Static(
             "No compartments yet. Press 'n' to create one (or run: bui compartment create <name>).",
             id="empty-state",
             classes="hidden",
         )
         with Horizontal(id="action-bar"):
+            yield Button("New", id="btn-new", variant="success")
             yield Button("Inspect", id="btn-inspect", variant="primary")
             yield Button("Launch", id="btn-launch", variant="primary")
-            yield Button("New", id="btn-new", variant="success")
+            yield Button("Media", id="btn-media", variant="primary", tooltip="Sound and camera permissions (m)")
             yield Static("", id="action-spacer")
             yield Button("Pause", id="btn-pause", variant="warning", disabled=True)
             yield Button("Cut Net", id="btn-net-cut", variant="error", disabled=True)
@@ -205,44 +247,126 @@ class CompartmentManagerApp(App):
         initial_status = (
             format_update_status_line(BUI_VERSION, self._update_available)
             if self._update_available
-            else "Ready"
+            else ""
         )
-        yield Static(initial_status, id="status-bar")
+        yield Static(
+            initial_status,
+            id="status-bar",
+            classes="" if initial_status else "hidden",
+        )
         yield Footer()
+
+    def _focus_table(self) -> None:
+        """Keep keyboard focus on the compartment table so Enter inspects instead of re-clicking buttons."""
+        if not self.screen_stack or self.screen is not self.screen_stack[0] or not self._row_order:
+            return
+        try:
+            self.query_one("#compartments-table", DataTable).focus()
+        except NoMatches:
+            pass
+
+    def _sync_compact_class(self, width: int | None = None) -> None:
+        w = width if width is not None else self.size.width
+        is_compact = w < COMPACT_TABLE_WIDTH
+        for scr in self.screen_stack:
+            scr.set_class(is_compact, "compact")
+
+    def push_screen(self, screen, callback=None, wait_for_dismiss=False):
+        if isinstance(screen, Screen):
+            screen.set_class(self.size.width < COMPACT_TABLE_WIDTH, "compact")
+        if wait_for_dismiss:
+            return super().push_screen(screen, callback=callback, wait_for_dismiss=wait_for_dismiss)
+
+        def _after_dismiss(result=None):
+            try:
+                if callback is not None:
+                    return callback(result)
+            finally:
+                self.call_after_refresh(self._focus_table)
+
+        return super().push_screen(screen, callback=_after_dismiss, wait_for_dismiss=wait_for_dismiss)
+
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        if action == "inspect_on_enter":
+            if not self.screen_stack or self.screen is not self.screen_stack[0] or not self._row_order:
+                return False
+            try:
+                table = self.query_one("#compartments-table", DataTable)
+            except NoMatches:
+                return False
+            hover_row = getattr(table, "hover_row", -1)
+            if table.is_mouse_over and 0 <= hover_row < len(self._row_order):
+                return True
+            if self.focused is table:
+                return True
+            return False
+        if isinstance(self.screen, CompartmentInspectorScreen):
+            if action == "sound_camera":
+                return False
+            # Dashboard actions target the selected row behind the device controls.
+            if self.screen.active_tab == "tab-media" and action != "quit":
+                if any(binding.action == action for binding in self.BINDINGS):
+                    return False
+        return super().check_action(action, parameters)
+
+    def action_inspect_on_enter(self) -> None:
+        try:
+            table = self.query_one("#compartments-table", DataTable)
+        except NoMatches:
+            return
+        hover_row = getattr(table, "hover_row", -1)
+        if table.is_mouse_over and 0 <= hover_row < len(self._row_order):
+            table.move_cursor(row=hover_row)
+        self.action_inspect_compartment()
 
     def _configure_table_columns(self, *, compact: bool) -> None:
         self._compact_table = compact
         table = self.query_one("#compartments-table", DataTable)
         table.clear(columns=True)
-        table.add_columns(*(COMPACT_COLUMNS if compact else WIDE_COLUMNS))
+        for label in COMPACT_COLUMNS if compact else WIDE_COLUMNS:
+            table.add_column(label, key="media" if label == "Media" else None)
 
     def _apply_responsive_layout(self, width: int | None = None) -> None:
         w = width if width is not None else self.size.width
-        if w < NARROW_DASHBOARD_WIDTH:
-            self.screen.add_class("narrow")
-        else:
-            self.screen.remove_class("narrow")
+        self.screen_stack[0].set_class(w < COMPACT_TABLE_WIDTH, "narrow")
+        self._sync_compact_class(w)
 
         want_compact = w < COMPACT_TABLE_WIDTH
         if want_compact != self._compact_table:
+            selected = self._get_selected_name()
             self._configure_table_columns(compact=want_compact)
-            self._render_table_rows()
+            self._render_table_rows(prev_selected=selected)
+        if self._rows:
+            self._update_summary_bar()
 
     def on_mount(self) -> None:
         self._configure_table_columns(compact=(self.size.width < COMPACT_TABLE_WIDTH))
-        if self.size.width < NARROW_DASHBOARD_WIDTH:
+        if self.size.width < COMPACT_TABLE_WIDTH:
             self.screen.add_class("narrow")
+        self._sync_compact_class()
         self.refresh_compartments(refresh_disk=True)
+        self._focus_table()
         if self.refresh_interval > 0:
             self.set_interval(self.refresh_interval, self._poll_compartments_bg)
             self.set_interval(DISK_REFRESH_INTERVAL, self._poll_disk_usage_bg)
+
+    @on(events.ScreenResume)
+    def _on_screen_resume(self) -> None:
+        self._sync_compact_class()
+        self._focus_table()
 
     @on(events.Resize)
     def _on_resize(self, event: events.Resize) -> None:
         self._apply_responsive_layout(event.size.width)
 
     def _set_status(self, message: str) -> None:
-        self.query_one("#status-bar", Static).update(format_status_text(message))
+        bar = self.query_one("#status-bar", Static)
+        if not message.strip():
+            bar.update("")
+            bar.add_class("hidden")
+            return
+        bar.update(format_status_text(message))
+        bar.remove_class("hidden")
 
     def _get_selected_name(self) -> str | None:
         if not self._row_order:
@@ -286,20 +410,10 @@ class CompartmentManagerApp(App):
         self,
         *,
         include_disk: bool = False,
-    ) -> tuple[dict[str, CompartmentRowData], list[str], MediaPolicyStatus, MediaState | None, str | None]:
+    ) -> tuple[dict[str, CompartmentRowData], list[str]]:
         """Collect compartments, live snapshots, network cut state, and media mixer state (thread-safe)."""
         compartments = list_compartments(base_dir=self.base_dir)
-        media_status = check_media_policy_status()
-        media_state: MediaState | None = MediaState()
-        media_read_error: str | None = media_status.read_error
-        if media_status.policy_active:
-            try:
-                media_state = read_media_state(raise_on_error=True)
-            except MediaReadError as e:
-                media_state = None
-                media_read_error = str(e)
-        elif media_read_error:
-            media_state = None
+        media_status, media_state, media_error = read_media_snapshot()
         snapshots = inspect_all_running(
             prune_stale=True,
             running_dir=self.running_dir,
@@ -363,7 +477,7 @@ class CompartmentManagerApp(App):
                 has_net_control=has_net_ctrl,
                 disk_bytes=None if c.disposable else disk_cache.get(c.name),
                 media_ready=media_status.ready,
-                media_unknown=media_state is None,
+                media_unknown=media_error is not None,
                 media_perms=(
                     media_state.compartment_perms(c.media_id)
                     if media_state is not None
@@ -375,29 +489,16 @@ class CompartmentManagerApp(App):
                     else MediaPermissions()
                 ),
             )
-        return rows, [c.name for c in compartments], media_status, media_state, media_read_error
+        return rows, [c.name for c in compartments]
 
     def _apply_rows_data(
-        self,
-        rows: dict[str, CompartmentRowData],
-        row_order: list[str],
-        media_status: MediaPolicyStatus | None = None,
-        media_state: MediaState | None = None,
-        media_read_error: str | None = None,
-        *,
-        update_media_state: bool = False,
+        self, rows: dict[str, CompartmentRowData], row_order: list[str]
     ) -> None:
         prev_selected = self._get_selected_name()
         self._rows = rows
         self._row_order = row_order
-        if media_status is not None:
-            self._media_status = media_status
-        if update_media_state or media_state is not None:
-            self._media_state = media_state
-            self._media_read_error = media_read_error
         self._render_table_rows(prev_selected=prev_selected)
         self._update_summary_bar()
-        self._update_media_bar()
         self._update_action_bar()
 
     def _render_table_rows(self, *, prev_selected: str | None = None) -> None:
@@ -458,6 +559,13 @@ class CompartmentManagerApp(App):
             else:
                 disk_cell = Text("…", style="dim")
 
+            media_cell = format_media_cell(
+                row.media_perms,
+                row.media_effective,
+                ready=row.media_ready,
+                unknown=row.media_unknown,
+                media_mode=row.media_mode,
+            )
             if self._compact_table:
                 if row.net_cut:
                     status_cell: str | Text = Text("⛔ CUT", style="bold #EF4444")
@@ -475,11 +583,11 @@ class CompartmentManagerApp(App):
                     _color_badge(comp.color),
                     comp.name,
                     status_cell,
+                    media_cell,
                     mem,
                     disk_cell,
                     cpu,
-                    net_down,
-                    net_up,
+                    _format_combined_net_cell(row),
                     key=comp.name,
                 )
             else:
@@ -488,6 +596,7 @@ class CompartmentManagerApp(App):
                     comp.name,
                     comp.policy,
                     _status_badge(row.status),
+                    media_cell,
                     procs,
                     mem,
                     disk_cell,
@@ -495,13 +604,6 @@ class CompartmentManagerApp(App):
                     net_cell,
                     net_down,
                     net_up,
-                    format_media_cell(
-                        row.media_perms,
-                        row.media_effective,
-                        ready=row.media_ready,
-                        unknown=row.media_unknown,
-                        media_mode=row.media_mode,
-                    ),
                     mode,
                     key=comp.name,
                 )
@@ -514,37 +616,20 @@ class CompartmentManagerApp(App):
     @work(thread=True, exclusive=True, group="dashboard-poll")
     def _poll_compartments_bg(self) -> None:
         """Background worker polling compartments + sockets off the Textual event loop."""
-        rows, order, media_status, media_state, media_read_error = self._collect_rows_data()
-        self.call_from_thread(
-            self._apply_rows_data,
-            rows,
-            order,
-            media_status,
-            media_state,
-            media_read_error,
-            update_media_state=True,
-        )
+        rows, order = self._collect_rows_data()
+        self.call_from_thread(self._apply_rows_data, rows, order)
 
     def refresh_compartments(self, *, refresh_disk: bool = False) -> None:
         """Reload compartments and live cgroup/proc snapshots, preserving row selection."""
         sync_disk = self.refresh_interval <= 0
-        rows, order, media_status, media_state, media_read_error = self._collect_rows_data(
-            include_disk=sync_disk
-        )
+        rows, order = self._collect_rows_data(include_disk=sync_disk)
         if sync_disk:
             self._disk_cache = {
                 name: row.disk_bytes
                 for name, row in rows.items()
                 if row.disk_bytes is not None
             }
-        self._apply_rows_data(
-            rows,
-            order,
-            media_status,
-            media_state,
-            media_read_error,
-            update_media_state=True,
-        )
+        self._apply_rows_data(rows, order)
         if refresh_disk and self.refresh_interval > 0:
             self._poll_disk_usage_bg()
 
@@ -566,33 +651,55 @@ class CompartmentManagerApp(App):
             summarize_media_mode,
         )
 
-        summary = Text(
-            f"Compartments: {total}   |   Running: {running}   |   Paused: {paused}   |   "
-            f"Processes: {procs}   |   Memory: {format_bytes(mem)}   |   Disk: {disk_str}"
-        )
+        w = self.size.width if self.size.width > 0 else COMPACT_TABLE_WIDTH
+        avail = max(40, w - (2 if w < NARROW_DASHBOARD_WIDTH else 4))
+        is_compact = w < COMPACT_TABLE_WIDTH
+        sep = " | " if is_compact else "  |  "
+
         selected = self._get_selected_row()
         if selected is not None and selected.display_mode != "none":
             disp_mode = selected.display_mode
         else:
             disp_mode = highest_risk_display_mode([r.display_mode for r in self._rows.values()])
         disp_badge = format_display_mode_badge(disp_mode)
-        if disp_badge is not None:
-            summary.append("   |   Display: ")
-            summary.append_text(disp_badge)
         if selected is not None and selected.media_mode in ("raw", "mixed"):
             m_mode = selected.media_mode
         else:
             m_mode = summarize_media_mode([r.media_mode for r in self._rows.values()])
-        if m_mode in ("raw", "mixed"):
-            media_badge = format_media_mode_badge(m_mode)
+        media_badge = format_media_mode_badge(m_mode) if m_mode in ("raw", "mixed") else None
+
+        def _build_summary(base_text: str) -> Text:
+            txt = Text(base_text, no_wrap=True, overflow="ellipsis")
+            if disp_badge is not None:
+                txt.append(f"{sep}Display: ")
+                txt.append_text(disp_badge)
             if media_badge is not None:
-                summary.append("   |   Media: ")
-                summary.append_text(media_badge)
+                txt.append(f"{sep}Media: ")
+                txt.append_text(media_badge)
+            return txt
+
+        if not is_compact:
+            summary = _build_summary(
+                f"Compartments: {total}{sep}Running: {running}{sep}Paused: {paused}{sep}"
+                f"Processes: {procs}{sep}Memory: {format_bytes(mem)}{sep}Disk: {disk_str}"
+            )
+        else:
+            paused_seg = f"{sep}Paused: {paused}" if paused else ""
+            summary = _build_summary(
+                f"Compartments: {total}{sep}Running: {running}{paused_seg}{sep}"
+                f"Procs: {procs}{sep}Mem: {format_bytes(mem)}{sep}Disk: {disk_str}"
+            )
+            if summary.cell_len > avail:
+                summary = _build_summary(
+                    f"Comps: {total}{sep}Run: {running}{paused_seg}{sep}"
+                    f"{format_bytes(mem)}{sep}{disk_str}"
+                )
         self.query_one("#summary-bar", Static).update(summary)
 
     def _update_action_bar(self) -> None:
         """Synchronize dynamic labels and enabled/disabled states with the selected row."""
         row = self._get_selected_row()
+        self.query_one("#btn-media", Button).disabled = row is None
         inspect_btn = self.query_one("#btn-inspect", Button)
         launch_btn = self.query_one("#btn-launch", Button)
         pause_btn = self.query_one("#btn-pause", Button)
@@ -606,9 +713,11 @@ class CompartmentManagerApp(App):
             pause_btn.label = "Pause"
             pause_btn.variant = "warning"
             pause_btn.disabled = True
+            pause_btn.refresh(layout=True)
             net_btn.label = "Cut Net"
             net_btn.variant = "error"
             net_btn.disabled = True
+            net_btn.refresh(layout=True)
             stop_btn.disabled = True
             destroy_btn.disabled = True
             return
@@ -630,6 +739,7 @@ class CompartmentManagerApp(App):
             pause_btn.label = "Pause"
             pause_btn.variant = "warning"
             pause_btn.disabled = True
+        pause_btn.refresh(layout=True)
 
         # Dynamic Cut Net / Restore Net state
         if row.has_net_control:
@@ -644,179 +754,13 @@ class CompartmentManagerApp(App):
             net_btn.label = "Cut Net"
             net_btn.variant = "error"
             net_btn.disabled = True
+        net_btn.refresh(layout=True)
 
         # Stop only enabled when compartment has active instances
         stop_btn.disabled = not bool(row.snapshots)
 
-    def _update_media_bar(self) -> None:
-        """Synchronize global master and selected-compartment PipeWire media buttons."""
-        ready = self._media_status.ready
-        unknown = self._media_state is None
-        g_perms = self._media_state.global_perms if self._media_state is not None else MediaPermissions()
-        for mclass in MEDIA_CLASSES:
-            btn = self.query_one(f"#btn-global-{mclass}", Button)
-            label, variant = format_media_button(
-                mclass,
-                ready=ready,
-                enabled=g_perms.get(mclass),
-                unknown=unknown,
-            )
-            btn.label = label
-            btn.variant = variant  # type: ignore[assignment]
-
-        row = self._get_selected_row()
-        comp_label = self.query_one("#media-comp-label", Static)
-        if row is None:
-            comp_label.update("Compartment:")
-            for mclass in MEDIA_CLASSES:
-                btn = self.query_one(f"#btn-comp-{mclass}", Button)
-                label, variant = format_media_button(
-                    mclass, ready=ready, enabled=False, unknown=unknown
-                )
-                btn.label = label
-                btn.variant = variant  # type: ignore[assignment]
-                btn.disabled = True
-            return
-
-        comp_label.update(f"{row.compartment.name}:")
-        c_perms = (
-            self._media_state.compartment_perms(row.compartment.media_id)
-            if self._media_state is not None
-            else MediaPermissions()
-        )
-        c_eff = (
-            self._media_state.effective(row.compartment.media_id)
-            if self._media_state is not None
-            else MediaPermissions()
-        )
-        for mclass in MEDIA_CLASSES:
-            btn = self.query_one(f"#btn-comp-{mclass}", Button)
-            label, variant = format_media_button(
-                mclass,
-                ready=ready,
-                enabled=c_perms.get(mclass),
-                effective=c_eff.get(mclass),
-                unknown=unknown,
-            )
-            btn.label = label
-            btn.variant = variant  # type: ignore[assignment]
-            btn.disabled = False
-
-    def _toggle_global_media(self, media_class: str) -> None:
-        """Toggle a global master media class live (explicit scope, #209)."""
-        self._apply_media_toggle(
-            media_class,
-            is_global=True,
-            target_label="Global",
-            media_id=None,
-        )
-
-    def _toggle_compartment_media(self, row: CompartmentRowData, media_class: str) -> None:
-        """Toggle a compartment media class by unique ``media_id`` (safe if named ``'global'``)."""
-        self._apply_media_toggle(
-            media_class,
-            is_global=False,
-            target_label=row.compartment.name,
-            media_id=row.compartment.media_id,
-        )
-
-    def _apply_media_toggle(
-        self,
-        media_class: str,
-        *,
-        is_global: bool,
-        target_label: str,
-        media_id: str | None,
-    ) -> None:
-        if not self._media_status.ready:
-            if not can_offer_wireplumber_setup(self._media_status):
-                self._set_status(f"PipeWire media unavailable: {self._media_status.reason}")
-                return
-
-            def _on_setup_confirm(confirmed: bool) -> None:
-                if not confirmed:
-                    return
-                try:
-                    _conf, _lua, status = install_wireplumber_policy(restart_service=True)
-                except PipeWireMediaError as e:
-                    self._set_status(f"Media setup failed: {e}")
-                    return
-                self._media_status = status
-                if not status.ready:
-                    self._set_status(f"Media policy not active yet: {status.reason}")
-                    self._update_media_bar()
-                    return
-                try:
-                    if is_global:
-                        self._media_state = set_global_media_permission(media_class, True)
-                    else:
-                        assert media_id is not None
-                        self._media_state = set_compartment_media_permission(
-                            media_id, media_class, True
-                        )
-                    self._media_read_error = None
-                except PipeWireMediaError as e:
-                    self._set_status(f"Media policy installed, toggle failed: {e}")
-                    self.refresh_compartments()
-                    return
-                self.refresh_compartments()
-                self._set_status(
-                    f"WirePlumber media policy activated — {target_label} {MEDIA_LABELS[media_class]}: ON"
-                )
-
-            self.push_screen(
-                ConfirmActionModal(
-                    SETUP_CONFIRM_TITLE,
-                    SETUP_CONFIRM_BODY,
-                    confirm_label="Install & Reload",
-                    confirm_variant="primary",
-                ),
-                _on_setup_confirm,
-            )
-            return
-
-        if self._media_state is None:
-            self._set_status(
-                f"Cannot toggle {MEDIA_LABELS[media_class]}: live media state unknown "
-                f"({self._media_read_error or 'read failed'})"
-            )
-            return
-
-        if is_global:
-            current = self._media_state.global_perms.get(media_class)
-        else:
-            assert media_id is not None
-            current = self._media_state.compartment_perms(media_id).get(media_class)
-        new_val = not current
-        try:
-            if is_global:
-                self._media_state = set_global_media_permission(media_class, new_val)
-            else:
-                assert media_id is not None
-                self._media_state = set_compartment_media_permission(
-                    media_id, media_class, new_val
-                )
-            self._media_read_error = None
-        except PipeWireMediaError as e:
-            self._set_status(f"Error: {e}")
-            return
-        self.refresh_compartments()
-        label = "ON" if new_val else "OFF"
-        if is_global:
-            self._set_status(f"Global {MEDIA_LABELS[media_class]}: {label}")
-        else:
-            assert media_id is not None
-            eff = self._media_state.effective(media_id).get(media_class)
-            note = (
-                f" (muted while Global {MEDIA_LABELS[media_class]} is OFF)"
-                if (new_val and not eff)
-                else ""
-            )
-            self._set_status(f"'{target_label}' {MEDIA_LABELS[media_class]}: {label}{note}")
-
     @on(DataTable.RowHighlighted, "#compartments-table")
     def on_row_highlighted(self, _event: DataTable.RowHighlighted) -> None:
-        self._update_media_bar()
         self._update_action_bar()
 
     @on(DataTable.RowSelected, "#compartments-table")
@@ -828,61 +772,48 @@ class CompartmentManagerApp(App):
     # ------------------------------------------------------------------
     @on(Button.Pressed, "#btn-inspect")
     def _on_btn_inspect(self) -> None:
+        self._focus_table()
         self.action_inspect_compartment()
 
     @on(Button.Pressed, "#btn-new")
     def _on_btn_new(self) -> None:
+        self._focus_table()
         self.action_new_compartment()
 
     @on(Button.Pressed, "#btn-launch")
     def _on_btn_launch(self) -> None:
+        self._focus_table()
         self.action_launch_app()
 
     @on(Button.Pressed, "#btn-pause")
     def _on_btn_pause(self) -> None:
         self.action_toggle_pause()
+        self._focus_table()
 
     @on(Button.Pressed, "#btn-net-cut")
     def _on_btn_net_cut(self) -> None:
         self.action_toggle_network_cut()
+        self._focus_table()
 
     @on(Button.Pressed, "#btn-stop")
     def _on_btn_stop(self) -> None:
+        self._focus_table()
         self.action_stop_compartment()
 
     @on(Button.Pressed, "#btn-destroy")
     def _on_btn_destroy(self) -> None:
+        self._focus_table()
         self.action_destroy_compartment()
 
-    @on(Button.Pressed, "#btn-global-speaker")
-    def _on_btn_global_speaker(self) -> None:
-        self._toggle_global_media("speaker")
+    @on(Button.Pressed, "#btn-media")
+    def action_sound_camera(self) -> None:
+        name = self._get_selected_name()
+        if name is not None:
+            self.push_screen(CompartmentInspectorScreen(name, initial_tab="tab-media"))
 
-    @on(Button.Pressed, "#btn-global-camera")
-    def _on_btn_global_camera(self) -> None:
-        self._toggle_global_media("camera")
-
-    @on(Button.Pressed, "#btn-global-mic")
-    def _on_btn_global_mic(self) -> None:
-        self._toggle_global_media("mic")
-
-    @on(Button.Pressed, "#btn-comp-speaker")
-    def _on_btn_comp_speaker(self) -> None:
-        row = self._get_selected_row()
-        if row is not None:
-            self._toggle_compartment_media(row, "speaker")
-
-    @on(Button.Pressed, "#btn-comp-camera")
-    def _on_btn_comp_camera(self) -> None:
-        row = self._get_selected_row()
-        if row is not None:
-            self._toggle_compartment_media(row, "camera")
-
-    @on(Button.Pressed, "#btn-comp-mic")
-    def _on_btn_comp_mic(self) -> None:
-        row = self._get_selected_row()
-        if row is not None:
-            self._toggle_compartment_media(row, "mic")
+    @on(CompartmentTable.MediaSelected)
+    def _on_media_selected(self, event: CompartmentTable.MediaSelected) -> None:
+        self.push_screen(CompartmentInspectorScreen(event.name, initial_tab="tab-media"))
 
     # ------------------------------------------------------------------
     # Actions
@@ -913,6 +844,7 @@ class CompartmentManagerApp(App):
                     policy=result["policy"],
                     color=result["color"],
                     disposable=result["disposable"],
+                    compact_header=result.get("compact_header", False),
                     bound_dirs=bound_dirs,
                     description=result["description"],
                     base_dir=self.base_dir,

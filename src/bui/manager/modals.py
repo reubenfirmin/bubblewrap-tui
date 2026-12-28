@@ -17,6 +17,7 @@ from bui.core.compartments import (
     COMPARTMENT_COLORS,
     Compartment,
     CompartmentValidationError,
+    slugify_compartment_name,
     validate_compartment_name,
 )
 from bui.manager.launch_suggest import (
@@ -92,6 +93,7 @@ class NewCompartmentModal(ModalScreen[dict[str, Any] | None]):
             with VerticalScroll(classes="modal-scroll", id="new-comp-scroll"):
                 yield Label("Name:", classes="modal-label-first")
                 yield Input(placeholder="e.g., antigravity, work-agents, chrome-untrusted", id="new-comp-name")
+                yield Static("", classes="modal-hint hidden", id="new-comp-name-hint")
 
                 with Horizontal(classes="modal-two-col"):
                     with Vertical(classes="modal-col"):
@@ -102,6 +104,11 @@ class NewCompartmentModal(ModalScreen[dict[str, Any] | None]):
                         yield Select(color_options, value="blue", allow_blank=False, id="new-comp-color")
 
                 yield Checkbox("Disposable (tmpfs home, wiped on exit)", value=False, id="new-comp-disposable")
+                yield Checkbox(
+                    "Compact shell heading (hide bwrap/pasta commands)",
+                    value=False,
+                    id="new-comp-compact-header",
+                )
 
                 yield Label("Initial host mount (optional):", classes="modal-label")
                 with Horizontal(classes="modal-mount-row"):
@@ -140,8 +147,24 @@ class NewCompartmentModal(ModalScreen[dict[str, Any] | None]):
     def on_cancel(self, _event: Button.Pressed) -> None:
         self.dismiss(None)
 
+    @on(Input.Changed, "#new-comp-name")
+    def on_name_changed(self, event: Input.Changed) -> None:
+        raw = event.value.strip()
+        slug = slugify_compartment_name(event.value)
+        hint_label = self.query_one("#new-comp-name-hint", Static)
+        if raw and slug and slug != raw:
+            hint_label.update(Text(f"Will be saved as: {slug}"))
+            hint_label.remove_class("hidden")
+        else:
+            hint_label.update("")
+            hint_label.add_class("hidden")
+        error_label = self.query_one("#new-comp-error", Static)
+        error_label.update("")
+        error_label.add_class("hidden")
+
     def _submit(self) -> None:
-        name = self.query_one("#new-comp-name", Input).value.strip()
+        raw_name = self.query_one("#new-comp-name", Input).value.strip()
+        name = slugify_compartment_name(raw_name) if raw_name else raw_name
         error_label = self.query_one("#new-comp-error", Static)
         try:
             validate_compartment_name(name)
@@ -153,6 +176,7 @@ class NewCompartmentModal(ModalScreen[dict[str, Any] | None]):
         policy_val = self.query_one("#new-comp-policy", Select).value
         color_val = self.query_one("#new-comp-color", Select).value
         disposable = self.query_one("#new-comp-disposable", Checkbox).value
+        compact_header = self.query_one("#new-comp-compact-header", Checkbox).value
         mount_str = self.query_one("#new-comp-mount", Input).value.strip()
         mount_rw = self.query_one("#new-comp-mount-rw", Checkbox).value
         description = self.query_one("#new-comp-desc", Input).value.strip()
@@ -166,6 +190,7 @@ class NewCompartmentModal(ModalScreen[dict[str, Any] | None]):
             "policy": str(policy_val),
             "color": str(color_val),
             "disposable": bool(disposable),
+            "compact_header": bool(compact_header),
             "bound_dirs": bound_dirs,
             "description": description,
         })
@@ -193,6 +218,7 @@ class CloneCompartmentModal(ModalScreen[dict[str, Any] | None]):
             yield Label(f"Clone Compartment '{self._source_name}'", classes="modal-title")
             yield Label("New compartment name:", classes="modal-label")
             yield Input(value=f"{self._source_name}-copy", id="clone-dst-name")
+            yield Static("", classes="modal-hint hidden", id="clone-dst-name-hint")
             yield Checkbox("Copy persistent home directory contents", value=True, id="clone-copy-home")
             yield Static("", classes="modal-error", id="clone-error")
             with Horizontal(classes="modal-buttons"):
@@ -209,8 +235,22 @@ class CloneCompartmentModal(ModalScreen[dict[str, Any] | None]):
     def on_cancel(self, _event: Button.Pressed) -> None:
         self.dismiss(None)
 
+    @on(Input.Changed, "#clone-dst-name")
+    def on_dst_changed(self, event: Input.Changed) -> None:
+        raw = event.value.strip()
+        slug = slugify_compartment_name(event.value)
+        hint_label = self.query_one("#clone-dst-name-hint", Static)
+        if raw and slug and slug != raw:
+            hint_label.update(Text(f"Will be saved as: {slug}"))
+            hint_label.remove_class("hidden")
+        else:
+            hint_label.update("")
+            hint_label.add_class("hidden")
+        self.query_one("#clone-error", Static).update("")
+
     def _submit(self) -> None:
-        dst_name = self.query_one("#clone-dst-name", Input).value.strip()
+        raw_dst = self.query_one("#clone-dst-name", Input).value.strip()
+        dst_name = slugify_compartment_name(raw_dst) if raw_dst else raw_dst
         try:
             validate_compartment_name(dst_name)
         except CompartmentValidationError as e:

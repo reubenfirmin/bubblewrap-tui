@@ -530,3 +530,284 @@ def test_install_manager_desktop_entry_validates(tmp_path):
     if validator:
         res = subprocess.run([validator, str(path)], capture_output=True, text=True)
         assert res.returncode == 0, f"desktop-file-validate failed:\n{res.stdout}\n{res.stderr}"
+
+
+@pytest.mark.asyncio
+async def test_new_and_clone_modals_autoslugify_with_live_preview(tmp_path):
+    from bui.manager.modals import CloneCompartmentModal
+
+    comp_root = tmp_path / "compartments"
+    app = CompartmentManagerApp(
+        base_dir=comp_root,
+        running_dir=tmp_path / "running",
+        proc_root=tmp_path / "proc",
+        profiles_dir=tmp_path / "profiles",
+        refresh_interval=0.0,
+    )
+    async with app.run_test(size=(140, 34)) as pilot:
+        await pilot.pause()
+
+        # NewCompartmentModal auto-slugifies "new compartment" -> "new-compartment"
+        await pilot.press("n")
+        await pilot.pause()
+        name_input = app.screen.query_one("#new-comp-name", Input)
+        hint_label = app.screen.query_one("#new-comp-name-hint", Static)
+        name_input.value = "new compartment"
+        await pilot.pause()
+        assert not hint_label.has_class("hidden")
+        assert "new-compartment" in str(hint_label.render())
+        await pilot.click("#new-comp-create-btn")
+        await pilot.pause()
+
+        created = load_compartment("new-compartment", base_dir=comp_root)
+        assert created.name == "new-compartment"
+        assert created.compact_header is False
+
+        # Verify compact_header checkbox on NewCompartmentModal creates with compact_header=True
+        await pilot.press("n")
+        await pilot.pause()
+        app.screen.query_one("#new-comp-name", Input).value = "ergo"
+        app.screen.query_one("#new-comp-compact-header", Checkbox).value = True
+        await pilot.click("#new-comp-create-btn")
+        await pilot.pause()
+        assert load_compartment("ergo", base_dir=comp_root).compact_header is True
+
+        # CloneCompartmentModal auto-slugifies "new copy" -> "new-copy"
+        results: list[dict | None] = []
+        app.push_screen(CloneCompartmentModal("new-compartment"), results.append)
+        await pilot.pause()
+        dst_input = app.screen.query_one("#clone-dst-name", Input)
+        dst_hint = app.screen.query_one("#clone-dst-name-hint", Static)
+        dst_input.value = "new copy"
+        await pilot.pause()
+        assert not dst_hint.has_class("hidden")
+        assert "new-copy" in str(dst_hint.render())
+        await pilot.click("#clone-ok-btn")
+        await pilot.pause()
+
+        assert results and results[0] is not None
+        assert results[0]["dst"] == "new-copy"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("term_size", [(85, 34), (80, 24)])
+async def test_narrow_mode_layout_summary_columns_and_media_button(tmp_path, term_size):
+    """Narrow dashboard keeps single-line summary, aligned 1-cell media icons, combined Net column, and styled Media button."""
+    import unicodedata
+    from rich.cells import cell_len
+    from bui.manager.media_ui import MEDIA_ICONS
+
+    for icon in MEDIA_ICONS.values():
+        assert cell_len(icon) == 1
+        assert all(unicodedata.east_asian_width(ch) == "Na" for ch in icon)
+
+    comp_root = tmp_path / "compartments"
+    running_dir = tmp_path / "running"
+    proc_root = tmp_path / "proc"
+
+    create_compartment("chrome", policy="browser", color="orange", base_dir=comp_root)
+    create_compartment("tuneconsole", policy="ai-cli", color="blue", base_dir=comp_root)
+    cg_dir = _make_running_scope(
+        tmp_path,
+        running_dir=running_dir,
+        proc_root=proc_root,
+        instance_id="tc1",
+        compartment="tuneconsole",
+        pid=7001,
+        command=["tuneconsole"],
+    )
+    (cg_dir / "memory.current").write_text(str(int(1.5 * 1024**3)))
+    _write_fake_net_dev(proc_root, 7001, rx_bytes=1024, tx_bytes=1024)
+
+    t_now = [200.0]
+    app = CompartmentManagerApp(
+        base_dir=comp_root,
+        running_dir=running_dir,
+        proc_root=proc_root,
+        cgroup_root=tmp_path,
+        profiles_dir=tmp_path / "profiles",
+        refresh_interval=0,
+    )
+    orig_apply = app._net_tracker.apply_to_snapshots
+
+    def _apply_with_clock(snaps, **kwargs):
+        return orig_apply(snaps, now=t_now[0], **kwargs)
+
+    with patch.object(app._net_tracker, "apply_to_snapshots", side_effect=_apply_with_clock):
+        async with app.run_test(size=term_size) as pilot:
+            await pilot.pause()
+            # Advance net counters so both RX and TX rates display
+            t_now[0] = 202.0
+            _write_fake_net_dev(proc_root, 7001, rx_bytes=1024 + 74, tx_bytes=1024 + 74)
+            app.refresh_compartments()
+            await pilot.pause()
+
+            summary = app.query_one("#summary-bar", Static)
+            summary_str = str(summary.render())
+            assert summary.display is False
+            assert "Comps:" in summary_str or "Compartments:" in summary_str
+            assert "Run:" in summary_str or "Running:" in summary_str
+            assert "Disk:" in summary_str or "B" in summary_str
+            assert app.BINDINGS[0].key == "q"
+            assert app.BINDINGS[0].description == "Quit"
+            assert app.query_one("#btn-new", Button).outer_size.height == 1
+            assert app.query_one("#btn-media", Button).outer_size.height == 1
+
+            table = app.query_one("#compartments-table", DataTable)
+            col_labels = [str(col.label) for col in table.columns.values()]
+            assert "Net ↓/↑" in col_labels
+            assert "Net ↓" not in col_labels
+            assert "Net ↑" not in col_labels
+            net_idx = col_labels.index("Net ↓/↑")
+            media_idx = col_labels.index("Media")
+            row_tc = table.get_row_at(1)
+            assert "↓37B" in str(row_tc[net_idx])
+            assert "↑37B" in str(row_tc[net_idx])
+            assert cell_len(str(row_tc[media_idx])) == 5
+
+            if term_size == (85, 34):
+                assert table.show_horizontal_scrollbar is False
+
+            media_btn = app.query_one("#btn-media", Button)
+            assert str(media_btn.label) == "Media"
+            assert media_btn.variant == "primary"
+
+
+@pytest.mark.asyncio
+async def test_enter_in_control_panel_always_inspects_even_after_button_click_or_hover(tmp_path):
+    """Pressing Enter after clicking a button or while hovering a row always opens Inspector."""
+    from bui.manager.inspector import CompartmentInspectorScreen
+
+    comp_root = tmp_path / "compartments"
+    running_dir = tmp_path / "running"
+    proc_root = tmp_path / "proc"
+    create_compartment("alpha", policy="ai-cli", color="blue", base_dir=comp_root)
+    create_compartment("beta", policy="browser", color="orange", base_dir=comp_root)
+    _make_running_scope(
+        tmp_path,
+        running_dir=running_dir,
+        proc_root=proc_root,
+        instance_id="a1",
+        compartment="alpha",
+        pid=8101,
+        command=["alpha"],
+    )
+
+    app = CompartmentManagerApp(
+        base_dir=comp_root,
+        running_dir=running_dir,
+        proc_root=proc_root,
+        cgroup_root=tmp_path,
+        profiles_dir=tmp_path / "profiles",
+        refresh_interval=0,
+    )
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        # 1. Click New, cancel with Esc, press Enter -> opens Inspector (not New modal again)
+        await pilot.click("#btn-new")
+        await pilot.pause()
+        await pilot.press("escape")
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+        assert isinstance(app.screen, CompartmentInspectorScreen)
+        assert app.screen.compartment_name == "alpha"
+
+        # Return to dashboard
+        await pilot.press("escape")
+        await pilot.pause()
+
+        # 2. Explicitly focus Destroy button, hover row 1 ("beta"), press Enter -> inspects "beta"
+        table = app.query_one("#compartments-table", DataTable)
+        app.query_one("#btn-destroy", Button).focus()
+        await pilot.pause()
+        with (
+            patch.object(type(table), "is_mouse_over", new_callable=lambda: property(lambda _self: True)),
+            patch.object(type(table), "hover_row", new_callable=lambda: property(lambda _self: 1)),
+        ):
+            await pilot.press("enter")
+            await pilot.pause()
+        assert isinstance(app.screen, CompartmentInspectorScreen)
+        assert app.screen.compartment_name == "beta"
+
+
+@pytest.mark.asyncio
+async def test_control_panel_hides_empty_ready_status_bar(tmp_path):
+    """Control panel does not render an errant 'Ready' line above the footer ribbon."""
+    comp_root = tmp_path / "compartments"
+    create_compartment("alpha", policy="ai-cli", color="blue", base_dir=comp_root)
+    app = CompartmentManagerApp(
+        base_dir=comp_root,
+        running_dir=tmp_path / "running",
+        proc_root=tmp_path / "proc",
+        cgroup_root=tmp_path,
+        profiles_dir=tmp_path / "profiles",
+        refresh_interval=0,
+    )
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        bar = app.query_one("#status-bar", Static)
+        assert "Ready" not in str(bar.render())
+        assert bar.has_class("hidden")
+        assert bar.display is False
+
+        app._set_status("Saved")
+        await pilot.pause()
+        assert not bar.has_class("hidden")
+        assert bar.display is True
+        assert "Saved" in str(bar.render())
+
+
+@pytest.mark.asyncio
+async def test_narrow_dynamic_action_buttons_resize_for_resume_and_restore_net(tmp_path):
+    """Switching Pause -> Resume and Cut Net -> Restore Net relayouts buttons so labels never clip."""
+    from bui.core.runtime import InstanceSnapshot, RunningInstance
+
+    comp_root = tmp_path / "compartments"
+    running_dir = tmp_path / "running"
+    proc_root = tmp_path / "proc"
+    create_compartment("alpha", policy="ai-cli", color="blue", base_dir=comp_root)
+    create_compartment("beta", policy="ai-cli", color="green", base_dir=comp_root)
+
+    inst = RunningInstance(
+        instance_id="b1",
+        compartment="beta",
+        command=["beta"],
+        root_pid=9002,
+        network_mode="filter",
+        net_control_socket="/tmp/fake.sock",
+    )
+    paused_snap = InstanceSnapshot(
+        instance=inst,
+        status="paused",
+        processes=[],
+        process_tree=[],
+        memory_bytes=0,
+    )
+
+    app = CompartmentManagerApp(
+        base_dir=comp_root,
+        running_dir=running_dir,
+        proc_root=proc_root,
+        cgroup_root=tmp_path,
+        profiles_dir=tmp_path / "profiles",
+        refresh_interval=0,
+    )
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.pause()
+        pause_btn = app.query_one("#btn-pause", Button)
+        net_btn = app.query_one("#btn-net-cut", Button)
+        assert str(pause_btn.label) == "Pause"
+        assert str(net_btn.label) == "Cut Net"
+
+        # Swap selected row to a paused + net-cut compartment
+        app._rows["alpha"].snapshots = [paused_snap]
+        app._rows["alpha"].has_net_control = True
+        app._rows["alpha"].net_cut = True
+        app._update_action_bar()
+        await pilot.pause()
+
+        assert str(pause_btn.label) == "Resume"
+        assert pause_btn.content_size.width >= len("Resume") + 2
+        assert str(net_btn.label) == "Restore Net"
+        assert net_btn.content_size.width >= len("Restore Net") + 2

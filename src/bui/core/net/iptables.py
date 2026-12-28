@@ -70,6 +70,23 @@ def is_loopback_cidr(cidr: str) -> bool:
     return _overlaps_loopback_v4(cidr) or _overlaps_loopback_v6(cidr)
 
 
+def is_pure_loopback_cidr(cidr: str) -> bool:
+    """Return True iff ``cidr`` is strictly contained inside IPv4 or IPv6 loopback (#216).
+
+    Unlike :func:`is_loopback_cidr` (overlap), returns ``False`` for supernets
+    such as ``0.0.0.0/0``, ``::/0``, or ``126.0.0.0/7`` so allowing loopback can
+    never silently discard external destination blocks.
+    """
+    try:
+        if ":" in cidr:
+            net = ipaddress.ip_network(cidr if "/" in cidr else f"{cidr}/128", strict=False)
+            return net.subnet_of(IPV6_LOOPBACK)
+        net = ipaddress.ip_network(cidr if "/" in cidr else f"{cidr}/32", strict=False)
+        return net.subnet_of(IPV4_LOOPBACK)
+    except ValueError:
+        return False
+
+
 def find_iptables() -> tuple[str | None, str | None, bool]:
     """Find iptables/ip6tables and determine if they're multi-call binaries.
 
@@ -281,17 +298,32 @@ def _add_filter_policy_rules(
     v4_rules.append("iptables -A OUTPUT -d 127.0.0.0/8 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT")
     v6_rules.append("ip6tables -A OUTPUT -d ::1/128 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT")
 
+    # 3b-ii. Explicit independent loopback override (#216):
+    # - allow_loopback=True emits -o lo ACCEPT before broad blacklist CIDRs (e.g. 0.0.0.0/0, ::/0)
+    #   so loopback stays usable while external destinations remain DROPped.
+    # - allow_loopback=False explicitly DROPs loopback even in IP whitelist mode.
+    allow_lo = getattr(nf, "allow_loopback", None)
+    if allow_lo is True:
+        v4_rules.append("iptables -A OUTPUT -o lo -j ACCEPT")
+        v6_rules.append("ip6tables -A OUTPUT -o lo -j ACCEPT")
+
     # 3c. Loopback-overlapping blacklist DROP rules (after loopback established replies)
+    if allow_lo is False:
+        if not any(_overlaps_loopback_v4(c) and is_pure_loopback_cidr(c) for c in v4_loopback_blocks):
+            v4_rules.append("iptables -A OUTPUT -d 127.0.0.0/8 -j DROP")
+        if not any(_overlaps_loopback_v6(c) and is_pure_loopback_cidr(c) for c in v6_loopback_blocks):
+            v6_rules.append("ip6tables -A OUTPUT -d ::1/128 -j DROP")
     for validated in v4_loopback_blocks:
         v4_rules.append(f"iptables -A OUTPUT -d {validated} -j DROP")
     for validated in v6_loopback_blocks:
         v6_rules.append(f"ip6tables -A OUTPUT -d {validated} -j DROP")
 
     # 4. Allow remaining loopback OUTPUT (only if not blocking loopback entirely)
-    if not targets.blocks_loopback_v4:
-        v4_rules.append("iptables -A OUTPUT -o lo -j ACCEPT")
-    if not targets.blocks_loopback_v6:
-        v6_rules.append("ip6tables -A OUTPUT -o lo -j ACCEPT")
+    if allow_lo is None:
+        if not targets.blocks_loopback_v4:
+            v4_rules.append("iptables -A OUTPUT -o lo -j ACCEPT")
+        if not targets.blocks_loopback_v6:
+            v6_rules.append("ip6tables -A OUTPUT -o lo -j ACCEPT")
 
     # 5. Whitelist ACCEPT rules (static CIDRs and dynamic DNS-proxy allowlist)
     for ip in targets.v4_allow:

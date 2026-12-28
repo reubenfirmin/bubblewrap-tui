@@ -5,45 +5,65 @@ Screen {
 }
 
 #summary-bar {
-    height: 3;
-    padding: 1 2;
+    height: 2;
+    padding: 0 2;
     background: $boost;
     color: $text;
     border-bottom: solid $primary-darken-2;
 }
 
-#media-mixer-bar, #inspector-media-bar {
-    height: auto;
-    padding: 0 2;
-    margin-top: 1;
-    align: left middle;
+MediaTab {
+    padding: 1 2 0 2;
+    height: 1fr;
 }
 
-.media-label {
-    width: auto;
-    padding: 0 1 0 0;
-    color: $text-muted;
+#media-hint, #media-warning {
+    height: auto;
+    margin-bottom: 1;
+}
+
+#media-warning {
+    color: $warning;
     text-style: bold;
 }
 
-.media-btn {
-    height: 1;
-    min-height: 1;
-    min-width: 9;
+#media-controls {
+    height: auto;
+    max-width: 76;
+}
+
+.media-head {
+    height: 2;
+    color: $text-muted;
+    text-style: bold;
+    border-bottom: solid $primary-darken-2;
+    margin-bottom: 1;
+}
+
+.media-row {
+    height: 2;
+}
+
+.media-row Button {
     border: none;
-    margin-right: 1;
+    min-height: 1;
+    height: 1;
 }
 
-#media-divider {
-    width: auto;
-    padding: 0 1;
-    color: $surface-lighten-2;
+.media-device {
+    width: 18;
 }
 
-.media-hint {
+.media-global, .media-local {
+    width: 14;
+    min-width: 10;
+    margin-right: 2;
+    content-align: center middle;
+}
+
+.media-access {
     width: 1fr;
     color: $text-muted;
-    padding-left: 1;
 }
 
 #compartments-table {
@@ -180,6 +200,11 @@ ModalScreen {
     color: $error;
     height: auto;
     margin-top: 1;
+}
+
+.modal-hint {
+    color: $text-muted;
+    height: auto;
 }
 
 .modal-buttons {
@@ -384,20 +409,129 @@ DnsLogPanel {
     margin-right: 0;
 }
 
+.narrow #summary-bar {
+    display: none;
+}
+
+.narrow #compartments-table {
+    margin: 0 1 0 1;
+}
+
+.narrow #empty-state {
+    margin: 0 1 0 1;
+}
+
+.narrow #inspector-header {
+    height: 2;
+    padding: 0 1;
+}
+
 .narrow #action-bar {
     margin: 1 1 0 1;
 }
 
-.narrow #action-bar Button {
+.narrow #action-bar Button,
+.compact #action-bar Button {
+    height: 1;
+    min-height: 1;
+    border: none;
     min-width: 5;
-    margin-right: 0;
+    padding: 0 1;
+    margin-right: 1;
 }
 
-.narrow #media-mixer-bar, .narrow #inspector-media-bar {
+.narrow .inspector-actions Button,
+.compact .inspector-actions Button,
+.narrow #btn-media-setup,
+.compact #btn-media-setup {
+    height: 1;
+    min-height: 1;
+    border: none;
+    min-width: 5;
+    padding: 0 1;
+    margin-right: 1;
+}
+
+.narrow Checkbox,
+.compact Checkbox,
+.narrow RadioButton,
+.compact RadioButton {
+    height: 1;
+    min-height: 1;
+    border: none;
     padding: 0 1;
 }
 
-.narrow .media-btn {
-    min-width: 7;
+.narrow Input,
+.compact Input,
+.narrow SelectCurrent,
+.compact SelectCurrent {
+    height: 1;
+    min-height: 1;
+    border: none;
+    background: $boost;
+    padding: 0 1;
+}
+
+.narrow Input:focus,
+.compact Input:focus,
+.narrow Select:focus > SelectCurrent,
+.compact Select:focus > SelectCurrent {
+    background: $primary-darken-2;
+}
+
+.narrow Input.input-error,
+.compact Input.input-error {
+    background: $error-darken-3;
+}
+
+.narrow #secret-reveal-btn,
+.compact #secret-reveal-btn {
+    height: 1;
+    min-height: 1;
+    border: none;
+    padding: 0 1;
+}
+
+.narrow .modal-label,
+.compact .modal-label {
+    margin-top: 0;
+}
+
+.narrow .modal-buttons Button,
+.compact .modal-buttons Button {
+    height: 1;
+    min-height: 1;
+    border: none;
+    min-width: 5;
+    padding: 0 1;
+    margin-left: 1;
+}
+
+.compact .policy-editor-modal {
+    width: 98%;
+    max-width: 100%;
+    height: 98%;
+    max-height: 100%;
+    padding: 0 1;
+}
+
+.compact .policy-editor-modal .modal-title {
+    height: 1;
+    margin-bottom: 0;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+    overflow-x: hidden;
+}
+
+.narrow #action-divider {
+    padding: 0 1 0 0;
+}
+
+.narrow #btn-destroy {
     margin-right: 0;
+}
+
+.narrow #status-bar {
+    margin: 0 1;
 }
