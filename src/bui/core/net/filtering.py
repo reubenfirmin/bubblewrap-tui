@@ -243,11 +243,14 @@ def _wrap_bwrap_fds(
     bwrap_cmd: list[str],
     seccomp_filter_path: str | None,
 ) -> tuple[list[str], str, str]:
-    """Attach FD 10 (seccomp BPF) and FD 11 (one-shot secrets) to ``bwrap_cmd``."""
+    """Attach FD 8 (seccomp BPF) and FD 9 (one-shot secrets) to ``bwrap_cmd``.
+
+    Uses single-digit FDs (0-9) for POSIX ``/bin/sh`` (``dash``) compatibility.
+    """
     seccomp_setup = ""
     if seccomp_filter_path:
-        seccomp_setup = f"exec 10<{shlex.quote(seccomp_filter_path)}"
-        bwrap_cmd = [bwrap_cmd[0], "--seccomp", "10"] + bwrap_cmd[1:]
+        seccomp_setup = f"exec 8<{shlex.quote(seccomp_filter_path)}"
+        bwrap_cmd = [bwrap_cmd[0], "--seccomp", "8"] + bwrap_cmd[1:]
 
     from bui.core.compartments.secrets import SANDBOX_SECRETS_PATH
 
@@ -256,13 +259,13 @@ def _wrap_bwrap_fds(
     for i in range(sep - 2):
         if bwrap_cmd[i] == "--ro-bind" and bwrap_cmd[i + 2] == SANDBOX_SECRETS_PATH:
             host_secrets_path = bwrap_cmd[i + 1]
-            secrets_setup = f"exec 11<{shlex.quote(host_secrets_path)}\n"
+            secrets_setup = f"exec 9<{shlex.quote(host_secrets_path)}\n"
             bwrap_cmd = [
                 *bwrap_cmd[:i],
                 "--perms",
                 "0600",
                 "--file",
-                "11",
+                "9",
                 SANDBOX_SECRETS_PATH,
                 *bwrap_cmd[i + 3 :],
             ]

@@ -392,7 +392,7 @@ def _prepare_audit_child_cmd(
                 "--perms",
                 "0600",
                 "--file",
-                "11",
+                "9",
                 SANDBOX_SECRETS_PATH,
                 *cmd[i + 3 :],
             ]
@@ -419,10 +419,11 @@ def _prepare_audit_child_cmd(
         fd_lines.append("# DNS proxy for .local/.arpa blocking and custom dns_server (#201)")
         fd_lines.append(dns_proxy_setup)
     if seccomp_filter_path:
-        fd_lines.append(f"exec 10<{shlex.quote(seccomp_filter_path)}")
-        wrapped_bwrap = [wrapped_bwrap[0], "--seccomp", "10", *wrapped_bwrap[1:]]
+        # Single-digit FDs (0-9) for POSIX /bin/sh (dash) compatibility
+        fd_lines.append(f"exec 8<{shlex.quote(seccomp_filter_path)}")
+        wrapped_bwrap = [wrapped_bwrap[0], "--seccomp", "8", *wrapped_bwrap[1:]]
     if host_secrets_path:
-        fd_lines.append(f"exec 11<{shlex.quote(host_secrets_path)}")
+        fd_lines.append(f"exec 9<{shlex.quote(host_secrets_path)}")
     if restore_umask is not None:
         fd_lines.append(f"umask {restore_umask:04o}")
     if restore_fsize_soft is not None:
