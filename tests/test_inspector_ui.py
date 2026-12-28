@@ -361,8 +361,11 @@ class TestCompartmentInspectorUI:
             # Opens directly on Sandbox tab, with all 6 tabs available
             assert tabs.active == "sandbox-tab"
 
-            # Edit Sandbox tab (/dev/shm)
+            # Edit Sandbox tab (/dev/shm and allow_x11 checkbox visibility/sync)
             app.screen.query_one("#opt-shm", Checkbox).value = True
+            allow_x11_cb = app.screen.query_one("#opt-allow-x11", Checkbox)
+            assert allow_x11_cb.value is False
+            allow_x11_cb.value = True
             # Switch to Network tab and enable network access
             tabs.active = "network-tab"
             await pilot.pause()
@@ -374,7 +377,50 @@ class TestCompartmentInspectorUI:
 
             cfg, _ = Profile(profiles_dir / "untrusted.json").load(["true"])
             assert cfg.vfs.mount_shm is True
+            assert cfg.desktop.allow_x11 is True
             assert cfg.network.share_net is True
+
+    @pytest.mark.asyncio
+    async def test_dashboard_and_inspector_surface_active_display_mode(self, tmp_path):
+        """Regression (#194): Manager summary bar and Inspector header show active display mode."""
+        import os
+
+        from bui.core.runtime import RunningInstance, register_running_instance
+
+        comp_root = tmp_path / "compartments"
+        rdir = tmp_path / "running"
+        cg_dir = tmp_path / "gui.scope"
+        cg_dir.mkdir()
+        (cg_dir / "cgroup.procs").write_text(f"{os.getpid()}\n")
+        create_compartment("gui-app", policy="untrusted", base_dir=comp_root)
+        register_running_instance(
+            RunningInstance(
+                instance_id="disp0001",
+                compartment="gui-app",
+                command=["/bin/true"],
+                root_pid=os.getpid(),
+                cgroup_path=str(cg_dir),
+                display_mode="wayland-sec+x11",
+            ),
+            running_dir=rdir,
+        )
+
+        app = CompartmentManagerApp(
+            base_dir=comp_root,
+            running_dir=rdir,
+            proc_root=tmp_path / "proc",
+            cgroup_root=tmp_path,
+            profiles_dir=tmp_path / "profiles",
+            refresh_interval=0,
+        )
+        async with app.run_test(size=(120, 35)) as pilot:
+            await pilot.pause()
+            summary_text = str(app.query_one("#summary-bar", Static).render())
+            assert "Display: Wayland+X11 (UNSAFE)" in summary_text
+            await pilot.press("i")
+            await pilot.pause()
+            header_text = str(app.screen.query_one("#inspector-header", Static).render())
+            assert "Display: Wayland+X11 (UNSAFE)" in header_text
 
     @pytest.mark.asyncio
     async def test_dashboard_responsive_columns_narrow_vs_wide(self, tmp_path):

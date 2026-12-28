@@ -133,45 +133,108 @@ def _create_net_parser() -> argparse.ArgumentParser:
 
 def _cmd_status(matches: list[RunningInstance], *, as_json: bool) -> None:
     results = []
+    failed = 0
     for inst in matches:
-        st = connect_instance_net_control(inst).status()
+        label = inst.compartment or inst.instance_id
+        if not inst.net_control_socket:
+            failed += 1
+            entry = {
+                "ok": False,
+                "error": "No live network controller",
+                "instance_id": inst.instance_id,
+                "compartment": inst.compartment,
+            }
+            results.append(entry)
+            if not as_json:
+                print(f"{label} ({inst.instance_id}): unmanaged (no live network controller)", file=sys.stderr)
+            continue
+        try:
+            st = connect_instance_net_control(inst).status()
+        except NetControlError as e:
+            failed += 1
+            entry = {
+                "ok": False,
+                "error": str(e),
+                "instance_id": inst.instance_id,
+                "compartment": inst.compartment,
+            }
+            results.append(entry)
+            if not as_json:
+                print(f"{label} ({inst.instance_id}): error ({e})", file=sys.stderr)
+            continue
         st["instance_id"] = inst.instance_id
         st["compartment"] = inst.compartment
         results.append(st)
     if as_json:
         print(json.dumps(results, indent=2))
-        return
-    for st in results:
-        state = "CUT (blocked)" if st["cut"] else "active"
-        dns = st["dns"]
-        fw = st["firewall"]
-        print(
-            f"{st['compartment'] or st['instance_id']} ({st['instance_id']}): "
-            f"network={state}, ip={fw['ip_mode']}({len(fw['ip_cidrs'])}), "
-            f"dns={dns['mode']}({len(dns['hosts'])}), queries={st['log_count']}"
-        )
+    else:
+        from bui.core.net.control import is_status_partially_cut
+
+        for st in results:
+            if not st.get("ok", True):
+                continue
+            if st.get("cut"):
+                state = "CUT (blocked)"
+            elif is_status_partially_cut(st):
+                fams = st.get("cut_families") or {}
+                fam_desc = ", ".join(f"{k}={v}" for k, v in sorted(fams.items()))
+                state = f"PARTIAL CUT ({fam_desc})" if fam_desc else "PARTIAL CUT"
+            else:
+                state = "active"
+            if st.get("policy_unresolved"):
+                state += " [POLICY UNRESOLVED]"
+            dns = st["dns"]
+            fw = st["firewall"]
+            print(
+                f"{st['compartment'] or st['instance_id']} ({st['instance_id']}): "
+                f"network={state}, ip={fw['ip_mode']}({len(fw['ip_cidrs'])}), "
+                f"dns={dns['mode']}({len(dns['hosts'])}), queries={st['log_count']}"
+            )
+    if failed:
+        sys.exit(1)
 
 
 def _cmd_cut_or_restore(matches: list[RunningInstance], *, cut: bool) -> None:
+    failed = 0
+    verb = "Cut" if cut else "Restored"
     for inst in matches:
-        client = connect_instance_net_control(inst)
-        if cut:
-            client.cut_network()
-            print(f"Cut network for {inst.compartment or inst.instance_id} ({inst.instance_id})")
-        else:
-            client.restore_network()
-            print(f"Restored network for {inst.compartment or inst.instance_id} ({inst.instance_id})")
+        label = inst.compartment or inst.instance_id
+        if not inst.net_control_socket:
+            failed += 1
+            print(f"Error: {label} ({inst.instance_id}) has no live network controller", file=sys.stderr)
+            continue
+        try:
+            client = connect_instance_net_control(inst)
+            if cut:
+                client.cut_network()
+            else:
+                client.restore_network()
+            print(f"{verb} network for {label} ({inst.instance_id})")
+        except NetControlError as e:
+            failed += 1
+            print(f"Error: {label} ({inst.instance_id}): {e}", file=sys.stderr)
+    if failed:
+        sys.exit(1)
 
 
 def _cmd_dns_host_rule(matches: list[RunningInstance], hostname: str, *, allow: bool) -> None:
+    failed = 0
+    verb = "Allowed" if allow else "Blocked"
     for inst in matches:
-        client = connect_instance_net_control(inst)
-        st = client.allow_host(hostname) if allow else client.block_host(hostname)
-        verb = "Allowed" if allow else "Blocked"
-        print(
-            f"{verb} '{hostname}' in {inst.compartment or inst.instance_id} "
-            f"(dns mode={st['dns']['mode']})"
-        )
+        label = inst.compartment or inst.instance_id
+        if not inst.net_control_socket:
+            failed += 1
+            print(f"Error: {label} ({inst.instance_id}) has no live network controller", file=sys.stderr)
+            continue
+        try:
+            client = connect_instance_net_control(inst)
+            st = client.allow_host(hostname) if allow else client.block_host(hostname)
+            print(f"{verb} '{hostname}' in {label} (dns mode={st['dns']['mode']})")
+        except NetControlError as e:
+            failed += 1
+            print(f"Error: {label} ({inst.instance_id}): {e}", file=sys.stderr)
+    if failed:
+        sys.exit(1)
 
 
 def _cmd_log(matches: list[RunningInstance], *, limit: int, as_json: bool) -> None:

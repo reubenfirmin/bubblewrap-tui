@@ -400,7 +400,11 @@ class NetworkTab(Vertical):
         self.post_message(InspectorStatus(f"Port {row.sandbox_port} is not currently exposed to the host"))
 
     def apply_dns_action(self, action: str) -> None:
+        online_snaps = [
+            s for s in self._snapshots if getattr(s.instance, "network_mode", "filter") != "offline"
+        ]
         controllable = self._controllable_snapshots()
+        unmanaged = max(0, len(online_snaps) - len(controllable))
         if not controllable:
             self.post_message(InspectorStatus("No active live network controller for this compartment"))
             return
@@ -410,60 +414,121 @@ class NetworkTab(Vertical):
             return
 
         last_status: dict[str, Any] | None = None
+        seen_dns_states: set[tuple[str, tuple[str, ...], tuple[str, ...]]] = set()
+        applied = 0
         errors: list[str] = []
         for snap in controllable:
             try:
                 client = connect_instance_net_control(snap.instance)
                 last_status = client.allow_host(hostname) if action == "allow" else client.block_host(hostname)
+                dns_info = last_status.get("dns", {}) if isinstance(last_status, dict) else {}
+                seen_dns_states.add((
+                    str(dns_info.get("mode", "off")),
+                    tuple(sorted(str(h) for h in dns_info.get("hosts", []))),
+                    tuple(sorted(str(h) for h in dns_info.get("deny_hosts", []))),
+                ))
+                applied += 1
             except NetControlError as e:
                 errors.append(str(e))
 
+        total = len(online_snaps) or len(controllable)
+        full_success = last_status is not None and applied == total and not errors and unmanaged == 0
         if last_status is None:
             self.post_message(InspectorStatus(f"Error: {errors[0] if errors else 'Network control failed'}"))
             return
 
         persisted = False
+        persist_note = ""
+        dns_disagree = len(seen_dns_states) > 1
         if self.query_one("#net-persist-checkbox", Checkbox).value:
-            try:
-                self._persist_dns_state(last_status.get("dns", {}))
-                persisted = True
-            except CompartmentError as e:
-                self.post_message(InspectorStatus(f"Live rule applied, but failed to persist: {e}"))
-                self.render_state(self._compartment, self._snapshots)
-                return
+            if full_success and not dns_disagree:
+                try:
+                    self._persist_dns_state(last_status.get("dns", {}))
+                    persisted = True
+                except CompartmentError as e:
+                    self.post_message(InspectorStatus(f"Live rule applied, but failed to persist: {e}"))
+                    self.render_state(self._compartment, self._snapshots)
+                    return
+            elif dns_disagree:
+                persist_note = "; NOT persisted (running instances have differing DNS rules)"
+            else:
+                persist_note = "; NOT persisted (partial update)"
 
         verb = "Allowed" if action == "allow" else "Blocked"
-        suffix = " (persisted)" if persisted else " (live)"
         self.render_state(self._compartment, self._snapshots)
-        self.post_message(InspectorStatus(f"{verb} '{hostname}'{suffix}"))
+        if full_success and not dns_disagree:
+            suffix = " (persisted)" if persisted else " (live)"
+            self.post_message(InspectorStatus(f"{verb} '{hostname}'{suffix}"))
+        elif full_success and dns_disagree:
+            self.post_message(
+                InspectorStatus(
+                    f"{verb} '{hostname}' on all {total} running instance(s){persist_note}"
+                )
+            )
+        else:
+            details: list[str] = []
+            if unmanaged:
+                details.append(f"{unmanaged} unmanaged")
+            if errors:
+                details.append(f"{len(errors)} failed")
+            self.post_message(
+                InspectorStatus(
+                    f"Partial: {verb.lower()} '{hostname}' on {applied}/{total} running instance(s) "
+                    f"({', '.join(details)}{persist_note})"
+                )
+            )
 
     def toggle_cut(self) -> None:
+        online_snaps = [
+            s for s in self._snapshots if getattr(s.instance, "network_mode", "filter") != "offline"
+        ]
         controllable = self._controllable_snapshots()
+        unmanaged = max(0, len(online_snaps) - len(controllable))
         if not controllable:
             self.post_message(InspectorStatus("No active live network controller for this compartment"))
             return
 
         target_cut = not self.net_cut
         applied = 0
+        failed = 0
         last_err = ""
         for snap in controllable:
             try:
                 client = connect_instance_net_control(snap.instance)
+                if snap.status == "paused":
+                    client.timeout = 0.5
                 if target_cut:
                     client.cut_network()
                 else:
                     client.restore_network()
                 applied += 1
             except NetControlError as e:
+                failed += 1
                 last_err = str(e)
 
         self.render_state(self._compartment, self._snapshots)
+        total = len(online_snaps) or len(controllable)
+        verb = "Cut" if target_cut else "Restored"
         if applied == 0:
             self.post_message(InspectorStatus(f"Error: {last_err or 'Failed to toggle network'}"))
-        elif target_cut:
-            self.post_message(InspectorStatus(f"Cut network egress for '{self.compartment_name}'"))
+        elif applied == total and failed == 0 and unmanaged == 0:
+            self.post_message(
+                InspectorStatus(
+                    f"{verb} network egress for '{self.compartment_name}' (all {total} running instance(s))"
+                )
+            )
         else:
-            self.post_message(InspectorStatus(f"Restored network egress for '{self.compartment_name}'"))
+            details: list[str] = []
+            if unmanaged:
+                details.append(f"{unmanaged} unmanaged")
+            if failed:
+                details.append(f"{failed} failed")
+            self.post_message(
+                InspectorStatus(
+                    f"Partial: {verb.lower()} {applied}/{total} running instance(s) "
+                    f"in '{self.compartment_name}' ({', '.join(details)})"
+                )
+            )
 
     @on(Button.Pressed, "#btn-port-expose")
     def _on_port_expose(self) -> None:

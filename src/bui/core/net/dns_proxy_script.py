@@ -355,6 +355,8 @@ class DnsProxy:
         blocked_cidrs: list[str] | None = None,
         allowed_cidrs: list[str] | None = None,
         max_log_bytes: int = MAX_LOG_BYTES,
+        expiry_interval: float = 2.0,
+        ready_file: str = "",
     ) -> None:
         self.upstream_dns = str(upstream_dns)
         self.upstream_port = int(upstream_port)
@@ -369,12 +371,21 @@ class DnsProxy:
         self.blocked_cidrs: list[str] = [str(c) for c in (blocked_cidrs or [])]
         self.allowed_cidrs: list[str] = [str(c) for c in (allowed_cidrs or [])]
         self.max_log_bytes = int(max_log_bytes)
+        self.expiry_interval = max(0.05, float(expiry_interval))
+        self.ready_file = str(ready_file or "")
 
         self._state_lock = threading.Lock()
         self._log_lock = threading.Lock()
         self._allow_lock = threading.Lock()
         self._reload_event = threading.Event()
         self._inflight_sem = threading.Semaphore(MAX_INFLIGHT_QUERIES)
+        self._tcp_inflight_sem = threading.BoundedSemaphore(4)
+        self._generation: int = 0
+        self._grant_seq: int = 0
+        self._grant_seqs: dict[tuple[bool, str], int] = {}
+        self._pending_removals: dict[tuple[bool, str], int] = {}
+        self._pending_flush_retry: bool = False
+        self._pending_ack_generation: Any = None
         self._allowed_v4: OrderedDict[str, float] = OrderedDict()
         self._allowed_v6: OrderedDict[str, float] = OrderedDict()
         self._blocked_nets_v4, self._blocked_nets_v6 = _compile_blocked_networks(self.blocked_cidrs)
@@ -395,6 +406,7 @@ class DnsProxy:
             is_multicall=bool(cfg.get("is_multicall", False)),
             blocked_cidrs=list(cfg.get("blocked_cidrs") or []),
             allowed_cidrs=list(cfg.get("allowed_cidrs") or []),
+            ready_file=str(cfg.get("ready_file") or ""),
         )
 
     def _ipt_base_cmd(self, ipv6: bool) -> list[str] | None:
@@ -406,28 +418,71 @@ class DnsProxy:
             return None
         return [self.iptables_path, "iptables"] if self.is_multicall else [self.iptables_path]
 
-    def _run_ipt(self, ipv6: bool, args: list[str]) -> bool:
+    def _run_ipt(self, ipv6: bool, args: list[str], *, timeout: float | None = None) -> bool:
         base = self._ipt_base_cmd(ipv6)
         if base is None:
             return False
+        if timeout is not None and timeout <= 0:
+            return False
         try:
-            res = subprocess.run(
-                [*base, *args],
-                check=False,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
+            kwargs: dict[str, Any] = {
+                "check": False,
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.DEVNULL,
+            }
+            if timeout is not None:
+                kwargs["timeout"] = timeout
+            res = subprocess.run([*base, *args], **kwargs)
             return res is None or getattr(res, "returncode", 0) == 0
-        except OSError:
+        except (OSError, subprocess.TimeoutExpired):
             return False
 
-    def flush_dynamic_allowlist(self) -> None:
-        """Clear BUI_DNS_ALLOW rules and in-memory cache (called on rule reload)."""
+    @staticmethod
+    def _acquire_lock_with_deadline(lock: threading.Lock, deadline: float | None) -> bool:
+        if deadline is None:
+            lock.acquire()
+            return True
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return False
+        return lock.acquire(timeout=rem)
+
+    def flush_dynamic_allowlist(self) -> bool:
+        """Clear BUI_DNS_ALLOW rules and in-memory cache; return True iff every active family succeeded (#193)."""
+        all_ok = True
         with self._allow_lock:
-            self._allowed_v4.clear()
-            self._allowed_v6.clear()
-            self._run_ipt(False, ["-F", DNS_ALLOW_CHAIN])
-            self._run_ipt(True, ["-F", DNS_ALLOW_CHAIN])
+            for is_v6, cache in ((False, self._allowed_v4), (True, self._allowed_v6)):
+                if self._ipt_base_cmd(is_v6) is None:
+                    cache.clear()
+                    self._grant_seqs = {k: v for k, v in self._grant_seqs.items() if k[0] != is_v6}
+                    self._pending_removals = {k: v for k, v in self._pending_removals.items() if k[0] != is_v6}
+                    continue
+                if self._run_ipt(is_v6, ["-F", DNS_ALLOW_CHAIN]):
+                    cache.clear()
+                    self._grant_seqs = {k: v for k, v in self._grant_seqs.items() if k[0] != is_v6}
+                    self._pending_removals = {k: v for k, v in self._pending_removals.items() if k[0] != is_v6}
+                else:
+                    all_ok = False
+        return all_ok
+
+    def _write_ack_atomic(self, generation: Any) -> None:
+        if not self.rules_file or generation is None:
+            return
+        ack_path = f"{self.rules_file}.ack"
+        ack_dir = os.path.dirname(ack_path) or "."
+        tmp_path = f"{ack_path}.tmp.{os.getpid()}.{threading.get_ident()}"
+        try:
+            fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.write(fd, str(generation).encode("utf-8"))
+            finally:
+                os.close(fd)
+            os.replace(tmp_path, ack_path)
+        except OSError:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
     def _is_ip_blacklisted(self, ip_obj: Any) -> bool:
         with self._state_lock:
@@ -442,16 +497,105 @@ class DnsProxy:
             return True
         return False
 
+    def _rule_exists(self, is_v6: bool, ip_cidr: str, *, timeout: float | None = None) -> bool | None:
+        base = self._ipt_base_cmd(is_v6)
+        if base is None:
+            return False
+        if timeout is not None and timeout <= 0:
+            return None
+        try:
+            kwargs: dict[str, Any] = {
+                "check": False,
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.DEVNULL,
+            }
+            if timeout is not None:
+                kwargs["timeout"] = timeout
+            res = subprocess.run(
+                [*base, "-C", DNS_ALLOW_CHAIN, "-d", ip_cidr, "-j", "ACCEPT"],
+                **kwargs,
+            )
+            rc = getattr(res, "returncode", None)
+            if rc == 0:
+                return True
+            if rc == 1:
+                return False
+            # Exit codes other than 0/1 (e.g. 4 = xtables lock error) are indeterminate (#193)
+            return None
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+
+    def _delete_allow_rule(self, is_v6: bool, ip: str, *, timeout: float | None = None) -> bool:
+        suffix = "/128" if is_v6 else "/32"
+        cidr = f"{ip}{suffix}"
+        op_deadline = (time.monotonic() + timeout) if timeout is not None else None
+        rem = timeout
+        if self._run_ipt(is_v6, ["-D", DNS_ALLOW_CHAIN, "-d", cidr, "-j", "ACCEPT"], timeout=rem):
+            return True
+        if op_deadline is not None:
+            rem = op_deadline - time.monotonic()
+            if rem <= 0:
+                return False
+        # Confirm rule is actually absent before dropping cache tracking (#193)
+        exists = self._rule_exists(is_v6, cidr, timeout=rem)
+        return exists is False
+
+    def _drain_pending_removals_locked(self, *, timeout: float | None = 2.0) -> None:
+        """Retry deferred rollback removals until deleted/absent or superseded by a newer grant (#193)."""
+        for (is_v6, ip_norm), req_seq in list(self._pending_removals.items()):
+            # A newer grant for the same IP supersedes this stale removal.
+            if self._grant_seqs.get((is_v6, ip_norm), 0) > req_seq:
+                if self._pending_removals.get((is_v6, ip_norm)) == req_seq:
+                    self._pending_removals.pop((is_v6, ip_norm), None)
+                continue
+            if self._ipt_base_cmd(is_v6) is None:
+                if self._pending_removals.get((is_v6, ip_norm)) == req_seq:
+                    self._pending_removals.pop((is_v6, ip_norm), None)
+                continue
+            if self._delete_allow_rule(is_v6, ip_norm, timeout=timeout):
+                if self._pending_removals.get((is_v6, ip_norm)) == req_seq:
+                    self._pending_removals.pop((is_v6, ip_norm), None)
+
+    def _drain_pending_removals(self, *, timeout: float | None = 2.0) -> None:
+        with self._allow_lock:
+            self._drain_pending_removals_locked(timeout=timeout)
+
+    def _drain_pending_removals_async(self) -> None:
+        if not self._pending_removals:
+            return
+        threading.Thread(target=self._drain_pending_removals, daemon=True).start()
+
     def _prune_expired_locked(self, is_v6: bool, now: float) -> None:
         cache = self._allowed_v6 if is_v6 else self._allowed_v4
-        suffix = "/128" if is_v6 else "/32"
         expired = [ip for ip, exp in cache.items() if exp <= now]
         for old_ip in expired:
-            cache.pop(old_ip, None)
-            self._run_ipt(
-                is_v6,
-                ["-D", DNS_ALLOW_CHAIN, "-d", f"{old_ip}{suffix}", "-j", "ACCEPT"],
-            )
+            if self._delete_allow_rule(is_v6, old_ip):
+                cache.pop(old_ip, None)
+                self._grant_seqs.pop((is_v6, old_ip), None)
+
+    def prune_expired(self, now: float | None = None) -> None:
+        """Retry pending allowlist flushes/removals and expire idle TTL entries across both families (#193)."""
+        if self._pending_flush_retry:
+            if self.flush_dynamic_allowlist():
+                self._pending_flush_retry = False
+                pending_gen = self._pending_ack_generation
+                self._pending_ack_generation = None
+                if pending_gen is not None:
+                    self._write_ack_atomic(pending_gen)
+
+        self._drain_pending_removals()
+
+        ts = time.monotonic() if now is None else now
+        for is_v6 in (False, True):
+            if self._ipt_base_cmd(is_v6) is None:
+                continue
+            with self._allow_lock:
+                self._prune_expired_locked(is_v6, ts)
+
+    def _expiry_worker(self) -> None:
+        while True:
+            time.sleep(self.expiry_interval)
+            self.prune_expired()
 
     def allow_resolved_ips(
         self,
@@ -461,50 +605,135 @@ class DnsProxy:
         v4_ttls: dict[str, int] | None = None,
         v6_ttls: dict[str, int] | None = None,
         now: float | None = None,
-    ) -> None:
-        """Insert approved, non-blacklisted public IPs into BUI_DNS_ALLOW with TTL expiry."""
-        with self._state_lock:
-            if self.mode != "whitelist":
-                return
+        expected_generation: int | None = None,
+        qname: str | None = None,
+        deadline: float | None = None,
+    ) -> bool:
+        """Insert approved, non-blacklisted public IPs into BUI_DNS_ALLOW with TTL expiry.
 
-        ts = time.monotonic() if now is None else now
-        for is_v6, ips, ttls in ((False, ipv4s, v4_ttls or {}), (True, ipv6s, v6_ttls or {})):
-            if self._ipt_base_cmd(is_v6) is None:
-                continue
-            cache = self._allowed_v6 if is_v6 else self._allowed_v4
-            suffix = "/128" if is_v6 else "/32"
-            with self._allow_lock:
-                self._prune_expired_locked(is_v6, ts)
-            for raw_ip in ips:
-                try:
-                    ip_obj = ipaddress.ip_address(raw_ip)
-                except ValueError:
-                    continue
-                if (ip_obj.version == 6) != is_v6:
-                    continue
-                if self._is_ip_blacklisted(ip_obj):
-                    continue
-                norm = str(ip_obj)
-                raw_ttl = ttls.get(raw_ip, ttls.get(norm, DEFAULT_DYNAMIC_TTL_SECONDS))
-                clamped_ttl = max(MIN_DYNAMIC_TTL_SECONDS, min(int(raw_ttl), MAX_DYNAMIC_TTL_SECONDS))
-                expires_at = ts + clamped_ttl
-                with self._allow_lock:
-                    if norm in cache:
-                        cache[norm] = max(cache[norm], expires_at)
-                        cache.move_to_end(norm)
+        When ``expected_generation`` is supplied and the policy generation has
+        advanced since forwarding started, re-checks ``qname`` and ``mode`` at
+        commit time so a stale in-flight answer can never repopulate
+        ``BUI_DNS_ALLOW`` after a policy change (#193). When ``deadline`` is
+        supplied, lock acquisition, firewall append, and cache eviction calls
+        are all bounded by the remaining monotonic budget (#201). Failed or
+        timed-out rollbacks stay tracked in ``_pending_removals`` with sequence
+        guards so retries cannot delete a newer grant (#193).
+        """
+        if not self._acquire_lock_with_deadline(self._state_lock, deadline):
+            return False
+
+        added_rules: list[tuple[bool, str, int]] = []
+        rollback_rules: list[tuple[bool, str, int]] = []
+        timed_out = False
+        try:
+            if expected_generation is not None and self._generation != expected_generation:
+                if qname is None or self.mode != "whitelist" or self._should_block_locked(qname):
+                    return False
+            if self.mode != "whitelist":
+                return True
+
+            ts = time.monotonic() if now is None else now
+            if not self._acquire_lock_with_deadline(self._allow_lock, deadline):
+                return False
+
+            try:
+                for is_v6, ips, ttls in ((False, ipv4s, v4_ttls or {}), (True, ipv6s, v6_ttls or {})):
+                    if self._ipt_base_cmd(is_v6) is None:
                         continue
-                    if not self._run_ipt(
-                        is_v6,
-                        ["-A", DNS_ALLOW_CHAIN, "-d", f"{norm}{suffix}", "-j", "ACCEPT"],
-                    ):
-                        continue
-                    cache[norm] = expires_at
-                    while len(cache) > MAX_DYNAMIC_ALLOW_IPS:
-                        old_ip, _ = cache.popitem(last=False)
-                        self._run_ipt(
+                    cache = self._allowed_v6 if is_v6 else self._allowed_v4
+                    suffix = "/128" if is_v6 else "/32"
+                    if deadline is None:
+                        self._prune_expired_locked(is_v6, ts)
+                    for raw_ip in ips:
+                        try:
+                            ip_obj = ipaddress.ip_address(raw_ip)
+                        except ValueError:
+                            continue
+                        if (ip_obj.version == 6) != is_v6:
+                            continue
+                        if self._is_ip_blacklisted_locked(ip_obj):
+                            continue
+                        norm = str(ip_obj)
+                        raw_ttl = ttls.get(raw_ip, ttls.get(norm, DEFAULT_DYNAMIC_TTL_SECONDS))
+                        clamped_ttl = max(MIN_DYNAMIC_TTL_SECONDS, min(int(raw_ttl), MAX_DYNAMIC_TTL_SECONDS))
+                        expires_at = ts + clamped_ttl
+                        if norm in cache:
+                            cache[norm] = max(cache[norm], expires_at)
+                            cache.move_to_end(norm)
+                            self._grant_seq += 1
+                            self._grant_seqs[(is_v6, norm)] = self._grant_seq
+                            self._pending_removals.pop((is_v6, norm), None)
+                            continue
+                        rem = (deadline - time.monotonic()) if deadline is not None else None
+                        if rem is not None and rem <= 0:
+                            timed_out = True
+                            break
+                        ok = self._run_ipt(
                             is_v6,
-                            ["-D", DNS_ALLOW_CHAIN, "-d", f"{old_ip}{suffix}", "-j", "ACCEPT"],
+                            ["-A", DNS_ALLOW_CHAIN, "-d", f"{norm}{suffix}", "-j", "ACCEPT"],
+                            timeout=rem,
                         )
+                        self._grant_seq += 1
+                        seq = self._grant_seq
+                        if deadline is not None and time.monotonic() >= deadline:
+                            if ok:
+                                rollback_rules.append((is_v6, norm, seq))
+                            timed_out = True
+                            break
+                        if not ok:
+                            if deadline is not None:
+                                timed_out = True
+                                break
+                            continue
+                        cache[norm] = expires_at
+                        self._grant_seqs[(is_v6, norm)] = seq
+                        self._pending_removals.pop((is_v6, norm), None)
+                        added_rules.append((is_v6, norm, seq))
+                        while len(cache) > MAX_DYNAMIC_ALLOW_IPS:
+                            old_ip = next(iter(cache))
+                            ev_rem = (deadline - time.monotonic()) if deadline is not None else None
+                            if ev_rem is not None and ev_rem <= 0:
+                                timed_out = True
+                                break
+                            evicted = self._delete_allow_rule(is_v6, old_ip, timeout=ev_rem)
+                            if evicted:
+                                cache.pop(old_ip, None)
+                                self._grant_seqs.pop((is_v6, old_ip), None)
+                            if deadline is not None and (not evicted or time.monotonic() >= deadline):
+                                timed_out = True
+                                break
+                            if not evicted:
+                                break
+                        if timed_out:
+                            break
+                    if timed_out:
+                        break
+                if timed_out:
+                    for is_v6, norm, seq in added_rules + rollback_rules:
+                        cache = self._allowed_v6 if is_v6 else self._allowed_v4
+                        if self._grant_seqs.get((is_v6, norm)) == seq:
+                            cache.pop(norm, None)
+                            self._grant_seqs.pop((is_v6, norm), None)
+                        self._pending_removals[(is_v6, norm)] = seq
+            finally:
+                self._allow_lock.release()
+        finally:
+            self._state_lock.release()
+
+        if timed_out:
+            self._drain_pending_removals_async()
+            return False
+        return True
+
+    def _is_ip_blacklisted_locked(self, ip_obj: Any) -> bool:
+        blocked_nets = self._blocked_nets_v6 if ip_obj.version == 6 else self._blocked_nets_v4
+        allowed_nets = self._allowed_nets_v6 if ip_obj.version == 6 else self._allowed_nets_v4
+        if any(ip_obj in net for net in blocked_nets):
+            return True
+        if _is_non_public_ip(ip_obj) and not any(ip_obj in net for net in allowed_nets):
+            return True
+        return False
 
     def forward(self, query: bytes) -> bytes:
         """Forward DNS query to upstream server over a connected UDP socket.
@@ -530,25 +759,33 @@ class DnsProxy:
         except (OSError, TimeoutError):
             return b""
 
-    def forward_tcp(self, query: bytes) -> bytes:
-        """Forward a DNS query over TCP/53 with ``SO_MARK`` for truncated/large responses (#201)."""
+    def forward_tcp(self, query: bytes, *, deadline: float | None = None) -> bytes:
+        """Forward a DNS query over TCP/53 with ``SO_MARK`` and a single absolute deadline (#201)."""
         family = socket.AF_INET6 if ":" in self.upstream_dns else socket.AF_INET
+        effective_deadline = deadline if deadline is not None else (time.monotonic() + 5.0)
         try:
             with socket.socket(family, socket.SOCK_STREAM) as sock:
                 try:
                     sock.setsockopt(socket.SOL_SOCKET, SO_MARK, DNS_PROXY_MARK)
                 except OSError:
                     pass
-                sock.settimeout(5.0)
+                rem = effective_deadline - time.monotonic()
+                if rem <= 0:
+                    return b""
+                sock.settimeout(rem)
                 sock.connect((self.upstream_dns, self.upstream_port))
+                rem = effective_deadline - time.monotonic()
+                if rem <= 0:
+                    return b""
+                sock.settimeout(rem)
                 sock.sendall(struct.pack("!H", len(query)) + query)
-                len_buf = self._recv_exact(sock, 2)
+                len_buf = self._recv_exact(sock, 2, deadline=effective_deadline)
                 if len(len_buf) < 2:
                     return b""
                 resp_len = struct.unpack("!H", len_buf)[0]
                 if resp_len < 12 or resp_len > 65535:
                     return b""
-                response = self._recv_exact(sock, resp_len)
+                response = self._recv_exact(sock, resp_len, deadline=effective_deadline)
                 if len(response) != resp_len or not validate_response(query, response):
                     return b""
                 return response
@@ -556,10 +793,20 @@ class DnsProxy:
             return b""
 
     @staticmethod
-    def _recv_exact(sock: socket.socket, size: int) -> bytes:
+    def _recv_exact(
+        sock: socket.socket,
+        size: int,
+        *,
+        deadline: float | None = None,
+    ) -> bytes:
         chunks: list[bytes] = []
         remaining = size
         while remaining > 0:
+            if deadline is not None:
+                time_left = deadline - time.monotonic()
+                if time_left <= 0:
+                    return b""
+                sock.settimeout(time_left)
             chunk = sock.recv(remaining)
             if not chunk:
                 break
@@ -586,6 +833,34 @@ class DnsProxy:
             hostname.endswith(sfx) for sfx in cls._LAN_RECON_SUFFIXES
         )
 
+    def _should_block_locked(self, hostname: str) -> bool:
+        """Evaluate hostname policy while ``self._state_lock`` is already held."""
+        hostname = hostname.lower().rstrip(".")
+        if not hostname:
+            return True
+
+        for pattern in self.deny_hosts:
+            if matches_pattern(hostname, pattern):
+                return True
+
+        if self.mode == "whitelist":
+            for pattern in self.hosts:
+                if matches_pattern(hostname, pattern):
+                    return False
+            return True
+
+        if self._is_lan_recon_hostname(hostname):
+            return True
+
+        if self.mode == "off":
+            return False
+
+        for pattern in self.hosts:
+            if matches_pattern(hostname, pattern):
+                return self.mode == "blacklist"
+
+        return False
+
     def should_block(self, hostname: str) -> bool:
         """Check if hostname should be blocked.
 
@@ -596,36 +871,8 @@ class DnsProxy:
         - Local-network mDNS / reverse-DNS suffixes (``*.local``, ``*.in-addr.arpa``,
           ``*.ip6.arpa``, ``*.home.arpa``) are blocked unless explicitly whitelisted (#201).
         """
-        hostname = hostname.lower().rstrip(".")
-        if not hostname:
-            return True
-
         with self._state_lock:
-            mode = self.mode
-            hosts = list(self.hosts)
-            deny_hosts = list(self.deny_hosts)
-
-        for pattern in deny_hosts:
-            if matches_pattern(hostname, pattern):
-                return True
-
-        if mode == "whitelist":
-            for pattern in hosts:
-                if matches_pattern(hostname, pattern):
-                    return False
-            return True
-
-        if self._is_lan_recon_hostname(hostname):
-            return True
-
-        if mode == "off":
-            return False
-
-        for pattern in hosts:
-            if matches_pattern(hostname, pattern):
-                return mode == "blacklist"
-
-        return False
+            return self._should_block_locked(hostname)
 
     def reload_rules(self, *_args: Any) -> None:
         """Reload mode, hosts, deny_hosts, and blocked_cidrs atomically from ``rules_file``."""
@@ -656,14 +903,20 @@ class DnsProxy:
                         self._allowed_nets_v4, self._allowed_nets_v6 = _compile_blocked_networks(
                             self.allowed_cidrs
                         )
-                self.flush_dynamic_allowlist()
-                if generation is not None:
-                    ack_path = f"{self.rules_file}.ack"
-                    try:
-                        with open(ack_path, "w", encoding="utf-8") as af:
-                            af.write(str(generation))
-                    except OSError:
-                        pass
+                    if isinstance(generation, int) and not isinstance(generation, bool):
+                        self._generation = max(self._generation + 1, generation)
+                    else:
+                        self._generation += 1
+                flushed_ok = self.flush_dynamic_allowlist()
+                if flushed_ok:
+                    self._pending_flush_retry = False
+                    self._pending_ack_generation = None
+                    if generation is not None:
+                        self._write_ack_atomic(generation)
+                else:
+                    # Do NOT acknowledge until every active family flushes cleanly (#193).
+                    self._pending_flush_retry = True
+                    self._pending_ack_generation = generation
         except (OSError, json.JSONDecodeError, ValueError):
             pass
 
@@ -697,7 +950,13 @@ class DnsProxy:
         except OSError:
             pass
 
-    def _process_query(self, data: bytes, *, use_tcp: bool = False) -> bytes:
+    def _process_query(
+        self,
+        data: bytes,
+        *,
+        use_tcp: bool = False,
+        deadline: float | None = None,
+    ) -> bytes:
         """Validate, filter, forward (UDP or TCP), and update ``BUI_DNS_ALLOW`` for one DNS query."""
         if len(data) < 12:
             return b""
@@ -706,22 +965,32 @@ class DnsProxy:
             self.log_query("<malformed>", True)
             return make_error_response(data, rcode=1)
 
-        blocked = self.should_block(qname)
+        if not self._acquire_lock_with_deadline(self._state_lock, deadline):
+            return b""
+        try:
+            query_gen = self._generation
+            blocked = self._should_block_locked(qname)
+        finally:
+            self._state_lock.release()
         self.log_query(qname, blocked)
 
         if blocked:
             return make_nxdomain(data)
 
-        response = self.forward_tcp(data) if use_tcp else self.forward(data)
+        response = self.forward_tcp(data, deadline=deadline) if use_tcp else self.forward(data)
         if not response:
             return b""
         if not validate_response(data, response):
             return b""
 
-        with self._state_lock:
+        if not self._acquire_lock_with_deadline(self._state_lock, deadline):
+            return b""
+        try:
             deny_patterns = list(self.deny_hosts)
             if self.mode == "blacklist":
                 deny_patterns.extend(self.hosts)
+        finally:
+            self._state_lock.release()
         ipv4s, ipv6s, hit_denied, v4_ttls, v6_ttls = _parse_response_answers(
             response,
             expected_qname=qname,
@@ -731,7 +1000,20 @@ class DnsProxy:
             self.log_query(qname, True)
             return make_nxdomain(data)
         if ipv4s or ipv6s:
-            self.allow_resolved_ips(ipv4s, ipv6s, v4_ttls=v4_ttls, v6_ttls=v6_ttls)
+            committed = self.allow_resolved_ips(
+                ipv4s,
+                ipv6s,
+                v4_ttls=v4_ttls,
+                v6_ttls=v6_ttls,
+                expected_generation=query_gen,
+                qname=qname,
+                deadline=deadline,
+            )
+            if not committed:
+                if deadline is not None and time.monotonic() >= deadline:
+                    return b""
+                self.log_query(qname, True)
+                return make_nxdomain(data)
         return response
 
     def handle_packet(self, sock: socket.socket, data: bytes, addr: tuple[Any, ...]) -> None:
@@ -745,21 +1027,25 @@ class DnsProxy:
         finally:
             self._inflight_sem.release()
 
-    def handle_tcp_client(self, conn: socket.socket) -> None:
-        """Process one DNS-over-TCP connection on ``127.0.0.1:53`` (#201)."""
+    def handle_tcp_client(self, conn: socket.socket, *, total_timeout: float = 5.0) -> None:
+        """Process one DNS-over-TCP connection on ``127.0.0.1:53`` with a total deadline (#201)."""
+        deadline = time.monotonic() + total_timeout
         try:
-            conn.settimeout(5.0)
-            len_buf = self._recv_exact(conn, 2)
+            len_buf = self._recv_exact(conn, 2, deadline=deadline)
             if len(len_buf) < 2:
                 return
             query_len = struct.unpack("!H", len_buf)[0]
             if query_len < 12 or query_len > 4096:
                 return
-            data = self._recv_exact(conn, query_len)
+            data = self._recv_exact(conn, query_len, deadline=deadline)
             if len(data) != query_len:
                 return
-            response = self._process_query(data, use_tcp=True)
+            response = self._process_query(data, use_tcp=True, deadline=deadline)
             if response:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return
+                conn.settimeout(rem)
                 conn.sendall(struct.pack("!H", len(response)) + response)
         except (OSError, TimeoutError, ValueError, struct.error):
             pass
@@ -768,16 +1054,16 @@ class DnsProxy:
                 conn.close()
             except OSError:
                 pass
-            self._inflight_sem.release()
+            self._tcp_inflight_sem.release()
 
     def _tcp_accept_loop(self, tcp_sock: socket.socket, pool: ThreadPoolExecutor) -> None:
-        """Accept incoming TCP/53 DNS connections and dispatch to the shared worker pool."""
+        """Accept incoming TCP/53 DNS connections on a pool isolated from UDP DNS (#201)."""
         while True:
             try:
                 conn, _addr = tcp_sock.accept()
             except OSError:
                 continue
-            if not self._inflight_sem.acquire(blocking=False):
+            if not self._tcp_inflight_sem.acquire(blocking=False):
                 try:
                     conn.close()
                 except OSError:
@@ -790,7 +1076,7 @@ class DnsProxy:
                     conn.close()
                 except OSError:
                     pass
-                self._inflight_sem.release()
+                self._tcp_inflight_sem.release()
 
     def _handle_sighup(self, *_args: Any) -> None:
         """Async-signal-safe SIGHUP handler that wakes the reload worker thread."""
@@ -803,8 +1089,25 @@ class DnsProxy:
             self._reload_event.clear()
             self.reload_rules()
 
-    def serve_forever(self) -> None:
-        """Bind UDP and TCP ``127.0.0.1:53`` and serve DNS requests indefinitely."""
+    def _write_ready_file_atomic(self) -> None:
+        if not self.ready_file:
+            return
+        tmp_path = f"{self.ready_file}.tmp.{os.getpid()}.{threading.get_ident()}"
+        try:
+            fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.write(fd, b"udp+tcp\n")
+            finally:
+                os.close(fd)
+            os.replace(tmp_path, self.ready_file)
+        except OSError:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+    def serve_forever(self, *, bind_host: str = "127.0.0.1", bind_port: int = 53) -> None:
+        """Bind UDP and TCP ``bind_host:bind_port`` and serve DNS requests indefinitely."""
         if self.rules_file:
             self.reload_rules()
             threading.Thread(target=self._reload_worker, daemon=True).start()
@@ -817,48 +1120,54 @@ class DnsProxy:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 
         try:
-            sock.bind(("127.0.0.1", 53))
+            sock.bind((bind_host, bind_port))
         except PermissionError:
-            print("DNS proxy: Permission denied binding to port 53", file=sys.stderr)
+            print(f"DNS proxy: Permission denied binding UDP port {bind_port}", file=sys.stderr)
             sys.exit(1)
         except OSError as e:
-            print(f"DNS proxy: Failed to bind: {e}", file=sys.stderr)
+            print(f"DNS proxy: Failed to bind UDP: {e}", file=sys.stderr)
             sys.exit(1)
 
-        tcp_sock: socket.socket | None = None
+        actual_port = sock.getsockname()[1]
+        tcp_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        tcp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
-            tcp_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            tcp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            tcp_sock.bind(("127.0.0.1", 53))
+            tcp_sock.bind((bind_host, actual_port))
             tcp_sock.listen(32)
-        except OSError:
-            if tcp_sock is not None:
-                try:
-                    tcp_sock.close()
-                except OSError:
-                    pass
-                tcp_sock = None
+        except OSError as e:
+            try:
+                tcp_sock.close()
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+            print(f"DNS proxy: Failed to bind TCP port {actual_port}: {e}", file=sys.stderr)
+            sys.exit(1)
 
-        try:
-            os.write(3, b"ready\n")
-            os.close(3)
-        except OSError:
-            pass
+        threading.Thread(target=self._expiry_worker, daemon=True).start()
 
-        with ThreadPoolExecutor(max_workers=8) as pool:
-            if tcp_sock is not None:
-                threading.Thread(
-                    target=self._tcp_accept_loop,
-                    args=(tcp_sock, pool),
-                    daemon=True,
-                ).start()
+        with ThreadPoolExecutor(max_workers=8) as udp_pool, ThreadPoolExecutor(max_workers=4) as tcp_pool:
+            threading.Thread(
+                target=self._tcp_accept_loop,
+                args=(tcp_sock, tcp_pool),
+                daemon=True,
+            ).start()
+            # Signal readiness ONLY after BOTH UDP and TCP listeners are bound & listening (#207)
+            self._write_ready_file_atomic()
+            try:
+                os.write(3, b"ready\n")
+                os.close(3)
+            except OSError:
+                pass
             while True:
                 try:
                     data, addr = sock.recvfrom(4096)
                     if not self._inflight_sem.acquire(blocking=False):
                         continue
                     try:
-                        pool.submit(self.handle_packet, sock, data, addr)
+                        udp_pool.submit(self.handle_packet, sock, data, addr)
                     except RuntimeError:
                         self._inflight_sem.release()
                 except OSError:
@@ -868,10 +1177,13 @@ class DnsProxy:
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="bui filtering DNS proxy")
     parser.add_argument("--config", required=True, help="Path to JSON DNS proxy configuration file")
+    parser.add_argument("--ready-file", default="", help="Path to write once UDP+TCP listeners are ready")
     args = parser.parse_args(argv)
 
     with open(args.config, "r", encoding="utf-8") as f:
         cfg = json.load(f)
+    if args.ready_file:
+        cfg["ready_file"] = args.ready_file
     proxy = DnsProxy.from_config_dict(cfg)
     proxy.serve_forever()
 

@@ -316,7 +316,7 @@ bui net unexpose <target> 3000 [--persist]
 
 ### Audit Mode
 
-Audit mode captures all network traffic from a compartment to a pcap file without filtering, then prints a summary of contacted hosts, IPs, and byte counts on exit.
+Audit mode captures compartment network traffic to a pcap file while keeping baseline host, LAN, and cloud-metadata IP blocking active (plus `.local`/`.arpa` LAN DNS blocking and any configured `network.dns_server` via the local DNS proxy), then prints a summary of contacted hosts, IPs, and byte counts on exit.
 
 ## Shell Completion
 

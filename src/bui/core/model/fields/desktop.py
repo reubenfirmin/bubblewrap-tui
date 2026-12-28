@@ -40,6 +40,14 @@ require_wayland_security_context = UIField(
     # enforced in command_execution.py at launch time
 )
 
+allow_x11 = UIField(
+    bool, False, "opt-allow-x11",
+    "Allow X11 / XWayland (UNSAFE)",
+    "WARNING: Exposes /tmp/.X11-unix & ~/.Xauthority (no keylogging/input isolation)",
+    name="allow_x11",
+    # enforced in serializers.py & command_execution.py
+)
+
 allow_gpu = UIField(
     bool, False, "opt-gpu",
     "GPU (/dev/dri)", "Selective GPU access without exposing full /dev",

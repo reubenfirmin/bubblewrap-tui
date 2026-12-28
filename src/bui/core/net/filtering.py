@@ -372,7 +372,10 @@ _bui_stage="seccomp"
 _bui_cg_rel=$(awk -F: '$1 == "0" {{print $3; exit}}' /proc/self/cgroup 2>/dev/null || true)
 if [ -n "$_bui_cg_rel" ] && [ -w "/sys/fs/cgroup${{_bui_cg_rel}}" ]; then
     if mkdir -p "/sys/fs/cgroup${{_bui_cg_rel}}/payload" 2>/dev/null; then
-        echo "$$" > "/sys/fs/cgroup${{_bui_cg_rel}}/payload/cgroup.procs" 2>/dev/null || true
+        if ! echo "$$" > "/sys/fs/cgroup${{_bui_cg_rel}}/payload/cgroup.procs" 2>/dev/null; then
+            rmdir "/sys/fs/cgroup${{_bui_cg_rel}}/payload" 2>/dev/null || true
+            echo "[bui-wrapper] warning: failed to move payload into delegated child cgroup; pause will avoid freezing control_server" >&2
+        fi
     fi
 fi
 _bui_stage="bwrap"

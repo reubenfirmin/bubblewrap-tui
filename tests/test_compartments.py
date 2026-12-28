@@ -616,3 +616,40 @@ class TestCompartmentCLI:
         apply_compartment_to_config(untrusted_config, full_clone, base_dir=tmp_path)
         assert untrusted_config.network.hostname_hosts == ["github.com"]
         assert untrusted_config.network.hostname_deny_hosts == ["gist.github.com"]
+
+    def test_compartment_preserves_empty_tmpfs_and_layer_after_overlays(self, tmp_path, untrusted_config):
+        """Regression (#203): empty_tmpfs and layer_after_overlays survive save, reload, merge, and command."""
+        secret_dir = tmp_path / "secret"
+        secret_dir.mkdir()
+        (secret_dir / "hidden.txt").write_text("do-not-expose")
+
+        comp = create_compartment(
+            "masked-box",
+            bound_dirs=[
+                BoundDirectory(
+                    path=secret_dir,
+                    readonly=True,
+                    empty_tmpfs=True,
+                    layer_after_overlays=True,
+                )
+            ],
+            base_dir=tmp_path,
+        )
+        # Save -> reload preserves both flags
+        save_compartment(comp, base_dir=tmp_path)
+        reloaded = load_compartment("masked-box", base_dir=tmp_path)
+        assert len(reloaded.bound_dirs) == 1
+        bd = reloaded.bound_dirs[0]
+        assert bd.readonly is True
+        assert bd.empty_tmpfs is True
+        assert bd.layer_after_overlays is True
+
+        # Merge -> build_command emits --tmpfs + --remount-ro AFTER overlays, never --ro-bind
+        apply_compartment_to_config(untrusted_config, reloaded, base_dir=tmp_path)
+        cmd = untrusted_config.build_command()
+        triples = list(zip(cmd, cmd[1:], cmd[2:]))
+        assert ("--ro-bind", str(secret_dir), str(secret_dir)) not in triples
+        pairs = list(zip(cmd, cmd[1:]))
+        assert ("--tmpfs", str(secret_dir)) in pairs
+        assert ("--remount-ro", str(secret_dir)) in pairs
+        assert pairs.index(("--tmpfs", str(secret_dir))) < pairs.index(("--remount-ro", str(secret_dir)))

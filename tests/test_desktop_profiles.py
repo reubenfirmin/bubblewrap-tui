@@ -254,6 +254,87 @@ class TestGranularDesktopAndHardwareToggles:
         assert restored.desktop.allow_audio is True
         assert restored.desktop.bind_fonts is True
 
+    def test_require_wayland_sec_blocks_x11_on_both_session_unless_allow_x11(self, monkeypatch):
+        """Regression (#194): require_wayland_security_context=True strips X11 even when prefer_wayland=False."""
+        from bui.core.command_execution import _start_desktop_sessions
+        from bui.core.detection import DisplayServerInfo
+        from bui.core.model.serializers import desktop_to_args
+
+        both_info = DisplayServerInfo(
+            type="both",
+            paths=["/run/user/1000/wayland-0", "/tmp/.X11-unix", "/home/u/.Xauthority"],
+            env_vars=["WAYLAND_DISPLAY", "DISPLAY", "XAUTHORITY"],
+        )
+        monkeypatch.setattr("bui.core.detection.detect_display_server", lambda: both_info)
+        monkeypatch.setenv("XDG_RUNTIME_DIR", "/run/user/1000")
+        monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+        monkeypatch.setenv("DISPLAY", ":0")
+        monkeypatch.setenv("XAUTHORITY", "/home/u/.Xauthority")
+
+        cfg = SandboxConfig(command=["app"])
+        cfg.desktop.allow_display = True
+        cfg.desktop.prefer_wayland = False
+        cfg.desktop.require_wayland_security_context = True
+        cfg.desktop.allow_x11 = False
+
+        # Without allow_x11=True, X11 socket, Xauthority, DISPLAY, and XAUTHORITY are stripped
+        args = desktop_to_args(
+            cfg.desktop,
+            wayland_security_socket="/tmp/sec-wl",
+            wayland_sandbox_path="/run/user/1000/wayland-0",
+            wayland_display_name="wayland-0",
+        )
+        assert "/tmp/sec-wl" in args
+        assert "/tmp/.X11-unix" not in args
+        assert "/home/u/.Xauthority" not in args
+        assert "DISPLAY" not in args
+        assert "XAUTHORITY" not in args
+
+        # With explicit allow_x11=True, X11 is permitted while raw Wayland socket remains excluded
+        cfg.desktop.allow_x11 = True
+        args_x11 = desktop_to_args(
+            cfg.desktop,
+            wayland_security_socket="/tmp/sec-wl",
+            wayland_sandbox_path="/run/user/1000/wayland-0",
+            wayland_display_name="wayland-0",
+        )
+        assert "/tmp/sec-wl" in args_x11
+        assert "/tmp/.X11-unix" in args_x11
+        assert "/run/user/1000/wayland-0" not in [
+            args_x11[i + 1] for i, a in enumerate(args_x11) if a == "--bind" and i + 1 < len(args_x11)
+        ]
+
+        # Ephemeral Wayland app_id must use ephemeral:<instance_id>, never basename(cmd)
+        seen_app_ids: list[str] = []
+
+        class FakeSecSession:
+            socket_path = "/tmp/sec-wl"
+            sandbox_socket_path = "/run/user/1000/wayland-0"
+            sandbox_display_name = "wayland-0"
+
+            @staticmethod
+            def start(*, app_id, instance_id):
+                seen_app_ids.append(app_id)
+                return FakeSecSession()
+
+            def stop(self):
+                pass
+
+        monkeypatch.setattr(
+            "bui.core.desktop.wayland_security.WaylandSecurityContextSession",
+            FakeSecSession,
+        )
+        cfg.desktop.allow_x11 = False
+        bindings = RuntimeBindings()
+        sessions = _start_desktop_sessions(cfg, None, "abcd1234", bindings, quiet=True)
+        assert seen_app_ids == ["ephemeral:abcd1234"]
+        assert sessions.display_mode == "wayland-sec"
+
+        cfg.desktop.allow_x11 = True
+        sessions_x11 = _start_desktop_sessions(cfg, "devbox", "efgh5678", RuntimeBindings(), quiet=True)
+        assert seen_app_ids[-1] == "devbox"
+        assert sessions_x11.display_mode == "wayland-sec+x11"
+
 
 class TestBuiltinProfiles:
     """Verify curated ai-cli, ai-gui-electron, browser, and untrusted profiles."""
@@ -437,3 +518,73 @@ class TestTuiDesktopToggleWidgets:
             assert app.config.desktop.allow_audio is True
             assert app.config.desktop.bind_fonts is True
             assert app.config.desktop.prefer_wayland is False
+
+
+class TestXauthorityReadOnlyByPath:
+    """#194: bind detected Xauthority files read-only by path, not filename suffix."""
+
+    @pytest.mark.parametrize(
+        "env_xauth,filename",
+        [
+            (True, ".mutter-Xwaylandauth.ABC123"),
+            (True, "xauth_AbCdEf"),
+            (False, ".Xauthority"),
+        ],
+    )
+    @pytest.mark.parametrize("session_mode", ["x11", "both"])
+    def test_detected_xauthority_always_ro_bound(
+        self, tmp_path, monkeypatch, env_xauth, filename, session_mode
+    ):
+        from bui.core.detection import detect_display_server
+
+        runtime_dir = tmp_path / "run"
+        runtime_dir.mkdir(mode=0o700)
+        home_dir = tmp_path / "home"
+        home_dir.mkdir(mode=0o700)
+
+        x11_dir = Path("/tmp/.X11-unix")
+        orig_exists = Path.exists
+
+        monkeypatch.setattr(Path, "home", staticmethod(lambda: home_dir))
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime_dir))
+        monkeypatch.setenv("DISPLAY", ":99")
+
+        if session_mode == "both":
+            wl_sock = runtime_dir / "wayland-0"
+            wl_sock.touch()
+            monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+        else:
+            monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+
+        if env_xauth:
+            xauth_file = runtime_dir / filename
+            xauth_file.write_text("cookie", encoding="utf-8")
+            monkeypatch.setenv("XAUTHORITY", str(xauth_file))
+        else:
+            xauth_file = home_dir / filename
+            xauth_file.write_text("cookie", encoding="utf-8")
+            monkeypatch.delenv("XAUTHORITY", raising=False)
+
+        def _fake_exists(self: Path) -> bool:
+            if self == x11_dir / "X99" or self == x11_dir:
+                return True
+            return orig_exists(self)
+
+        monkeypatch.setattr(Path, "exists", _fake_exists)
+
+        info = detect_display_server()
+        assert info.type == session_mode
+        assert info.xauthority_path == str(xauth_file)
+        assert str(xauth_file) in info.readonly_paths
+
+        cfg = SandboxConfig(command=["app"])
+        cfg.desktop.allow_display = True
+        cfg.desktop.allow_x11 = True
+        cfg.desktop.prefer_wayland = False
+
+        with patch("bui.core.detection.detect_display_server", return_value=info):
+            args = BubblewrapSerializer(cfg).serialize()
+
+        triples = list(zip(args, args[1:], args[2:]))
+        assert ("--ro-bind", str(xauth_file), str(xauth_file)) in triples
+        assert ("--bind", str(xauth_file), str(xauth_file)) not in triples

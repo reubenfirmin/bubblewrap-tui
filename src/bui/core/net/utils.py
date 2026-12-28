@@ -331,7 +331,7 @@ def _parse_ip_route_json(
             continue
         scope = str(route.get("scope", ""))
         proto = str(route.get("protocol", ""))
-        if scope != "link" and proto not in ("kernel", "ra"):
+        if scope != "link" and proto not in ("kernel", "ra", "static", "boot"):
             continue
         try:
             net = ipaddress.ip_network(dst, strict=False)
@@ -354,21 +354,17 @@ def _parse_ip_route_json(
     return v4, v6
 
 
-def discover_host_and_lan_cidrs() -> list[str]:
-    """Dynamically discover active host interface IPs and on-link IPv4/IPv6 LAN prefixes (#195).
-
-    Covers global unicast IPv6 (``2000::/3``) LAN ``/64`` subnets and public/multi-homed
-    host IPs that cannot be expressed in static RFC1918/ULA blocklists. Never includes
-    default routes (``0.0.0.0/0`` or ``::/0``).
-    """
+def discover_host_and_lan_cidrs_with_status() -> tuple[list[str], list[str]]:
+    """Discover active host IPs and on-link/tunnel IPv4/IPv6 prefixes, returning ``(cidrs, warnings)`` (#195)."""
     ip_bin = shutil.which("ip")
     if not ip_bin:
-        return []
+        return [], ["'ip' command not found; dynamic host/LAN prefix blocking is degraded"]
 
     v4_nets: list[ipaddress.IPv4Network] = []
     v6_nets: list[ipaddress.IPv6Network] = []
+    warnings: list[str] = []
 
-    def _run_ip(args: list[str]) -> str:
+    def _run_ip(args: list[str], label: str) -> str:
         try:
             with subprocess.Popen(
                 [ip_bin, *args],
@@ -381,30 +377,46 @@ def discover_host_and_lan_cidrs() -> list[str]:
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.communicate()
+                    warnings.append(f"Timed out querying host {label} via 'ip'")
                     return ""
-                return stdout if proc.returncode == 0 and isinstance(stdout, str) else ""
-        except (OSError, subprocess.SubprocessError):
+                if proc.returncode != 0:
+                    warnings.append(f"Failed querying host {label} via 'ip' (exit {proc.returncode})")
+                    return ""
+                return stdout if isinstance(stdout, str) else ""
+        except (OSError, subprocess.SubprocessError) as e:
+            warnings.append(f"Error querying host {label} via 'ip': {e}")
             return ""
 
-    addr_out = _run_ip(["-j", "addr", "show"])
+    addr_out = _run_ip(["-j", "addr", "show"], "addresses")
     if addr_out:
         a4, a6 = _parse_ip_addr_json(addr_out)
         v4_nets.extend(a4)
         v6_nets.extend(a6)
 
-    r4_out = _run_ip(["-4", "-j", "route", "show"])
+    r4_out = _run_ip(["-4", "-j", "route", "show"], "IPv4 routes")
     if r4_out:
         rt4, _ = _parse_ip_route_json(r4_out, ipv6=False)
         v4_nets.extend(rt4)
 
-    r6_out = _run_ip(["-6", "-j", "route", "show"])
+    r6_out = _run_ip(["-6", "-j", "route", "show"], "IPv6 routes")
     if r6_out:
         _, rt6 = _parse_ip_route_json(r6_out, ipv6=True)
         v6_nets.extend(rt6)
 
     collapsed_v4 = [str(n) for n in ipaddress.collapse_addresses(v4_nets)] if v4_nets else []
     collapsed_v6 = [str(n) for n in ipaddress.collapse_addresses(v6_nets)] if v6_nets else []
-    return collapsed_v4 + collapsed_v6
+    return collapsed_v4 + collapsed_v6, warnings
+
+
+def discover_host_and_lan_cidrs() -> list[str]:
+    """Dynamically discover active host interface IPs and on-link IPv4/IPv6 LAN prefixes (#195).
+
+    Covers global unicast IPv6 (``2000::/3``) LAN ``/64`` subnets, VPN/static
+    on-link prefixes, and public/multi-homed host IPs that cannot be expressed
+    in static RFC1918/ULA blocklists. Never includes default routes.
+    """
+    cidrs, _warnings = discover_host_and_lan_cidrs_with_status()
+    return cidrs
 
 
 def should_auto_block_host_lan(nf: "NetworkFilter") -> bool:

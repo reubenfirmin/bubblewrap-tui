@@ -182,6 +182,14 @@ def _add_base_and_dns_rules(
     v4_rules.append(f"iptables -A OUTPUT -j {KILLSWITCH_CHAIN}")
     v6_rules.append(f"ip6tables -A OUTPUT -j {KILLSWITCH_CHAIN}")
 
+    # Allow IPv6 Neighbor Discovery (RFC 4861 NS/NA) on OUTPUT so blacklisting
+    # fe80::/10, fc00::/7, or ff00::/8 (or default-DROP whitelist) does not
+    # break Layer-2 gateway MAC resolution (analogous to IPv4 ARP; pasta
+    # terminates NDP locally on its tap device). Placed after KILLSWITCH_CHAIN
+    # so live network cut still drops everything.
+    v6_rules.append("ip6tables -A OUTPUT -p icmpv6 --icmpv6-type neighbor-solicitation -j ACCEPT")
+    v6_rules.append("ip6tables -A OUTPUT -p icmpv6 --icmpv6-type neighbor-advertisement -j ACCEPT")
+
     # Pasta translates just these DNS destinations to host resolvers. Permit
     # UDP and TCP DNS before the blacklist, and reserve every other port on
     # the alias so it cannot accidentally expose a host or LAN service.

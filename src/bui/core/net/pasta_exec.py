@@ -109,8 +109,9 @@ def _run_pasta_detached(
     log_details: Sequence[str] | None = None,
     crash_check_seconds: float = 0.0,
     cleanup_paths: tuple[str, ...] = (),
-    terminate_pids: tuple[int, ...] = (),
+    terminate_pids: tuple[int | str, ...] = (),
     git_snapshot_path: str | None = None,
+    on_cleanup_handoff: Callable[[], None] | None = None,
 ) -> int:
     """Launch a pasta command detached, wiring redacted logs and temp-dir cleanup."""
     run_kwargs: dict[str, Any] = {}
@@ -138,6 +139,8 @@ def _run_pasta_detached(
         run_kwargs["terminate_pids"] = terminate_pids
     if git_snapshot_path:
         run_kwargs["git_snapshot_path"] = git_snapshot_path
+    if on_cleanup_handoff is not None:
+        run_kwargs["on_cleanup_handoff"] = on_cleanup_handoff
     return _run_detached(full_cmd, **run_kwargs)
 
 
@@ -162,8 +165,9 @@ def execute_with_pasta(
     log_details: Sequence[str] | None = None,
     crash_check_seconds: float = 0.0,
     cleanup_paths: tuple[str, ...] = (),
-    terminate_pids: tuple[int, ...] = (),
+    terminate_pids: tuple[int | str, ...] = (),
     git_snapshot_path: str | None = None,
+    on_cleanup_handoff: Callable[[], None] | None = None,
 ) -> int:
     """Execute bwrap with network filtering via pasta spawn mode.
 
@@ -175,13 +179,17 @@ def execute_with_pasta(
     dynamic_host_lan_cidrs: list[str] = []
 
     from bui.core.net.utils import (
-        discover_host_and_lan_cidrs,
+        discover_host_and_lan_cidrs_with_status,
         merge_dynamic_host_lan_cidrs,
         should_auto_block_host_lan,
     )
 
+    discovery_warning_lines: list[str] = []
     if should_auto_block_host_lan(nf):
-        discovered = discover_host_and_lan_cidrs()
+        discovered, disc_warnings = discover_host_and_lan_cidrs_with_status()
+        for warn in disc_warnings:
+            print(f"Warning: {warn}", file=sys.stderr)
+            discovery_warning_lines.append(f"[bui] Warning: {warn}")
         merged_cidrs, added_dyn = merge_dynamic_host_lan_cidrs(nf.ip_filter.cidrs, discovered)
         if added_dyn:
             from dataclasses import replace
@@ -281,6 +289,7 @@ def execute_with_pasta(
     sys.stdout.flush()
     sys.stderr.flush()
     if detach:
+        effective_log_details = list(log_details or ()) + discovery_warning_lines
         return _run_pasta_detached(
             full_cmd,
             tmp_dir=tmp_dir,
@@ -289,11 +298,12 @@ def execute_with_pasta(
             on_spawn=on_spawn,
             log_path=log_path,
             log_header=log_header,
-            log_details=log_details,
+            log_details=effective_log_details,
             crash_check_seconds=crash_check_seconds,
             cleanup_paths=cleanup_paths,
             terminate_pids=terminate_pids,
             git_snapshot_path=git_snapshot_path,
+            on_cleanup_handoff=on_cleanup_handoff,
         )
 
     run_kwargs: dict[str, Any] = {}
@@ -316,8 +326,9 @@ def _prepare_audit_child_cmd(
     tmp_path: Path,
     *,
     iptables_script: str = "",
+    dns_proxy_setup: str = "",
 ) -> tuple[list[str], list[str]]:
-    """Build audit-mode bwrap command and wrapper script for baseline firewall & seccomp/secrets FDs.
+    """Build audit-mode bwrap command and wrapper script for baseline firewall, DNS proxy & FDs.
 
     Returns ``(display_bwrap_cmd, audit_child_cmd)``.
     """
@@ -340,7 +351,7 @@ def _prepare_audit_child_cmd(
             ]
             break
 
-    if not iptables_script and not seccomp_filter_path and not host_secrets_path:
+    if not iptables_script and not dns_proxy_setup and not seccomp_filter_path and not host_secrets_path:
         return cmd, cmd
 
     from bui.core.fileutils import write_file_atomic
@@ -350,6 +361,9 @@ def _prepare_audit_child_cmd(
     if iptables_script:
         fd_lines.append("# Baseline host/LAN/metadata blocking during audit (#195)")
         fd_lines.append(iptables_script)
+    if dns_proxy_setup:
+        fd_lines.append("# DNS proxy for .local/.arpa blocking and custom dns_server (#201)")
+        fd_lines.append(dns_proxy_setup)
     if seccomp_filter_path:
         fd_lines.append(f"exec 10<{shlex.quote(seccomp_filter_path)}")
         wrapped_bwrap = [wrapped_bwrap[0], "--seccomp", "10", *wrapped_bwrap[1:]]
@@ -361,17 +375,28 @@ def _prepare_audit_child_cmd(
     return cmd, ["/bin/sh", str(wrapper_path)]
 
 
-def _build_audit_baseline_filter() -> "NetworkFilter":
+def _build_audit_baseline_filter(
+    *,
+    dns_server: str = "",
+    quiet: bool = False,
+    warnings_out: list[str] | None = None,
+) -> "NetworkFilter":
     """Return baseline private/LAN/metadata + dynamic host/on-link DROP filter for Audit mode (#195)."""
     from bui.core.default_profiles import _private_network_cidrs
     from bui.core.model.network_filter import FilterMode, IPFilter, NetworkFilter, NetworkMode
-    from bui.core.net.utils import discover_host_and_lan_cidrs, merge_dynamic_host_lan_cidrs
+    from bui.core.net.utils import discover_host_and_lan_cidrs_with_status, merge_dynamic_host_lan_cidrs
 
     base_cidrs = _private_network_cidrs(include_loopback=True)
-    merged_cidrs, _ = merge_dynamic_host_lan_cidrs(base_cidrs, discover_host_and_lan_cidrs())
+    discovered, disc_warnings = discover_host_and_lan_cidrs_with_status()
+    for warn in disc_warnings:
+        print(f"Warning: {warn}", file=sys.stderr)
+        if warnings_out is not None:
+            warnings_out.append(warn)
+    merged_cidrs, _ = merge_dynamic_host_lan_cidrs(base_cidrs, discovered)
     return NetworkFilter(
         mode=NetworkMode.FILTER,
         ip_filter=IPFilter(mode=FilterMode.BLACKLIST, cidrs=merged_cidrs),
+        dns_server=dns_server,
     )
 
 
@@ -394,20 +419,29 @@ def execute_with_audit(
     log_details: Sequence[str] | None = None,
     crash_check_seconds: float = 0.0,
     cleanup_paths: tuple[str, ...] = (),
-    terminate_pids: tuple[int, ...] = (),
+    terminate_pids: tuple[int | str, ...] = (),
     git_snapshot_path: str | None = None,
+    on_cleanup_handoff: Callable[[], None] | None = None,
 ) -> int:
     """Execute bwrap with network auditing via pasta (keeping baseline host/LAN blocking) and summarize pcap."""
     from bui.core.fileutils import write_file_atomic
     from bui.core.net.audit import parse_pcap, print_audit_summary
+    from bui.core.net.filtering import _setup_dns_proxy_files, _validate_bwrap_isolation
     from bui.core.net.iptables import generate_init_script
 
     nf = config.network_filter
-    audit_fw = _build_audit_baseline_filter()
+    custom_dns = (nf.dns_server or "").strip()
+    audit_warnings: list[str] = []
+    audit_fw = _build_audit_baseline_filter(
+        dns_server=custom_dns,
+        quiet=quiet,
+        warnings_out=audit_warnings,
+    )
+    discovery_warning_lines = [f"[bui] Warning: {w}" for w in audit_warnings]
     iptables_path, ip6tables_path, is_multicall = validate_filtering_requirements(audit_fw)
 
     dns_forwarding = None
-    if config.network.bind_resolv_conf:
+    if not custom_dns and config.network.bind_resolv_conf:
         try:
             dns_forwarding = read_dns_forwarding()
             if ip6tables_path is None and any(":" in addr for addr, _ in dns_forwarding.servers):
@@ -419,8 +453,17 @@ def execute_with_audit(
     tmp_path = Path(tmp_dir)
     pcap_path = nf.audit.pcap_path or (tmp_path / "audit.pcap")
 
-    if dns_forwarding is not None:
-        write_file_atomic(tmp_path / "resolv.conf", dns_forwarding.resolv_conf(proxy=False), 0o444)
+    enable_dns_proxy = bool(custom_dns) or (dns_forwarding is not None)
+    dns_files = _setup_dns_proxy_files(
+        audit_fw,
+        tmp_path,
+        enable_dns_proxy=enable_dns_proxy,
+        iptables_path=iptables_path,
+        ip6tables_path=ip6tables_path,
+        is_multicall=is_multicall,
+        dns_forwarding=dns_forwarding,
+        control_socket_path=None,
+    )
 
     iptables_script = generate_init_script(
         audit_fw,
@@ -428,15 +471,17 @@ def execute_with_audit(
         ip6tables_path,
         is_multicall,
         dns_forwarding,
-        force_dns_proxy=False,
+        force_dns_proxy=enable_dns_proxy,
     )
 
     cmd = prepare_bwrap_command(build_command_fn(config, file_map), tmp_dir)
+    _validate_bwrap_isolation(cmd)
     cmd, audit_child_cmd = _prepare_audit_child_cmd(
         cmd,
         file_map,
         tmp_path,
         iptables_script=iptables_script,
+        dns_proxy_setup=dns_files.setup_commands,
     )
 
     if not quiet and not detach:
@@ -457,6 +502,7 @@ def execute_with_audit(
     )
 
     if detach:
+        effective_log_details = list(log_details or ()) + discovery_warning_lines
         return _run_pasta_detached(
             full_cmd,
             tmp_dir=tmp_dir,
@@ -464,18 +510,31 @@ def execute_with_audit(
             on_spawn=on_spawn,
             log_path=log_path,
             log_header=log_header,
-            log_details=log_details,
+            log_details=effective_log_details,
             crash_check_seconds=crash_check_seconds,
             cleanup_paths=cleanup_paths,
             terminate_pids=terminate_pids,
             git_snapshot_path=git_snapshot_path,
+            on_cleanup_handoff=on_cleanup_handoff,
         )
 
     try:
         if on_spawn is not None and hasattr(subprocess, "Popen"):
             proc = subprocess.Popen(full_cmd)
             try:
-                on_spawn(proc.pid)
+                try:
+                    on_spawn(proc.pid)
+                except BaseException:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=1.5)
+                    except (OSError, subprocess.SubprocessError):
+                        try:
+                            proc.kill()
+                            proc.wait(timeout=1.5)
+                        except (OSError, subprocess.SubprocessError):
+                            pass
+                    raise
                 exit_code = proc.wait()
             except KeyboardInterrupt:
                 print("\nInterrupted by user")
@@ -498,8 +557,8 @@ def execute_with_audit(
         print(f"Error: Failed to run command: {e}", file=sys.stderr)
         exit_code = 1
 
-    # Always clean up temporary helper scripts/configs (audit-wrapper.sh, resolv.conf) (#204)
-    for helper_name in ("audit-wrapper.sh", "resolv.conf"):
+    # Always clean up temporary helper scripts/configs (audit-wrapper.sh, resolv.conf, dns_config.json) (#204)
+    for helper_name in ("audit-wrapper.sh", "resolv.conf", "dns_config.json"):
         try:
             (tmp_path / helper_name).unlink(missing_ok=True)
         except OSError:

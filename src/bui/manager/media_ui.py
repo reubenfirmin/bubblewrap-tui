@@ -30,15 +30,18 @@ def format_media_button(
     ready: bool,
     enabled: bool,
     effective: bool | None = None,
+    unknown: bool = False,
 ) -> tuple[str, str]:
     """Return ``(button_label, button_variant)`` for a media mixer toggle button.
 
     Never renders an active-looking ``Off`` state when WirePlumber enforcement
-    is not verified active (fail-closed UI, #209).
+    is not verified active or when live metadata readback failed (#209).
     """
     icon = MEDIA_ICONS[media_class]
     if not ready:
         return f"{icon} Setup", "default"
+    if unknown:
+        return f"{icon} ?", "warning"
     if not enabled:
         return f"{icon} Off", "default"
     if effective is False:
@@ -51,10 +54,18 @@ def format_media_cell(
     effective: MediaPermissions,
     *,
     ready: bool,
+    unknown: bool = False,
+    media_mode: str = "none",
 ) -> Text:
-    """Render compact 3-icon per-compartment media indicator for the dashboard table."""
+    """Render compact per-compartment media indicator for the dashboard table."""
+    if media_mode == "mixed":
+        return Text("⚠ MIXED", style="bold #EF4444")
+    if media_mode == "raw":
+        return Text("⚠ RAW", style="bold #EF4444")
     if not ready:
         return Text("—", style="dim")
+    if unknown:
+        return Text("?", style="bold #F59E0B")
     text = Text()
     for idx, mclass in enumerate(MEDIA_CLASSES):
         if idx > 0:
@@ -69,16 +80,30 @@ def format_media_cell(
     return text
 
 
-def format_global_hint(status: MediaPolicyStatus, state: MediaState) -> str:
+def format_global_hint(
+    status: MediaPolicyStatus,
+    state: MediaState | None,
+    *,
+    read_error: str | None = None,
+    media_mode: str = "none",
+) -> str:
     """Render concise global master status hint for the Inspector media bar."""
+    mode_warn = ""
+    if media_mode == "mixed":
+        mode_warn = "  |  ⚠ Mixed raw+mediated PipeWire instances"
+    elif media_mode == "raw":
+        mode_warn = "  |  ⚠ Raw PipeWire (unrestricted)"
     if not status.ready:
-        return f"Enforcement inactive: {status.reason}"
+        return f"Enforcement inactive: {status.reason}{mode_warn}"
+    if state is None or read_error:
+        detail = read_error or "read failed"
+        return f"State unknown ({detail}){mode_warn}"
     parts = []
     for mclass in MEDIA_CLASSES:
         icon = MEDIA_ICONS[mclass]
         on = state.global_perms.get(mclass)
         parts.append(f"{icon} {'ON' if on else 'Off'}")
-    return f"Master: {'  '.join(parts)}"
+    return f"Master: {'  '.join(parts)}{mode_warn}"
 
 
 def can_offer_wireplumber_setup(status: MediaPolicyStatus) -> bool:

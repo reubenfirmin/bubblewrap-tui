@@ -87,3 +87,35 @@ class TestBoundDirectoryToArgs:
             args = bd.to_args()
             assert args[1] == str(path)
             assert args[2] == str(path)
+
+
+class TestBoundDirectoryValidation:
+    """Test strict validation and from_dict() (#203 / A2-10)."""
+
+    def test_rejects_incompatible_device_and_readonly(self):
+        with pytest.raises(ValueError, match="device=True"):
+            BoundDirectory(path=Path("/dev/null"), readonly=True, device=True)
+
+    def test_rejects_empty_tmpfs_combinations(self):
+        with pytest.raises(ValueError, match="empty_tmpfs"):
+            BoundDirectory(path=Path("/tmp/x"), readonly=False, empty_tmpfs=True)
+        with pytest.raises(ValueError, match="empty_tmpfs"):
+            BoundDirectory(path=Path("/tmp/x"), readonly=False, device=True, empty_tmpfs=True)
+
+    def test_from_dict_rejects_string_and_int_flags(self):
+        with pytest.raises(ValueError, match="must be a boolean"):
+            BoundDirectory.from_dict({"path": "/tmp/x", "readonly": True, "device": "false"})
+        with pytest.raises(ValueError, match="must be a boolean"):
+            BoundDirectory.from_dict({"path": "/tmp/x", "readonly": "true"})
+        with pytest.raises(ValueError, match="must be a boolean"):
+            BoundDirectory.from_dict({"path": "/tmp/x", "readonly": False, "device": 1})
+
+    def test_valid_device_bind_emits_dev_bind(self):
+        bd = BoundDirectory.from_dict({"path": "/dev/null", "readonly": False, "device": True})
+        assert bd.to_args() == ["--dev-bind", "/dev/null", "/dev/null"]
+
+    def test_to_args_revalidates_mutated_fields(self):
+        bd = BoundDirectory(path=Path("/tmp/x"), readonly=True)
+        bd.device = "false"  # type: ignore[assignment]
+        with pytest.raises(ValueError, match="must be a boolean"):
+            bd.to_args()

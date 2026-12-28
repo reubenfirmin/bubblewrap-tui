@@ -122,7 +122,9 @@ def network_to_summary(section: NetworkConfig, network_filter: NetworkFilter | N
                 "Network: Audited access via pasta — traffic captured to PCAP "
                 "(host/LAN/metadata IPs auto-blocked at launch)"
             )
-        if network_filter.ip_filter.mode.value == "blacklist" and network_filter.ip_filter.cidrs:
+        from bui.core.net.utils import should_auto_block_host_lan
+
+        if should_auto_block_host_lan(network_filter):
             return (
                 "Network: Filtered access via pasta — rules below "
                 "(+ host interface IPs & on-link IPv4/IPv6 LAN subnets auto-blocked at launch)"
@@ -215,7 +217,11 @@ def desktop_to_args(
         from pathlib import Path
 
         display_info = detect_display_server()
-        if section.prefer_wayland is not False:
+        if section.prefer_wayland is not False or (
+            display_info.type == "both"
+            and section.require_wayland_security_context
+            and not section.allow_x11
+        ):
             display_info = filter_display_for_wayland(display_info)
         host_wayland = os.environ.get("WAYLAND_DISPLAY")
         if wayland_security_socket and wayland_sandbox_path:
@@ -262,13 +268,33 @@ def desktop_to_args(
                     ):
                         continue
                     if display_path not in bound_paths:
-                        flag = "--ro-bind" if display_path.endswith((".Xauthority", ".lock")) else "--bind"
+                        xauth_env = os.environ.get("XAUTHORITY")
+                        is_ro = (
+                            display_path in display_info.readonly_paths
+                            or (
+                                display_info.xauthority_path is not None
+                                and display_path == display_info.xauthority_path
+                            )
+                            or (bool(xauth_env) and display_path == xauth_env)
+                            or display_path.endswith((".Xauthority", ".lock"))
+                        )
+                        flag = "--ro-bind" if is_ro else "--bind"
                         args.extend([flag, display_path, display_path])
                         bound_paths.add(display_path)
         else:
+            xauth_env = os.environ.get("XAUTHORITY")
             for display_path in display_info.paths:
                 if display_path not in bound_paths:
-                    flag = "--ro-bind" if display_path.endswith((".Xauthority", ".lock")) else "--bind"
+                    is_ro = (
+                        display_path in display_info.readonly_paths
+                        or (
+                            display_info.xauthority_path is not None
+                            and display_path == display_info.xauthority_path
+                        )
+                        or (bool(xauth_env) and display_path == xauth_env)
+                        or display_path.endswith((".Xauthority", ".lock"))
+                    )
+                    flag = "--ro-bind" if is_ro else "--bind"
                     args.extend([flag, display_path, display_path])
                     bound_paths.add(display_path)
         for env_var in display_info.env_vars:
@@ -338,7 +364,11 @@ def desktop_to_summary(section: DesktopConfig) -> str | None:
 
     if section.allow_display:
         display_info = detect_display_server()
-        if section.prefer_wayland is not False:
+        if section.prefer_wayland is not False or (
+            display_info.type == "both"
+            and section.require_wayland_security_context
+            and not section.allow_x11
+        ):
             display_info = filter_display_for_wayland(display_info)
         display_type = display_info.type
         if display_type == "x11":

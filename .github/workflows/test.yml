@@ -2,9 +2,9 @@ name: Tests
 
 on:
   pull_request:
-    branches: [main, master, refactor]
+    branches: [main, master, refactor, "2.*"]
   push:
-    branches: [main, master, refactor]
+    branches: [main, master, refactor, "2.*"]
 
 permissions:
   contents: read
@@ -59,7 +59,22 @@ jobs:
       - name: Install sandbox system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y bubblewrap passt iptables xdg-dbus-proxy
+          sudo apt-get install -y bubblewrap passt iptables xdg-dbus-proxy build-essential
+
+      - name: Ensure pasta supports port-scoped ,auto forwarding
+        run: |
+          if ! pasta --help 2>&1 | grep -q ",auto"; then
+            tmpdir="$(mktemp -d)"
+            trap 'rm -rf "$tmpdir"' EXIT
+            git init "$tmpdir/passt"
+            git -C "$tmpdir/passt" remote add origin https://passt.top/passt
+            git -C "$tmpdir/passt" fetch --depth 1 origin cba357068dc586e7540971eb40bb56c5e62c4de1
+            git -C "$tmpdir/passt" checkout --detach FETCH_HEAD
+            make -C "$tmpdir/passt" pasta
+            sudo install -m 0755 "$tmpdir/passt/pasta" /usr/local/bin/pasta
+          fi
+          pasta --version
+          pasta --help 2>&1 | grep -q ",auto"
 
       - name: Enable unprivileged user namespaces
         run: |
@@ -73,8 +88,10 @@ jobs:
       - name: Run live bubblewrap and network isolation tests
         env:
           BUI_TEST_NETWORK: "1"
+          BUI_FAIL_ON_UNEXPECTED_SKIP: "1"
         run: |
           uv run pytest \
+            tests/test_security_invariants.py \
             tests/test_git_protect_and_limits.py \
             tests/test_batch6_security.py \
             tests/test_final_audit_cleanup.py \

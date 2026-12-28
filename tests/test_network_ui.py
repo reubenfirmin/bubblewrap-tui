@@ -643,3 +643,135 @@ class TestLiveNetworkUI:
                 assert app.screen._port_rows[1].sandbox_port == 3000
                 assert ports_table.cursor_row == 0
                 assert ports_table.scroll_y == 0
+
+    @pytest.mark.asyncio
+    async def test_inspector_dns_persist_refused_when_instances_disagree(self, tmp_path):
+        """Regression (#193): Do not persist DNS state when successful instances report different rules."""
+        from unittest.mock import patch
+
+        from textual.widgets import Static
+
+        comp_root = tmp_path / "compartments"
+        proc_root = tmp_path / "proc"
+        rdir = tmp_path / "running"
+        rdir.mkdir()
+        (rdir / "m1.net.sock").touch()
+        (rdir / "m2.net.sock").touch()
+        create_compartment("multi", policy="ai-cli", base_dir=comp_root)
+        pid = os.getpid()
+        _write_fake_proc(proc_root, pid=pid, name="python3")
+        cg_dir = _write_fake_cgroup(tmp_path, "multi", pid)
+
+        register_running_instance(
+            RunningInstance(
+                instance_id="m1",
+                compartment="multi",
+                command=["app"],
+                root_pid=pid,
+                cgroup_path=str(cg_dir),
+                network_mode="filter",
+                net_control_socket=str(rdir / "m1.net.sock"),
+            ),
+            running_dir=rdir,
+        )
+        register_running_instance(
+            RunningInstance(
+                instance_id="m2",
+                compartment="multi",
+                command=["app"],
+                root_pid=pid,
+                cgroup_path=str(cg_dir),
+                network_mode="filter",
+                net_control_socket=str(rdir / "m2.net.sock"),
+            ),
+            running_dir=rdir,
+        )
+
+        class _FakeClient:
+            def __init__(self, hosts: list[str]):
+                self._hosts = hosts
+
+            def status(self):
+                return {"ok": True, "cut": False, "dns": {"mode": "whitelist", "hosts": self._hosts, "deny_hosts": []}}
+
+            def allow_host(self, _h: str):
+                return {"ok": True, "dns": {"mode": "whitelist", "hosts": self._hosts, "deny_hosts": []}}
+
+            def block_host(self, _h: str):
+                return {"ok": True, "dns": {"mode": "whitelist", "hosts": self._hosts, "deny_hosts": []}}
+
+        def _connect(inst):
+            return _FakeClient(["a.example"] if inst.instance_id == "m1" else ["b.example"])
+
+        app = CompartmentManagerApp(
+            base_dir=comp_root,
+            running_dir=rdir,
+            proc_root=proc_root,
+            cgroup_root=tmp_path,
+            profiles_dir=tmp_path / "profiles",
+            refresh_interval=0,
+        )
+        with patch("bui.manager.tabs.network.connect_instance_net_control", side_effect=_connect):
+            async with app.run_test(size=(130, 36)) as pilot:
+                await pilot.pause()
+                app.push_screen(CompartmentInspectorScreen("multi"))
+                await pilot.pause()
+                net_tab = app.screen.query_one("#network-tab-widget")
+                net_tab.query_one("#net-persist-checkbox").value = True
+                dns_panel = net_tab.query_one("#dns-log-panel")
+                dns_panel.selected_hostname = lambda: "c.example"  # type: ignore[method-assign]
+                net_tab.apply_dns_action("allow")
+                await pilot.pause()
+                status_msg = str(app.screen.query_one("#inspector-status", Static).render())
+                assert "NOT persisted" in status_msg
+                assert "differing DNS rules" in status_msg
+                comp = load_compartment("multi", base_dir=comp_root)
+                assert comp.network.extra_hosts == []
+
+    def test_single_instance_partial_cut_never_renders_active(self):
+        """Regression (#192): Inspector banner and dashboard row render PARTIAL CUT for per-family cut."""
+        from bui.core.runtime.inspector import InstanceSnapshot
+        from bui.core.runtime.registry import RunningInstance
+        from bui.manager.models import CompartmentRowData
+        from bui.manager.tabs.network_models import format_network_summary
+
+        inst = RunningInstance(instance_id="p1", compartment="dev", command=["sh"], root_pid=101, network_mode="filter")
+        snap = InstanceSnapshot(
+            instance=inst,
+            status="running",
+            processes=[],
+            process_tree=[],
+            memory_bytes=0,
+        )
+        partial_st = {
+            "ok": True,
+            "cut": False,
+            "partial_cut": True,
+            "cut_families": {"ipv4": "cut", "ipv6": "unknown"},
+            "policy_unresolved": True,
+            "firewall": {"ip_mode": "off", "ip_cidrs": []},
+            "dns": {"mode": "off", "hosts": []},
+        }
+        banner, all_cut = format_network_summary(
+            compartment=None,
+            snapshots=[snap],
+            net_statuses=[(snap, partial_st)],
+            listening_count=0,
+            exposed_count=0,
+        )
+        rendered = str(banner)
+        assert all_cut is False
+        assert "NETWORK ACTIVE" not in rendered
+        assert "PARTIAL CUT" in rendered
+        assert "POLICY UNRESOLVED" in rendered
+
+        row = CompartmentRowData(
+            compartment=None,  # type: ignore[arg-type]
+            snapshots=[snap],
+            net_cut=False,
+            net_cut_count=0,
+            net_partial_count=1,
+            net_total_count=1,
+            net_policy_unresolved=True,
+        )
+        assert row.net_partial_cut is True

@@ -18,6 +18,70 @@ from bui.core.desktop.pipewire_media import MediaPermissions
 from bui.core.runtime import InstanceSnapshot
 
 
+_DISPLAY_MODE_RISK: dict[str, int] = {
+    "none": 0,
+    "wayland-sec": 1,
+    "wayland-raw": 2,
+    "wayland-sec+x11": 3,
+    "wayland-raw+x11": 4,
+    "x11": 5,
+}
+
+
+def highest_risk_display_mode(modes: list[str] | tuple[str, ...]) -> str:
+    """Return the highest-risk display mode string among active sandbox snapshots."""
+    best = "none"
+    best_rank = 0
+    for mode in modes:
+        rank = _DISPLAY_MODE_RISK.get(mode, 0)
+        if rank > best_rank:
+            best = mode
+            best_rank = rank
+    return best
+
+
+def format_display_mode_badge(mode: str) -> Text | None:
+    """Return a styled Rich ``Text`` badge for active display isolation mode, or ``None``."""
+    if mode == "wayland-sec":
+        return Text("Wayland (isolated)", style="bold #22C55E")
+    if mode == "wayland-raw":
+        return Text("Wayland (raw)", style="bold #EAB308")
+    if mode in ("wayland-sec+x11", "wayland-raw+x11"):
+        return Text("Wayland+X11 (UNSAFE)", style="bold #EF4444")
+    if mode == "x11":
+        return Text("X11 (UNSAFE)", style="bold #EF4444")
+    return None
+
+
+def summarize_media_mode(modes: list[str] | tuple[str, ...]) -> str:
+    """Classify PipeWire media isolation across instances: mixed/raw/mediated/muted/none (#209)."""
+    present = {m for m in modes if m and m != "none"}
+    has_raw = "raw" in present
+    has_mediated = "mediated" in present
+    if has_raw and has_mediated:
+        return "mixed"
+    if has_raw:
+        return "raw"
+    if has_mediated:
+        return "mediated"
+    if "muted" in present:
+        return "muted"
+    return "none"
+
+
+def format_media_mode_badge(mode: str) -> Text | None:
+    """Return a styled Rich ``Text`` badge describing active PipeWire media mode."""
+    if mode == "mixed":
+        return Text("PipeWire (MIXED: raw+mediated)", style="bold #EF4444")
+    if mode == "raw":
+        return Text("PipeWire (RAW)", style="bold #EF4444")
+    if mode == "mediated":
+        return Text("PipeWire (mediated)", style="bold #22C55E")
+    if mode == "muted":
+        return Text("PipeWire (muted)", style="dim")
+    return None
+
+
 @dataclass
 class CompartmentRowData:
     """Aggregated view-model combining a Compartment with its live snapshots."""
@@ -26,17 +90,20 @@ class CompartmentRowData:
     snapshots: list[InstanceSnapshot] = field(default_factory=list)
     net_cut: bool = False
     net_cut_count: int = 0
+    net_partial_count: int = 0
     net_total_count: int = 0
+    net_policy_unresolved: bool = False
     has_net_control: bool = False
     disk_bytes: int | None = None
     media_ready: bool = False
+    media_unknown: bool = False
     media_perms: MediaPermissions = field(default_factory=MediaPermissions)
     media_effective: MediaPermissions = field(default_factory=MediaPermissions)
 
     @property
     def net_partial_cut(self) -> bool:
-        """True when some (but not all) non-offline instances have network cut (#192)."""
-        return 0 < self.net_cut_count < self.net_total_count
+        """True when some instances or address families have cut/unknown network state (#192)."""
+        return (not self.net_cut) and (self.net_cut_count > 0 or self.net_partial_count > 0)
 
     @property
     def status(self) -> str:
@@ -83,6 +150,20 @@ class CompartmentRowData:
     def net_tx_rate(self) -> float | None:
         vals = [s.net_tx_rate for s in self.snapshots if s.net_tx_rate is not None]
         return sum(vals) if vals else None
+
+    @property
+    def display_mode(self) -> str:
+        """Return highest-risk active display isolation mode across snapshots."""
+        return highest_risk_display_mode(
+            [getattr(s.instance, "display_mode", "none") for s in self.snapshots]
+        )
+
+    @property
+    def media_mode(self) -> str:
+        """Return summarized PipeWire media mode across active instances (#209)."""
+        return summarize_media_mode(
+            [getattr(s.instance, "media_mode", "none") for s in self.snapshots]
+        )
 
     @property
     def network_mode(self) -> str:

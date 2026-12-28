@@ -124,11 +124,6 @@ def test_untrusted_with_controlled_host_resolver(untrusted_config, tmp_path, ups
     untrusted_config.overlays = []
     check = DNS_CHECK.split("# A real public")[0]
     if hostname_filter:
-        # The existing hostname proxy supports UDP. Direct pasta forwarding
-        # must support both transports; test its TCP path in the other cases.
-        check = check.replace(
-            "(socket.SOCK_DGRAM, socket.SOCK_STREAM)", "(socket.SOCK_DGRAM,)",
-        )
         check += r'''
 blocked = query.replace(b'\x07example', b'\x07blocked')
 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
@@ -150,17 +145,17 @@ print('HOSTNAME BLOCKED', flush=True)
     fixture = Path(__file__).parent / "helpers" / "dns_server.py"
     outer = [
         "pasta", "--config-net", "--quiet",
-        "-a", "192.0.2.2/24", "-g", "192.0.2.1",
-        "-a", "fd00:1::2/64", "-g", "fd00:1::1",
+        "-a", "192.0.2.2", "-n", "24", "-g", "192.0.2.1",
+        "-a", "fd00:1::2", "-g", "fd00:1::1",
         "-t", "none", "-u", "none", "-T", "none", "-U", "none",
         "--", "/bin/sh", "-c", 'exec "$@"', "bui-dns-test",
         str(Path(sys.executable).resolve()), str(fixture), upstream,
     ]
-    result = subprocess.run(outer + inner, text=True, capture_output=True, timeout=45)
+    drop_root = ["unshare", "--user", "--map-user", "1000", "--map-group", "1000", "--"]
+    result = subprocess.run(outer + drop_root + inner, text=True, capture_output=True, timeout=45)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "DNS OK SOCK_DGRAM" in result.stdout
+    assert "DNS OK SOCK_STREAM" in result.stdout
     if hostname_filter:
         assert "HOSTNAME BLOCKED" in result.stdout
-    else:
-        assert "DNS OK SOCK_STREAM" in result.stdout
     assert sum(line.startswith("BLOCKED ") for line in result.stdout.splitlines()) == 4

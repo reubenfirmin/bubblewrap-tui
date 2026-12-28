@@ -227,8 +227,10 @@ class TestBoundedLogsLimitsAndAuditCleanup:
         custom_pcap = tmp_path / "kept.pcap"
         untrusted_config.network.network_mode = "audit"
         untrusted_config.network_filter.audit.pcap_path = custom_pcap
+        untrusted_config.network.dns_server = "1.1.1.1"
 
         created_tmp_dirs: list[Path] = []
+        wrapper_contents: list[str] = []
         orig_mkdtemp = pasta_exec.tempfile.mkdtemp
 
         def _track_mkdtemp(*args, **kwargs):
@@ -237,6 +239,10 @@ class TestBoundedLogsLimitsAndAuditCleanup:
             return d
 
         def _fake_popen(_cmd):
+            if created_tmp_dirs:
+                w = created_tmp_dirs[0] / "audit-wrapper.sh"
+                if w.exists():
+                    wrapper_contents.append(w.read_text(encoding="utf-8"))
             custom_pcap.write_bytes(b"pcap-placeholder")
             return SimpleNamespace(pid=12345, wait=lambda: 0, terminate=lambda: None)
 
@@ -252,7 +258,107 @@ class TestBoundedLogsLimitsAndAuditCleanup:
         )
         assert rc == 0
         assert custom_pcap.exists()
+        assert wrapper_contents and "dns_proxy" in wrapper_contents[0]
         assert created_tmp_dirs and not created_tmp_dirs[0].exists()
+
+    def test_concurrent_bounded_log_relays_enforce_shared_cap_and_reopen_on_rotation(self, tmp_path):
+        """Regression (#204): two relays sharing one launch.log stay <= max_bytes and never lose post-rotation writes."""
+        import threading
+
+        from bui.core.runtime.detach_holder import _BoundedLogRelay
+
+        log_path = tmp_path / "launch.log"
+        cap = 64
+        r1 = _BoundedLogRelay(log_path, max_bytes=cap)
+        r2 = _BoundedLogRelay(log_path, max_bytes=cap)
+        try:
+            # Exact repro: two 50-byte writes must stay <= 64 bytes
+            r1.write(b"A" * 49 + b"\n")
+            r2.write(b"B" * 49 + b"\n")
+            assert log_path.stat().st_size <= cap
+
+            # After r1 triggers rotation, r2 must reopen the new inode so its write is visible
+            r1.write(b"R1_ROTATE_" + b"x" * 20 + b"\n")
+            assert log_path.stat().st_size <= cap
+            r2.write(b"R2_AFTER\n")
+            assert log_path.stat().st_size <= cap
+            content = log_path.read_bytes()
+            assert b"R2_AFTER\n" in content
+
+            # Multi-thread stress across repeated rotations
+            max_seen = 0
+            lock = threading.Lock()
+            errors: list[Exception] = []
+
+            def _worker(relay: _BoundedLogRelay, tag: bytes) -> None:
+                nonlocal max_seen
+                try:
+                    for i in range(40):
+                        relay.write(f"{tag.decode()}-{i:02d}-".encode() + b"z" * 16 + b"\n")
+                        sz = log_path.stat().st_size
+                        with lock:
+                            if sz > max_seen:
+                                max_seen = sz
+                except Exception as exc:  # pragma: no cover
+                    errors.append(exc)
+
+            t1 = threading.Thread(target=_worker, args=(r1, b"W1"))
+            t2 = threading.Thread(target=_worker, args=(r2, b"W2"))
+            t1.start()
+            t2.start()
+            t1.join(timeout=10)
+            t2.join(timeout=10)
+            assert not errors
+            assert max_seen <= cap
+            assert log_path.stat().st_size <= cap
+        finally:
+            r1.close()
+            r2.close()
+
+    def test_follow_log_stream_tracks_rotations_across_concurrent_writers(self, tmp_path):
+        """Regression (#204): bui logs --follow reopens rotated logs and sees output from both writers."""
+        import io
+        import threading
+        import time
+
+        from bui.cli.runtime import follow_log_stream
+        from bui.core.runtime.detach_holder import _BoundedLogRelay
+
+        log_path = tmp_path / "launch.log"
+        log_path.write_text("initial\n", encoding="utf-8")
+        out = io.StringIO()
+
+        follower = threading.Thread(
+            target=follow_log_stream,
+            args=(log_path, out),
+            kwargs={"poll_interval": 0.02, "max_idle_polls": 25},
+        )
+        follower.start()
+        time.sleep(0.06)
+
+        r1 = _BoundedLogRelay(log_path, max_bytes=64)
+        r2 = _BoundedLogRelay(log_path, max_bytes=64)
+        try:
+            r1.write(b"ONE_FIRST_" + b"a" * 20 + b"\n")
+            time.sleep(0.06)
+            # Trigger rotation with a line that fits inside keep_target (32 bytes)
+            r2.write(b"ONE_PAD_" + b"p" * 16 + b"\n")
+            time.sleep(0.06)
+            r2.write(b"TWO_SECOND_ROT\n")
+            time.sleep(0.06)
+            r1.write(b"ONE_FINAL\n")
+            time.sleep(0.06)
+            r2.write(b"TWO_FINAL\n")
+        finally:
+            r1.close()
+            r2.close()
+
+        follower.join(timeout=5)
+        captured = out.getvalue()
+        assert "ONE_FIRST_" in captured
+        assert "TWO_SECOND_ROT\n" in captured
+        assert "ONE_FINAL\n" in captured
+        assert "TWO_FINAL\n" in captured
 
 
 class TestSupplyChainUpdateCacheAndSecretsWrapper:
@@ -291,3 +397,110 @@ class TestSupplyChainUpdateCacheAndSecretsWrapper:
         sep = cmd.index("--")
         sh_script = cmd[sep + 3]
         assert f'command -p rm -f "{SANDBOX_SECRETS_PATH}"' in sh_script
+
+    def test_all_log_writers_enforce_max_bytes_cap(self, tmp_path, monkeypatch):
+        """#204: header, child output, diagnostic lines, quarantine, and exit line stay <= cap."""
+        from bui.core import process_runner
+        from bui.core.runtime import detach_holder
+
+        cap = 128
+        monkeypatch.setattr(process_runner, "MAX_LAUNCH_LOG_BYTES", cap)
+        log = tmp_path / "launch.log"
+
+        # 1. Header + details
+        opened = _open_bounded_log(
+            log,
+            header="launch-header-" + ("H" * 100),
+            details=["detail-line-" + ("D" * 120)],
+            max_log_bytes=cap,
+        )
+        assert opened is not None
+        os.close(opened[0])
+        assert log.stat().st_size <= cap
+
+        # 2. Child output relay
+        relay = detach_holder._BoundedLogRelay(log, max_bytes=cap)
+        try:
+            relay.write(b"child-out-" + (b"C" * 200) + b"\n")
+        finally:
+            relay.close()
+        assert log.stat().st_size <= cap
+
+        # 3. Diagnostic line via _append_log_line
+        process_runner._append_log_line(log, "[bui] diag-" + ("X" * 200), max_log_bytes=cap)
+        assert log.stat().st_size <= cap
+
+        # 4. Post-exit .git quarantine diagnostics (missing snapshot triggers warning log)
+        detach_holder._run_git_quarantine(
+            str(tmp_path / "missing-snapshot.json"),
+            str(log),
+            max_log_bytes=cap,
+        )
+        assert log.stat().st_size <= cap
+
+        # 5. Final detach_holder exit line
+        rc = detach_holder.main([
+            "--pid", str(os.getpid() + 999999),
+            "--log-path", str(log),
+            "--max-log-bytes", str(cap),
+            "--min-exit-log-seconds", "0",
+        ])
+        assert rc == 0
+        assert log.stat().st_size <= cap
+
+        # Symlink rejected by append_bounded_log
+        sym = tmp_path / "sym-launch.log"
+        sym.symlink_to(log)
+        assert detach_holder.append_bounded_log(sym, b"should-not-write\n", max_bytes=cap) is None
+
+    def test_log_relay_fails_closed_on_flock_error_and_retains_newest_record(self, tmp_path):
+        """Regression (#204): flock failure must not exceed cap; rotation never empties newest record."""
+        import fcntl
+        import threading
+
+        from bui.core.runtime import detach_holder
+
+        # 1. Flock failure fails closed (two relays 100 bytes below 1 MiB cap cannot overshoot)
+        cap_1m = detach_holder.DEFAULT_MAX_LOG_BYTES
+        log_lock = tmp_path / "flock-fail.log"
+        log_lock.write_bytes(b"a" * (cap_1m - 100))
+        r1 = detach_holder._BoundedLogRelay(log_lock, max_bytes=cap_1m)
+        r2 = detach_holder._BoundedLogRelay(log_lock, max_bytes=cap_1m)
+        results: list[int | None] = []
+        try:
+            with patch("bui.core.runtime.detach_holder.fcntl.flock", side_effect=OSError("flock failed")):
+                t1 = threading.Thread(target=lambda: results.append(r1.write(b"x" * 80)))
+                t2 = threading.Thread(target=lambda: results.append(r2.write(b"y" * 80)))
+                t1.start()
+                t2.start()
+                t1.join(timeout=2.0)
+                t2.join(timeout=2.0)
+        finally:
+            r1.close()
+            r2.close()
+        assert results == [None, None]
+        assert log_lock.stat().st_size == cap_1m - 100
+
+        # 2. Two newline-terminated 50-byte records under 64-byte cap -> sizes 50 then 50, newest kept
+        log64 = tmp_path / "rot64.log"
+        rec1 = (b"1" * 49) + b"\n"
+        rec2 = (b"2" * 49) + b"\n"
+        assert detach_holder.append_bounded_log(log64, rec1, max_bytes=64) == 50
+        assert log64.stat().st_size == 50
+        assert detach_holder.append_bounded_log(log64, rec2, max_bytes=64) == 50
+        assert log64.stat().st_size == 50
+        assert log64.read_bytes() == rec2
+
+        # 3. Real holder exit line appended to a full 64-byte log remains non-empty and <= 64 bytes
+        log_exit = tmp_path / "exit64.log"
+        log_exit.write_bytes(b"Z" * 64)
+        rc = detach_holder.main([
+            "--pid", str(os.getpid() + 999999),
+            "--log-path", str(log_exit),
+            "--max-log-bytes", "64",
+            "--min-exit-log-seconds", "0",
+        ])
+        assert rc == 0
+        content = log_exit.read_bytes()
+        assert 0 < len(content) <= 64
+        assert b"exited after" in content

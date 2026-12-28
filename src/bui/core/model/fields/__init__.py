@@ -79,6 +79,7 @@ from bui.core.model.fields.desktop import (
     allow_display,
     prefer_wayland,
     require_wayland_security_context,
+    allow_x11,
     allow_gpu,
     allow_audio,
     allow_speaker,

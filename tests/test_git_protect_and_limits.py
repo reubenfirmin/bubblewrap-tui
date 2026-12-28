@@ -91,10 +91,15 @@ class TestGitProtection:
         added2 = apply_git_protection(cfg2)
         assert main_git in added2
         assert linked / ".git" in added2
-        # Ancestor dirs for linked worktree must be anchored BEFORE linked/.git RO bind
-        anc_paths = [bd.path for bd in cfg2.bound_dirs if bd.layer_after_overlays]
-        assert anc_paths.index(ws2 / "linked") < anc_paths.index(ws2 / "linked" / "feat")
-        assert anc_paths.index(ws2 / "linked" / "feat") < anc_paths.index(linked / ".git")
+        # Ancestor dirs for linked worktree must be emitted BEFORE linked/.git RO bind in final command
+        cmd2 = cfg2.build_command()
+        triples2 = list(zip(cmd2, cmd2[1:], cmd2[2:]))
+        assert triples2.index(("--bind", str(ws2 / "linked"), str(ws2 / "linked"))) < triples2.index(
+            ("--bind", str(ws2 / "linked" / "feat"), str(ws2 / "linked" / "feat"))
+        )
+        assert triples2.index(("--bind", str(ws2 / "linked" / "feat"), str(ws2 / "linked" / "feat"))) < triples2.index(
+            ("--ro-bind", str(linked / ".git"), str(linked / ".git"))
+        )
 
     def test_empty_and_non_pointer_dot_git_files_are_bound_ro_without_failing(self, tmp_path):
         """Regression: empty sentinel `.git` files (e.g. build/uv-cache/sdists-v11/.git) are mounted RO."""
@@ -188,9 +193,19 @@ class TestGitProtection:
         (nested / ".git").mkdir(parents=True)
         (nested / ".git" / "config").write_text("[core]\n")
 
+        # Separate RO child mount and CoW overlay containing nested .git must NEVER
+        # get upgraded to direct RW host --bind anchors (#188).
+        ro_vendor = ws / "ro_vendor"
+        (ro_vendor / "pkg" / ".git").mkdir(parents=True)
+        (ro_vendor / "pkg" / ".git" / "config").write_text("[core]\n")
+        cow_vendor = ws / "cow_vendor"
+        (cow_vendor / "pkg" / ".git").mkdir(parents=True)
+        (cow_vendor / "pkg" / ".git" / "config").write_text("[core]\n")
+
         cfg = SandboxConfig(command=["bash"])
         cfg.bound_dirs.append(BoundDirectory(path=ws, readonly=False))
-        cfg.overlays.append(OverlayConfig(source=str(ws), dest=str(ws), mode="overlay"))
+        cfg.bound_dirs.append(BoundDirectory(path=ro_vendor, readonly=True))
+        cfg.overlays.append(OverlayConfig(source=str(cow_vendor), dest=str(cow_vendor), mode="overlay"))
 
         added = apply_git_protection(cfg)
         assert ws / ".git" in added
@@ -212,6 +227,12 @@ class TestGitProtection:
         nested_git_idx = triples.index(("--ro-bind", str(nested / ".git"), str(nested / ".git")))
         assert overlay_idx < pkg_idx < sub_idx < nested_git_idx
 
+        # Neither ro_vendor nor cow_vendor (or their children) may receive an RW --bind anchor
+        assert ("--bind", str(ro_vendor), str(ro_vendor)) not in triples
+        assert ("--bind", str(ro_vendor / "pkg"), str(ro_vendor / "pkg")) not in triples
+        assert ("--bind", str(cow_vendor), str(cow_vendor)) not in triples
+        assert ("--bind", str(cow_vendor / "pkg"), str(cow_vendor / "pkg")) not in triples
+
         # Included config file inside workspace must have its parent anchored and be RO-bound
         cfg_dir_idx = triples.index(("--bind", str(ws / "cfg"), str(ws / "cfg")))
         inc_ro_idx = triples.index(("--ro-bind", str(shared_cfg), str(shared_cfg)))
@@ -220,6 +241,73 @@ class TestGitProtection:
         # Colored TUI preview must preserve the same post-overlay ordering as serialize()
         colored = BubblewrapSerializer(cfg).serialize_colored()
         assert colored.index("--tmp-overlay") < colored.index(str(ws / ".git"))
+
+    def test_protects_hooks_path_exec_targets_single_line_includes_and_nested_commondirs(self, tmp_path):
+        """Regression (#188): core.hooksPath, fsmonitor, sshCommand, single-line/continued includes, nested commondir."""
+        ws = tmp_path / "ws"
+        git_dir = ws / ".git"
+        git_dir.mkdir(parents=True)
+        hooks_dir = ws / ".githooks"
+        hooks_dir.mkdir()
+        fsmon_script = ws / "scripts" / "fsmon.sh"
+        fsmon_script.parent.mkdir(parents=True)
+        fsmon_script.write_text("#!/bin/sh\n")
+        ssh_script = ws / "scripts" / "my-ssh.sh"
+        ssh_script.write_text("#!/bin/sh\n")
+        extra_cfg = ws / "cfg" / "extra.cfg"
+        extra_cfg.parent.mkdir(parents=True)
+        extra_cfg.write_text("[user]\n\tname = dev\n")
+        cont_cfg = ws / "cfg" / "cont.cfg"
+        cont_cfg.write_text("[user]\n\temail = dev@example.com\n")
+        esc_cfg = ws / "cfg" / "esc.cfg"
+        esc_cfg.write_text("[core]\n")
+
+        # Nested worktrees/*/commondir and modules/*/commondir targets inside workspace
+        wt_common = ws / "shared-wt-git"
+        wt_common.mkdir()
+        (wt_common / "config").write_text("[core]\n")
+        wt_dir = git_dir / "worktrees" / "wt1"
+        wt_dir.mkdir(parents=True)
+        (wt_dir / "commondir").write_text(str(wt_common) + "\n")
+
+        mod_common = ws / "shared-mod-git"
+        mod_common.mkdir()
+        (mod_common / "config").write_text("[core]\n")
+        mod_dir = git_dir / "modules" / "sub"
+        mod_dir.mkdir(parents=True)
+        (mod_dir / "commondir").write_text(str(mod_common) + "\n")
+
+        (git_dir / "config").write_text(
+            '[include] path = ../cfg/extra.cfg\n'
+            '[includeIf "gitdir:foo\\"bar"]\n'
+            '\tpath = ../cfg/esc.cfg\n'
+            '[include]\n'
+            '\tpath = ../cfg/\\\n'
+            'cont.cfg\n'
+            '[core]\n'
+            '\thooksPath = .githooks\n'
+            f'\tfsmonitor = {fsmon_script}\n'
+            f'\tsshCommand = sh {ssh_script}\n'
+        )
+
+        cfg = SandboxConfig(command=["bash"], bound_dirs=[BoundDirectory(path=ws, readonly=False)])
+        added = apply_git_protection(cfg)
+        assert hooks_dir in added
+        assert fsmon_script in added
+        assert ssh_script in added
+        assert extra_cfg in added
+        assert cont_cfg in added
+        assert esc_cfg in added
+        assert wt_common in added
+        assert mod_common in added
+
+        # Missing in-workspace core.hooksPath must fail closed
+        miss_ws = tmp_path / "miss_ws"
+        (miss_ws / ".git").mkdir(parents=True)
+        (miss_ws / ".git" / "config").write_text("[core] hooksPath = .missing-hooks\n")
+        miss_cfg = SandboxConfig(command=["bash"], bound_dirs=[BoundDirectory(path=miss_ws, readonly=False)])
+        with pytest.raises(GitProtectionError, match="core.hooksPath"):
+            apply_git_protection(miss_cfg)
 
     def test_fails_closed_on_symlinked_git_entries_and_missing_in_workspace_includes(self, tmp_path):
         """Regression (#188): symlinked .git, symlinked .git/hooks, and missing in-workspace [include] fail closed."""
@@ -461,16 +549,31 @@ class TestGitProtection:
         (d111 / ".git").mkdir(parents=True)
         d555 = mode_ws / "d555"
         (d555 / ".git").mkdir(parents=True)
+        d000 = mode_ws / "d000"
+        (d000 / ".git").mkdir(parents=True)
         os.chmod(d111, 0o111)
         os.chmod(d555, 0o555)
+        os.chmod(d000, 0o000)
+        chmod_paths: list[str] = []
+        real_chmod = os.chmod
+
+        def _spy_chmod(path, mode, *a, **k):
+            chmod_paths.append(str(path))
+            return real_chmod(path, mode, *a, **k)
+
         try:
-            q_modes = quarantine_new_git_entries(mode_snap)
-            assert len(q_modes) == 2
+            with patch("bui.core.git_protect.os.chmod", side_effect=_spy_chmod):
+                q_modes = quarantine_new_git_entries(mode_snap)
+            assert len(q_modes) == 3
             assert stat.S_IMODE(os.lstat(d111).st_mode) == 0o111
             assert stat.S_IMODE(os.lstat(d555).st_mode) == 0o555
+            assert stat.S_IMODE(os.lstat(d000).st_mode) == 0o000
+            # Only pinned /proc/self/fd/<fd> paths may ever be passed to os.chmod()
+            assert all(p.startswith("/proc/self/fd/") for p in chmod_paths), chmod_paths
         finally:
-            os.chmod(d111, 0o700)
-            os.chmod(d555, 0o700)
+            real_chmod(d111, 0o700)
+            real_chmod(d555, 0o700)
+            real_chmod(d000, 0o700)
 
     def test_execute_sandbox_quarantines_new_git_on_exit(self, tmp_path, capsys):
         """Regression (#188 Option 3B): execute_sandbox quarantines new .git before returning to shell."""

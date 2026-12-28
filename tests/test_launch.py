@@ -94,6 +94,9 @@ class TestExecutionModeDispatch:
 
         def fake_detached(cmd, seccomp_fd=None, **kwargs):
             captured_cmds.append(cmd)
+            handoff = kwargs.get("on_cleanup_handoff")
+            if handoff is not None:
+                handoff()
             return 0
 
         with patch("bui.core.command_execution._run_detached", side_effect=fake_detached) as mock_det, \

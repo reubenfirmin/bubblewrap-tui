@@ -469,6 +469,133 @@ class TestFailClosedSecretsAndCliScoping:
         assert parsed.secret_names == ["GH_TOKEN"]
         assert parsed.no_secrets is False
 
+    def test_scoped_secret_copy_cleaned_on_setup_failure_cancel_and_holder_failure(
+        self, tmp_path, untrusted_config, monkeypatch
+    ):
+        """Regression (#208 / A2-07): temp scoped copy never outlives failed or cancelled launches."""
+        import time
+
+        from bui.core.compartments.secrets import get_secrets_path
+        from bui.core.process_runner import _run_detached
+
+        create_compartment("sec-own", policy="ai-cli", base_dir=tmp_path)
+        set_compartment_secret("sec-own", "GH_TOKEN", "ghp_synthetic_123", base_dir=tmp_path)
+        primary = get_secrets_path("sec-own", base_dir=tmp_path)
+        primary_before = primary.read_text(encoding="utf-8")
+        proj = tmp_path / "proj"
+        proj.mkdir()
+        monkeypatch.chdir(proj)
+
+        def _scoped_files() -> list[Path]:
+            return list((tmp_path / "sec-own").glob("bui-scoped-secrets-*"))
+
+        untrusted_config.network.share_net = False
+        untrusted_config.network.network_mode = "off"
+        untrusted_config.network.ip_mode = "off"
+
+        # 1. Early desktop setup failure via run_compartment_command -> execute_sandbox
+        with (
+            patch("bui.core.launch.load_profile", return_value=untrusted_config),
+            patch("bui.core.launch.validate_network_filter", return_value=True),
+            patch(
+                "bui.core.command_execution._start_desktop_sessions",
+                side_effect=RuntimeError("forced desktop setup failure"),
+            ),
+            pytest.raises(RuntimeError, match="forced desktop setup failure"),
+        ):
+            launch.run_compartment_command(
+                "sec-own", ["/bin/true"], base_dir=tmp_path, secret_names=["GH_TOKEN"]
+            )
+        assert _scoped_files() == []
+        assert primary.read_text(encoding="utf-8") == primary_before
+
+        # 2. Cancellation (KeyboardInterrupt) during desktop setup and during execution
+        for target in (
+            "bui.core.command_execution._start_desktop_sessions",
+            "bui.core.command_execution._execute_direct",
+        ):
+            with (
+                patch("bui.core.launch.load_profile", return_value=untrusted_config),
+                patch("bui.core.launch.validate_network_filter", return_value=True),
+                patch("bui.core.runtime.has_systemd_user_session", return_value=False),
+                patch(target, side_effect=KeyboardInterrupt()),
+                pytest.raises(KeyboardInterrupt),
+            ):
+                launch.run_compartment_command(
+                    "sec-own", ["/bin/true"], base_dir=tmp_path, secret_names=["GH_TOKEN"]
+                )
+            assert _scoped_files() == []
+            assert primary.read_text(encoding="utf-8") == primary_before
+
+        # 3. Detached holder failure via _run_detached directly
+        scoped_direct, _ = write_scoped_secrets_file("sec-own", ["GH_TOKEN"], base_dir=tmp_path)
+        assert scoped_direct.exists()
+        handed_off = []
+        with patch("bui.core.runtime.detach_holder.spawn_detach_holder", return_value=None):
+            rc = _run_detached(
+                ["/bin/true"],
+                cleanup_paths=(str(scoped_direct),),
+                on_cleanup_handoff=lambda: handed_off.append(True),
+            )
+        assert rc == 0
+        assert handed_off == []
+        assert not scoped_direct.exists()
+        assert primary.read_text(encoding="utf-8") == primary_before
+
+        # 4. Detached holder failure via execute_sandbox(detach=True)
+        scoped_det, scoped_keys = write_scoped_secrets_file("sec-own", ["GH_TOKEN"], base_dir=tmp_path)
+        assert scoped_det.exists()
+        with (
+            patch("bui.core.runtime.has_systemd_user_session", return_value=False),
+            patch("bui.core.runtime.register_running_instance"),
+            patch("bui.core.runtime.unregister_running_instance"),
+            patch("bui.core.runtime.detach_holder.spawn_detach_holder", return_value=None),
+            pytest.raises(SystemExit) as exc,
+        ):
+            execute_sandbox(
+                SandboxConfig(command=["/bin/true"]),
+                None,
+                lambda c, fm: ["/bin/true"],
+                "sec-own",
+                [],
+                detach=True,
+                use_pty=False,
+                quiet=True,
+                secrets_file=str(scoped_det),
+                secret_keys=scoped_keys,
+            )
+        assert exc.value.code == 0
+        assert not scoped_det.exists()
+        assert primary.read_text(encoding="utf-8") == primary_before
+
+        # 5. Normal detached exit with real detach_holder handoff
+        scoped_ok, scoped_keys = write_scoped_secrets_file("sec-own", ["GH_TOKEN"], base_dir=tmp_path)
+        assert scoped_ok.exists()
+        with (
+            patch("bui.core.runtime.has_systemd_user_session", return_value=False),
+            patch("bui.core.runtime.register_running_instance"),
+            patch("bui.core.runtime.unregister_running_instance"),
+            pytest.raises(SystemExit) as exc,
+        ):
+            execute_sandbox(
+                SandboxConfig(command=[sys.executable, "-c", "import time; time.sleep(0.1)"]),
+                None,
+                lambda c, fm: [sys.executable, "-c", "import time; time.sleep(0.1)"],
+                "sec-own",
+                [],
+                detach=True,
+                use_pty=False,
+                quiet=True,
+                secrets_file=str(scoped_ok),
+                secret_keys=scoped_keys,
+            )
+        assert exc.value.code == 0
+        deadline = time.monotonic() + 5.0
+        while scoped_ok.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert not scoped_ok.exists()
+        assert primary.read_text(encoding="utf-8") == primary_before
+
 
 # ---------------------------------------------------------------------------
 # #207: Release workflow isolation/attestation, live CI job, and @v2.0.0 pins
@@ -480,9 +607,10 @@ class TestReleaseHardeningAndPinnedDocs:
 
     def test_release_workflow_splits_build_and_release_with_attestation_and_no_force_push(self):
         rel_text = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        assert "\n  live-sandbox:\n" in rel_text
         assert "\n  build:\n" in rel_text
         assert "\n  release:\n" in rel_text
-        assert "needs: build" in rel_text
+        assert "needs: [test, live-sandbox]" in rel_text
         assert "actions/upload-artifact@" in rel_text
         assert "actions/download-artifact@" in rel_text
         assert "actions/attest-build-provenance@" in rel_text
@@ -499,9 +627,16 @@ class TestReleaseHardeningAndPinnedDocs:
 
     def test_test_workflow_includes_live_sandbox_job_with_sha_pinned_actions(self):
         test_text = (REPO_ROOT / ".github" / "workflows" / "test.yml").read_text(encoding="utf-8")
+        rel_text = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
         assert "\n  live-sandbox:\n" in test_text
         assert "bubblewrap" in test_text and "passt" in test_text
         assert 'BUI_TEST_NETWORK: "1"' in test_text
+        assert 'BUI_FAIL_ON_UNEXPECTED_SKIP: "1"' in test_text
+        assert 'BUI_FAIL_ON_UNEXPECTED_SKIP: "1"' in rel_text
+        assert "cba357068dc586e7540971eb40bb56c5e62c4de1" in test_text
+        assert "cba357068dc586e7540971eb40bb56c5e62c4de1" in rel_text
+        assert "tests/test_security_invariants.py" in test_text
+        assert '"2.*"' in test_text
         uses_refs = re.findall(r"uses:\s*([^\s#]+)", test_text)
         assert uses_refs
         for ref in uses_refs:
@@ -513,6 +648,156 @@ class TestReleaseHardeningAndPinnedDocs:
         assert "@release" not in readme
         assert "--no-secrets" in readme and "--secret" in readme
 
-        site_html = (REPO_ROOT / "site" / "public" / "index.html").read_text(encoding="utf-8")
-        assert "@v2.0.0" in site_html
-        assert "@release" not in site_html
+    def test_scoped_secrets_cleaned_on_base_exception_and_unready_holder(self, tmp_path):
+        """#208: KeyboardInterrupt during creation and crash/timeout of detach_holder clean scoped copy."""
+        from bui.core.compartments.secrets import (
+            get_secrets_path,
+            set_compartment_secret,
+            write_scoped_secrets_file,
+        )
+        from bui.core.compartments.storage import create_compartment, get_compartment_dir
+        from bui.core.process_runner import _run_detached
+        from bui.core.runtime.detach_holder import spawn_detach_holder
+
+        create_compartment("sec-b3", base_dir=tmp_path)
+        set_compartment_secret("sec-b3", "GH_TOKEN", "tok-secret-123", base_dir=tmp_path)
+        primary = get_secrets_path("sec-b3", base_dir=tmp_path)
+        primary_before = primary.read_text(encoding="utf-8")
+        comp_dir = get_compartment_dir("sec-b3", tmp_path)
+
+        def _scoped_files():
+            return sorted(comp_dir.glob("bui-scoped-secrets-*.env"))
+
+        # 1a. KeyboardInterrupt during write_file_atomic
+        def _interrupt_during_write(path, content, mode):
+            Path(path).write_text(content, encoding="utf-8")
+            raise KeyboardInterrupt()
+
+        with (
+            patch("bui.core.compartments.secrets.write_file_atomic", side_effect=_interrupt_during_write),
+            pytest.raises(KeyboardInterrupt),
+        ):
+            write_scoped_secrets_file("sec-b3", ["GH_TOKEN"], base_dir=tmp_path)
+        assert _scoped_files() == []
+        assert primary.read_text(encoding="utf-8") == primary_before
+
+        # 2. Holder exits immediately with status 1 before writing readiness
+        scoped_crash, _ = write_scoped_secrets_file("sec-b3", ["GH_TOKEN"], base_dir=tmp_path)
+        real_popen = subprocess.Popen
+
+        def _crashing_holder(cmd, *args, **kwargs):
+            return real_popen(
+                [sys.executable, "-c", "raise SystemExit(1)"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+                pass_fds=kwargs.get("pass_fds", ()),
+            )
+
+        handed_off = []
+        with patch("bui.core.runtime.detach_holder.subprocess.Popen", side_effect=_crashing_holder):
+            holder = spawn_detach_holder(
+                os.getpid(),
+                cleanup_paths=(str(scoped_crash),),
+                ready_timeout=0.5,
+            )
+        assert holder is None
+        scoped_crash.unlink(missing_ok=True)
+
+        scoped_crash2, _ = write_scoped_secrets_file("sec-b3", ["GH_TOKEN"], base_dir=tmp_path)
+        with patch("bui.core.runtime.detach_holder.subprocess.Popen", side_effect=_crashing_holder):
+            rc = _run_detached(
+                ["/bin/true"],
+                cleanup_paths=(str(scoped_crash2),),
+                on_cleanup_handoff=lambda: handed_off.append(True),
+            )
+        assert rc == 0
+        assert handed_off == []
+        assert not scoped_crash2.exists()
+        assert primary.read_text(encoding="utf-8") == primary_before
+
+        # 3. Holder stalls without signaling readiness -> terminated/reaped and cleaned up
+        scoped_stall, _ = write_scoped_secrets_file("sec-b3", ["GH_TOKEN"], base_dir=tmp_path)
+        stall_procs: list[subprocess.Popen] = []
+
+        def _stalling_holder(cmd, *args, **kwargs):
+            p = real_popen(
+                [sys.executable, "-c", "import time; time.sleep(10)"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+                pass_fds=kwargs.get("pass_fds", ()),
+            )
+            stall_procs.append(p)
+            return p
+
+        with patch("bui.core.runtime.detach_holder.subprocess.Popen", side_effect=_stalling_holder):
+            holder = spawn_detach_holder(
+                os.getpid(),
+                cleanup_paths=(str(scoped_stall),),
+                ready_timeout=0.2,
+            )
+        assert holder is None
+        assert len(stall_procs) == 1
+        assert stall_procs[0].poll() is not None
+        scoped_stall.unlink(missing_ok=True)
+        assert primary.read_text(encoding="utf-8") == primary_before
+
+    def test_fail_on_unexpected_skip_guard(self, tmp_path):
+        """#207: BUI_FAIL_ON_UNEXPECTED_SKIP=1 fails on unexpected skips, allows host DNS skip."""
+        import shutil
+
+        shutil.copy(REPO_ROOT / "tests" / "conftest.py", tmp_path / "conftest.py")
+        unexpected_test = tmp_path / "test_unexpected.py"
+        unexpected_test.write_text(
+            "import pytest\n"
+            "def test_skip_missing():\n"
+            "    pytest.skip('missing prereq')\n",
+            encoding="utf-8",
+        )
+        allowed_test = tmp_path / "test_allowed.py"
+        allowed_test.write_text(
+            "import pytest\n"
+            "def test_untrusted_with_host_dns_and_https():\n"
+            "    pytest.skip('Set BUI_TEST_HOST_DNS=1 to also test the host resolver and public HTTPS')\n",
+            encoding="utf-8",
+        )
+
+        base_env = dict(os.environ)
+        base_env.pop("BUI_FAIL_ON_UNEXPECTED_SKIP", None)
+        base_env["BUI_TEST_HOST_DNS"] = "0"
+
+        # Without strict flag: skip passes
+        res_default = subprocess.run(
+            [sys.executable, "-m", "pytest", "-q", str(unexpected_test)],
+            cwd=str(tmp_path),
+            env=base_env,
+            capture_output=True,
+            text=True,
+        )
+        assert res_default.returncode == 0
+
+        strict_env = dict(base_env, BUI_FAIL_ON_UNEXPECTED_SKIP="1")
+
+        # With strict flag: unexpected skip fails
+        res_unexpected = subprocess.run(
+            [sys.executable, "-m", "pytest", "-q", str(unexpected_test)],
+            cwd=str(tmp_path),
+            env=strict_env,
+            capture_output=True,
+            text=True,
+        )
+        assert res_unexpected.returncode == 1
+        assert "unexpected skips" in res_unexpected.stdout
+
+        # With strict flag + BUI_TEST_HOST_DNS=0: intentional host DNS skip passes
+        res_allowed = subprocess.run(
+            [sys.executable, "-m", "pytest", "-q", str(allowed_test)],
+            cwd=str(tmp_path),
+            env=strict_env,
+            capture_output=True,
+            text=True,
+        )
+        assert res_allowed.returncode == 0

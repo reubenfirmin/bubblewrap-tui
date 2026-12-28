@@ -177,6 +177,21 @@ def remove_compartment_secret(
     return True
 
 
+def is_scoped_secrets_path(path: str | Path) -> bool:
+    """Return True if ``path`` refers to a temporary ``bui-scoped-secrets-*`` copy."""
+    return Path(path).name.startswith("bui-scoped-secrets-")
+
+
+def cleanup_scoped_secrets_file(path: str | Path | None) -> None:
+    """Unlink a temporary scoped secrets file if present; never touch primary ``secrets.env``."""
+    if not path or not is_scoped_secrets_path(path):
+        return
+    try:
+        Path(path).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def write_scoped_secrets_file(
     compartment_name: str,
     keys: Sequence[str],
@@ -212,7 +227,7 @@ def write_scoped_secrets_file(
     tmp_path = comp_dir / f"bui-scoped-secrets-{os.getpid()}-{uuid.uuid4().hex[:12]}.env"
     try:
         write_file_atomic(tmp_path, _serialize_secrets_env(subset), 0o600)
-    except Exception:
+    except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
     return tmp_path, sorted(subset)

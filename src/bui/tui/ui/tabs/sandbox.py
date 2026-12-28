@@ -181,6 +181,7 @@ class SandboxTab(Vertical):
         yield OptionCard(groups.allow_display, explanation=display_desc)
         yield OptionCard(groups.prefer_wayland)
         yield OptionCard(groups.require_wayland_security_context)
+        yield OptionCard(groups.allow_x11)
 
         gpu_devs, _ = find_gpu_paths()
         gpu_desc = groups.allow_gpu.explanation if gpu_devs else "No /dev/dri detected"

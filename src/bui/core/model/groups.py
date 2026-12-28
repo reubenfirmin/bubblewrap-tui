@@ -24,7 +24,7 @@ from bui.core.model.fields import (
     network_mode, hostname_mode, hostname_hosts, ip_mode, ip_cidrs, expose_ports, host_ports,
     # Desktop fields
     allow_dbus, dbus_raw, allow_display, prefer_wayland, require_wayland_security_context,
-    allow_gpu, allow_audio, allow_speaker, allow_camera, allow_mic,
+    allow_x11, allow_gpu, allow_audio, allow_speaker, allow_camera, allow_mic,
     allow_pipewire_raw, bind_fonts, bind_user_config,
     # Environment fields
     clear_env, custom_hostname,
@@ -85,7 +85,7 @@ __all__ = [
     "ip_mode", "ip_cidrs", "expose_ports", "host_ports",
     # Desktop fields
     "allow_dbus", "dbus_raw", "allow_display", "prefer_wayland",
-    "require_wayland_security_context", "allow_gpu", "allow_audio",
+    "require_wayland_security_context", "allow_x11", "allow_gpu", "allow_audio",
     "allow_speaker", "allow_camera", "allow_mic",
     "allow_pipewire_raw", "bind_fonts", "bind_user_config",
     # Environment / hostname fields

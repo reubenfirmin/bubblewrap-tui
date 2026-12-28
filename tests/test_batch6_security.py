@@ -312,13 +312,13 @@ class TestDnsLanSuffixAndTcp53:
             hosts=["example.com"],
             iptables_path="/sbin/iptables",
         )
-        proxy._run_ipt = lambda is_v6, args: (allowed_calls.append(args) or True)  # type: ignore[method-assign]
+        proxy._run_ipt = lambda is_v6, args, **_kw: (allowed_calls.append(args) or True)  # type: ignore[method-assign]
 
         try:
             # 1. Allowed A query over TCP/53 returns answer and populates BUI_DNS_ALLOW
             c1, s1 = socket.socketpair()
             try:
-                proxy._inflight_sem.acquire()
+                proxy._tcp_inflight_sem.acquire()
                 q_a = _make_dns_query("example.com", txid=0x2222, qtype=1)
                 c1.sendall(struct.pack("!H", len(q_a)) + q_a)
                 proxy.handle_tcp_client(s1)
@@ -332,7 +332,7 @@ class TestDnsLanSuffixAndTcp53:
             # 2. TXT query to allowed domain is NOT blocked (no QTYPE restriction)
             c2, s2 = socket.socketpair()
             try:
-                proxy._inflight_sem.acquire()
+                proxy._tcp_inflight_sem.acquire()
                 q_txt = _make_dns_query("example.com", txid=0x3333, qtype=16)
                 c2.sendall(struct.pack("!H", len(q_txt)) + q_txt)
                 proxy.handle_tcp_client(s2)
@@ -346,7 +346,7 @@ class TestDnsLanSuffixAndTcp53:
             # 3. Blocked LAN suffix over TCP/53 returns NXDOMAIN without touching upstream
             c3, s3 = socket.socketpair()
             try:
-                proxy._inflight_sem.acquire()
+                proxy._tcp_inflight_sem.acquire()
                 q_lan = _make_dns_query("1.1.168.192.in-addr.arpa", txid=0x4444, qtype=12)
                 c3.sendall(struct.pack("!H", len(q_lan)) + q_lan)
                 proxy.handle_tcp_client(s3)

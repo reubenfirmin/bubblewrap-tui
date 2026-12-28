@@ -84,7 +84,14 @@ def apply_compartment_to_config(
 
     for bd in compartment.bound_dirs:
         config.bound_dirs.append(
-            BoundDirectory(path=bd.path, readonly=bd.readonly, device=bd.device)
+            BoundDirectory(
+                path=bd.path,
+                readonly=bd.readonly,
+                device=bd.device,
+                dest=bd.dest,
+                empty_tmpfs=bd.empty_tmpfs,
+                layer_after_overlays=bd.layer_after_overlays,
+            )
         )
 
     for key, value in compartment.env_vars.items():

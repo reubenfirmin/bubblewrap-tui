@@ -92,6 +92,72 @@ class TestStrictProfileAndRuntimeValidation:
             assert exc.value.code == 1
         mock_exec.assert_not_called()
 
+    def test_nested_compartment_mount_validation_rejects_bad_types_and_combos(self, tmp_path, untrusted_config):
+        import json
+
+        from bui.core.compartments.model import Compartment, CompartmentValidationError
+
+        proj = tmp_path / "proj"
+        proj.mkdir()
+        comp_root = tmp_path / "compartments"
+        comp = create_compartment("mounts", policy="untrusted", base_dir=comp_root)
+        meta_path = comp.get_metadata_path(comp_root)
+
+        # String "false" for device on a read-only mount must fail closed (never emit --dev-bind)
+        for bad_entry in (
+            {"path": str(proj), "readonly": True, "device": "false"},
+            {"path": str(proj), "readonly": "false", "device": False},
+            {"path": str(proj), "readonly": False, "device": 1},
+            {"path": str(proj), "readonly": True, "device": True},
+        ):
+            data = json.loads(meta_path.read_text(encoding="utf-8"))
+            data["bound_dirs"] = [bad_entry]
+            meta_path.write_text(json.dumps(data), encoding="utf-8")
+
+            with pytest.raises(CompartmentValidationError):
+                load_compartment("mounts", base_dir=comp_root)
+
+            with patch("bui.core.launch.load_profile", return_value=untrusted_config), \
+                 patch("bui.core.launch.execute_sandbox") as mock_exec:
+                with pytest.raises(SystemExit) as exc:
+                    launch.run_compartment_command("mounts", ["true"], base_dir=comp_root, bind_cwd=False)
+                assert exc.value.code == 1
+            mock_exec.assert_not_called()
+
+        # Profile deserialization and Profile.load also reject incompatible device+readonly
+        base = build_starter_profiles()["browser"]
+        bad_profile = {**base, "bound_dirs": [{"path": str(proj), "readonly": True, "device": True}]}
+        with pytest.raises(ProfileValidationError, match="device=True"):
+            deserialize(SandboxConfig, bad_profile, command=["true"])
+        profile_path = tmp_path / "bad_profile.json"
+        import json as _json
+        profile_path.write_text(_json.dumps(bad_profile), encoding="utf-8")
+        with pytest.raises(ProfileValidationError, match="device=True"):
+            Profile(profile_path).load(["true"])
+
+        # Direct mutation after load is caught by validate_config before serialization
+        mutated = SandboxConfig(command=["true"], bound_dirs=[BoundDirectory(path=proj, readonly=True)])
+        mutated.bound_dirs[0].device = "false"  # type: ignore[assignment]
+        with pytest.raises(ProfileValidationError, match="must be a boolean"):
+            validate_config(mutated)
+
+        # Valid read-only mount stays --ro-bind through load -> merge -> validate -> serialize
+        valid_data = json.loads(meta_path.read_text(encoding="utf-8"))
+        valid_data["bound_dirs"] = [{"path": str(proj), "readonly": True, "device": False}]
+        meta_path.write_text(json.dumps(valid_data), encoding="utf-8")
+        captured = {}
+        with patch("bui.core.launch.load_profile", return_value=untrusted_config), \
+             patch("bui.core.launch.execute_sandbox", side_effect=lambda cfg, *a, **k: captured.setdefault("cfg", cfg)):
+            launch.run_compartment_command("mounts", ["true"], base_dir=comp_root, bind_cwd=False)
+        cmd = captured["cfg"].build_command()
+        assert "--ro-bind" in cmd and str(proj) in cmd
+        assert "--dev-bind" not in cmd
+
+        # Valid device mount (readonly=False, device=True) emits --dev-bind
+        dev_bd = BoundDirectory(path=Path("/dev/null"), readonly=False, device=True)
+        assert dev_bd.to_args() == ["--dev-bind", "/dev/null", "/dev/null"]
+        assert Compartment.from_dict({"name": "ok", "bound_dirs": [{"path": "/dev/null", "readonly": False, "device": True}]}).bound_dirs[0].device is True
+
     def test_cgroup_path_confined_strictly_under_cgroup_root(self, tmp_path):
         fake_cg_root = tmp_path / "sys_fs_cgroup"
         fake_cg_root.mkdir()

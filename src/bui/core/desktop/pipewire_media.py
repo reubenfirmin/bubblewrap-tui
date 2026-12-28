@@ -44,7 +44,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from bui.core.compartments.model import validate_compartment_name
+from bui.core.compartments.model import validate_compartment_name, validate_media_id
 from bui.core.detection import RuntimeDirError, format_package_install_hint, get_runtime_dir
 from bui.core.fileutils import write_file_atomic
 from bui.core.paths import get_xdg_config_home, get_xdg_data_home
@@ -53,7 +53,7 @@ log = logging.getLogger(__name__)
 
 MEDIA_CLASSES: tuple[str, ...] = ("speaker", "camera", "mic")
 BUI_MEDIA_METADATA_NAME = "bui-media"
-BUI_MEDIA_POLICY_VERSION = "1"
+BUI_MEDIA_POLICY_VERSION = "2"
 BUI_MEDIA_VERSION_KEY = "bui.media.policy.version"
 WIREPLUMBER_CONF_NAME = "50-bui-media.conf"
 WIREPLUMBER_SCRIPT_REL = Path("client") / "bui-media-access.lua"
@@ -69,6 +69,10 @@ _WP_VERSION_RE = re.compile(r"libwireplumber\s+(\d+)\.(\d+)(?:\.(\d+))?")
 
 class PipeWireMediaError(Exception):
     """Raised when mediated PipeWire media setup or control fails."""
+
+
+class MediaReadError(PipeWireMediaError):
+    """Raised when live ``bui-media`` PipeWire metadata cannot be read (#209)."""
 
 
 @dataclass
@@ -138,6 +142,7 @@ class MediaPolicyStatus:
     policy_files_installed: bool = False
     policy_active: bool = False
     policy_version: str | None = None
+    read_error: str | None = None
 
     @property
     def wireplumber_supported(self) -> bool:
@@ -183,7 +188,14 @@ class MediaPolicyStatus:
             return f"WirePlumber >= {min_str} required for mediated media controls (detected: {ver_str})"
         if not self.policy_files_installed:
             return "WirePlumber bui media policy not installed (run `bui media setup`)"
+        if self.read_error:
+            return f"Failed to read WirePlumber bui-media state: {self.read_error}"
         if not self.policy_active:
+            if self.policy_version is not None and self.policy_version != BUI_MEDIA_POLICY_VERSION:
+                return (
+                    f"Outdated WirePlumber bui media policy active (version {self.policy_version}, "
+                    f"requires {BUI_MEDIA_POLICY_VERSION}; run `bui media setup` to upgrade and reload wireplumber)"
+                )
             return "WirePlumber bui media policy installed but not loaded (run `bui media setup` to reload wireplumber)"
         return "Active"
 
@@ -203,6 +215,7 @@ class MediaPolicyStatus:
             "policy_files_installed": self.policy_files_installed,
             "policy_active": self.policy_active,
             "policy_version": self.policy_version,
+            "read_error": self.read_error,
         }
 
 
@@ -372,11 +385,15 @@ local function obj_prop (obj, key)
   return nil
 end
 
-local function client_app_id (client)
+local function is_bui_client (client)
   if client == nil then
-    return nil
+    return false
   end
-  if obj_prop (client, "pipewire.sec.engine") ~= "bui" then
+  return obj_prop (client, "pipewire.sec.engine") == "bui"
+end
+
+local function client_app_id (client)
+  if not is_bui_client (client) then
     return nil
   end
   return obj_prop (client, "pipewire.sec.app-id")
@@ -448,21 +465,26 @@ end
 local function is_raw_link_allowed (out_node, in_node)
   local out_client = out_node and find_client_by_id (out_node.properties["client.id"]) or nil
   local in_client = in_node and find_client_by_id (in_node.properties["client.id"]) or nil
+  local out_is_bui = is_bui_client (out_client)
+  local in_is_bui = is_bui_client (in_client)
   local out_app = client_app_id (out_client)
   local in_app = client_app_id (in_client)
 
   -- Ignore links unrelated to bui clients
-  if out_app == nil and in_app == nil then
+  if not out_is_bui and not in_is_bui then
     return true
   end
 
-  -- Never allow cross-compartment links between two bui clients
-  if out_app ~= nil and in_app ~= nil then
+  -- Never allow intra- or cross-compartment links between two bui clients
+  if out_is_bui and in_is_bui then
     return false
   end
 
-  if out_app ~= nil then
-    -- bui client is outputting (playback) -> peer must be an allowed speaker sink
+  if out_is_bui then
+    -- bui client is outputting (playback) -> must be a Stream/Output/Audio to an allowed host sink
+    if out_app == nil then
+      return false
+    end
     local omc = out_node.properties["media.class"] or ""
     local imc = in_node and (in_node.properties["media.class"] or "") or ""
     local is_audio = (omc == "Stream/Output/Audio")
@@ -471,7 +493,10 @@ local function is_raw_link_allowed (out_node, in_node)
         and is_allowed (out_app, "speaker")
         and (is_speaker_class (imc) or imc == "Audio/Duplex")
   else
-    -- bui client is receiving (capture) -> peer must be an allowed mic or camera source
+    -- bui client is receiving (capture) -> must be a Stream/Input/* from an allowed host source
+    if in_app == nil then
+      return false
+    end
     local imc = in_node.properties["media.class"] or ""
     local omc = out_node and (out_node.properties["media.class"] or "") or ""
     if cutils.parseBool (in_node.properties["stream.capture.sink"])
@@ -486,6 +511,32 @@ local function is_raw_link_allowed (out_node, in_node)
     return false
   end
 end
+
+-- Immediately destroy non-Stream nodes (e.g. fake Audio/Sink or Audio/Source)
+-- created by a bui client via client-node (#209).
+nodes_om:connect ("object-added", function (_, node)
+  local cid = obj_prop (node, "client.id")
+  local client = find_client_by_id (cid)
+  if not is_bui_client (client) then
+    return
+  end
+  local mc = obj_prop (node, "media.class") or ""
+  if mc ~= "" and not mc:match ("^Stream/") then
+    log:warning (node, "Destroying disallowed non-stream node created by bui client: " .. tostring (mc))
+    node:request_destroy ()
+  end
+end)
+
+-- Immediately sever any disallowed link as soon as it appears in the graph (#209).
+links_om:connect ("object-added", function (_, link)
+  local lp = link.properties
+  local out_node = find_node_by_id (lp["link.output.node"])
+  local in_node = find_node_by_id (lp["link.input.node"])
+  if not is_raw_link_allowed (out_node, in_node) then
+    log:info (link, "Severing disallowed bui media link on object-added")
+    link:request_destroy ()
+  end
+end)
 
 local function sever_disallowed_links ()
   for link in links_om:iterate () do
@@ -531,17 +582,17 @@ local function sever_disallowed_links ()
 end
 
 -- 1. Strict ALLOWLIST PermissionManager: default Perm.NONE on everything;
---    explicitly allow only Core, client-node/adapter factories, own client/nodes,
---    read-only default/settings metadata, and toggled media classes/ports.
+--    explicitly allow only Core, client-node factory (no adapter/link-factory),
+--    own client/nodes, read-only default/settings metadata, and toggled media classes/ports.
 bui_pm = PermissionManager ()
 bui_pm:set_default_permissions (Perm.NONE)
 bui_pm:set_core_permissions (Perm.RX)
 
--- Factories: allow ONLY client-node and adapter (blocks link-factory, metadata, spa-device-factory, etc.)
+-- Factories: allow ONLY client-node (blocks adapter, link-factory, metadata, spa-device-factory, etc.)
 bui_pm:add_interest_match_simple (Perm.RX,
   Interest {{
     type = "factory",
-    Constraint {{ "factory.name", "c", "client-node", "adapter" }},
+    Constraint {{ "factory.name", "=", "client-node" }},
   }}
 )
 
@@ -564,13 +615,16 @@ bui_pm:add_interest_match_simple (Perm.R,
   }}
 )
 
--- Nodes (single non-overlapping callback): own nodes + explicitly toggled media classes only
+-- Nodes (single non-overlapping callback): own nodes + explicitly toggled host media classes only
 bui_pm:add_interest_match (
   function (_, client, object)
     local cid = tostring (client["bound-id"])
     local oid = obj_prop (object, "client.id")
     if cid == oid then
       return Perm.ALL
+    end
+    if is_bui_client (find_client_by_id (oid)) then
+      return Perm.NONE
     end
     local app_id = client_app_id (client)
     local mc = obj_prop (object, "media.class") or ""
@@ -589,7 +643,7 @@ bui_pm:add_interest_match (
 )
 
 -- Ports (single non-overlapping callback): unconditionally deny .monitor ports;
--- allow only ports of own nodes or allowed direction on toggled media nodes.
+-- allow only ports of own nodes or allowed direction on toggled host media nodes.
 bui_pm:add_interest_match (
   function (_, client, object)
     if cutils.parseBool (obj_prop (object, "port.monitor")) then
@@ -600,8 +654,12 @@ bui_pm:add_interest_match (
       return Perm.NONE
     end
     local cid = tostring (client["bound-id"])
-    if obj_prop (owner, "client.id") == cid then
+    local oid = obj_prop (owner, "client.id")
+    if oid == cid then
       return Perm.ALL
+    end
+    if is_bui_client (find_client_by_id (oid)) then
+      return Perm.NONE
     end
     local app_id = client_app_id (client)
     local mc = obj_prop (owner, "media.class") or ""
@@ -644,9 +702,50 @@ SimpleEventHook {{
   end,
 }}:register ()
 
--- 3. Linking guard: enforce policy on WirePlumber auto-linking, block sink-monitor
---    capture even if a client sets stream.capture.sink=true, and immediately sever
---    active links when a toggle is turned OFF (including node.dont-reconnect streams).
+-- 2b. Default-node guard: exclude all nodes owned by bui clients so sandboxed
+--     client-node sinks/sources can never hijack default.audio.sink / default.audio.source (#209).
+SimpleEventHook {{
+  name = "default-nodes/bui-exclude-sandbox-nodes",
+  before = {{
+    "default-nodes/find-selected-default-node",
+    "default-nodes/find-stored-default-node",
+    "default-nodes/find-best-default-node",
+  }},
+  interests = {{
+    EventInterest {{
+      Constraint {{ "event.type", "=", "select-default-node" }},
+    }},
+  }},
+  execute = function (event)
+    local available_nodes = event:get_data ("available-nodes")
+    local parsed = available_nodes and available_nodes:parse ()
+    if not parsed then
+      return
+    end
+    local source = event:get_source ()
+    local src_clients_om = source:call ("get-object-manager", "client")
+    local filtered = {{}}
+    local removed = false
+    for _, node_props in ipairs (parsed) do
+      local cid = node_props["client.id"]
+      local client = (cid and src_clients_om and src_clients_om:lookup {{
+        Constraint {{ "bound-id", "=", tonumber (cid), type = "gobject" }},
+      }}) or find_client_by_id (cid)
+      if is_bui_client (client) then
+        removed = true
+      else
+        table.insert (filtered, Json.Object (node_props))
+      end
+    end
+    if removed then
+      event:set_data ("available-nodes", Json.Array (filtered))
+    end
+  end,
+}}:register ()
+
+-- 3. Linking guard: enforce policy on WirePlumber auto-linking (both initiator AND
+--    target clients), block sink-monitor capture even if stream.capture.sink=true,
+--    and immediately sever active links when toggled OFF (#209).
 SimpleEventHook {{
   name = "linking/bui-media-guard",
   before = "linking/prepare-link",
@@ -667,25 +766,31 @@ SimpleEventHook {{
   execute = function (event)
     local source, _, si, si_props, si_flags, target =
         lutils:unwrap_select_target_event (event)
-    local node = si:get_associated_proxy ("node")
-    if not node then
-      return
-    end
-    local cid = node.properties["client.id"]
-    if not cid then
-      return
-    end
     local src_clients_om = source:call ("get-object-manager", "client")
-    local client = src_clients_om and src_clients_om:lookup {{
-      Constraint {{ "bound-id", "=", tonumber (cid), type = "gobject" }},
-    }} or find_client_by_id (cid)
-    if not client or client:get_property ("pipewire.sec.engine") ~= "bui" then
+    local function lookup_client (cid)
+      if not cid then
+        return nil
+      end
+      return (src_clients_om and src_clients_om:lookup {{
+        Constraint {{ "bound-id", "=", tonumber (cid), type = "gobject" }},
+      }}) or find_client_by_id (cid)
+    end
+
+    local node = si:get_associated_proxy ("node")
+    local si_client = node and lookup_client (node.properties["client.id"]) or nil
+    local si_is_bui = is_bui_client (si_client)
+
+    local target_node = target and target:get_associated_proxy ("node") or nil
+    local target_client = target_node and lookup_client (target_node.properties["client.id"]) or nil
+    local target_is_bui = is_bui_client (target_client)
+
+    if not si_is_bui and not target_is_bui then
       return
     end
 
-    local app_id = client:get_property ("pipewire.sec.app-id")
     local allowed = false
-    if target ~= nil then
+    if not target_is_bui and si_is_bui and target ~= nil then
+      local app_id = client_app_id (si_client)
       allowed = is_stream_target_allowed (
         app_id,
         si_props["item.node.direction"],
@@ -728,21 +833,41 @@ SimpleEventHook {{
   end,
 }}:register ()
 
--- 5. Export volatile bui-media metadata object and readiness version marker
+-- 5. Export volatile bui-media metadata object and publish readiness version
+--    ONLY after BOTH bui_meta and bui_pm activate successfully (#209).
+local meta_obj = nil
+local meta_ready = false
+local pm_ready = false
+local policy_failed = false
+
+local function publish_readiness ()
+  if meta_obj == nil then
+    return
+  end
+  if meta_ready and pm_ready and not policy_failed then
+    meta_obj:set (0, VERSION_KEY, "Spa:String", POLICY_VERSION)
+  else
+    meta_obj:set (0, VERSION_KEY, nil, nil)
+  end
+end
+
 bui_meta = ImplMetadata (METADATA_NAME)
 bui_meta:activate (Features.ALL, function (m, e)
   if e then
+    policy_failed = true
+    meta_ready = false
     log:warning ("failed to activate bui-media metadata: " .. tostring (e))
     return
   end
-  m:set (0, VERSION_KEY, "Spa:String", POLICY_VERSION)
+  meta_obj = m
+  meta_ready = true
   m:connect ("changed", function (_, subject, key, _, value)
     if subject ~= 0 then
       return
     end
     if key == nil then
       policy_state = {{}}
-      m:set (0, VERSION_KEY, "Spa:String", POLICY_VERSION)
+      publish_readiness ()
     elseif key ~= VERSION_KEY then
       if value == nil or value == "" then
         policy_state[key] = nil
@@ -753,12 +878,19 @@ bui_meta:activate (Features.ALL, function (m, e)
     bui_pm:update_permissions ()
     sever_disallowed_links ()
   end)
+  publish_readiness ()
 end)
 
 bui_pm:activate (Features.ALL, function (_, e)
   if e then
+    policy_failed = true
+    pm_ready = false
     log:warning ("failed to activate bui media permission manager: " .. tostring (e))
+    publish_readiness ()
+    return
   end
+  pm_ready = true
+  publish_readiness ()
 end)
 """
 
@@ -786,10 +918,16 @@ def parse_media_metadata_output(output: str) -> MediaState:
     return state
 
 
-def read_media_state(*, timeout: float = 2.0) -> MediaState:
-    """Query live ``bui-media`` PipeWire metadata. Returns empty all-OFF state if unavailable."""
+def read_media_state(*, timeout: float = 2.0, raise_on_error: bool = False) -> MediaState:
+    """Query live ``bui-media`` PipeWire metadata.
+
+    When ``raise_on_error=True``, raises :class:`MediaReadError` instead of
+    returning a fake empty all-OFF ``MediaState`` (#209).
+    """
     pw_meta = find_pw_metadata()
     if not pw_meta:
+        if raise_on_error:
+            raise MediaReadError("pw-metadata not found")
         return MediaState()
     try:
         res = subprocess.run(
@@ -799,9 +937,16 @@ def read_media_state(*, timeout: float = 2.0) -> MediaState:
             timeout=timeout,
             check=False,
         )
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError) as e:
+        if raise_on_error:
+            raise MediaReadError(f"Failed to query pw-metadata: {e}") from e
         return MediaState()
     if res.returncode != 0:
+        if raise_on_error:
+            detail = (res.stderr or res.stdout).strip()
+            raise MediaReadError(
+                f"pw-metadata exited {res.returncode}" + (f": {detail}" if detail else "")
+            )
         return MediaState()
     return parse_media_metadata_output(res.stdout)
 
@@ -825,10 +970,15 @@ def check_media_policy_status(
 
     policy_version: str | None = None
     policy_active = False
+    read_error: str | None = None
     if pw_sock is not None and pw_meta is not None:
-        state = read_media_state()
-        policy_version = state.policy_version
-        policy_active = policy_version == BUI_MEDIA_POLICY_VERSION
+        try:
+            state = read_media_state(raise_on_error=True)
+            policy_version = state.policy_version
+            policy_active = policy_version == BUI_MEDIA_POLICY_VERSION
+        except MediaReadError as e:
+            read_error = str(e)
+            policy_active = False
 
     return MediaPolicyStatus(
         pipewire_available=pw_sock is not None,
@@ -839,24 +989,19 @@ def check_media_policy_status(
         policy_files_installed=files_installed,
         policy_active=policy_active,
         policy_version=policy_version,
+        read_error=read_error,
     )
 
 
-def set_media_permission(
-    scope: str,
+def _write_and_verify_media_key(
+    meta_key: str,
+    *,
     media_class: str,
     enabled: bool,
-    *,
+    is_global: bool,
+    scope_id: str,
     timeout: float = 2.0,
 ) -> MediaState:
-    """Update a live global or per-compartment media permission in PipeWire ``bui-media``."""
-    _validate_media_class(media_class)
-    if scope == "global":
-        meta_key = f"global:{media_class}"
-    else:
-        validate_compartment_name(scope)
-        meta_key = f"comp:{scope}:{media_class}"
-
     status = check_media_policy_status()
     if not status.ready:
         raise PipeWireMediaError(status.reason)
@@ -887,7 +1032,105 @@ def set_media_permission(
         raise PipeWireMediaError(
             f"pw-metadata failed (exit {res.returncode})" + (f": {detail}" if detail else "")
         )
-    return read_media_state(timeout=timeout)
+
+    new_state = read_media_state(timeout=timeout, raise_on_error=True)
+    if new_state.policy_version != BUI_MEDIA_POLICY_VERSION:
+        raise PipeWireMediaError(
+            "WirePlumber bui media policy became inactive during permission update"
+        )
+    actual = (
+        new_state.global_perms.get(media_class)
+        if is_global
+        else new_state.compartment_perms(scope_id).get(media_class)
+    )
+    if actual != bool(enabled):
+        raise PipeWireMediaError(
+            f"PipeWire metadata readback mismatch for {meta_key}: "
+            f"expected {'1' if enabled else '0'}, got {'1' if actual else '0'}"
+        )
+    return new_state
+
+
+def set_global_media_permission(
+    media_class: str,
+    enabled: bool,
+    *,
+    timeout: float = 2.0,
+) -> MediaState:
+    """Update a Global Master media permission in PipeWire ``bui-media`` and verify readback."""
+    _validate_media_class(media_class)
+    return _write_and_verify_media_key(
+        f"global:{media_class}",
+        media_class=media_class,
+        enabled=enabled,
+        is_global=True,
+        scope_id="global",
+        timeout=timeout,
+    )
+
+
+def set_compartment_media_permission(
+    media_id: str,
+    media_class: str,
+    enabled: bool,
+    *,
+    timeout: float = 2.0,
+) -> MediaState:
+    """Update a compartment media permission keyed by ``media_id`` (even if named ``'global'``)."""
+    _validate_media_class(media_class)
+    validate_media_id(media_id)
+    return _write_and_verify_media_key(
+        f"comp:{media_id}:{media_class}",
+        media_class=media_class,
+        enabled=enabled,
+        is_global=False,
+        scope_id=media_id,
+        timeout=timeout,
+    )
+
+
+def clear_compartment_media_permissions(
+    media_id: str,
+    *,
+    timeout: float = 2.0,
+) -> None:
+    """Revoke/clear all volatile ``comp:<media_id>:*`` grants from ``bui-media`` on destroy."""
+    validate_media_id(media_id)
+    pw_meta = find_pw_metadata()
+    if not pw_meta:
+        return
+    for mclass in MEDIA_CLASSES:
+        key = f"comp:{media_id}:{mclass}"
+        try:
+            subprocess.run(
+                [pw_meta, "-d", "-n", BUI_MEDIA_METADATA_NAME, "0", key],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
+def set_media_permission(
+    scope: str,
+    media_class: str,
+    enabled: bool,
+    *,
+    is_global: bool | None = None,
+    timeout: float = 2.0,
+) -> MediaState:
+    """Update a live global or per-compartment media permission in PipeWire ``bui-media``.
+
+    Prefer :func:`set_global_media_permission` or :func:`set_compartment_media_permission`
+    (or pass ``is_global=False``) so a compartment literally named ``'global'`` can
+    never collide with the global master switch (#209).
+    """
+    target_global = (scope == "global") if is_global is None else bool(is_global)
+    if target_global:
+        return set_global_media_permission(media_class, enabled, timeout=timeout)
+    return set_compartment_media_permission(scope, media_class, enabled, timeout=timeout)
 
 
 def seed_compartment_media_defaults(
@@ -899,8 +1142,11 @@ def seed_compartment_media_defaults(
     """Seed explicitly-enabled profile media defaults into ``bui-media`` if unset."""
     if not defaults.any_enabled():
         return
-    validate_compartment_name(compartment)
-    current = read_media_state(timeout=timeout)
+    validate_media_id(compartment)
+    try:
+        current = read_media_state(timeout=timeout, raise_on_error=True)
+    except MediaReadError:
+        return
     if current.policy_version != BUI_MEDIA_POLICY_VERSION:
         return
     # Only seed when this compartment has no explicit runtime entry yet so
@@ -1065,6 +1311,7 @@ class PipeWireMediaSession:
     process: subprocess.Popen[bytes]
     app_id: str
     instance_id: str
+    pid_starttime: int | None = None
     _handed_over: bool = False
 
     @classmethod
@@ -1184,6 +1431,8 @@ class PipeWireMediaSession:
                 proc.wait()
             raise PipeWireMediaError(f"PipeWire SecurityContext socket unavailable: {e}") from e
 
+        from bui.core.runtime.registry import read_pid_starttime
+
         sandbox_dest = str(runtime_dir / "pipewire-0")
         return cls(
             socket_path=sock_path,
@@ -1191,6 +1440,7 @@ class PipeWireMediaSession:
             process=proc,
             app_id=app_id,
             instance_id=instance_id,
+            pid_starttime=read_pid_starttime(proc.pid),
         )
 
     def detach_handover(self) -> int | None:
@@ -1239,11 +1489,13 @@ __all__ = [
     "WIREPLUMBER_SCRIPT_REL",
     "MediaPermissions",
     "MediaPolicyStatus",
+    "MediaReadError",
     "MediaState",
     "PipeWireMediaError",
     "PipeWireMediaSession",
     "check_media_policy_status",
     "check_wireplumber_access_scripts",
+    "clear_compartment_media_permissions",
     "detect_pipewire_socket",
     "detect_wireplumber_version",
     "find_alsa_paths",
@@ -1256,5 +1508,7 @@ __all__ = [
     "render_wireplumber_conf",
     "render_wireplumber_lua_script",
     "seed_compartment_media_defaults",
+    "set_compartment_media_permission",
+    "set_global_media_permission",
     "set_media_permission",
 ]

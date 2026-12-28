@@ -296,13 +296,20 @@ def format_network_summary(
         )
 
     if net_statuses:
+        from bui.core.net.control import is_status_partially_cut
+
         cut_count = sum(1 for _, st in net_statuses if bool(st.get("cut")))
+        partial_inst_statuses = [
+            st for _, st in net_statuses if is_status_partially_cut(st)
+        ]
+        partial_inst_count = len(partial_inst_statuses)
+        any_unresolved = any(bool(st.get("policy_unresolved")) for _, st in net_statuses)
         online_snaps = [
             s for s in snapshots if getattr(s.instance, "network_mode", "filter") != "offline"
         ]
         total_online = max(len(online_snaps), len(net_statuses))
         all_cut = total_online > 0 and cut_count == total_online
-        partial_cut = 0 < cut_count < total_online
+        partial_cut = (not all_cut) and (cut_count > 0 or partial_inst_count > 0)
 
         first_st = net_statuses[0][1]
         fw = first_st.get("firewall", {})
@@ -331,9 +338,20 @@ def format_network_summary(
         if all_cut:
             text.append("⛔ NETWORK CUT", style="bold #EF4444")
         elif partial_cut:
-            text.append(f"⚠ PARTIAL CUT ({cut_count}/{total_online})", style="bold #F59E0B")
+            if total_online == 1 and partial_inst_count == 1:
+                fams = partial_inst_statuses[0].get("cut_families") or {}
+                fam_desc = ", ".join(f"{k}={v}" for k, v in sorted(fams.items()))
+                label = f"⚠ PARTIAL CUT ({fam_desc})" if fam_desc else "⚠ PARTIAL CUT"
+            else:
+                affected = cut_count + partial_inst_count
+                label = f"⚠ PARTIAL CUT ({affected}/{total_online})"
+            text.append(label, style="bold #F59E0B")
+        elif any_unresolved:
+            text.append("⚠ POLICY UNRESOLVED", style="bold #F59E0B")
         else:
             text.append("● NETWORK ACTIVE", style="bold #22C55E")
+        if any_unresolved and (all_cut or partial_cut):
+            text.append(" [POLICY UNRESOLVED]", style="bold #F59E0B")
         text.append(
             f"   |   DNS Filter: {dns_desc}   |   IP/CIDR Filter: {ip_desc}"
             f"   |   Ports: {listening_count} listening, {exposed_count} exposed"

@@ -20,6 +20,7 @@ from bui.core.model.fields import (
     allow_mic,
     allow_pipewire_raw,
     allow_speaker,
+    allow_x11,
     bind_fonts,
     bind_user_config,
     dbus_raw,
@@ -502,6 +503,7 @@ class DesktopConfig(SectionBase):
         allow_display,
         prefer_wayland,
         require_wayland_security_context,
+        allow_x11,
         allow_gpu,
         allow_audio,
         allow_speaker,
@@ -517,6 +519,7 @@ class DesktopConfig(SectionBase):
     allow_display: bool = False
     prefer_wayland: bool = True
     require_wayland_security_context: bool = False
+    allow_x11: bool = False
     allow_gpu: bool = False
     allow_audio: bool = False
     allow_speaker: bool = False

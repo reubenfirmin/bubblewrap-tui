@@ -348,3 +348,68 @@ class TestBuiNetPortCli:
         assert "removed from compartment" in out2
         comp_after = load_compartment("agents", base_dir=comp_root)
         assert comp_after.network.expose_ports == []
+
+    def test_cut_blocks_dial_and_forwarder_suspends_and_checks_pid_starttime(self, live_control_env):
+        """Regression (#192): cut rejects port.dial, forwarder closes listeners/relays, PID reuse exits."""
+        import asyncio
+
+        from bui.core.net.port_forwarder import HostPortForwarderServer, _read_pid_starttime
+
+        rdir = live_control_env["running_dir"]
+        inst = live_control_env["instance"]
+        ctrl = live_control_env["ctrl"]
+        echo_port = live_control_env["echo_port"]
+        net_sock = live_control_env["net_sock"]
+        host_port = _free_tcp_port()
+
+        # Expose live forward and verify it works while open
+        expose_instance_port(inst, echo_port, host_port=host_port, running_dir=rdir)
+        with socket.create_connection(("127.0.0.1", host_port), timeout=1.0) as s:
+            s.sendall(b"before-cut")
+            assert s.recv(1024) == b"echo:before-cut"
+
+        # Cut network -> control_server rejects direct port.dial immediately
+        ctrl.cut = True
+        with pytest.raises(NetControlError, match="cut"):
+            NetControlClient(net_sock).dial_port(echo_port, addr="127.0.0.1")
+
+        # Forwarder watch loop detects cut and suspends listener
+        deadline = time.monotonic() + 2.0
+        suspended = False
+        while time.monotonic() < deadline:
+            fwds = list_instance_forwards(inst, running_dir=rdir)
+            if fwds and fwds[0].get("suspended") is True:
+                suspended = True
+                break
+            time.sleep(0.05)
+        assert suspended is True
+        with pytest.raises(OSError):
+            socket.create_connection(("127.0.0.1", host_port), timeout=0.3)
+
+        # Restore network -> listener rebinds automatically
+        ctrl.cut = False
+        deadline = time.monotonic() + 2.0
+        resumed = False
+        while time.monotonic() < deadline:
+            fwds = list_instance_forwards(inst, running_dir=rdir)
+            if fwds and fwds[0].get("suspended") is False:
+                resumed = True
+                break
+            time.sleep(0.05)
+        assert resumed is True
+        with socket.create_connection(("127.0.0.1", host_port), timeout=1.0) as s:
+            s.sendall(b"after-restore")
+            assert s.recv(1024) == b"echo:after-restore"
+
+        # Mismatched watch_pid_starttime causes HostPortForwarderServer to exit immediately
+        real_start = _read_pid_starttime(live_control_env["stopper"].pid)
+        assert real_start is not None
+        mismatch_sock = rdir / "mismatch.fwd.sock"
+        srv = HostPortForwarderServer(
+            control_socket=mismatch_sock,
+            net_socket=net_sock,
+            watch_pid=live_control_env["stopper"].pid,
+            watch_pid_starttime=real_start + 99999,
+            exit_when_empty=False,
+        )
+        asyncio.run(asyncio.wait_for(srv.serve(), timeout=2.0))

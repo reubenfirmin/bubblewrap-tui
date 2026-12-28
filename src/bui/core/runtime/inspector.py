@@ -431,11 +431,22 @@ def _resolve_instance_cgroup(
 
 
 def _resolve_freeze_cgroup(cgroup_dir: Path) -> Path:
-    """Return the delegated ``payload`` child cgroup if present and non-symlink, else ``cgroup_dir`` (#192)."""
+    """Return the delegated ``payload`` child cgroup only if populated and non-symlink (#192)."""
     payload = cgroup_dir / "payload"
     freeze_file = payload / "cgroup.freeze"
-    if not payload.is_symlink() and payload.is_dir() and not freeze_file.is_symlink() and freeze_file.exists():
-        return payload
+    procs_file = payload / "cgroup.procs"
+    if (
+        not payload.is_symlink()
+        and payload.is_dir()
+        and not freeze_file.is_symlink()
+        and freeze_file.exists()
+    ):
+        try:
+            if procs_file.exists() and not procs_file.is_symlink():
+                if any(tok.strip().isdigit() for tok in procs_file.read_text().split()):
+                    return payload
+        except OSError:
+            pass
     return cgroup_dir
 
 
@@ -583,12 +594,22 @@ def inspect_instance(
             total_ticks = sum(p.cpu_ticks for p in processes)
             cpu_usage_usec = int(total_ticks * 1_000_000 / clk_tck)
 
-    if frozen is True:
+    inner_procs = [p for p in processes if p.in_inner_pidns]
+    tracked_paused = False
+    if instance.paused_mode == "sigstop" and instance.paused_pids:
+        tracked_set = {int(e["pid"]) for e in instance.paused_pids if e.get("pid") is not None}
+        tracked_live = [p for p in processes if p.pid in tracked_set]
+        if tracked_live and all(p.state in ("T", "t") for p in tracked_live):
+            tracked_paused = True
+
+    if frozen is True or tracked_paused:
+        status = "paused"
+    elif inner_procs and all(p.state in ("T", "t") for p in inner_procs):
+        status = "paused"
+    elif processes and all(p.state in ("T", "t") for p in processes):
         status = "paused"
     elif frozen is False:
         status = "running"
-    elif processes and all(p.state == "T" for p in processes):
-        status = "paused"
     else:
         status = "running"
 

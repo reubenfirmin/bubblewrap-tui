@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import io
 import os
 import pty
@@ -267,7 +268,15 @@ def _run_with_pty(
                 pass
 
     if on_spawn is not None:
-        on_spawn(pid)
+        try:
+            on_spawn(pid)
+        except BaseException:
+            cleanup_child()
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
 
     tty_fd = _controlling_tty_fd()
     old_winch = None
@@ -365,12 +374,7 @@ def _run_without_pty(
             except OSError:
                 pass
 
-    if on_spawn is not None:
-        on_spawn(proc.pid)
-
-    try:
-        return proc.wait()
-    except KeyboardInterrupt:
+    def _reap_proc() -> None:
         descendants = _get_descendants(proc.pid)
         for desc_pid in descendants:
             try:
@@ -394,6 +398,18 @@ def _run_without_pty(
             except OSError:
                 pass
             proc.wait()
+
+    if on_spawn is not None:
+        try:
+            on_spawn(proc.pid)
+        except BaseException:
+            _reap_proc()
+            raise
+
+    try:
+        return proc.wait()
+    except KeyboardInterrupt:
+        _reap_proc()
         return 130
 
 
@@ -422,76 +438,92 @@ def _read_bounded_tail_bytes(path: Path, max_bytes: int) -> bytes:
         os.close(rfd)
 
 
-def _open_bounded_log(
-    log_path: Path,
-    header: str | None = None,
-    details: Sequence[str] | None = None,
-) -> tuple[int, int] | None:
-    """Open ``log_path`` (mode 0600) for appending, trimming if over ``MAX_LAUNCH_LOG_BYTES``.
-
-    Reads only a bounded tail via ``lseek`` so oversized logs never exhaust RAM (#204).
-    Returns ``(fd, offset_after_header)`` or ``None`` if the file cannot be opened.
-    """
-    import tempfile
-
+def _open_log_lock(log_path: Path) -> int | None:
+    """Open and exclusively lock the companion ``.<log>.lock`` file used by ``_BoundedLogRelay``."""
     o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    lock_path = log_path.parent / f".{log_path.name}.lock"
     try:
         log_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        if log_path.is_symlink():
+        if lock_path.is_symlink():
             return None
-        if log_path.exists() and log_path.stat().st_size >= MAX_LAUNCH_LOG_BYTES:
-            try:
-                keep_bytes = max(1, MAX_LAUNCH_LOG_BYTES // 2)
-                tail = _read_bounded_tail_bytes(log_path, keep_bytes)
-                nl = tail.find(b"\n")
-                kept = tail[nl + 1 :] if nl != -1 else b""
-                tmp_fd, tmp_name = tempfile.mkstemp(dir=str(log_path.parent), prefix=".launch-log-")
-                try:
-                    os.fchmod(tmp_fd, 0o600)
-                    view = memoryview(kept)
-                    written = 0
-                    while written < len(view):
-                        written += os.write(tmp_fd, view[written:])
-                    os.close(tmp_fd)
-                    tmp_fd = -1
-                    os.replace(tmp_name, log_path)
-                except Exception:
-                    if tmp_fd != -1:
-                        try:
-                            os.close(tmp_fd)
-                        except OSError:
-                            pass
-                    try:
-                        Path(tmp_name).unlink(missing_ok=True)
-                    except OSError:
-                        pass
-            except OSError:
-                pass
-        fd = os.open(str(log_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND | o_nofollow, 0o600)
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | o_nofollow, 0o600)
         try:
             os.fchmod(fd, 0o600)
         except OSError:
             pass
-        if header:
-            os.write(fd, f"\n=== {header} ===\n".encode("utf-8", errors="replace"))
-        for line in details or ():
-            if line:
-                os.write(fd, f"{line}\n".encode("utf-8", errors="replace"))
-        offset = os.lseek(fd, 0, os.SEEK_END)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return fd
+    except OSError:
+        return None
+
+
+def _close_log_lock(lock_fd: int | None) -> None:
+    if lock_fd is not None:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            os.close(lock_fd)
+        except OSError:
+            pass
+
+
+def _open_bounded_log(
+    log_path: Path,
+    header: str | None = None,
+    details: Sequence[str] | None = None,
+    *,
+    max_log_bytes: int | None = None,
+) -> tuple[int, int] | None:
+    """Open ``log_path`` (mode 0600) for appending, enforcing ``MAX_LAUNCH_LOG_BYTES`` after write.
+
+    Delegates locking, symlink rejection, bounded tail rotation, and size enforcement
+    to ``detach_holder.append_bounded_log()`` (#204).
+    Returns ``(fd, offset_after_header)`` or ``None`` if the file cannot be opened.
+    """
+    from bui.core.runtime.detach_holder import append_bounded_log
+
+    limit = MAX_LAUNCH_LOG_BYTES if max_log_bytes is None else max(64, int(max_log_bytes))
+    parts: list[bytes] = []
+    if header:
+        parts.append(f"\n=== {header} ===\n".encode("utf-8", errors="replace"))
+    for line in details or ():
+        if line:
+            parts.append(f"{line}\n".encode("utf-8", errors="replace"))
+    payload = b"".join(parts)
+
+    offset = append_bounded_log(log_path, payload, max_bytes=limit)
+    if offset is None:
+        return None
+
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        if log_path.is_symlink():
+            return None
+        fd = os.open(str(log_path), os.O_WRONLY | os.O_APPEND | o_nofollow, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
         return fd, offset
     except OSError:
         return None
 
 
-def _append_log_line(log_path: Path | None, line: str) -> None:
-    """Best-effort append of a diagnostic line to ``log_path``."""
+def _append_log_line(
+    log_path: Path | None,
+    line: str,
+    *,
+    max_log_bytes: int | None = None,
+) -> None:
+    """Best-effort append of a diagnostic line to ``log_path`` (locked and size-bounded)."""
     if log_path is None:
         return
-    try:
-        with log_path.open("a", encoding="utf-8") as f:
-            f.write(f"{line}\n")
-    except OSError:
-        pass
+    from bui.core.runtime.detach_holder import append_bounded_log
+
+    limit = MAX_LAUNCH_LOG_BYTES if max_log_bytes is None else max(64, int(max_log_bytes))
+    append_bounded_log(log_path, f"{line}\n", max_bytes=limit)
 
 
 def _format_exit_status(rc: int) -> str:
@@ -550,11 +582,63 @@ def _run_detached(
     log_details: Sequence[str] | None = None,
     crash_check_seconds: float = 0.0,
     cleanup_paths: tuple[str, ...] = (),
-    terminate_pids: tuple[int, ...] = (),
+    terminate_pids: tuple[int | str, ...] = (),
     git_snapshot_path: str | None = None,
+    on_cleanup_handoff: Callable[[], None] | None = None,
 ) -> int:
     """Spawn command detached in a new session, logging output and holding lifecycle FDs."""
-    from bui.core.runtime.detach_holder import spawn_detach_holder
+    from bui.core.compartments.secrets import cleanup_scoped_secrets_file
+    from bui.core.runtime.detach_holder import (
+        parse_terminate_target,
+        spawn_detach_holder,
+        terminate_verified_pid,
+    )
+
+    def _cleanup_failed_handoff() -> None:
+        for p in cleanup_paths:
+            cleanup_scoped_secrets_file(p)
+
+    def _terminate_helpers() -> None:
+        for raw_target in terminate_pids:
+            try:
+                term_pid, expected_start = parse_terminate_target(raw_target)
+            except ValueError:
+                continue
+            if expected_start is not None:
+                terminate_verified_pid(term_pid, expected_start)
+            else:
+                try:
+                    os.kill(term_pid, signal.SIGTERM)
+                except OSError:
+                    pass
+
+    def _reap_detached_proc(target_proc: subprocess.Popen[bytes]) -> None:
+        descendants = _get_descendants(target_proc.pid)
+        for desc_pid in descendants:
+            try:
+                os.kill(desc_pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                pass
+        try:
+            target_proc.terminate()
+        except OSError:
+            pass
+        try:
+            target_proc.wait(timeout=1.5)
+        except subprocess.TimeoutExpired:
+            for desc_pid in descendants:
+                try:
+                    os.kill(desc_pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+            try:
+                target_proc.kill()
+            except OSError:
+                pass
+            try:
+                target_proc.wait(timeout=1.5)
+            except subprocess.TimeoutExpired:
+                pass
 
     proc_pass_fds = tuple(
         fd for fd in ((seccomp_fd,) if seccomp_fd is not None else ()) + child_pass_fds if fd is not None
@@ -587,6 +671,7 @@ def _run_detached(
 
     out_target = log_pipe_w if log_pipe_w is not None else subprocess.DEVNULL
     proc = None
+    on_spawn_error: BaseException | None = None
     try:
         proc = subprocess.Popen(
             cmd,
@@ -605,6 +690,23 @@ def _run_detached(
                 pass
             log_pipe_w = None
 
+        # Register instance BEFORE spawning detach_holder or handing off cleanup
+        # ownership so a registration failure aborts and reaps the child cleanly (#191).
+        if on_spawn is not None:
+            try:
+                on_spawn(proc.pid)
+            except BaseException as reg_exc:
+                on_spawn_error = reg_exc
+                _reap_detached_proc(proc)
+                _cleanup_failed_handoff()
+                _terminate_helpers()
+                if git_snapshot_path:
+                    try:
+                        Path(git_snapshot_path).unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                raise
+
         # Hand lifecycle hold FDs (D-Bus proxy, Wayland security context),
         # bounded log relay pipe, temp cleanup paths, and post-exit .git
         # quarantine snapshot to a dedicated zero-CPU pidfd holder process.
@@ -620,12 +722,12 @@ def _run_detached(
                 log_pipe_fd=log_pipe_r,
                 max_log_bytes=MAX_LAUNCH_LOG_BYTES,
             )
-            if holder is None:
-                for term_pid in terminate_pids:
-                    try:
-                        os.kill(int(term_pid), signal.SIGTERM)
-                    except OSError:
-                        pass
+            if holder is not None:
+                if on_cleanup_handoff is not None:
+                    on_cleanup_handoff()
+            else:
+                _cleanup_failed_handoff()
+                _terminate_helpers()
             if holder is None and git_snapshot_path:
                 try:
                     Path(git_snapshot_path).unlink(missing_ok=True)
@@ -639,11 +741,10 @@ def _run_detached(
                 _append_log_line(log_path, f"[bui] {warn}")
                 print(warn, file=sys.stderr)
     except FileNotFoundError as e:
-        for term_pid in terminate_pids:
-            try:
-                os.kill(int(term_pid), signal.SIGTERM)
-            except OSError:
-                pass
+        if on_spawn_error is not None:
+            raise
+        _cleanup_failed_handoff()
+        _terminate_helpers()
         if git_snapshot_path:
             try:
                 Path(git_snapshot_path).unlink(missing_ok=True)
@@ -654,11 +755,10 @@ def _run_detached(
         print(msg, file=sys.stderr)
         return 127
     except OSError as e:
-        for term_pid in terminate_pids:
-            try:
-                os.kill(int(term_pid), signal.SIGTERM)
-            except OSError:
-                pass
+        if on_spawn_error is not None:
+            raise
+        _cleanup_failed_handoff()
+        _terminate_helpers()
         if git_snapshot_path:
             try:
                 Path(git_snapshot_path).unlink(missing_ok=True)
@@ -680,9 +780,6 @@ def _run_detached(
                 os.close(fd)
             except OSError:
                 pass
-
-    if on_spawn is not None and proc is not None:
-        on_spawn(proc.pid)
 
     if crash_check_seconds > 0 and proc is not None:
         deadline = time.monotonic() + crash_check_seconds

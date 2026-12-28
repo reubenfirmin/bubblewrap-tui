@@ -141,11 +141,21 @@ def handle_lifecycle_command(
     try:
         if action == "pause":
             for inst in matches:
-                method = pause_instance(inst, proc_root=proc_root, cgroup_root=cgroup_root)
+                method = pause_instance(
+                    inst,
+                    running_dir=running_dir,
+                    proc_root=proc_root,
+                    cgroup_root=cgroup_root,
+                )
                 print(f"Paused {inst.compartment or inst.instance_id} ({inst.instance_id}) via {method}")
         elif action == "resume":
             for inst in matches:
-                method = resume_instance(inst, proc_root=proc_root, cgroup_root=cgroup_root)
+                method = resume_instance(
+                    inst,
+                    running_dir=running_dir,
+                    proc_root=proc_root,
+                    cgroup_root=cgroup_root,
+                )
                 print(f"Resumed {inst.compartment or inst.instance_id} ({inst.instance_id}) via {method}")
         elif action == "kill":
             if args.pid is not None:
@@ -410,15 +420,89 @@ def handle_logs_command(
             sys.stdout.flush()
 
     if args.follow:
+        follow_log_stream(log_path, sys.stdout)
+
+
+def _unseen_suffix_after_overlap(recent_emitted: str, content: str) -> str:
+    """Return the portion of ``content`` not already overlapping the tail of ``recent_emitted``."""
+    if not recent_emitted or not content:
+        return content
+    max_overlap = min(len(recent_emitted), len(content))
+    for overlap in range(max_overlap, 0, -1):
+        if recent_emitted.endswith(content[:overlap]):
+            return content[overlap:]
+    return content
+
+
+def follow_log_stream(
+    log_path: Path,
+    out,
+    *,
+    poll_interval: float = 0.2,
+    max_idle_polls: int | None = None,
+) -> None:
+    """Follow ``log_path`` across atomic rotations/truncations without dropping new output (#204)."""
+    import os
+
+    max_recent = 65536
+    recent_emitted = ""
+
+    def _emit(raw_text: str) -> None:
+        nonlocal recent_emitted
+        if not raw_text:
+            return
+        safe = sanitize_terminal_text(raw_text, preserve_newlines=True)
+        out.write(safe)
+        out.flush()
+        recent_emitted = (recent_emitted + raw_text)[-max_recent:]
+
+    f = log_path.open("r", encoding="utf-8", errors="replace")
+    try:
+        st = os.fstat(f.fileno())
+        cur_dev, cur_ino = st.st_dev, st.st_ino
+        f.seek(0, 2)
+        idle_polls = 0
+        while True:
+            line = f.readline()
+            if line:
+                idle_polls = 0
+                _emit(line)
+                continue
+
+            try:
+                path_st = os.stat(log_path)
+            except FileNotFoundError:
+                path_st = None
+            except OSError:
+                path_st = None
+
+            if path_st is not None and (
+                (path_st.st_dev, path_st.st_ino) != (cur_dev, cur_ino)
+                or path_st.st_size < f.tell()
+            ):
+                # Drain any final lines from the replaced descriptor before reopening
+                if (path_st.st_dev, path_st.st_ino) != (cur_dev, cur_ino):
+                    rem = f.read()
+                    if rem:
+                        _emit(rem)
+                f.close()
+                f = log_path.open("r", encoding="utf-8", errors="replace")
+                new_st = os.fstat(f.fileno())
+                cur_dev, cur_ino = new_st.st_dev, new_st.st_ino
+                content = f.read()
+                if content:
+                    _emit(_unseen_suffix_after_overlap(recent_emitted, content))
+                idle_polls = 0
+                continue
+
+            idle_polls += 1
+            if max_idle_polls is not None and idle_polls >= max_idle_polls:
+                return
+            time.sleep(poll_interval)
+    except KeyboardInterrupt:
+        pass
+    finally:
         try:
-            with log_path.open("r", encoding="utf-8", errors="replace") as f:
-                f.seek(0, 2)
-                while True:
-                    line = f.readline()
-                    if line:
-                        sys.stdout.write(sanitize_terminal_text(line, preserve_newlines=True))
-                        sys.stdout.flush()
-                    else:
-                        time.sleep(0.2)
-        except KeyboardInterrupt:
+            f.close()
+        except OSError:
             pass

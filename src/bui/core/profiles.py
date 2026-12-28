@@ -125,11 +125,16 @@ def validate_config(config: SandboxConfig, profile_name: str | None = None) -> l
         import ipaddress
 
         try:
-            ipaddress.ip_address(raw_dns_server.strip())
+            dns_ip = ipaddress.ip_address(raw_dns_server.strip())
         except ValueError as e:
             raise ProfileValidationError(
                 f"{prefix}Invalid network.dns_server: {raw_dns_server!r} (must be an IPv4 or IPv6 address)"
             ) from e
+        if dns_ip.is_loopback or dns_ip.is_unspecified or dns_ip.is_multicast:
+            raise ProfileValidationError(
+                f"{prefix}Invalid network.dns_server: {raw_dns_server!r} "
+                "(loopback, unspecified, and multicast addresses are not allowed)"
+            )
 
     # Validate D-Bus filter names and call rules
     for dbus_field in ("dbus_talk", "dbus_own", "dbus_see"):
@@ -180,6 +185,19 @@ def validate_config(config: SandboxConfig, profile_name: str | None = None) -> l
                 raise ProfileValidationError(
                     f"Overlay {i}: write_dir cannot be same as mount point"
                 )
+
+    # Strictly validate all bound directories (types + incompatible flag combos) (#203)
+    from bui.core.model.bound_directory import BoundDirectory
+
+    for i, bd in enumerate(config.bound_dirs):
+        if not isinstance(bd, BoundDirectory):
+            raise ProfileValidationError(
+                f"{prefix}bound_dirs[{i}] must be a BoundDirectory, got {type(bd).__name__}"
+            )
+        try:
+            bd.validate()
+        except ValueError as e:
+            raise ProfileValidationError(f"{prefix}bound_dirs[{i}]: {e}") from e
 
     # Warn about non-existent bound directories (don't fail - they might be created later)
     for bd in config.bound_dirs:
@@ -269,7 +287,10 @@ def deserialize(cls: type, data: dict, **overrides) -> Any:
             if f.name not in data:
                 continue
             kwargs[f.name] = _deserialize_value(data[f.name], hints.get(f.name), field_name=f"{cls.__name__}.{f.name}")
-        return cls(**kwargs)
+        try:
+            return cls(**kwargs)
+        except ValueError as e:
+            raise ProfileValidationError(str(e)) from e
 
     raise ValueError(f"Cannot deserialize {cls}")
 

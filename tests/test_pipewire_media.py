@@ -24,6 +24,7 @@ from bui.core.desktop.pipewire_media import (
     BUI_MEDIA_VERSION_KEY,
     MediaPermissions,
     MediaPolicyStatus,
+    MediaReadError,
     MediaState,
     PipeWireMediaError,
     PipeWireMediaSession,
@@ -33,6 +34,8 @@ from bui.core.desktop.pipewire_media import (
     render_wireplumber_conf,
     render_wireplumber_lua_script,
     seed_compartment_media_defaults,
+    set_compartment_media_permission,
+    set_global_media_permission,
     set_media_permission,
 )
 from bui.core.model import SandboxConfig
@@ -83,9 +86,19 @@ class TestWirePlumberPolicyAndState:
         # Strict ALLOWLIST PermissionManager (Perm.NONE default, Perm.RX core)
         assert "bui_pm:set_default_permissions (Perm.NONE)" in lua
         assert "bui_pm:set_core_permissions (Perm.RX)" in lua
-        # Allowlist only client-node & adapter factories (blocks link-factory)
-        assert 'Constraint { "factory.name", "c", "client-node", "adapter" }' in lua
+        # Allowlist ONLY client-node factory (blocks adapter and link-factory, #209)
+        assert 'Constraint { "factory.name", "=", "client-node" }' in lua
+        assert '"adapter"' not in lua
         assert '"link-factory"' not in lua
+        # Default-node guard excludes all bui-owned nodes and destroys non-Stream nodes
+        assert 'name = "default-nodes/bui-exclude-sandbox-nodes"' in lua
+        assert '"default-nodes/find-selected-default-node"' in lua
+        assert 'node:request_destroy ()' in lua
+        # Bidirectional linking guard + immediate links_om object-added enforcement
+        assert "target_is_bui" in lua
+        assert 'links_om:connect ("object-added"' in lua
+        # Readiness VERSION_KEY coupled to BOTH bui_meta and bui_pm activation
+        assert "meta_ready and pm_ready and not policy_failed" in lua
         # Single non-overlapping metadata allowlist (default/settings only; bui-media & sm-objects stay Perm.NONE)
         assert 'Constraint { "metadata.name", "c", "default", "settings" }' in lua
         assert 'obj_prop (object, "port.monitor")' in lua
@@ -108,7 +121,7 @@ class TestWirePlumberPolicyAndState:
     def test_parse_media_metadata_and_and_gate_semantics(self):
         sample = "\n".join([
             'Found "bui-media" metadata 42',
-            f"update: id:0 key:'{BUI_MEDIA_VERSION_KEY}' value:'1' type:'Spa:String'",
+            f"update: id:0 key:'{BUI_MEDIA_VERSION_KEY}' value:'{BUI_MEDIA_POLICY_VERSION}' type:'Spa:String'",
             "update: id:0 key:'global:speaker' value:'1' type:'Spa:String'",
             "update: id:0 key:'global:mic' value:'0' type:'Spa:String'",
             "update: id:0 key:'comp:chrome:speaker' value:'1' type:'Spa:String'",
@@ -116,7 +129,7 @@ class TestWirePlumberPolicyAndState:
             "update: id:0 key:'comp:chrome:camera' value:'0' type:'Spa:String'",
         ])
         state = parse_media_metadata_output(sample)
-        assert state.policy_version == "1"
+        assert state.policy_version == BUI_MEDIA_POLICY_VERSION
         assert state.global_perms == MediaPermissions(speaker=True, camera=False, mic=False)
         assert state.compartment_perms("chrome") == MediaPermissions(speaker=True, camera=False, mic=True)
         # Effective = Global AND Compartment (mic armed in chrome but global OFF => muted)
@@ -183,6 +196,24 @@ class TestWirePlumberPolicyAndState:
             assert st.policy_files_installed is True
             assert st.policy_active is True
 
+        # 4. Outdated policy version "1" running during upgrade => NOT ready (#209)
+        with (
+            patch("bui.core.desktop.pipewire_media.detect_pipewire_socket", return_value=tmp_path / "pipewire-0"),
+            patch("bui.core.desktop.pipewire_media.find_pw_container", return_value="/usr/bin/pw-container"),
+            patch("bui.core.desktop.pipewire_media.find_pw_metadata", return_value="/usr/bin/pw-metadata"),
+            patch("bui.core.desktop.pipewire_media.detect_wireplumber_version", return_value=(0, 5, 19)),
+            patch("bui.core.desktop.pipewire_media.check_wireplumber_access_scripts", return_value=True),
+            patch(
+                "bui.core.desktop.pipewire_media.read_media_state",
+                return_value=MediaState(policy_version="1"),
+            ),
+        ):
+            st_old = check_media_policy_status(config_home=cfg_home, data_home=data_home)
+            assert st_old.ready is False
+            assert st_old.policy_active is False
+            assert "Outdated" in st_old.reason
+            assert "version 1" in st_old.reason
+
     def test_install_wireplumber_policy_rolls_back_and_reloads_on_verification_failure(self, tmp_path):
         cfg_home = tmp_path / "cfg-rb"
         data_home = tmp_path / "data-rb"
@@ -224,7 +255,7 @@ class TestWirePlumberPolicyAndState:
             patch("bui.core.desktop.pipewire_media.subprocess.run", run_mock),
             patch(
                 "bui.core.desktop.pipewire_media.read_media_state",
-                return_value=MediaState(global_perms=MediaPermissions(speaker=True), policy_version="1"),
+                return_value=MediaState(global_perms=MediaPermissions(speaker=True), policy_version=BUI_MEDIA_POLICY_VERSION),
             ),
         ):
             st = set_media_permission("global", "speaker", True)
@@ -418,7 +449,7 @@ class TestMediaCliAndProfileEditor:
     """Verify `bui media` CLI, completion, profile serialization, and Profile Editor section."""
 
     def test_media_cli_status_setup_set_and_completion(self, tmp_path, capsys):
-        create_compartment("chrome", policy="browser", base_dir=tmp_path)
+        chrome = create_compartment("chrome", policy="browser", base_dir=tmp_path)
 
         # Completion
         assert "media" in complete_words(["bui", "me"], 1, base_dir=tmp_path)
@@ -439,7 +470,7 @@ class TestMediaCliAndProfileEditor:
             patch("bui.cli.media.check_media_policy_status", return_value=_ready_status()),
             patch(
                 "bui.cli.media.read_media_state",
-                return_value=MediaState(global_perms=MediaPermissions(speaker=True), policy_version="1"),
+                return_value=MediaState(global_perms=MediaPermissions(speaker=True), policy_version=BUI_MEDIA_POLICY_VERSION),
             ),
         ):
             cli.handle_media_command(["status", "--json"], base_dir=tmp_path)
@@ -457,17 +488,35 @@ class TestMediaCliAndProfileEditor:
         out = capsys.readouterr().out
         assert "50-bui-media.conf" in out and "bui-media-access.lua" in out
 
-        # `bui media set chrome mic on`
+        # `bui media set chrome mic on` uses unique media_id
         with patch(
-            "bui.cli.media.set_media_permission",
+            "bui.cli.media.set_compartment_media_permission",
             return_value=MediaState(
-                compartments={"chrome": MediaPermissions(mic=True)},
-                policy_version="1",
+                compartments={chrome.media_id: MediaPermissions(mic=True)},
+                policy_version=BUI_MEDIA_POLICY_VERSION,
             ),
         ) as mock_set:
             cli.handle_media_command(["set", "chrome", "mic", "on"], base_dir=tmp_path)
-        mock_set.assert_called_once_with("chrome", "mic", True)
+        mock_set.assert_called_once_with(chrome.media_id, "mic", True)
         assert "muted while Global master is OFF" in capsys.readouterr().out
+
+        # Compartment literally named 'global' can be targeted explicitly via --compartment
+        global_comp = create_compartment("global", policy="browser", base_dir=tmp_path)
+        assert global_comp.media_id != "global"
+        with (
+            patch(
+                "bui.cli.media.set_compartment_media_permission",
+                return_value=MediaState(
+                    compartments={global_comp.media_id: MediaPermissions(mic=True)},
+                    policy_version=BUI_MEDIA_POLICY_VERSION,
+                ),
+            ) as mock_comp_set,
+            patch("bui.cli.media.set_global_media_permission") as mock_global_set,
+        ):
+            cli.handle_media_command(["set", "--compartment", "global", "mic", "on"], base_dir=tmp_path)
+        mock_comp_set.assert_called_once_with(global_comp.media_id, "mic", True)
+        mock_global_set.assert_not_called()
+        assert "global mic: ON" in capsys.readouterr().out
 
     def test_profile_roundtrip_and_profile_editor_media_section(self, tmp_path):
         cfg = SandboxConfig(command=["/usr/bin/firefox"])
@@ -520,24 +569,26 @@ class TestManagerAndInspectorMixerUI:
     @pytest.mark.asyncio
     async def test_dashboard_and_inspector_toggles_start_off_and_toggle_live(self, tmp_path):
         comp_root = tmp_path / "compartments"
-        create_compartment("chrome", policy="browser", base_dir=comp_root)
+        chrome = create_compartment("chrome", policy="browser", base_dir=comp_root)
 
-        state = MediaState(policy_version="1")
+        state = MediaState(policy_version=BUI_MEDIA_POLICY_VERSION)
 
-        def fake_set(scope: str, mclass: str, enabled: bool) -> MediaState:
-            if scope == "global":
-                state.global_perms.set(mclass, enabled)
-            else:
-                state.compartments.setdefault(scope, MediaPermissions()).set(mclass, enabled)
+        def fake_set_global(mclass: str, enabled: bool) -> MediaState:
+            state.global_perms.set(mclass, enabled)
+            return state
+
+        def fake_set_comp(media_id: str, mclass: str, enabled: bool) -> MediaState:
+            state.compartments.setdefault(media_id, MediaPermissions()).set(mclass, enabled)
             return state
 
         with (
             patch("bui.manager.app.check_media_policy_status", return_value=_ready_status()),
-            patch("bui.manager.app.read_media_state", side_effect=lambda: state),
-            patch("bui.manager.app.set_media_permission", side_effect=fake_set),
+            patch("bui.manager.app.read_media_state", side_effect=lambda **_kw: state),
+            patch("bui.manager.app.set_global_media_permission", side_effect=fake_set_global),
+            patch("bui.manager.app.set_compartment_media_permission", side_effect=fake_set_comp),
             patch("bui.manager.inspector.check_media_policy_status", return_value=_ready_status()),
-            patch("bui.manager.inspector.read_media_state", side_effect=lambda: state),
-            patch("bui.manager.inspector.set_media_permission", side_effect=fake_set),
+            patch("bui.manager.inspector.read_media_state", side_effect=lambda **_kw: state),
+            patch("bui.manager.inspector.set_compartment_media_permission", side_effect=fake_set_comp),
         ):
             app = CompartmentManagerApp(
                 base_dir=comp_root,
@@ -556,7 +607,7 @@ class TestManagerAndInspectorMixerUI:
                 # 1. Click compartment Speaker first -> armed ON, muted while global is OFF
                 await pilot.click("#btn-comp-speaker")
                 await pilot.pause()
-                assert state.compartment_perms("chrome").speaker is True
+                assert state.compartment_perms(chrome.media_id).speaker is True
                 assert str(c_spk.label) == "🔊 Muted"
 
                 # 2. Click Global Speaker -> both Global and chrome Speaker become effectively ON
@@ -573,8 +624,137 @@ class TestManagerAndInspectorMixerUI:
                 assert str(insp_mic.label) == "🎤 Off"
                 await pilot.click("#btn-insp-mic")
                 await pilot.pause()
-                assert state.compartment_perms("chrome").mic is True
+                assert state.compartment_perms(chrome.media_id).mic is True
                 assert str(insp_mic.label) == "🎤 Muted"
+
+    @pytest.mark.asyncio
+    async def test_compartment_named_global_and_read_error_and_mixed_modes(self, tmp_path):
+        """#209: Compartment named 'global' never hits master; read failure shows unknown; mixed modes flagged."""
+        from bui.core.runtime.registry import RunningInstance, register_running_instance
+        from bui.manager.media_ui import format_global_hint
+        from bui.manager.models import summarize_media_mode
+
+        comp_root = tmp_path / "compartments"
+        rdir = tmp_path / "running"
+        g_comp = create_compartment("global", policy="browser", base_dir=comp_root)
+        other = create_compartment("other", policy="browser", base_dir=comp_root)
+        state = MediaState(
+            compartments={other.media_id: MediaPermissions(mic=True)},
+            policy_version=BUI_MEDIA_POLICY_VERSION,
+        )
+
+        # Register mixed raw + mediated instances on 'global'
+        register_running_instance(
+            RunningInstance(
+                instance_id="rawinst1",
+                compartment="global",
+                command=["app1"],
+                root_pid=os.getpid(),
+                media_mode="raw",
+            ),
+            running_dir=rdir,
+        )
+        register_running_instance(
+            RunningInstance(
+                instance_id="medinst2",
+                compartment="global",
+                command=["app2"],
+                root_pid=os.getpid(),
+                media_mode="mediated",
+            ),
+            running_dir=rdir,
+        )
+        assert summarize_media_mode(["raw", "mediated"]) == "mixed"
+
+        def fake_set_comp(media_id: str, mclass: str, enabled: bool) -> MediaState:
+            state.compartments.setdefault(media_id, MediaPermissions()).set(mclass, enabled)
+            return state
+
+        with (
+            patch("bui.manager.app.check_media_policy_status", return_value=_ready_status()),
+            patch("bui.manager.app.read_media_state", side_effect=lambda **_kw: state),
+            patch("bui.manager.app.set_global_media_permission") as mock_global,
+            patch("bui.manager.app.set_compartment_media_permission", side_effect=fake_set_comp),
+            patch("bui.manager.inspector.check_media_policy_status", return_value=_ready_status()),
+            patch("bui.manager.inspector.read_media_state", side_effect=lambda **_kw: state),
+            patch("bui.manager.inspector.set_compartment_media_permission", side_effect=fake_set_comp),
+        ):
+            app = CompartmentManagerApp(
+                base_dir=comp_root,
+                running_dir=rdir,
+                proc_root=Path("/proc"),
+                profiles_dir=tmp_path / "profiles",
+                refresh_interval=0,
+            )
+            async with app.run_test(size=(130, 36)) as pilot:
+                await pilot.pause()
+                summary = str(app.query_one("#summary-bar", Static).render())
+                assert "MIXED" in summary
+                assert format_media_cell(
+                    MediaPermissions(), MediaPermissions(), ready=True, media_mode="mixed"
+                ).plain == "⚠ MIXED"
+                assert format_media_cell(
+                    MediaPermissions(), MediaPermissions(), ready=True, media_mode="raw"
+                ).plain == "⚠ RAW"
+
+                # Open Inspector on compartment literally named 'global' and toggle Mic
+                app.push_screen(CompartmentInspectorScreen("global"))
+                await pilot.pause()
+                header = str(app.screen.query_one("#inspector-header", Static).render())
+                assert "MIXED" in header
+                await pilot.click("#btn-insp-mic")
+                await pilot.pause()
+                mock_global.assert_not_called()
+                assert state.global_perms.mic is False
+                assert state.compartment_perms(g_comp.media_id).mic is True
+                assert state.compartment_perms(other.media_id).mic is True
+
+        # Read failure renders '?' instead of fake all-OFF
+        assert format_media_button("mic", ready=True, enabled=False, unknown=True) == ("🎤 ?", "warning")
+        assert format_media_cell(
+            MediaPermissions(), MediaPermissions(), ready=True, unknown=True
+        ).plain == "?"
+        assert "unknown" in format_global_hint(_ready_status(), None, read_error="boom").lower()
+
+        # Write readback mismatch raises PipeWireMediaError
+        run_mock = MagicMock(return_value=subprocess.CompletedProcess([], 0, stdout="", stderr=""))
+        with (
+            patch("bui.core.desktop.pipewire_media.check_media_policy_status", return_value=_ready_status()),
+            patch("bui.core.desktop.pipewire_media.find_pw_metadata", return_value="/usr/bin/pw-metadata"),
+            patch("bui.core.desktop.pipewire_media.subprocess.run", run_mock),
+            patch(
+                "bui.core.desktop.pipewire_media.read_media_state",
+                return_value=MediaState(global_perms=MediaPermissions(speaker=False), policy_version=BUI_MEDIA_POLICY_VERSION),
+            ),
+            pytest.raises(PipeWireMediaError, match="readback mismatch"),
+        ):
+            set_global_media_permission("speaker", True)
+
+    @pytest.mark.asyncio
+    async def test_legacy_compartment_migration_and_recreate_gets_fresh_media_id(self, tmp_path):
+        """#209: Legacy metadata migrates safely; clone & delete/recreate assign fresh media_id."""
+        comp_root = tmp_path / "compartments"
+        legacy_dir = comp_root / "oldbox"
+        legacy_dir.mkdir(parents=True)
+        (legacy_dir / "compartment.json").write_text(
+            json.dumps({"name": "oldbox", "policy": "browser", "created_at": "2026-01-01T00:00:00Z"})
+        )
+        from bui.core.compartments import clone_compartment, destroy_compartment, load_compartment
+
+        loaded = load_compartment("oldbox", base_dir=comp_root)
+        assert loaded.media_id and loaded.media_id != "oldbox"
+        assert json.loads((legacy_dir / "compartment.json").read_text())["media_id"] == loaded.media_id
+
+        # Clone gets fresh media_id
+        cloned = clone_compartment("oldbox", "oldbox-copy", copy_home=False, base_dir=comp_root)
+        assert cloned.media_id != loaded.media_id
+
+        # Destroy revokes old media_id grants; recreate gets fresh media_id
+        with patch("bui.core.desktop.pipewire_media.clear_compartment_media_permissions") as mock_clear:
+            destroy_compartment("oldbox", base_dir=comp_root, running_dir=tmp_path / "running")
+        mock_clear.assert_called_once_with(loaded.media_id)
+        recreated = create_compartment("oldbox", policy="browser", base_dir=comp_root)
+        assert recreated.media_id != loaded.media_id
 
     @pytest.mark.asyncio
     async def test_dashboard_click_when_policy_inactive_shows_one_time_setup_modal(self, tmp_path):
@@ -590,21 +770,18 @@ class TestManagerAndInspectorMixerUI:
         def fake_install(*, restart_service: bool = True):
             assert restart_service is True
             active["ready"] = True
-            state.policy_version = "1"
+            state.policy_version = BUI_MEDIA_POLICY_VERSION
             return tmp_path / "50-bui-media.conf", tmp_path / "bui-media-access.lua", _ready_status()
 
-        def fake_set(scope: str, mclass: str, enabled: bool) -> MediaState:
-            if scope == "global":
-                state.global_perms.set(mclass, enabled)
-            else:
-                state.compartments.setdefault(scope, MediaPermissions()).set(mclass, enabled)
+        def fake_set_global(mclass: str, enabled: bool) -> MediaState:
+            state.global_perms.set(mclass, enabled)
             return state
 
         with (
             patch("bui.manager.app.check_media_policy_status", side_effect=fake_status),
-            patch("bui.manager.app.read_media_state", side_effect=lambda: state),
+            patch("bui.manager.app.read_media_state", side_effect=lambda **_kw: state),
             patch("bui.manager.app.install_wireplumber_policy", side_effect=fake_install),
-            patch("bui.manager.app.set_media_permission", side_effect=fake_set),
+            patch("bui.manager.app.set_global_media_permission", side_effect=fake_set_global),
         ):
             app = CompartmentManagerApp(
                 base_dir=comp_root,
@@ -630,14 +807,9 @@ class TestManagerAndInspectorMixerUI:
 
 
 class TestSiteAndReadmePipeWireDocs:
-    """Verify site and README clearly state PipeWire-only media isolation (#209)."""
+    """Verify README clearly states PipeWire-only media isolation (#209)."""
 
     def test_site_and_readme_document_pipewire_only_and_wireplumber(self):
-        site_html = (REPO_ROOT / "site" / "public" / "index.html").read_text(encoding="utf-8")
-        assert "PipeWire-only" in site_html
-        assert "WirePlumber 0.5.15+" in site_html
-        assert "PulseAudio is not supported" in site_html
-
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
         assert "PipeWire-only" in readme
         assert "0.5.15" in readme
@@ -834,17 +1006,80 @@ wireplumber.profiles = {
             sess_eph = PipeWireMediaSession.start(app_id="ephemeral:e1", instance_id="e1")
             assert (sess_chrome.socket_path.stat().st_mode & 0o777) == 0o600
 
-            # 1. All OFF => strict allowlist: zero nodes, only client-node/adapter factories,
+            # 1. All OFF => strict allowlist: zero nodes, ONLY client-node factory (no adapter),
             #    no link-factory, no bui-media/sm-objects metadata, zero monitor ports, only own client
             view = _client_view(sess_chrome.socket_path)
             assert view["nodes"] == []
-            assert set(view["factories"]) <= {"adapter", "client-node"}
+            assert view["factories"] == ["client-node"]
+            assert "adapter" not in view["factories"]
             assert "link-factory" not in view["factories"]
             assert "bui-media" not in view["metas"]
             assert "sm-objects" not in view["metas"]
             assert view["monitor_ports"] == []
             assert len(view["clients"]) == 1
             assert view["links"] == []
+
+            # Helper to read PipeWire default.audio.sink / default.audio.source from host view
+            def _default_meta(key: str) -> str:
+                out = subprocess.run(
+                    ["pw-metadata", "-n", "default", "0", key],
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                    check=False,
+                ).stdout
+                return out
+
+            orig_default_sink = _default_meta("default.audio.sink")
+            orig_default_source = _default_meta("default.audio.source")
+
+            # Fake Audio/Sink & Audio/Source advertised via client-node from a muted bui client
+            # must NOT hijack default.audio.sink / default.audio.source (#209).
+            fake_sink_proc = subprocess.Popen(
+                [
+                    "pw-cat",
+                    "--playback",
+                    "--raw",
+                    "--rate=48000",
+                    "--channels=2",
+                    "-P",
+                    '{"media.class":"Audio/Sink","node.name":"evil-fake-sink","priority.session":99999}',
+                    "/dev/zero",
+                ],
+                env={**os.environ, "PIPEWIRE_REMOTE": str(sess_chrome.socket_path)},
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            fake_src_proc = subprocess.Popen(
+                [
+                    "pw-cat",
+                    "--record",
+                    "--raw",
+                    "--rate=48000",
+                    "--channels=2",
+                    "-P",
+                    '{"media.class":"Audio/Source","node.name":"evil-fake-source","priority.session":99999}',
+                    "/dev/null",
+                ],
+                env={**os.environ, "PIPEWIRE_REMOTE": str(sess_chrome.socket_path)},
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            try:
+                time.sleep(0.4)
+                assert "evil-fake-sink" not in _default_meta("default.audio.sink")
+                assert "evil-fake-source" not in _default_meta("default.audio.source")
+                assert "evil-fake-sink" not in orig_default_sink
+                assert "evil-fake-source" not in orig_default_source
+                assert [o for o in _pw_dump() if o.get("type") == "PipeWire:Interface:Link"] == []
+            finally:
+                for fp in (fake_sink_proc, fake_src_proc):
+                    if fp.poll() is None:
+                        fp.terminate()
+                        try:
+                            fp.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            fp.kill()
 
             # Sandboxed client cannot read or tamper with bui-media metadata
             tamper = subprocess.run(
@@ -924,17 +1159,58 @@ wireplumber.profiles = {
             stream_proc.wait(timeout=2)
             stream_proc = None
 
-            # 6. Mic ON => sees mic + duplex only; Camera ON => sees camera + virtual camera only
+            # 6. Mic ON => sees mic + duplex only, real mic capture links and severs live on Mic OFF;
+            #    Camera ON => sees camera + virtual camera only
             set_media_permission("global", "mic", True)
             set_media_permission("chrome", "mic", True)
             time.sleep(0.15)
             assert _client_view(sess_chrome.socket_path)["nodes"] == ["test-duplex", "test-mic"]
 
-            set_media_permission("global", "mic", False)
+            mic_proc = subprocess.Popen(
+                ["pw-cat", "--record", "--raw", "--rate=48000", "--channels=2", "/dev/null"],
+                env=mon_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            try:
+                mic_linked = False
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    if any(o.get("type") == "PipeWire:Interface:Link" for o in _pw_dump()):
+                        mic_linked = True
+                        break
+                    time.sleep(0.1)
+                assert mic_linked, "Mic capture stream failed to link while Mic ON (client-node only)"
+
+                set_media_permission("global", "mic", False)
+                mic_severed = False
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    if not any(o.get("type") == "PipeWire:Interface:Link" for o in _pw_dump()):
+                        mic_severed = True
+                        break
+                    time.sleep(0.1)
+                assert mic_severed, "Active mic link was NOT severed when Mic toggled OFF"
+            finally:
+                if mic_proc.poll() is None:
+                    mic_proc.terminate()
+                    try:
+                        mic_proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        mic_proc.kill()
+
             set_media_permission("global", "camera", True)
             set_media_permission("chrome", "camera", True)
             time.sleep(0.15)
             assert _client_view(sess_chrome.socket_path)["nodes"] == ["test-camera", "test-virtual-camera"]
+
+            # 7. Revoking grants via clear_compartment_media_permissions resets chrome to muted
+            #    so a same-session recreate with a fresh media_id starts default-OFF.
+            from bui.core.desktop.pipewire_media import clear_compartment_media_permissions
+
+            clear_compartment_media_permissions("chrome")
+            time.sleep(0.15)
+            assert _client_view(sess_chrome.socket_path)["nodes"] == []
         finally:
             for proc in (monitor_proc, stream_proc, wp_proc):
                 if proc is not None and proc.poll() is None:

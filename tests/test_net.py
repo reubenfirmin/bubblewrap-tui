@@ -303,6 +303,68 @@ class TestGenerateIptablesRules:
         assert "-N BUI_KILLSWITCH" in script
         assert "-N BUI_DNS_ALLOW" in script
 
+    def test_ipv6_ndp_allowed_after_killswitch_before_drops(self):
+        """IPv6 Neighbor Discovery (NS/NA) must be allowed after KILLSWITCH and before drops."""
+        nf = NetworkFilter(
+            ip_filter=IPFilter(
+                mode=FilterMode.BLACKLIST,
+                cidrs=["fe80::/10", "fc00::/7", "ff00::/8"],
+            ),
+        )
+        _, v6 = generate_iptables_rules(nf)
+        ks_idx = v6.index("ip6tables -A OUTPUT -j BUI_KILLSWITCH")
+        ns_idx = v6.index("ip6tables -A OUTPUT -p icmpv6 --icmpv6-type neighbor-solicitation -j ACCEPT")
+        na_idx = v6.index("ip6tables -A OUTPUT -p icmpv6 --icmpv6-type neighbor-advertisement -j ACCEPT")
+        drop_ff_idx = v6.index("ip6tables -A OUTPUT -d ff00::/8 -j DROP")
+        drop_fe_idx = v6.index("ip6tables -A OUTPUT -d fe80::/10 -j DROP")
+        assert ks_idx < ns_idx < na_idx < min(drop_ff_idx, drop_fe_idx)
+
+        wl_nf = NetworkFilter(
+            hostname_filter=HostnameFilter(mode=FilterMode.WHITELIST, hosts=["example.com"]),
+        )
+        _, v6_wl = generate_iptables_rules(wl_nf)
+        assert v6_wl.index("ip6tables -A OUTPUT -p icmpv6 --icmpv6-type neighbor-solicitation -j ACCEPT") < v6_wl.index("ip6tables -A OUTPUT -j DROP")
+        assert v6_wl.index("ip6tables -A OUTPUT -p icmpv6 --icmpv6-type neighbor-advertisement -j ACCEPT") < v6_wl.index("ip6tables -A OUTPUT -j DROP")
+
+    def test_host_lan_discovery_static_routes_warnings_and_summary_parity(self):
+        """Regression (#195, #196): static/boot routes included, missing ip warns, summary matches predicate."""
+        import json
+        from unittest.mock import patch
+
+        from bui.core.model.network_filter import NetworkMode
+        from bui.core.model.sections import NetworkConfig
+        from bui.core.model.serializers import network_to_summary
+        from bui.core.net.utils import _parse_ip_route_json, discover_host_and_lan_cidrs_with_status
+
+        routes_json = json.dumps([
+            {"dst": "fd12:3456::/64", "dev": "wg0", "protocol": "static"},
+            {"dst": "2001:db8:2::/64", "dev": "tun0", "protocol": "boot"},
+            {"dst": "default", "gateway": "fe80::1", "dev": "eth0"},
+        ])
+        _, v6 = _parse_ip_route_json(routes_json, ipv6=True)
+        assert [str(n) for n in v6] == ["fd12:3456::/64", "2001:db8:2::/64"]
+
+        with patch("bui.core.net.utils.shutil.which", return_value=None):
+            cidrs, warnings = discover_host_and_lan_cidrs_with_status()
+        assert cidrs == []
+        assert warnings and "not found" in warnings[0]
+
+        # Non-private custom blacklist must NOT claim automatic host/LAN blocking
+        net_cfg = NetworkConfig(share_net=True, network_mode="filter", ip_mode="blacklist", ip_cidrs=["192.0.2.0/24"])
+        nf_custom = NetworkFilter(
+            mode=NetworkMode.FILTER,
+            ip_filter=IPFilter(mode=FilterMode.BLACKLIST, cidrs=["192.0.2.0/24"]),
+        )
+        summary_custom = network_to_summary(net_cfg, nf_custom)
+        assert summary_custom is not None and "auto-blocked" not in summary_custom
+
+        nf_priv = NetworkFilter(
+            mode=NetworkMode.FILTER,
+            ip_filter=IPFilter(mode=FilterMode.BLACKLIST, cidrs=["10.0.0.0/8"]),
+        )
+        summary_priv = network_to_summary(net_cfg, nf_priv)
+        assert summary_priv is not None and "auto-blocked" in summary_priv
+
 
 class TestGenerateInitScript:
     """Test generate_init_script function."""
@@ -827,3 +889,116 @@ class TestLoopbackOverlapDetection:
         """Invalid IPv6 input returns False."""
         assert _overlaps_loopback_v6("not-an-ip") is False
         assert _overlaps_loopback_v6("127.0.0.1") is False  # IPv4 in v6 function
+
+
+class TestDiscoveryWarningsInQuietMode:
+    """#195: host/LAN CIDR discovery failures remain visible in quiet mode and detached logs."""
+
+    @pytest.mark.parametrize("quiet", [False, True])
+    def test_filter_mode_warns_on_discovery_failure_even_when_quiet(self, tmp_path, capsys, quiet):
+        from unittest.mock import patch
+
+        from bui.core.model import FilterMode, IPFilter, NetworkFilter, NetworkMode, SandboxConfig
+        from bui.core.net import pasta_exec
+
+        cfg = SandboxConfig(command=["/bin/true"])
+        cfg.network.network_mode = "filter"
+        cfg.network.ip_mode = "blacklist"
+        cfg.network.ip_cidrs = ["10.0.0.0/8"]
+        captured_details: list[str] = []
+
+        def _fake_detached(*args, **kwargs):
+            captured_details.extend(kwargs.get("log_details") or ())
+            return 0
+
+        with (
+            patch(
+                "bui.core.net.utils.discover_host_and_lan_cidrs_with_status",
+                return_value=([], ["host/LAN route discovery unavailable (ip not found)"]),
+            ),
+            patch.object(
+                pasta_exec,
+                "validate_filtering_requirements",
+                return_value=("/sbin/iptables", "/sbin/ip6tables", False),
+            ),
+            patch.object(pasta_exec, "create_wrapper_script", return_value=tmp_path / "wrap.sh"),
+            patch.object(pasta_exec, "pasta_supports_scoped_auto", return_value=False),
+            patch.object(pasta_exec, "_check_port_availability", return_value=set()),
+            patch.object(pasta_exec, "_run_pasta_detached", side_effect=_fake_detached),
+        ):
+            rc = pasta_exec.execute_with_pasta(
+                cfg,
+                None,
+                lambda c, fm: ["bwrap", "--", "/bin/true"],
+                detach=True,
+                quiet=quiet,
+                log_path=tmp_path / "launch.log",
+            )
+        assert rc == 0
+        err = capsys.readouterr().err
+        assert "host/LAN route discovery unavailable" in err
+        assert any("host/LAN route discovery unavailable" in line for line in captured_details)
+
+    @pytest.mark.parametrize("quiet", [False, True])
+    def test_audit_mode_warns_on_discovery_failure_even_when_quiet(self, capsys, quiet):
+        from unittest.mock import patch
+
+        from bui.core.net.pasta_exec import _build_audit_baseline_filter
+
+        recorded: list[str] = []
+        with patch(
+            "bui.core.net.utils.discover_host_and_lan_cidrs_with_status",
+            return_value=([], ["host/LAN address discovery unavailable"]),
+        ):
+            _build_audit_baseline_filter(quiet=quiet, warnings_out=recorded)
+
+        err = capsys.readouterr().err
+        assert "host/LAN address discovery unavailable" in err
+        assert recorded == ["host/LAN address discovery unavailable"]
+
+    def test_successful_empty_discovery_emits_no_warning(self, tmp_path, capsys):
+        from unittest.mock import patch
+
+        from bui.core.model import FilterMode, IPFilter, NetworkFilter, NetworkMode, SandboxConfig
+        from bui.core.net import pasta_exec
+
+        cfg = SandboxConfig(command=["/bin/true"])
+        cfg.network.network_mode = "filter"
+        cfg.network.ip_mode = "blacklist"
+        cfg.network.ip_cidrs = ["10.0.0.0/8"]
+        captured_details: list[str] = []
+        audit_warnings: list[str] = []
+
+        def _fake_detached(*args, **kwargs):
+            captured_details.extend(kwargs.get("log_details") or ())
+            return 0
+
+        with (
+            patch(
+                "bui.core.net.utils.discover_host_and_lan_cidrs_with_status",
+                return_value=([], []),
+            ),
+            patch.object(
+                pasta_exec,
+                "validate_filtering_requirements",
+                return_value=("/sbin/iptables", "/sbin/ip6tables", False),
+            ),
+            patch.object(pasta_exec, "create_wrapper_script", return_value=tmp_path / "wrap.sh"),
+            patch.object(pasta_exec, "pasta_supports_scoped_auto", return_value=False),
+            patch.object(pasta_exec, "_check_port_availability", return_value=set()),
+            patch.object(pasta_exec, "_run_pasta_detached", side_effect=_fake_detached),
+        ):
+            rc = pasta_exec.execute_with_pasta(
+                cfg,
+                None,
+                lambda c, fm: ["bwrap", "--", "/bin/true"],
+                detach=True,
+                quiet=True,
+                log_path=tmp_path / "launch.log",
+            )
+            pasta_exec._build_audit_baseline_filter(quiet=True, warnings_out=audit_warnings)
+
+        assert rc == 0
+        assert capsys.readouterr().err == ""
+        assert captured_details == []
+        assert audit_warnings == []

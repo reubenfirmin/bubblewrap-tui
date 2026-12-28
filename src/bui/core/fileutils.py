@@ -283,6 +283,7 @@ def _collect_active_temp_dir_names(
     active: set[str] = set()
     instances = list_running_instances(
         prune_stale=False,
+        strict=True,
         running_dir=running_dir,
         proc_root=proc_root,
     )
