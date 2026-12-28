@@ -252,20 +252,79 @@ def filter_display_for_wayland(display_info: DisplayServerInfo) -> DisplayServer
     )
 
 
-def find_gpu_paths() -> tuple[list[str], list[str]]:
-    """Find selective GPU device and minimal read-only /sys paths for Mesa/Vulkan.
+def find_gpu_paths(*, include_card_nodes: bool = False) -> tuple[list[str], list[str]]:
+    """Find selective GPU render-node devices and scoped per-GPU read-only /sys paths.
+
+    By default only ``/dev/dri/renderD*`` nodes are mounted (never the full
+    ``/dev/dri`` directory or ``/dev/dri/card*`` KMS/modeset nodes). Only each
+    matched device's ``/sys/dev/char/<maj>:<min>``, ``/sys/class/drm/<name>``,
+    and resolved ``/sys/devices/...`` directory are mounted read-only (never
+    all of ``/sys/bus/pci``, ``/sys/dev/char``, or ``/sys/class/drm``).
 
     Returns:
         Tuple of ``(dev_paths, sys_ro_paths)``. Never exposes full ``/dev``.
     """
-    dev_paths: list[str] = []
-    if Path("/dev/dri").exists():
-        dev_paths.append("/dev/dri")
+    import stat
 
+    dri_dir = Path("/dev/dri")
+    if not dri_dir.is_dir():
+        return [], []
+
+    nodes: list[Path] = sorted(dri_dir.glob("renderD*"))
+    if include_card_nodes:
+        nodes.extend(sorted(dri_dir.glob("card*")))
+    if not nodes:
+        return [], []
+
+    dev_paths: list[str] = []
     sys_ro_paths: list[str] = []
-    for candidate in ("/sys/dev/char", "/sys/class/drm", "/sys/bus/pci"):
-        if Path(candidate).exists():
-            sys_ro_paths.append(candidate)
+    seen_sys: set[str] = set()
+    sys_devices_root = Path("/sys/devices").resolve()
+
+    def _add_sys(p: Path) -> None:
+        s = str(p)
+        if s not in seen_sys and p.exists():
+            seen_sys.add(s)
+            sys_ro_paths.append(s)
+
+    for node in nodes:
+        try:
+            st = os.stat(node)
+        except OSError:
+            continue
+        if not stat.S_ISCHR(st.st_mode):
+            continue
+        dev_paths.append(str(node))
+
+        major = os.major(st.st_rdev)
+        minor = os.minor(st.st_rdev)
+        _add_sys(Path(f"/sys/dev/char/{major}:{minor}"))
+
+        drm_class_entry = Path(f"/sys/class/drm/{node.name}")
+        _add_sys(drm_class_entry)
+
+        resolved_device: Path | None = None
+        dev_link = drm_class_entry / "device"
+        if dev_link.exists():
+            try:
+                candidate = dev_link.resolve()
+                if candidate != sys_devices_root and candidate.is_relative_to(sys_devices_root):
+                    resolved_device = candidate
+                    _add_sys(candidate)
+            except OSError:
+                pass
+
+        if drm_class_entry.exists():
+            try:
+                resolved_drm = drm_class_entry.resolve()
+                if (
+                    resolved_drm != sys_devices_root
+                    and resolved_drm.is_relative_to(sys_devices_root)
+                    and (resolved_device is None or not resolved_drm.is_relative_to(resolved_device))
+                ):
+                    _add_sys(resolved_drm)
+            except OSError:
+                pass
 
     return dev_paths, sys_ro_paths
 

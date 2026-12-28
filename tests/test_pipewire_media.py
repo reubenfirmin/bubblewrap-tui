@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
-from textual.widgets import Button, Checkbox, Static
+from textual.widgets import Button, Checkbox, DataTable, Static, TabbedContent
 
 from bui import cli
 from bui.cli.completion import complete_words
@@ -44,7 +44,7 @@ from bui.core.profiles import Profile
 from bui.core.runtime_bindings import RuntimeBindings
 from bui.manager.app import CompartmentManagerApp
 from bui.manager.inspector import CompartmentInspectorScreen
-from bui.manager.media_ui import format_media_button, format_media_cell
+from bui.manager.media_ui import MEDIA_ICONS, format_media_cell
 from bui.tui.app import BubblewrapTUI
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -556,15 +556,16 @@ class TestMediaCliAndProfileEditor:
 class TestManagerAndInspectorMixerUI:
     """Verify Global & per-compartment Speaker/Camera/Mic mixer toggles (OFF by default, fail closed)."""
 
-    def test_fail_closed_button_and_cell_formatting(self):
-        # Never show "Off" when policy is inactive
-        assert format_media_button("speaker", ready=False, enabled=False) == ("🔊 Setup", "default")
-        assert format_media_cell(MediaPermissions(), MediaPermissions(), ready=False).plain == "—"
-
-        # Active policy: Off -> ON / Muted
-        assert format_media_button("mic", ready=True, enabled=False) == ("🎤 Off", "default")
-        assert format_media_button("mic", ready=True, enabled=True, effective=False) == ("🎤 Muted", "warning")
-        assert format_media_button("mic", ready=True, enabled=True, effective=True) == ("🎤 ON", "success")
+    def test_device_icons_reflect_effective_access(self):
+        empty = MediaPermissions()
+        pending = MediaPermissions(speaker=True, camera=True)
+        disabled = format_media_cell(pending, pending, ready=False)
+        assert disabled.plain == " ".join(MEDIA_ICONS.values())
+        assert [span.style for span in disabled.spans] == ["#8993A4"] * 3
+        assert disabled == format_media_cell(empty, empty, ready=True)
+        enabled = format_media_cell(pending, MediaPermissions(speaker=True), ready=True)
+        assert enabled.plain == disabled.plain
+        assert [span.style for span in enabled.spans] == ["bold #22C55E", "#F59E0B", "#8993A4"]
 
     @pytest.mark.asyncio
     async def test_dashboard_and_inspector_toggles_start_off_and_toggle_live(self, tmp_path):
@@ -582,13 +583,10 @@ class TestManagerAndInspectorMixerUI:
             return state
 
         with (
-            patch("bui.manager.app.check_media_policy_status", return_value=_ready_status()),
-            patch("bui.manager.app.read_media_state", side_effect=lambda **_kw: state),
-            patch("bui.manager.app.set_global_media_permission", side_effect=fake_set_global),
-            patch("bui.manager.app.set_compartment_media_permission", side_effect=fake_set_comp),
-            patch("bui.manager.inspector.check_media_policy_status", return_value=_ready_status()),
-            patch("bui.manager.inspector.read_media_state", side_effect=lambda **_kw: state),
-            patch("bui.manager.inspector.set_compartment_media_permission", side_effect=fake_set_comp),
+            patch("bui.manager.media_ui.check_media_policy_status", return_value=_ready_status()),
+            patch("bui.manager.media_ui.read_media_state", side_effect=lambda **_kw: state),
+            patch("bui.manager.tabs.media.set_global_media_permission", side_effect=fake_set_global),
+            patch("bui.manager.tabs.media.set_compartment_media_permission", side_effect=fake_set_comp),
         ):
             app = CompartmentManagerApp(
                 base_dir=comp_root,
@@ -599,39 +597,75 @@ class TestManagerAndInspectorMixerUI:
             )
             async with app.run_test(size=(130, 36)) as pilot:
                 await pilot.pause()
-                g_spk = app.query_one("#btn-global-speaker", Button)
-                c_spk = app.query_one("#btn-comp-speaker", Button)
-                assert str(g_spk.label) == "🔊 Off"
-                assert str(c_spk.label) == "🔊 Off"
+                assert not app.query("#media-mixer-bar")
+                await pilot.click("#btn-media")
+                await pilot.pause()
+                screen = app.screen
+                assert isinstance(screen, CompartmentInspectorScreen)
+                assert screen.query_one(TabbedContent).active == "tab-media"
+                assert not screen.query("#inspector-media-bar")
+                assert not screen.query_one("#btn-media-setup").display
+                assert len(screen.query("#media-controls Button")) == 6
+                for device in ("speaker", "camera", "mic"):
+                    local = screen.query_one(f"#btn-insp-{device}", Button)
+                    master = screen.query_one(f"#btn-global-{device}", Button)
+                    access = screen.query_one(f"#access-{device}", Static)
+                    assert str(local.label) == str(master.label) == "Off"
+                    await pilot.click(local)
+                    await pilot.pause()
+                    assert state.compartment_perms(chrome.media_id).get(device)
+                    assert str(local.label) == "On"
+                    assert "Global off" in str(access.render())
+                    await pilot.click(master)
+                    await pilot.pause()
+                    assert state.effective(chrome.media_id).get(device)
+                    assert "Allowed" in str(access.render())
+                    await pilot.click(local)
+                    await pilot.pause()
+                    assert not state.effective(chrome.media_id).get(device)
+                    assert "Blocked" in str(access.render())
+                    await pilot.click(master)
+                    await pilot.pause()
+                    assert not state.global_perms.get(device)
 
-                # 1. Click compartment Speaker first -> armed ON, muted while global is OFF
-                await pilot.click("#btn-comp-speaker")
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("width", [80, 130])
+    async def test_single_click_media_cell_opens_clicked_compartment(self, tmp_path, width):
+        root = tmp_path / "compartments"
+        for name in ("alpha", "bravo"):
+            create_compartment(name, base_dir=root)
+        app = CompartmentManagerApp(
+            base_dir=root, running_dir=tmp_path / "running", profiles_dir=tmp_path / "profiles",
+            refresh_interval=0,
+        )
+        with patch("bui.manager.media_ui.check_media_policy_status", return_value=_needs_setup_status()):
+            async with app.run_test(size=(width, 24)) as pilot:
                 await pilot.pause()
-                assert state.compartment_perms(chrome.media_id).speaker is True
-                assert str(c_spk.label) == "🔊 Muted"
-
-                # 2. Click Global Speaker -> both Global and chrome Speaker become effectively ON
-                await pilot.click("#btn-global-speaker")
+                table = app.query_one("#compartments-table", DataTable)
+                assert table.cursor_row == 0
+                column = table.get_column_index("media")
+                x = sum(c.get_render_width(table) for c in table.ordered_columns[:column]) + 2
+                await pilot.click(table, offset=(x, 3))
                 await pilot.pause()
-                assert state.global_perms.speaker is True
-                assert str(g_spk.label) == "🔊 ON"
-                assert str(c_spk.label) == "🔊 ON"
-
-                # 3. Open Inspector and toggle Mic ON
-                app.push_screen(CompartmentInspectorScreen("chrome"))
+                assert app.screen.compartment_name == "bravo"
+                assert app.screen.query_one(TabbedContent).active == "tab-media"
+                assert app.screen.query_one("#btn-media-setup").region
+                await pilot.resize_terminal(130 if width == 80 else 80, 24)
+                await pilot.press("escape")
                 await pilot.pause()
-                insp_mic = app.screen.query_one("#btn-insp-mic", Button)
-                assert str(insp_mic.label) == "🎤 Off"
-                await pilot.click("#btn-insp-mic")
+                assert table.cursor_row == 1
+                assert app.screen.has_class("narrow") == (width == 130)
+                await pilot.press("enter")
                 await pilot.pause()
-                assert state.compartment_perms(chrome.media_id).mic is True
-                assert str(insp_mic.label) == "🎤 Muted"
+                assert app.screen.query_one(TabbedContent).active == "tab-processes"
+                await pilot.click("#--content-tab-tab-media")
+                await pilot.pause()
+                assert app.screen.query_one(TabbedContent).active == "tab-media"
 
     @pytest.mark.asyncio
     async def test_compartment_named_global_and_read_error_and_mixed_modes(self, tmp_path):
         """#209: Compartment named 'global' never hits master; read failure shows unknown; mixed modes flagged."""
         from bui.core.runtime.registry import RunningInstance, register_running_instance
-        from bui.manager.media_ui import format_global_hint
         from bui.manager.models import summarize_media_mode
 
         comp_root = tmp_path / "compartments"
@@ -671,13 +705,10 @@ class TestManagerAndInspectorMixerUI:
             return state
 
         with (
-            patch("bui.manager.app.check_media_policy_status", return_value=_ready_status()),
-            patch("bui.manager.app.read_media_state", side_effect=lambda **_kw: state),
-            patch("bui.manager.app.set_global_media_permission") as mock_global,
-            patch("bui.manager.app.set_compartment_media_permission", side_effect=fake_set_comp),
-            patch("bui.manager.inspector.check_media_policy_status", return_value=_ready_status()),
-            patch("bui.manager.inspector.read_media_state", side_effect=lambda **_kw: state),
-            patch("bui.manager.inspector.set_compartment_media_permission", side_effect=fake_set_comp),
+            patch("bui.manager.media_ui.check_media_policy_status", return_value=_ready_status()),
+            patch("bui.manager.media_ui.read_media_state", side_effect=lambda **_kw: state),
+            patch("bui.manager.tabs.media.set_global_media_permission") as mock_global,
+            patch("bui.manager.tabs.media.set_compartment_media_permission", side_effect=fake_set_comp),
         ):
             app = CompartmentManagerApp(
                 base_dir=comp_root,
@@ -702,6 +733,8 @@ class TestManagerAndInspectorMixerUI:
                 await pilot.pause()
                 header = str(app.screen.query_one("#inspector-header", Static).render())
                 assert "MIXED" in header
+                await pilot.click("#--content-tab-tab-media")
+                await pilot.pause()
                 await pilot.click("#btn-insp-mic")
                 await pilot.pause()
                 mock_global.assert_not_called()
@@ -710,11 +743,9 @@ class TestManagerAndInspectorMixerUI:
                 assert state.compartment_perms(other.media_id).mic is True
 
         # Read failure renders '?' instead of fake all-OFF
-        assert format_media_button("mic", ready=True, enabled=False, unknown=True) == ("🎤 ?", "warning")
         assert format_media_cell(
             MediaPermissions(), MediaPermissions(), ready=True, unknown=True
         ).plain == "?"
-        assert "unknown" in format_global_hint(_ready_status(), None, read_error="boom").lower()
 
         # Write readback mismatch raises PipeWireMediaError
         run_mock = MagicMock(return_value=subprocess.CompletedProcess([], 0, stdout="", stderr=""))
@@ -773,15 +804,12 @@ class TestManagerAndInspectorMixerUI:
             state.policy_version = BUI_MEDIA_POLICY_VERSION
             return tmp_path / "50-bui-media.conf", tmp_path / "bui-media-access.lua", _ready_status()
 
-        def fake_set_global(mclass: str, enabled: bool) -> MediaState:
-            state.global_perms.set(mclass, enabled)
-            return state
-
         with (
-            patch("bui.manager.app.check_media_policy_status", side_effect=fake_status),
-            patch("bui.manager.app.read_media_state", side_effect=lambda **_kw: state),
-            patch("bui.manager.app.install_wireplumber_policy", side_effect=fake_install),
-            patch("bui.manager.app.set_global_media_permission", side_effect=fake_set_global),
+            patch("bui.manager.media_ui.check_media_policy_status", side_effect=fake_status),
+            patch("bui.manager.media_ui.read_media_state", side_effect=lambda **_kw: state),
+            patch("bui.manager.tabs.media.install_wireplumber_policy", side_effect=fake_install),
+            patch("bui.manager.tabs.media.set_global_media_permission") as set_global,
+            patch("bui.manager.tabs.media.set_compartment_media_permission") as set_local,
         ):
             app = CompartmentManagerApp(
                 base_dir=comp_root,
@@ -792,18 +820,90 @@ class TestManagerAndInspectorMixerUI:
             )
             async with app.run_test(size=(130, 36)) as pilot:
                 await pilot.pause()
-                g_cam = app.query_one("#btn-global-camera", Button)
-                assert str(g_cam.label) == "📷 Setup"
-
-                # Click triggers one-time setup confirmation modal
-                await pilot.click("#btn-global-camera")
+                await pilot.click("#btn-media")
+                await pilot.pause()
+                screen = app.screen
+                setup = screen.query_one("#btn-media-setup", Button)
+                assert str(setup.label) == "Setup"
+                assert not screen.query_one("#media-controls").display
+                assert not any(b.region for b in screen.query("#media-controls Button"))
+                await pilot.click(setup)
+                await pilot.pause()
+                await pilot.click("#confirm-cancel-btn")
+                await pilot.pause()
+                assert not active["ready"]
+                await pilot.click(setup)
                 await pilot.pause()
                 await pilot.click("#confirm-ok-btn")
+                await app.workers.wait_for_complete()
                 await pilot.pause()
+                assert active["ready"]
+                set_global.assert_not_called()
+                set_local.assert_not_called()
+                assert not state.global_perms.any_enabled()
+                assert not state.compartments
+                assert not setup.display
+                assert screen.query_one("#media-controls").display
+                assert all(str(b.label) == "Off" for b in screen.query("#media-controls Button"))
 
-                assert active["ready"] is True
-                assert state.global_perms.camera is True
-                assert str(g_cam.label) == "📷 ON"
+    @pytest.mark.asyncio
+    async def test_media_setup_unavailable_and_failed_install(self, tmp_path):
+        root = tmp_path / "compartments"
+        create_compartment("work", base_dir=root)
+        app = CompartmentManagerApp(
+            base_dir=root, running_dir=tmp_path / "running", profiles_dir=tmp_path / "profiles",
+            refresh_interval=0,
+        )
+        with (
+            patch("bui.manager.media_ui.check_media_policy_status", return_value=MediaPolicyStatus()) as status,
+            patch("bui.manager.tabs.media.install_wireplumber_policy", side_effect=PipeWireMediaError("offline")),
+        ):
+            async with app.run_test(size=(80, 24)) as pilot:
+                await pilot.press("m")
+                await pilot.pause()
+                screen = app.screen
+                setup = screen.query_one("#btn-media-setup", Button)
+                assert setup.disabled
+                assert "PipeWire socket" in str(screen.query_one("#media-hint", Static).render())
+                status.return_value = _needs_setup_status()
+                status.return_value.read_error = "No metadata before installation"
+                await pilot.press("r")
+                await pilot.pause()
+                assert setup.display and not setup.disabled
+                await pilot.click(setup)
+                await pilot.pause()
+                await pilot.click("#confirm-ok-btn")
+                await app.workers.wait_for_complete()
+                await pilot.pause()
+                assert "Setup failed" in str(screen.query_one("#inspector-status", Static).render())
+                assert not screen.query_one("#media-controls").display
+                assert setup.display and not setup.disabled
+
+    @pytest.mark.asyncio
+    async def test_unknown_access_disables_toggles_and_refresh_recovers(self, tmp_path):
+        root = tmp_path / "compartments"
+        create_compartment("work", base_dir=root)
+        app = CompartmentManagerApp(
+            base_dir=root, running_dir=tmp_path / "running", profiles_dir=tmp_path / "profiles",
+            refresh_interval=0,
+        )
+        with (
+            patch("bui.manager.media_ui.check_media_policy_status", return_value=_ready_status()),
+            patch("bui.manager.media_ui.read_media_state", side_effect=MediaReadError("offline")) as read,
+        ):
+            async with app.run_test(size=(80, 24)) as pilot:
+                await pilot.press("m")
+                await pilot.pause()
+                screen = app.screen
+                assert "unknown" in str(screen.query_one("#media-hint", Static).render())
+                assert not screen.query_one("#btn-media-setup").display
+                assert all(b.disabled and str(b.label) == "?" for b in screen.query("#media-controls Button"))
+                read.side_effect = None
+                read.return_value = MediaState()
+                await pilot.press("r")
+                await pilot.pause()
+                for b in screen.query("#media-controls Button"):
+                    assert not b.disabled and str(b.label) == "Off"
 
 
 class TestSiteAndReadmePipeWireDocs:

@@ -14,7 +14,7 @@ Organize CLI tools, AI coding agents, browsers, and untrusted apps into color-co
   - [Sandboxing CLI Tools & AI Agents](#sandboxing-cli-tools--ai-agents)
   - [Sandboxing Desktop Apps & Browsers](#sandboxing-desktop-apps--browsers)
   - [Per-Compartment Secrets](#per-compartment-secrets)
-- [Profiles](#profiles)
+- [Policies](#policies)
 - [Runtime Monitoring & Control](#runtime-monitoring--control)
 - [Network Filtering & Live Controls](#network-filtering--live-controls)
   - [Why pasta?](#why-pasta)
@@ -34,7 +34,7 @@ Organize CLI tools, AI coding agents, browsers, and untrusted apps into color-co
 
 - [uv](https://github.com/astral-sh/uv) (for installation and upgrades)
 - [bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`)
-- For network filtering (enabled by default in starter profiles):
+- For network filtering (enabled by default in starter policies):
   - `pasta` (from the `passt` package)
   - `iptables` (and `ip6tables` for IPv6 filtering)
 - For filtered D-Bus in GUI compartments (`browser`, `ai-gui-electron`):
@@ -66,7 +66,7 @@ uv tool install --force git+https://github.com/reubenfirmin/bubblewrap-tui@v<ver
 
 You can also download prebuilt wheels from [GitHub Releases](https://github.com/reubenfirmin/bubblewrap-tui/releases) and verify their integrity via `SHA256SUMS` or GitHub SLSA build provenance (`gh attestation verify <wheel> -R reubenfirmin/bubblewrap-tui`).
 
-Starter profiles are seeded automatically on first run into `~/.config/bui/profiles/`. On upgrades, `bui` silently 3-way merges updated defaults into untouched fields of starter profiles while preserving all user edits and respecting deleted starter profiles.
+Starter policies are seeded automatically on first run into `~/.config/bui/policies/` (existing `~/.config/bui/profiles/` directories are migrated automatically). On upgrades, `bui` silently 3-way merges updated defaults into untouched fields of starter policies while preserving all user edits and respecting deleted starter policies.
 
 ## Quick Start
 
@@ -79,8 +79,8 @@ bui
 # Open an interactive shell inside a compartment (shows a picker if omitted)
 bui shell [compartment]
 
-# Open the standalone Profile Editor TUI to view or customize policies (no command needed)
-bui profile [name]
+# Open the standalone Policy Editor TUI to view or customize policies (no command needed)
+bui policy [name]
 
 # Configure mounts/network visually and run a one-off ephemeral command
 bui -- /bin/bash
@@ -90,7 +90,7 @@ From the dashboard (`bui`) you can create compartments (`n`), inspect processes/
 
 ## Compartments
 
-A **compartment** pairs a base security policy (profile) with:
+A **compartment** pairs a base security policy with:
 - Its own persistent home directory at `~/.local/state/bui/compartments/<name>/home` (or an in-memory `tmpfs` home if created with `--disposable`; note that `--disposable` wipes `/home/sandbox` on exit while host-side metadata — `compartment.json`, stored secrets, and detached `launch.log` — remains until `bui compartment destroy <name>`)
 - A Qubes-style color tag (`blue`, `green`, `yellow`, `orange`, `red`, `purple`, `gray`, `black`)
 - Per-compartment bind mounts, environment variables, network overrides, and D-Bus overrides
@@ -171,16 +171,17 @@ What `bui desktop add chrome google-chrome.desktop` creates:
 
 GUI policies (`browser`, `ai-gui-electron`) enable:
 - Compositor-enforced `wp_security_context_v1` Wayland isolation when supported (e.g., Sway/wlroots)
-- Filtered D-Bus via `xdg-dbus-proxy` (blocking host `systemd1` escape paths)
-- Selective `/dev/dri` GPU access, mediated **PipeWire-only** media controls (no PulseAudio; Speaker, Camera, and Mic start **OFF** by default and reset on reboot), and read-only system fonts
-- Opt-in read-only `/opt/<app>` bundle auto-binding (`bind_opt_apps`, toggleable per profile in the Sandbox policy tab)
+- Filtered D-Bus via `xdg-dbus-proxy` (blocking host `systemd1` escape paths; default portal calls exclude `DBus.Properties.Set`, and `FileChooser` returns real host paths without Flatpak `/.flatpak-info` though bubblewrap still enforces mount boundaries)
+- Selective `/dev/dri/renderD*` GPU access (no `card*` nodes, no full `/dev/dri` or `/sys/bus/pci` exposure; only per-GPU `/sys` paths), mediated **PipeWire-only** media controls (no PulseAudio; Speaker, Camera, and Mic start **OFF** by default and reset on reboot), and read-only system fonts
+- Opt-in read-only `/opt/<app>` bundle auto-binding (`bind_opt_apps`, toggleable per policy in the Sandbox policy tab)
 
 #### Mediated Media Controls (PipeWire-Only)
 
 `bui` never binds PulseAudio (`pulse/native`). Instead, GUI compartments use a per-instance PipeWire `SecurityContext` (`pw-container`) paired with a WirePlumber `0.5.15+` policy that enforces independent **Speaker** (`Audio/Sink`, blocking `.monitor` eavesdropping), **Camera** (`Video/Source`), and **Microphone** (`Audio/Source`) permissions — failing closed if enforcement is not active.
 
-- **Mixer toggles in `bui`:** Global master (`🔊 📷 🎤`) and per-compartment (`🔊 📷 🎤`) toggles all start **OFF** by default and take effect live without restarting running apps (effective access requires both Global ON and Compartment ON; all runtime toggles reset to OFF on reboot).
-- **Profile defaults:** Customize per-profile media defaults under **Media (PipeWire)** in `bui profile`.
+- **Sound/Camera** opens the selected compartment’s device permissions. Press `m` or click a row’s **Media** icons to open the same tab. Choose **Setup** once to install the WirePlumber policy. Setup leaves all devices off.
+- **Device access** requires both **Global** and **Compartment** to be on. Gray icons mean off or awaiting setup, amber means the global switch is off, and green means access is enabled. Changes take effect live and reset on reboot.
+- **Policy defaults:** Customize per-policy media defaults under **Media (PipeWire)** in `bui policy`.
 - **CLI:**
   ```bash
   bui media setup                              # install WirePlumber 0.5.15+ policy & reload wireplumber
@@ -215,45 +216,55 @@ bui --compartment work-ai --secret GH_TOKEN -- gh pr status
 bui shell work-ai --no-secrets
 ```
 
-## Profiles
+**Storage & retention boundaries:**
 
-Profiles are reusable JSON security policies stored in `~/.config/bui/profiles/`. Compartments reference a profile as their base policy, and you can also launch one-off ephemeral commands directly against a profile. Four starter profiles ship out of the box:
+| Data | Where stored | Permissions | Retention / redaction |
+| --- | --- | --- | --- |
+| Compartment secrets (`bui secret`) | `<compartment>/secrets.env` | `0600` (`0700` dir) | Excluded from clone/logs; one-shot file unlinked before `exec`; retained on `reset`; removed on `destroy` |
+| Policy `env_vars` | `~/.config/bui/policies/<name>.json` | `0600` (`0700` dir) | Shared by reference across clones; values redacted in logged `--setenv` args; retained when compartments referencing the policy are destroyed |
+| Compartment `env_vars` | `<compartment>/compartment.json` | `0600` (`0700` dir) | Copied on clone; values redacted in logged `--setenv` args; retained on `reset`; removed on `destroy` |
+| Command arguments | Detached launch header & `running/*.json` | `0600` | Recorded verbatim (except redacted `--setenv`/`--bind-env`) — never pass secrets as CLI args |
+| Process output (`launch.log`) | `<compartment>/launch.log` | `0600` | Continuously capped (1 MiB, locked rotation); retained on `reset`; removed on `destroy` |
 
-| Profile | Intended Use | Key Defaults |
+## Policies
+
+Policies are reusable JSON security configurations stored in `~/.config/bui/policies/` (legacy `~/.config/bui/profiles/` is migrated automatically). Compartments reference a policy as their base policy, and you can also launch one-off ephemeral commands directly against a policy. Four starter policies ship out of the box:
+
+| Policy | Intended Use | Key Defaults |
 | --- | --- | --- |
 | `untrusted` | General untrusted CLI tools | Isolated home, loopback/LAN blocked, `disable_userns`, strict seccomp, `.git` protection |
 | `ai-cli` | CLI/TUI coding agents | `untrusted` + host PATH binary dirs RO, `TERM`/`COLORTERM`/`LANG` preserved |
 | `ai-gui-electron` | Electron / Chromium apps | Wayland, GPU, PipeWire audio (off by default), fonts, filtered D-Bus, `/dev/shm`, `/opt` app bundles, `TasksMax=1024` |
 | `browser` | Chrome / Firefox / Brave | Same desktop stack as `ai-gui-electron`, no auto-CWD bind, `MOZ_ENABLE_WAYLAND=1` |
 
-Manage profiles from the CLI or visual Profile Editor:
+Manage policies from the CLI or visual Policy Editor (deprecated `bui profile`, `--profile`, and `--list-profiles` aliases still work):
 
 ```bash
-# Open the standalone Profile Editor TUI (or pre-load a specific profile)
-bui profile
-bui profile browser
+# Open the standalone Policy Editor TUI (or pre-load a specific policy)
+bui policy
+bui policy browser
 
-# List available profiles (built-ins + saved)
-bui profile list
+# List available policies (built-ins + saved)
+bui policy list
 
-# Print the JSON definition of a profile
-bui profile show ai-cli
+# Print the JSON definition of a policy
+bui policy show ai-cli
 
-# Delete a saved profile from ~/.config/bui/profiles/
-bui profile delete my-profile
+# Delete a saved policy from ~/.config/bui/policies/
+bui policy delete my-policy
 ```
 
-Run an ephemeral one-off command using any profile (unbacked persistent overlays automatically run in memory without leaving directories on disk):
+Run an ephemeral one-off command using any policy (unbacked persistent overlays automatically run in memory without leaving directories on disk):
 
 ```bash
-# Run an ephemeral bash shell using the untrusted profile (in-memory /home/sandbox)
-bui --profile untrusted -- bash
+# Run an ephemeral bash shell using the untrusted policy (in-memory /home/sandbox)
+bui --policy untrusted -- bash
 
 # Run a script with an extra host directory mounted read-only
-bui --profile untrusted --bind /path/to/data -- python analyze.py
+bui --policy untrusted --bind /path/to/data -- python analyze.py
 ```
 
-You can also edit a compartment's base profile directly from **Inspector → Policy** in `bui`. Note that passing `--profile <other>` alongside `--compartment <name>` (or `bui shell <name> --profile <other>`) swaps only the base policy for that launch while still inheriting the compartment's home directory, bind mounts, network overrides, and secrets (combine with `--no-secrets` if you do not want the compartment's secrets exposed under the alternate policy).
+You can also edit a compartment's base policy directly from **Inspector → Policy** in `bui`. Note that passing `--policy <other>` alongside `--compartment <name>` (or `bui shell <name> --policy <other>`) swaps only the base policy for that launch while still inheriting the compartment's home directory, bind mounts, network overrides, and secrets (combine with `--no-secrets` if you do not want the compartment's secrets exposed under the alternate policy).
 
 ## Runtime Monitoring & Control
 
@@ -289,11 +300,11 @@ Creating an isolated network namespace normally requires root privileges. `pasta
 2. A setup wrapper applies `iptables`/`ip6tables` rules with `CAP_NET_ADMIN`, starts the local DNS proxy and live control daemon outside `bwrap`'s mount namespace, then `exec`s `bwrap --unshare-user`.
 3. Sandboxed processes run unprivileged and cannot modify firewall rules, bypass the DNS proxy (`SO_MARK 0x53`), or access the host control socket.
 
-By default, starter profiles block loopback (`127.0.0.0/8`, `::1/128`), RFC1918 private LANs, link-local, and IPv6 ULA ranges while forwarding DNS strictly to the host's configured resolver(s).
+By default, starter policies block RFC1918 private LANs, link-local, and IPv6 ULA ranges inside the isolated network namespace (`untrusted` and `browser` also block isolated sandbox loopback `127.0.0.0/8` / `::1/128`, whereas `ai-cli` and `ai-gui-electron` allow isolated sandbox loopback for local dev servers). Host loopback is always isolated separately by `pasta --map-host-loopback none`. Hostname filtering operates at the DNS proxy layer (blacklist/whitelist); blocking a hostname via DNS does not stop direct IP connections unless L3 IP allow/block rules are also configured.
 
 ### Live Firewall, DNS Rules & Port Forwarding
 
-Control running `pasta`-filtered compartments in real time from **Inspector → Network** in `bui` or from the CLI:
+Control running `pasta` **Filter**-mode compartments (instances with an active network control socket; not `off`, `full`, or `audit` mode) in real time from **Inspector → Network** in `bui` or from the CLI:
 
 ```bash
 # Inspect live firewall, DNS status, and recent DNS queries
@@ -316,7 +327,7 @@ bui net unexpose <target> 3000 [--persist]
 
 ### Audit Mode
 
-Audit mode captures compartment network traffic to a pcap file while keeping baseline host, LAN, and cloud-metadata IP blocking active (plus `.local`/`.arpa` LAN DNS blocking and any configured `network.dns_server` via the local DNS proxy), then prints a summary of contacted hosts, IPs, and byte counts on exit.
+Audit mode captures compartment network traffic to a private (`0600`) pcap file inside a `0700` directory with a kernel-enforced recording byte cap (default `100 MiB`, reported as partial if hit; configurable per policy via `_network_group._values.max_pcap_bytes` or flat `network.max_pcap_bytes` as a positive integer byte count) while keeping baseline host, LAN, and cloud-metadata IP blocking active (plus `.local`/`.arpa` LAN DNS blocking and any configured `network.dns_server` via the local DNS proxy). Retained default captures are skipped by `bui --clean` until deleted manually. Foreground and interrupted exits run bounded pcap analysis with resolver-verified DNS attribution and print a summary; detached runs retain the capture and record its path without an automatic exit summary.
 
 ## Shell Completion
 
@@ -363,18 +374,18 @@ src/bui/
 │   ├── completion.py           # `bui completion` & fast `__complete` helper
 │   ├── desktop.py              # `bui desktop` & `bui shim`
 │   ├── net.py                  # `bui net` (kill switch, DNS rules, port exposure)
-│   ├── profiles.py             # `bui profile` (standalone Profile Editor TUI, list/show/delete)
+│   ├── profiles.py             # `bui policy` (standalone Policy Editor TUI, list/show/delete)
 │   ├── runtime.py              # `bui ps`, `top`, `pause|resume|kill`, `shell`, `logs`
 │   └── secrets.py              # `bui secret`
 ├── core/                       # Pure sandboxing engine (no Textual/UI imports)
 │   ├── bwrap.py                # bwrap command builder
 │   ├── command_execution.py    # Sandbox orchestration, helper daemons, cleanup
 │   ├── commandoutput.py        # Syntax-highlighted execution headers & notices
-│   ├── default_profiles.py     # Built-in starter profiles & 3-way default sync
+│   ├── default_profiles.py     # Built-in starter policies & 3-way default sync
 │   ├── launch.py               # Headless launcher entry point (`bui-launch`)
 │   ├── paths.py                # Centralized XDG Base Directory path resolution
 │   ├── process_runner.py       # PTY, non-PTY, detached runners & launch logging
-│   ├── profiles.py             # Profile load/save/validation
+│   ├── profiles.py             # Policy load/save/validation
 │   ├── compartments/           # Compartment model, storage, config projection, secrets
 │   ├── desktop/                # .desktop entries, CLI shims, xdg-dbus-proxy, Wayland sec ctx
 │   ├── model/                  # SandboxConfig, typed section dataclasses, UIFields, serializers
@@ -386,7 +397,7 @@ src/bui/
 │   ├── launch_suggest.py       # Fuzzy .desktop / compartment / PATH autosuggest
 │   ├── modals.py               # New, Launch, Confirm modals
 │   └── tabs/                   # Processes, Network, Apps, Storage, Secrets, Policy tabs
-└── tui/                        # Interactive Profile Editor TUI (`bui profile`, `bui -- <cmd>`)
+└── tui/                        # Interactive Policy Editor TUI (`bui policy`, `bui -- <cmd>`)
     ├── app.py                  # Main editor app (also embeds into Inspector -> Policy)
     └── ui/                     # ProfileEditorTabs, self-contained tabs, field_sync, widgets, styles
 ```

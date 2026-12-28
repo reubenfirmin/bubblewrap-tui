@@ -23,7 +23,7 @@ from bui.tui.ui.tabs import (
 if TYPE_CHECKING:
     from bui.core.model import SandboxConfig
 
-NARROW_EDITOR_WIDTH = 96
+NARROW_EDITOR_WIDTH = 105
 COMPACT_SHORTCUTS_HEIGHT = 40
 
 

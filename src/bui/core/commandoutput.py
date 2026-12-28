@@ -354,6 +354,37 @@ def _rule(title: str, *, color: bool) -> str:
     )
 
 
+def print_compact_header(
+    sandbox_name: str | None = None,
+    *,
+    pcap_path: Path | None = None,
+    max_pcap_bytes: int | None = None,
+) -> None:
+    """Print an ergonomic one-line compartment reminder instead of full commands (#228)."""
+    color = use_color(sys.stdout)
+    name = sandbox_name or "sandbox"
+    tag = _style(f"[{name}]", _BOLD_CYAN, color)
+    print(
+        f"Running in a bui compartment: {tag}. "
+        "This compartment has limited filesystem and network access."
+    )
+    if pcap_path is not None:
+        cap_note = ""
+        if max_pcap_bytes is not None:
+            from bui.core.net.audit import _format_bytes
+
+            cap_note = f", cap {_format_bytes(max_pcap_bytes)}"
+        print(
+            _style(
+                f"Audit capture: {pcap_path} (private 0600{cap_note}; "
+                "summary prints on foreground/interrupted exit).",
+                _DIM,
+                color,
+            )
+        )
+    print()
+
+
 def print_execution_header(
     cmd: list[str],
     network_filter: "NetworkFilter | None" = None,
@@ -362,8 +393,13 @@ def print_execution_header(
     dns_forwarding: "DNSForwarding | None" = None,
     resource_limits: dict[str, str] | None = None,
     secret_keys: list[str] | None = None,
+    *,
+    compact: bool = False,
 ) -> None:
     """Print the execution header with syntax-highlighted command and details."""
+    if compact:
+        print_compact_header(sandbox_name)
+        return
     color = use_color(sys.stdout)
     has_pasta = bool(network_filter and network_filter.requires_pasta())
 
@@ -419,8 +455,18 @@ def print_audit_header(
     pcap_path: Path,
     sandbox_name: str | None = None,
     overlay_dirs: list[str] | None = None,
+    *,
+    max_pcap_bytes: int | None = None,
+    compact: bool = False,
 ) -> None:
     """Print the execution header for audit mode."""
+    if compact:
+        print_compact_header(
+            sandbox_name,
+            pcap_path=pcap_path,
+            max_pcap_bytes=max_pcap_bytes,
+        )
+        return
     color = use_color(sys.stdout)
     title = f"bui · {sandbox_name} (network auditing)" if sandbox_name else "bui (network auditing)"
 
@@ -439,7 +485,12 @@ def print_audit_header(
             print(f"  {_style(f'{d}/', _YELLOW, color)}")
 
     print(f"\n{_style('Network auditing enabled:', _BOLD, color)}")
-    print(f"  Capturing traffic to: {_style(str(pcap_path), _MAGENTA, color)}")
-    print(_style("  Summary will be shown after sandbox exits.", _DIM, color))
+    print(f"  Capturing traffic to: {_style(str(pcap_path), _MAGENTA, color)} (private 0600)")
+    if max_pcap_bytes is not None:
+        from bui.core.net.audit import _format_bytes
+
+        print(f"  Recording byte cap: {_style(_format_bytes(max_pcap_bytes), _DIM, color)} (partial capture if exceeded)")
+    print(_style("  Retained on exit (skipped by bui --clean; delete manually when done).", _DIM, color))
+    print(_style("  Summary prints on foreground/interrupted exit (detached runs retain file only).", _DIM, color))
 
     print(_rule("", color=color) + "\n")

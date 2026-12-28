@@ -128,13 +128,27 @@ BLOCKED_SOCKET_FAMILIES: tuple[tuple[str, int], ...] = (
     ("AF_XDP", 44),
 )
 
-# High-risk AF_NETLINK protocols blocked on (arg 0 = AF_NETLINK, arg 2 = protocol)
-# to close nf_tables (CVE-2024-1086 class) and XFRM kernel LPE surfaces even when
-# nested user namespaces are allowed for Chromium/Electron renderer sandboxes (#198).
+# Non-essential / privileged AF_NETLINK protocols blocked on (arg 0 = AF_NETLINK, arg 2 = protocol)
+# to close nf_tables (CVE-2024-1086 class), XFRM, sock_diag, audit, generic netlink, and related
+# kernel LPE / info-leak surfaces even when nested user namespaces are allowed for Chromium/Electron
+# renderer sandboxes (#198, #215). NETLINK_ROUTE (0) and NETLINK_KOBJECT_UEVENT (15) remain allowed
+# for browser/desktop compatibility.
 AF_NETLINK = 16
 BLOCKED_NETLINK_PROTOCOLS: tuple[tuple[str, int], ...] = (
+    ("NETLINK_SOCK_DIAG", 4),
     ("NETLINK_XFRM", 6),
+    ("NETLINK_AUDIT", 9),
+    ("NETLINK_FIB_LOOKUP", 10),
+    ("NETLINK_CONNECTOR", 11),
     ("NETLINK_NETFILTER", 12),
+    ("NETLINK_IP6_FW", 13),
+    ("NETLINK_DNRTMSG", 14),
+    ("NETLINK_GENERIC", 16),
+    ("NETLINK_SCSITRANSPORT", 18),
+    ("NETLINK_ECRYPTFS", 19),
+    ("NETLINK_RDMA", 20),
+    ("NETLINK_CRYPTO", 21),
+    ("NETLINK_SMC", 22),
 )
 
 

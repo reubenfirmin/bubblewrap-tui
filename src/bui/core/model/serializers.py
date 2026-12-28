@@ -310,7 +310,15 @@ def desktop_to_args(
                 bound_paths.add(dev_path)
         for sys_path in sys_ro_paths:
             if sys_path not in bound_paths:
-                args.extend(["--ro-bind", sys_path, sys_path])
+                if os.path.islink(sys_path):
+                    try:
+                        link_target = os.readlink(sys_path)
+                    except OSError:
+                        args.extend(["--ro-bind", sys_path, sys_path])
+                    else:
+                        args.extend(["--symlink", link_target, sys_path])
+                else:
+                    args.extend(["--ro-bind", sys_path, sys_path])
                 bound_paths.add(sys_path)
 
     if pipewire_security_socket and pipewire_sandbox_path and not section.allow_pipewire_raw:
@@ -386,7 +394,10 @@ def desktop_to_summary(section: DesktopConfig) -> str | None:
             lines.append(f"Display: {display_type.upper()}")
 
     if section.allow_gpu:
-        lines.append("GPU: Selective /dev/dri access (no full /dev exposure)")
+        lines.append(
+            "GPU: Selective /dev/dri/renderD* access (per-GPU /sys paths only; "
+            "no card* or full /sys/bus/pci exposure)"
+        )
 
     if section.allow_pipewire_raw and (
         section.allow_audio or section.allow_speaker or section.allow_camera or section.allow_mic
@@ -435,7 +446,9 @@ def desktop_to_summary(section: DesktopConfig) -> str | None:
                 extras.append(f"+see: {', '.join(section.dbus_see)}")
             suffix = f" ({'; '.join(extras)})" if extras else ""
             lines.append(
-                f"D-Bus: Filtered via xdg-dbus-proxy (scoped portal --call, notifications, tray){suffix}"
+                "D-Bus: Filtered via xdg-dbus-proxy "
+                "(read-only DBus.Properties Get/GetAll, notifications, tray; "
+                f"FileChooser returns user-selected host paths without Flatpak identity){suffix}"
             )
 
     return "\n".join(lines) if lines else None
@@ -504,10 +517,17 @@ def isolation_to_summary(section: IsolationConfig) -> str | None:
     if section.disable_userns:
         lines.append(f"Nested sandboxing: DISABLED — {disable_userns.summary}")
     elif items or section.enable_seccomp or section.seccomp_strict:
-        lines.append(
-            "Nested sandboxing: ALLOWED — required for Chromium/Electron renderer sandbox "
-            "(NETLINK_NETFILTER/XFRM still blocked by seccomp)"
-        )
+        has_seccomp = bool(section.enable_seccomp or section.seccomp_strict)
+        if has_seccomp:
+            lines.append(
+                "Nested sandboxing: ALLOWED — required for Chromium/Electron renderer sandbox "
+                "(privileged AF_NETLINK protocols including NETLINK_NETFILTER/XFRM/GENERIC blocked by seccomp)"
+            )
+        else:
+            lines.append(
+                "Nested sandboxing: ALLOWED — required for Chromium/Electron renderer sandbox "
+                "(WARNING: seccomp disabled; AF_NETLINK protocols are NOT filtered)"
+            )
     if section.enable_seccomp:
         lines.append(f"Syscall filtering: {enable_seccomp.summary}")
     if section.seccomp_strict:

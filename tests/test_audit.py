@@ -205,8 +205,9 @@ class TestIsPrivateIPv6:
         assert _is_private_ipv6("FF02::1") is True  # Case insensitive
 
     def test_global_unicast_is_public(self):
-        """Global unicast addresses are public."""
-        assert _is_private_ipv6("2001:db8::1") is False
+        """Global unicast addresses are public; documentation prefix is non-public."""
+        assert _is_private_ipv6("2001:db8::1") is True  # RFC 3849 documentation prefix
+        assert _is_private_ipv6("2606:4700:4700::1111") is False  # Cloudflare DNS
         assert _is_private_ipv6("2606:2800:220:1:248:1893:25c8:1946") is False
         assert _is_private_ipv6("2607:f8b0:4004:800::200e") is False  # google.com
 

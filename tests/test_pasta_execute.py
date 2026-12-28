@@ -765,8 +765,11 @@ class TestExecuteWithAudit:
         )
         assert rc == 0
         assert captured_script
-        assert "exec 10<" in captured_script[0]
-        assert "--seccomp 10" in captured_script[0]
+        import re
+
+        assert "exec 8<" in captured_script[0]
+        assert "--seccomp 8" in captured_script[0]
+        assert not re.search(r"\bexec\s+[1-9][0-9]+[<>]", captured_script[0])
         assert "--unshare-user" in captured_script[0]
         assert "--cap-drop ALL" in captured_script[0]
         # Regression (#195): Audit mode must enforce baseline host/LAN/metadata DROP rules

@@ -258,3 +258,63 @@ def test_list_available_profile_names_includes_builtins_when_dir_preexisted(tmp_
     assert browser_path.exists()
     materialize_builtin_profile("ai-cli", profiles_dir)
     assert json.loads((profiles_dir / "ai-cli.json").read_text()) == {"custom_marker": True}
+
+
+def test_legacy_profiles_dir_migrates_once_and_refuses_symlink(tmp_path):
+    """#213: Atomically migrate user-owned legacy profiles/ to policies/, preserving customizations and deleted starters."""
+    cfg_root = tmp_path / "bui"
+    legacy_dir = cfg_root / "profiles"
+    policies_dir = cfg_root / "policies"
+
+    # Seed legacy dir with a custom policy and delete one starter (browser)
+    ensure_profiles_initialized(legacy_dir)
+    (legacy_dir / "custom.json").write_text(json.dumps({"_user_group": {"_values": {"uid": 1234}}}))
+    (legacy_dir / "browser.json").unlink()
+
+    ensure_profiles_initialized(policies_dir)
+    assert policies_dir.is_dir()
+    assert not legacy_dir.exists()
+    assert (policies_dir / "custom.json").is_file()
+    assert json.loads((policies_dir / "custom.json").read_text())["_user_group"]["_values"]["uid"] == 1234
+    assert not (policies_dir / "browser.json").exists()
+    assert (policies_dir / ".defaults" / "browser.json").exists()
+
+    # Symlinked legacy profiles/ dir must NOT be migrated and must fail closed without seeding policies/
+    from bui.core.profiles import LegacyPolicyMigrationError
+
+    cfg2 = tmp_path / "bui2"
+    cfg2.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "custom.json").write_text("{}")
+    (cfg2 / "profiles").symlink_to(outside)
+    with pytest.raises(LegacyPolicyMigrationError, match="untrusted legacy profiles directory"):
+        ensure_profiles_initialized(cfg2 / "policies")
+    assert (cfg2 / "profiles").is_symlink()
+    assert (outside / "custom.json").exists()
+    assert not (cfg2 / "policies").exists()
+
+
+def test_resolve_legacy_policy_path_fallback_and_symlink_rejection(tmp_path):
+    """#213: Read-only fallback finds regular legacy files in sibling profiles/ when policies/ exists."""
+    from bui.cli.profiles import _resolve_profile_data_and_config
+    from bui.core.profiles import resolve_legacy_policy_path
+
+    cfg_root = tmp_path / "bui"
+    policies_dir = cfg_root / "policies"
+    legacy_dir = cfg_root / "profiles"
+    policies_dir.mkdir(parents=True, mode=0o700)
+    legacy_dir.mkdir(parents=True, mode=0o700)
+    custom = legacy_dir / "legacy-only.json"
+    custom.write_text(json.dumps({"_hostname_group": {"_values": {"custom_hostname": "old-host"}}}))
+
+    assert resolve_legacy_policy_path(policies_dir, "legacy-only") == custom
+    stem, _raw, cfg = _resolve_profile_data_and_config("legacy-only", profiles_dir=policies_dir)
+    assert stem == "legacy-only"
+    assert cfg.hostname.custom_hostname == "old-host"
+
+    # Symlinked file inside legacy dir is rejected
+    secret = tmp_path / "secret.json"
+    secret.write_text("{}")
+    (legacy_dir / "link-pol.json").symlink_to(secret)
+    assert resolve_legacy_policy_path(policies_dir, "link-pol") is None

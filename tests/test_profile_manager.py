@@ -69,7 +69,7 @@ class TestProfileManagerLoad:
         assert cfg.hostname.custom_hostname == "loaded-host"
         assert cfg.network.share_net is True
         assert state["loaded_count"] == 1
-        assert state["statuses"] == ["Loaded profile: dev"]
+        assert state["statuses"] == ["Loaded policy: dev"]
 
     def test_load_profile_with_warnings_reports_warning_count(self, tmp_path):
         pm, state = _make_manager(tmp_path)
@@ -103,7 +103,7 @@ class TestProfileManagerLoad:
 
         assert state["config"] is initial
         assert state["loaded_count"] == 0
-        assert any("Profile invalid:" in s for s in state["statuses"])  # type: ignore[attr-defined]
+        assert any("Policy invalid:" in s for s in state["statuses"])  # type: ignore[attr-defined]
 
     def test_load_corrupt_or_missing_profile_reports_load_error(self, tmp_path):
         initial = SandboxConfig(command=["/bin/sh"])
@@ -112,15 +112,14 @@ class TestProfileManagerLoad:
         pm.load_profile(tmp_path / "does-not-exist.json")
         assert state["config"] is initial
         assert state["loaded_count"] == 0
-        assert any("Error loading profile:" in s for s in state["statuses"])  # type: ignore[attr-defined]
-
+        assert any("Error loading policy:" in s for s in state["statuses"])  # type: ignore[attr-defined]
         pm.profiles_dir.mkdir(parents=True)
         corrupt = pm.profiles_dir / "corrupt.json"
         corrupt.write_text("{not valid json")
         pm.load_profile(corrupt)
         assert state["loaded_count"] == 0
         assert len(state["statuses"]) == 2  # type: ignore[arg-type]
-        assert "Error loading profile:" in state["statuses"][1]  # type: ignore[index]
+        assert "Error loading policy:" in state["statuses"][1]  # type: ignore[index]
 
 
 class TestProfileManagerSave:
@@ -146,7 +145,7 @@ class TestProfileManagerSave:
         assert warnings == []
         assert loaded.hostname.custom_hostname == "saved-box"
         assert loaded.network.share_net is True
-        assert state["statuses"] == ["Saved profile: work-profile"]
+        assert state["statuses"] == ["Saved policy: work-profile"]
 
     def test_save_profile_rejects_empty_name(self, tmp_path):
         pm, state = _make_manager(tmp_path)
@@ -155,7 +154,7 @@ class TestProfileManagerSave:
         pm.save_profile("", lambda: synced.__setitem__("called", True))
 
         assert synced["called"] is False
-        assert state["statuses"] == ["Enter a profile name"]
+        assert state["statuses"] == ["Enter a policy name"]
         assert not pm.profiles_dir.exists()
 
     @pytest.mark.parametrize("bad_name", ["../escape", "sub/dir", ".hidden", "-dash", "a..b"])
@@ -166,7 +165,7 @@ class TestProfileManagerSave:
         pm.save_profile(bad_name, lambda: synced.__setitem__("called", True))
 
         assert synced["called"] is False
-        assert any("Invalid profile name:" in s for s in state["statuses"])  # type: ignore[attr-defined]
+        assert any("Invalid policy name:" in s for s in state["statuses"])  # type: ignore[attr-defined]
 
     def test_save_profile_surfaces_profile_error(self, tmp_path):
         pm, state = _make_manager(tmp_path)
@@ -174,4 +173,4 @@ class TestProfileManagerSave:
         with patch.object(Profile, "save", side_effect=ProfileError("disk full")):
             pm.save_profile("my-prof", lambda: None)
 
-        assert state["statuses"] == ["Error saving profile: disk full"]
+        assert state["statuses"] == ["Error saving policy: disk full"]

@@ -66,10 +66,16 @@ class AddEnvDialog(ModalScreen[list[tuple[str, str]]]):
 
     #add-env-dialog {
         width: 80;
-        height: 50;
+        max-width: 96%;
+        height: 90%;
+        max-height: 40;
         background: $surface;
         border: solid $primary;
         padding: 1;
+    }
+
+    .compact #add-env-dialog {
+        padding: 0 1;
     }
 
     #add-env-dialog > Label {
@@ -90,6 +96,43 @@ class AddEnvDialog(ModalScreen[list[tuple[str, str]]]):
 
     #dialog-buttons Button {
         margin-left: 1;
+    }
+
+    .compact #dialog-buttons {
+        padding: 0;
+    }
+
+    .compact #dialog-buttons Button {
+        height: 1;
+        min-height: 1;
+        border: none;
+        min-width: 6;
+        padding: 0 1;
+        margin-left: 1;
+    }
+
+    .compact Input {
+        height: 1;
+        min-height: 1;
+        border: none;
+        background: $boost;
+        padding: 0 1;
+    }
+
+    .compact Input:focus {
+        background: $primary-darken-2;
+    }
+
+    .compact EnvVarRow {
+        margin-bottom: 0;
+    }
+
+    #dotenv-parent-btn {
+        height: 1;
+        min-height: 1;
+        border: none;
+        min-width: 4;
+        padding: 0 1;
     }
 
     #env-rows-container {
@@ -133,7 +176,8 @@ class AddEnvDialog(ModalScreen[list[tuple[str, str]]]):
     }
 
     #dotenv-tree {
-        height: 20;
+        height: 1fr;
+        min-height: 5;
         margin-bottom: 1;
     }
 

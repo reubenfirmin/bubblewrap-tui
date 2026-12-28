@@ -189,8 +189,9 @@ OverlayItem {
 }
 
 .overlay-mode-btn {
-    width: 10;
-    min-width: 10;
+    width: 12;
+    min-width: 12;
+    padding: 0 1;
 }
 
 .overlay-src-input,
@@ -229,8 +230,8 @@ OverlayItem {
 }
 
 .overlay-header-mode {
-    width: 10;
-    min-width: 10;
+    width: 12;
+    min-width: 12;
 }
 
 .overlay-header-src,
@@ -660,7 +661,7 @@ ProfileEditorTabs.narrow #dir-browser-container,
 ProfileEditorTabs.narrow #bound-dirs-container {
     width: 100%;
     height: 1fr;
-    min-height: 10;
+    min-height: 5;
 }
 
 ProfileEditorTabs.narrow FilterList,
@@ -680,4 +681,212 @@ ProfileEditorTabs.narrow .filter-add-row Input {
 ProfileEditorTabs.narrow #uid-gid-options,
 ProfileEditorTabs.narrow #username-options {
     padding-left: 1;
+}
+
+/* Slim buttons, inline inputs, list items, and tighter chrome in small terminals */
+ProfileEditorTabs.narrow #dir-nav-buttons Button,
+.compact ProfileEditorTabs #dir-nav-buttons Button,
+ProfileEditorTabs.narrow #env-buttons-row Button,
+.compact ProfileEditorTabs #env-buttons-row Button,
+ProfileEditorTabs.narrow DevModeCard Button,
+.compact ProfileEditorTabs DevModeCard Button,
+ProfileEditorTabs.narrow #add-overlay-btn,
+.compact ProfileEditorTabs #add-overlay-btn,
+ProfileEditorTabs.narrow .overlay-mode-btn,
+.compact ProfileEditorTabs .overlay-mode-btn,
+ProfileEditorTabs.narrow BoundDirItem .mode-btn,
+.compact ProfileEditorTabs BoundDirItem .mode-btn {
+    height: 1;
+    min-height: 1;
+    border: none;
+    min-width: 5;
+    padding: 0 1;
+}
+
+ProfileEditorTabs.narrow #add-path-btn,
+.compact ProfileEditorTabs #add-path-btn,
+ProfileEditorTabs.narrow BoundDirItem .remove-btn,
+.compact ProfileEditorTabs BoundDirItem .remove-btn,
+ProfileEditorTabs.narrow .filter-remove-btn,
+.compact ProfileEditorTabs .filter-remove-btn,
+ProfileEditorTabs.narrow .filter-add-row Button,
+.compact ProfileEditorTabs .filter-add-row Button,
+ProfileEditorTabs.narrow .overlay-remove-btn,
+.compact ProfileEditorTabs .overlay-remove-btn,
+ProfileEditorTabs.narrow .overlay-header-remove,
+.compact ProfileEditorTabs .overlay-header-remove {
+    height: 1;
+    min-height: 1;
+    border: none;
+    min-width: 3;
+    width: 3;
+    padding: 0;
+}
+
+ProfileEditorTabs.narrow BoundDirItem,
+.compact ProfileEditorTabs BoundDirItem,
+ProfileEditorTabs.narrow BoundDirItem .bound-path,
+.compact ProfileEditorTabs BoundDirItem .bound-path,
+ProfileEditorTabs.narrow FilterListItem,
+.compact ProfileEditorTabs FilterListItem,
+ProfileEditorTabs.narrow PortListItem,
+.compact ProfileEditorTabs PortListItem,
+ProfileEditorTabs.narrow .filter-item-label,
+.compact ProfileEditorTabs .filter-item-label,
+ProfileEditorTabs.narrow .overlay-arrow,
+.compact ProfileEditorTabs .overlay-arrow {
+    height: 1;
+}
+
+ProfileEditorTabs.narrow OverlayItem,
+.compact ProfileEditorTabs OverlayItem {
+    margin-bottom: 0;
+}
+
+ProfileEditorTabs.narrow Input,
+.compact Input,
+ProfileEditorTabs.narrow SelectCurrent,
+.compact SelectCurrent {
+    height: 1;
+    min-height: 1;
+    border: none;
+    background: $boost;
+    padding: 0 1;
+}
+
+ProfileEditorTabs.narrow Input:focus,
+.compact Input:focus,
+ProfileEditorTabs.narrow Select:focus > SelectCurrent,
+.compact Select:focus > SelectCurrent {
+    background: $primary-darken-2;
+}
+
+ProfileEditorTabs.narrow Input.input-error,
+.compact Input.input-error {
+    background: $error-darken-3;
+}
+
+ProfileEditorTabs.narrow #uid-gid-options Label,
+.compact #uid-gid-options Label,
+ProfileEditorTabs.narrow #username-options Label,
+.compact #username-options Label {
+    padding-top: 0;
+}
+
+ProfileEditorTabs.narrow .options-section Input,
+.compact .options-section Input {
+    margin: 0;
+}
+
+ProfileEditorTabs.narrow .options-section > Label,
+.compact .options-section > Label {
+    margin-top: 0;
+}
+
+.compact #save-profile-modal Input {
+    margin-bottom: 0;
+}
+
+ProfileEditorTabs.narrow #dir-browser-container > Label,
+.compact ProfileEditorTabs #dir-browser-container > Label,
+ProfileEditorTabs.narrow #bound-dirs-container > Label,
+.compact ProfileEditorTabs #bound-dirs-container > Label {
+    padding: 0;
+}
+
+ProfileEditorTabs.narrow #dir-nav-buttons,
+.compact ProfileEditorTabs #dir-nav-buttons,
+ProfileEditorTabs.narrow #env-buttons-row,
+.compact ProfileEditorTabs #env-buttons-row,
+ProfileEditorTabs.narrow FilterModeRadio,
+.compact ProfileEditorTabs FilterModeRadio,
+ProfileEditorTabs.narrow .option-explanation,
+.compact ProfileEditorTabs .option-explanation {
+    margin-bottom: 0;
+}
+
+ProfileEditorTabs.narrow #path-input-row,
+.compact ProfileEditorTabs #path-input-row {
+    margin-top: 0;
+}
+
+ProfileEditorTabs.narrow #env-tab-content,
+.compact ProfileEditorTabs #env-tab-content,
+ProfileEditorTabs.narrow #network-tab-content,
+.compact ProfileEditorTabs #network-tab-content,
+ProfileEditorTabs.narrow #overlays-tab-content,
+.compact ProfileEditorTabs #overlays-tab-content,
+ProfileEditorTabs.narrow #summary-tab-content,
+.compact ProfileEditorTabs #summary-tab-content {
+    padding: 0 1;
+}
+
+ProfileEditorTabs.narrow #add-overlay-btn,
+.compact ProfileEditorTabs #add-overlay-btn {
+    margin: 0 0 1 0;
+}
+
+ProfileEditorTabs.narrow #overlay-header,
+.compact ProfileEditorTabs #overlay-header {
+    margin: 0;
+}
+
+ProfileEditorTabs.narrow .options-section,
+.compact ProfileEditorTabs .options-section {
+    padding: 0 1;
+    margin-bottom: 0;
+}
+
+ProfileEditorTabs.narrow .filter-list-scroll,
+.compact ProfileEditorTabs .filter-list-scroll {
+    max-height: 6;
+    margin-bottom: 0;
+}
+
+.compact #bui-app-root #header-container {
+    height: 1;
+}
+
+.compact #bui-app-root #header-title {
+    height: 1;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+    overflow-x: hidden;
+}
+
+.compact #bui-app-root #footer-buttons Button,
+.compact #modal-buttons Button,
+.compact .modal-buttons Button {
+    height: 1;
+    min-height: 1;
+    border: none;
+    min-width: 6;
+    padding: 0 1;
+    margin-left: 1;
+}
+
+ProfileEditorTabs.narrow Checkbox,
+.compact Checkbox,
+ProfileEditorTabs.narrow RadioButton,
+.compact RadioButton {
+    height: 1;
+    min-height: 1;
+    border: none;
+    padding: 0 1;
+}
+
+ProfileEditorTabs.narrow OptionCard Checkbox,
+.compact OptionCard Checkbox {
+    padding: 0;
+}
+
+ProfileEditorTabs.narrow EnvVarItem,
+.compact EnvVarItem {
+    margin-bottom: 0;
+}
+
+ProfileEditorTabs.narrow RadioSet,
+.compact RadioSet {
+    border: none;
+    padding: 0;
 }

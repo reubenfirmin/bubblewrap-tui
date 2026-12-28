@@ -665,7 +665,7 @@ def spawn_detach_holder(
                 pass
         return None
 
-    cmd = [sys.executable, str(Path(__file__).resolve()), "--pid", str(pid)]
+    cmd = [sys.executable, "-I", str(Path(__file__).resolve()), "--pid", str(pid)]
     if watch_pidfd is not None:
         cmd.extend(["--watch-pidfd", str(watch_pidfd)])
     for fd in valid_hold_fds:

@@ -169,12 +169,18 @@ def _build_control_server_setup(
     dns_forwarding: "DNSForwarding | None",
     dns_files: _DnsProxyFiles,
     dynamic_host_lan_cidrs: list[str] | None = None,
+    active_expose_ports: list[int | str] | None = None,
 ) -> str:
     """Write initial live-control state and return the shell launch snippet."""
     if control_socket_path is None:
         return ""
 
     state_path = tmp_path / "net_state.json"
+    recorded_expose_ports = (
+        list(active_expose_ports)
+        if active_expose_ports is not None
+        else list(nf.port_forwarding.expose_ports)
+    )
     write_file_atomic(
         state_path,
         json.dumps({
@@ -186,14 +192,16 @@ def _build_control_server_setup(
             "dns_hosts": list(nf.hostname_filter.hosts),
             "dns_deny_hosts": list(nf.hostname_filter.deny_hosts),
             "dns_aliases": [addr for addr, _ in dns_forwarding.servers] if dns_forwarding else [],
-            "expose_ports": list(nf.port_forwarding.expose_ports),
+            "expose_ports": recorded_expose_ports,
             "host_ports": [int(p) for p in nf.port_forwarding.host_ports],
+            "allow_loopback": getattr(nf, "allow_loopback", None),
         }),
         0o600,
     )
     server_script = Path(__file__).parent / "control_server.py"
     ctrl_parts = [
         shlex.quote(sys.executable),
+        "-I",
         shlex.quote(str(server_script)),
         "--socket",
         shlex.quote(str(control_socket_path)),
@@ -235,11 +243,14 @@ def _wrap_bwrap_fds(
     bwrap_cmd: list[str],
     seccomp_filter_path: str | None,
 ) -> tuple[list[str], str, str]:
-    """Attach FD 10 (seccomp BPF) and FD 11 (one-shot secrets) to ``bwrap_cmd``."""
+    """Attach FD 8 (seccomp BPF) and FD 9 (one-shot secrets) to ``bwrap_cmd``.
+
+    Uses single-digit FDs (0-9) for POSIX ``/bin/sh`` (``dash``) compatibility.
+    """
     seccomp_setup = ""
     if seccomp_filter_path:
-        seccomp_setup = f"exec 10<{shlex.quote(seccomp_filter_path)}"
-        bwrap_cmd = [bwrap_cmd[0], "--seccomp", "10"] + bwrap_cmd[1:]
+        seccomp_setup = f"exec 8<{shlex.quote(seccomp_filter_path)}"
+        bwrap_cmd = [bwrap_cmd[0], "--seccomp", "8"] + bwrap_cmd[1:]
 
     from bui.core.compartments.secrets import SANDBOX_SECRETS_PATH
 
@@ -248,13 +259,13 @@ def _wrap_bwrap_fds(
     for i in range(sep - 2):
         if bwrap_cmd[i] == "--ro-bind" and bwrap_cmd[i + 2] == SANDBOX_SECRETS_PATH:
             host_secrets_path = bwrap_cmd[i + 1]
-            secrets_setup = f"exec 11<{shlex.quote(host_secrets_path)}\n"
+            secrets_setup = f"exec 9<{shlex.quote(host_secrets_path)}\n"
             bwrap_cmd = [
                 *bwrap_cmd[:i],
                 "--perms",
                 "0600",
                 "--file",
-                "11",
+                "9",
                 SANDBOX_SECRETS_PATH,
                 *bwrap_cmd[i + 3 :],
             ]
@@ -274,6 +285,7 @@ def create_wrapper_script(
     dns_forwarding: "DNSForwarding | None" = None,
     control_socket_path: Path | None = None,
     dynamic_host_lan_cidrs: list[str] | None = None,
+    active_expose_ports: list[int | str] | None = None,
 ) -> Path:
     """Create the wrapper script that runs iptables/DNS setup then execs bwrap.
 
@@ -346,6 +358,7 @@ def create_wrapper_script(
         dns_forwarding=dns_forwarding,
         dns_files=dns_files,
         dynamic_host_lan_cidrs=dynamic_host_lan_cidrs,
+        active_expose_ports=active_expose_ports,
     )
 
     # The resolver file must exist before prepare_bwrap_command checks for it.

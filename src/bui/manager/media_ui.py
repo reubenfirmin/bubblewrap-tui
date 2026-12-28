@@ -1,6 +1,8 @@
-"""Shared PipeWire media mixer formatting and setup helpers for Manager TUI (#209)."""
+"""PipeWire state and media indicators shared by the dashboard and inspector."""
 
 from __future__ import annotations
+
+from typing import NamedTuple
 
 from rich.text import Text
 
@@ -8,45 +10,33 @@ from bui.core.desktop.pipewire_media import (
     MEDIA_CLASSES,
     MediaPermissions,
     MediaPolicyStatus,
+    MediaReadError,
     MediaState,
+    check_media_policy_status,
+    read_media_state,
 )
 
-MEDIA_ICONS: dict[str, str] = {
-    "speaker": "🔊",
-    "camera": "📷",
-    "mic": "🎤",
-}
-
-MEDIA_LABELS: dict[str, str] = {
-    "speaker": "Speaker",
-    "camera": "Camera",
-    "mic": "Mic",
-}
+# Pure 1-cell ASCII indicators so Rich cell_len matches every terminal emulator.
+MEDIA_ICONS = {"speaker": "S", "camera": "C", "mic": "M"}
+MEDIA_LABELS = {"speaker": "Speaker", "camera": "Camera", "mic": "Microphone"}
 
 
-def format_media_button(
-    media_class: str,
-    *,
-    ready: bool,
-    enabled: bool,
-    effective: bool | None = None,
-    unknown: bool = False,
-) -> tuple[str, str]:
-    """Return ``(button_label, button_variant)`` for a media mixer toggle button.
+class MediaSnapshot(NamedTuple):
+    status: MediaPolicyStatus
+    state: MediaState | None
+    error: str | None = None
 
-    Never renders an active-looking ``Off`` state when WirePlumber enforcement
-    is not verified active or when live metadata readback failed (#209).
-    """
-    icon = MEDIA_ICONS[media_class]
-    if not ready:
-        return f"{icon} Setup", "default"
-    if unknown:
-        return f"{icon} ?", "warning"
-    if not enabled:
-        return f"{icon} Off", "default"
-    if effective is False:
-        return f"{icon} Muted", "warning"
-    return f"{icon} ON", "success"
+
+def read_media_snapshot() -> MediaSnapshot:
+    """Keep unavailable enforcement distinct from a failed permissions read."""
+    status = check_media_policy_status()
+    if not status.ready:
+        # A missing policy also means its metadata may not exist yet.
+        return MediaSnapshot(status, None, status.read_error if status.policy_files_installed else None)
+    try:
+        return MediaSnapshot(status, read_media_state(raise_on_error=True))
+    except MediaReadError as exc:
+        return MediaSnapshot(status, None, str(exc))
 
 
 def format_media_cell(
@@ -57,53 +47,24 @@ def format_media_cell(
     unknown: bool = False,
     media_mode: str = "none",
 ) -> Text:
-    """Render compact per-compartment media indicator for the dashboard table."""
+    """Keep all three devices visible even before setup."""
     if media_mode == "mixed":
         return Text("⚠ MIXED", style="bold #EF4444")
     if media_mode == "raw":
         return Text("⚠ RAW", style="bold #EF4444")
-    if not ready:
-        return Text("—", style="dim")
     if unknown:
         return Text("?", style="bold #F59E0B")
     text = Text()
     for idx, mclass in enumerate(MEDIA_CLASSES):
-        if idx > 0:
+        if idx:
             text.append(" ")
-        icon = MEDIA_ICONS[mclass]
-        if effective.get(mclass):
-            text.append(icon, style="bold #22C55E")
-        elif perms.get(mclass):
-            text.append(icon, style="#F59E0B")
-        else:
-            text.append(icon, style="dim")
+        style = "#8993A4"
+        if ready and effective.get(mclass):
+            style = "bold #22C55E"
+        elif ready and perms.get(mclass):
+            style = "#F59E0B"
+        text.append(MEDIA_ICONS[mclass], style=style)
     return text
-
-
-def format_global_hint(
-    status: MediaPolicyStatus,
-    state: MediaState | None,
-    *,
-    read_error: str | None = None,
-    media_mode: str = "none",
-) -> str:
-    """Render concise global master status hint for the Inspector media bar."""
-    mode_warn = ""
-    if media_mode == "mixed":
-        mode_warn = "  |  ⚠ Mixed raw+mediated PipeWire instances"
-    elif media_mode == "raw":
-        mode_warn = "  |  ⚠ Raw PipeWire (unrestricted)"
-    if not status.ready:
-        return f"Enforcement inactive: {status.reason}{mode_warn}"
-    if state is None or read_error:
-        detail = read_error or "read failed"
-        return f"State unknown ({detail}){mode_warn}"
-    parts = []
-    for mclass in MEDIA_CLASSES:
-        icon = MEDIA_ICONS[mclass]
-        on = state.global_perms.get(mclass)
-        parts.append(f"{icon} {'ON' if on else 'Off'}")
-    return f"Master: {'  '.join(parts)}{mode_warn}"
 
 
 def can_offer_wireplumber_setup(status: MediaPolicyStatus) -> bool:
@@ -114,12 +75,5 @@ def can_offer_wireplumber_setup(status: MediaPolicyStatus) -> bool:
         and status.pw_metadata_available
         and status.wireplumber_supported
         and not status.policy_active
+        and not (status.policy_files_installed and status.read_error)
     )
-
-
-SETUP_CONFIRM_TITLE = "Enable PipeWire Media Controls?"
-SETUP_CONFIRM_BODY = (
-    "Install bui's WirePlumber 0.5.15+ media policy into ~/.config/wireplumber/ and restart "
-    "wireplumber.service? Active host audio will briefly blip once (~1s). "
-    "All Speaker, Camera, and Mic toggles start OFF and reset on reboot."
-)

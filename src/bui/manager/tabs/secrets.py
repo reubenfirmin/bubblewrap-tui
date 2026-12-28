@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from typing import TYPE_CHECKING, Any
 
+from rich.text import Text
 from textual import on
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical
@@ -80,7 +81,7 @@ class SecretsTab(Vertical):
         table.clear()
         for key in self._keys:
             display = values.get(key, "••••••••") if key in self._revealed else "••••••••"
-            table.add_row(key, display, key=key)
+            table.add_row(Text(key), Text(display), key=key)
 
         if self._keys and prev_row is not None and 0 <= prev_row < len(self._keys):
             table.move_cursor(row=prev_row)

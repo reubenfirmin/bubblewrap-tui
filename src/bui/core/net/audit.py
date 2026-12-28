@@ -6,11 +6,17 @@ captured by pasta to extract unique hosts and IPs contacted by the sandbox.
 
 from __future__ import annotations
 
+import ipaddress
 import socket
 import struct
 from collections import Counter
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from pathlib import Path
+
+DEFAULT_MAX_PCAP_BYTES = 100 * 1024 * 1024  # 100 MiB
+DEFAULT_MAX_PACKETS = 250_000
+DEFAULT_MAX_ENTRIES = 10_000
 
 
 @dataclass
@@ -36,6 +42,12 @@ class AuditResult:
 
     # Reverse DNS cache (IP -> hostname if we saw the query)
     ip_to_hostname: dict[str, str] = field(default_factory=dict)
+
+    # Bounds and anti-spoofing telemetry (#219)
+    truncated: bool = False
+    truncation_reason: str = ""
+    packets_processed: int = 0
+    untrusted_dns_responses_ignored: int = 0
 
     def total_connections(self) -> int:
         """Total number of outbound public packets."""
@@ -80,7 +92,73 @@ class AuditResult:
         return sorted(hosts)
 
 
-def parse_pcap(pcap_path: Path) -> AuditResult:
+def _mark_truncated(result: AuditResult, reason: str) -> None:
+    """Mark an AuditResult as truncated without overwriting the first reason."""
+    result.truncated = True
+    if not result.truncation_reason:
+        result.truncation_reason = reason
+
+
+def _record_ip_traffic(
+    dest_ips: Counter[str],
+    bytes_sent: Counter[str],
+    ip: str,
+    pkt_len: int,
+    max_entries: int,
+    result: AuditResult,
+) -> None:
+    """Record outbound IP packet/byte counters within ``max_entries``."""
+    if ip in dest_ips or len(dest_ips) < max_entries:
+        dest_ips[ip] += 1
+        bytes_sent[ip] += pkt_len
+    else:
+        _mark_truncated(result, f"exceeded max unique IP limit ({max_entries:,})")
+
+
+def _record_recv_bytes(
+    bytes_recv: Counter[str],
+    ip: str,
+    pkt_len: int,
+    max_entries: int,
+    result: AuditResult,
+) -> None:
+    """Record inbound IP byte counters within ``max_entries``."""
+    if ip in bytes_recv or len(bytes_recv) < max_entries:
+        bytes_recv[ip] += pkt_len
+    else:
+        _mark_truncated(result, f"exceeded max unique IP limit ({max_entries:,})")
+
+
+def _normalize_ip(ip: str) -> str | None:
+    """Return canonical string form of an IP address, or None if invalid."""
+    try:
+        return str(ipaddress.ip_address(ip))
+    except ValueError:
+        return None
+
+
+def _normalize_trusted_dns_ips(
+    trusted_dns_ips: Collection[str] | None,
+) -> frozenset[str] | None:
+    """Canonicalize an optional collection of trusted DNS resolver IP strings."""
+    if trusted_dns_ips is None:
+        return None
+    normalized: set[str] = set()
+    for raw in trusted_dns_ips:
+        canon = _normalize_ip(raw.strip())
+        if canon is not None:
+            normalized.add(canon)
+    return frozenset(normalized)
+
+
+def parse_pcap(
+    pcap_path: Path,
+    *,
+    trusted_dns_ips: Collection[str] | None = None,
+    max_packets: int = DEFAULT_MAX_PACKETS,
+    max_entries: int = DEFAULT_MAX_ENTRIES,
+    max_pcap_bytes: int = DEFAULT_MAX_PCAP_BYTES,
+) -> AuditResult:
     """Parse a pcap file and extract network audit information.
 
     Uses dpkt for lightweight pcap parsing. Falls back to basic parsing
@@ -88,22 +166,57 @@ def parse_pcap(pcap_path: Path) -> AuditResult:
 
     Args:
         pcap_path: Path to the pcap file
+        trusted_dns_ips: Optional allowlist of resolver IPs whose DNS responses
+            are trusted for hostname attribution. When provided, DNS responses
+            from any other source IP are ignored.
+        max_packets: Maximum number of packets to process before truncating.
+        max_entries: Maximum unique entries per IP/DNS map before truncating.
+        max_pcap_bytes: Maximum capture bytes to read before truncating.
 
     Returns:
         AuditResult with extracted information
     """
     try:
-        return _parse_with_dpkt(pcap_path)
+        return _parse_with_dpkt(
+            pcap_path,
+            trusted_dns_ips=trusted_dns_ips,
+            max_packets=max_packets,
+            max_entries=max_entries,
+            max_pcap_bytes=max_pcap_bytes,
+        )
     except ImportError:
         # dpkt not installed, try basic parsing
-        return _parse_basic(pcap_path)
+        return _parse_basic(
+            pcap_path,
+            max_packets=max_packets,
+            max_entries=max_entries,
+            max_pcap_bytes=max_pcap_bytes,
+        )
 
 
-def _parse_with_dpkt(pcap_path: Path) -> AuditResult:
+def _parse_with_dpkt(
+    pcap_path: Path,
+    *,
+    trusted_dns_ips: Collection[str] | None = None,
+    max_packets: int = DEFAULT_MAX_PACKETS,
+    max_entries: int = DEFAULT_MAX_ENTRIES,
+    max_pcap_bytes: int = DEFAULT_MAX_PCAP_BYTES,
+) -> AuditResult:
     """Parse pcap using dpkt library."""
     import dpkt
 
     result = AuditResult()
+    trusted_set = _normalize_trusted_dns_ips(trusted_dns_ips)
+    pending_queries: dict[tuple[str, str, int, int], set[str]] = {}
+    bytes_seen = 24  # pcap global header
+    try:
+        if pcap_path.stat().st_size >= max_pcap_bytes:
+            _mark_truncated(
+                result,
+                f"capture reached recording/read byte limit ({_format_bytes(max_pcap_bytes)}); partial capture",
+            )
+    except OSError:
+        pass
 
     with open(pcap_path, "rb") as f:
         try:
@@ -112,7 +225,28 @@ def _parse_with_dpkt(pcap_path: Path) -> AuditResult:
             # Empty or invalid pcap
             return result
 
-        for timestamp, buf in pcap:
+        pcap_iter = iter(pcap)
+        while True:
+            try:
+                _timestamp, buf = next(pcap_iter)
+            except StopIteration:
+                break
+            except (dpkt.dpkt.NeedData, struct.error, ValueError):
+                _mark_truncated(result, "partial capture (truncated trailing packet record)")
+                break
+            if result.packets_processed >= max_packets:
+                _mark_truncated(result, f"exceeded max packet limit ({max_packets:,})")
+                break
+            next_bytes = bytes_seen + 16 + len(buf)
+            if next_bytes > max_pcap_bytes:
+                _mark_truncated(
+                    result,
+                    f"exceeded max capture read limit ({_format_bytes(max_pcap_bytes)})",
+                )
+                break
+            bytes_seen = next_bytes
+            result.packets_processed += 1
+
             try:
                 eth = dpkt.ethernet.Ethernet(buf)
             except (dpkt.dpkt.NeedData, dpkt.dpkt.UnpackError):
@@ -127,20 +261,45 @@ def _parse_with_dpkt(pcap_path: Path) -> AuditResult:
 
                 # Outbound destination (track both public and local/private/metadata)
                 if _is_private_ip(dst_ip):
-                    result.local_dest_ips[dst_ip] += 1
-                    result.local_bytes_sent[dst_ip] += pkt_len
+                    _record_ip_traffic(
+                        result.local_dest_ips,
+                        result.local_bytes_sent,
+                        dst_ip,
+                        pkt_len,
+                        max_entries,
+                        result,
+                    )
                 else:
-                    result.dest_ips[dst_ip] += 1
-                    result.bytes_sent[dst_ip] += pkt_len
+                    _record_ip_traffic(
+                        result.dest_ips,
+                        result.bytes_sent,
+                        dst_ip,
+                        pkt_len,
+                        max_entries,
+                        result,
+                    )
 
                 # Inbound source
                 if _is_private_ip(src_ip):
-                    result.local_bytes_recv[src_ip] += pkt_len
+                    _record_recv_bytes(
+                        result.local_bytes_recv, src_ip, pkt_len, max_entries, result
+                    )
                 else:
-                    result.bytes_recv[src_ip] += pkt_len
+                    _record_recv_bytes(
+                        result.bytes_recv, src_ip, pkt_len, max_entries, result
+                    )
 
-                # Check for UDP or TCP DNS responses
-                _extract_dns_from_transport(ip.data, dpkt, result)
+                # Check for UDP or TCP DNS queries/responses
+                _extract_dns_from_transport(
+                    ip.data,
+                    dpkt,
+                    result,
+                    src_ip=src_ip,
+                    dst_ip=dst_ip,
+                    trusted_dns_ips=trusted_set,
+                    pending_queries=pending_queries,
+                    max_entries=max_entries,
+                )
 
             # Handle IPv6 packets
             elif isinstance(eth.data, dpkt.ip6.IP6):
@@ -151,37 +310,148 @@ def _parse_with_dpkt(pcap_path: Path) -> AuditResult:
 
                 # Outbound destination (track both public and local/private)
                 if _is_private_ipv6(dst_ip):
-                    result.local_dest_ips[dst_ip] += 1
-                    result.local_bytes_sent[dst_ip] += pkt_len
+                    _record_ip_traffic(
+                        result.local_dest_ips,
+                        result.local_bytes_sent,
+                        dst_ip,
+                        pkt_len,
+                        max_entries,
+                        result,
+                    )
                 else:
-                    result.dest_ips[dst_ip] += 1
-                    result.bytes_sent[dst_ip] += pkt_len
+                    _record_ip_traffic(
+                        result.dest_ips,
+                        result.bytes_sent,
+                        dst_ip,
+                        pkt_len,
+                        max_entries,
+                        result,
+                    )
 
                 # Inbound source
                 if _is_private_ipv6(src_ip):
-                    result.local_bytes_recv[src_ip] += pkt_len
+                    _record_recv_bytes(
+                        result.local_bytes_recv, src_ip, pkt_len, max_entries, result
+                    )
                 else:
-                    result.bytes_recv[src_ip] += pkt_len
+                    _record_recv_bytes(
+                        result.bytes_recv, src_ip, pkt_len, max_entries, result
+                    )
 
-                # Check for IPv6 UDP or TCP DNS responses
-                _extract_dns_from_transport(ip6.data, dpkt, result)
+                # Check for IPv6 UDP or TCP DNS queries/responses
+                _extract_dns_from_transport(
+                    ip6.data,
+                    dpkt,
+                    result,
+                    src_ip=src_ip,
+                    dst_ip=dst_ip,
+                    trusted_dns_ips=trusted_set,
+                    pending_queries=pending_queries,
+                    max_entries=max_entries,
+                )
 
     return result
 
 
-def _extract_dns_from_transport(transport: object, dpkt_mod: object, result: AuditResult) -> None:
-    """Inspect UDP/53 or TCP/53 responses for DNS hostname->IP mappings."""
+def _unwrap_dns_payload(transport: object, dpkt_mod: object) -> bytes | None:
+    """Return DNS wire payload from UDP or TCP transport, if present."""
     if isinstance(transport, dpkt_mod.udp.UDP):  # type: ignore[attr-defined]
-        if transport.sport == 53:
-            _parse_dns_response(transport.data, result)
-    elif isinstance(transport, dpkt_mod.tcp.TCP):  # type: ignore[attr-defined]
-        if transport.sport == 53 and len(transport.data) >= 2:
+        return transport.data
+    if isinstance(transport, dpkt_mod.tcp.TCP):  # type: ignore[attr-defined]
+        if len(transport.data) >= 2:
             msg_len = struct.unpack(">H", transport.data[:2])[0]
             if 0 < msg_len <= len(transport.data) - 2:
-                _parse_dns_response(transport.data[2 : 2 + msg_len], result)
+                return transport.data[2 : 2 + msg_len]
+    return None
 
 
-def _parse_dns_response(data: bytes, result: AuditResult) -> None:
+def _extract_dns_from_transport(
+    transport: object,
+    dpkt_mod: object,
+    result: AuditResult,
+    *,
+    src_ip: str | None = None,
+    dst_ip: str | None = None,
+    trusted_dns_ips: frozenset[str] | None = None,
+    pending_queries: dict[tuple[str, str, int, int], set[str]] | None = None,
+    max_entries: int = DEFAULT_MAX_ENTRIES,
+) -> None:
+    """Inspect UDP/53 or TCP/53 packets for verified DNS hostname->IP mappings."""
+    if not isinstance(transport, (dpkt_mod.udp.UDP, dpkt_mod.tcp.TCP)):  # type: ignore[attr-defined]
+        return
+
+    payload = _unwrap_dns_payload(transport, dpkt_mod)
+    if not payload:
+        return
+
+    src_norm = _normalize_ip(src_ip) if src_ip is not None else None
+    dst_norm = _normalize_ip(dst_ip) if dst_ip is not None else None
+
+    # Track outbound queries so spoofed unsolicited responses cannot poison attribution.
+    if transport.dport == 53 and pending_queries is not None and src_norm and dst_norm:
+        try:
+            dns_q = dpkt_mod.dns.DNS(payload)  # type: ignore[attr-defined]
+            if dns_q.qr == dpkt_mod.dns.DNS_Q:  # type: ignore[attr-defined]
+                key = (src_norm, dst_norm, int(transport.sport), int(dns_q.id))
+                qnames = {
+                    str(q.name).lower().rstrip(".")
+                    for q in dns_q.qd
+                    if getattr(q, "name", None)
+                }
+                if qnames:
+                    if key in pending_queries:
+                        pending_queries[key].update(qnames)
+                    else:
+                        if max_entries > 0:
+                            while len(pending_queries) >= max_entries:
+                                pending_queries.pop(next(iter(pending_queries)))
+                            pending_queries[key] = qnames
+        except (dpkt_mod.dpkt.Error, OSError, ValueError, IndexError, KeyError, struct.error):  # type: ignore[attr-defined]
+            pass
+
+    if transport.sport != 53:
+        return
+
+    try:
+        dns_r = dpkt_mod.dns.DNS(payload)  # type: ignore[attr-defined]
+    except (dpkt_mod.dpkt.Error, OSError, ValueError, IndexError, KeyError, struct.error):  # type: ignore[attr-defined]
+        return
+    if dns_r.qr != dpkt_mod.dns.DNS_R:  # type: ignore[attr-defined]
+        return
+
+    # Reject responses from untrusted source IPs when resolver allowlist is known.
+    if trusted_dns_ips is not None and (src_norm is None or src_norm not in trusted_dns_ips):
+        result.untrusted_dns_responses_ignored += 1
+        return
+
+    expected_qnames: set[str] | None = None
+    if pending_queries is not None and src_norm and dst_norm:
+        key = (dst_norm, src_norm, int(transport.dport), int(dns_r.id))
+        expected_qnames = pending_queries.get(key)
+        resp_qnames = {
+            str(q.name).lower().rstrip(".")
+            for q in dns_r.qd
+            if getattr(q, "name", None)
+        }
+        if not expected_qnames or not (resp_qnames & expected_qnames):
+            result.untrusted_dns_responses_ignored += 1
+            return
+
+    _parse_dns_response(
+        payload,
+        result,
+        max_entries=max_entries,
+        expected_qnames=expected_qnames,
+    )
+
+
+def _parse_dns_response(
+    data: bytes,
+    result: AuditResult,
+    *,
+    max_entries: int = DEFAULT_MAX_ENTRIES,
+    expected_qnames: set[str] | None = None,
+) -> None:
     """Parse DNS response to extract hostname -> IP mappings."""
     try:
         import dpkt
@@ -193,29 +463,59 @@ def _parse_dns_response(data: bytes, result: AuditResult) -> None:
 
         if dns.qr == dpkt.dns.DNS_R:  # Response
             for q in dns.qd:
-                hostname = q.name
-                ips = []
+                hostname = str(q.name)
+                norm_hostname = hostname.lower().rstrip(".")
+                if expected_qnames is not None and norm_hostname not in expected_qnames:
+                    continue
+                ips: list[str] = []
 
                 for rr in dns.an:
                     if rr.type == dpkt.dns.DNS_A:
                         ip = socket.inet_ntoa(rr.rdata)
-                        ips.append(ip)
-                        result.ip_to_hostname[ip] = hostname
                     elif rr.type == dpkt.dns.DNS_AAAA:
                         ip = socket.inet_ntop(socket.AF_INET6, rr.rdata)
-                        ips.append(ip)
-                        result.ip_to_hostname[ip] = hostname
+                    else:
+                        continue
+                    ips.append(ip)
+                    if ip not in result.ip_to_hostname:
+                        if len(result.ip_to_hostname) < max_entries:
+                            result.ip_to_hostname[ip] = hostname
+                        else:
+                            _mark_truncated(
+                                result,
+                                f"exceeded max DNS mapping limit ({max_entries:,})",
+                            )
 
                 if ips:
-                    result.dns_queries[hostname] = ips
+                    if hostname in result.dns_queries or len(result.dns_queries) < max_entries:
+                        result.dns_queries[hostname] = ips
+                    else:
+                        _mark_truncated(
+                            result,
+                            f"exceeded max DNS query limit ({max_entries:,})",
+                        )
 
     except (dpkt.dpkt.Error, OSError, ValueError, IndexError, KeyError, struct.error):
         pass  # DNS parsing is best-effort on arbitrary captured packets
 
 
-def _parse_basic(pcap_path: Path) -> AuditResult:
+def _parse_basic(
+    pcap_path: Path,
+    *,
+    max_packets: int = DEFAULT_MAX_PACKETS,
+    max_entries: int = DEFAULT_MAX_ENTRIES,
+    max_pcap_bytes: int = DEFAULT_MAX_PCAP_BYTES,
+) -> AuditResult:
     """Basic pcap parsing without dpkt (limited functionality)."""
     result = AuditResult()
+    try:
+        if pcap_path.stat().st_size >= max_pcap_bytes:
+            _mark_truncated(
+                result,
+                f"capture reached recording/read byte limit ({_format_bytes(max_pcap_bytes)}); partial capture",
+            )
+    except OSError:
+        pass
 
     with open(pcap_path, "rb") as f:
         # Read pcap global header
@@ -233,17 +533,34 @@ def _parse_basic(pcap_path: Path) -> AuditResult:
 
         # Read packets
         max_packet_size = 65535  # Maximum ethernet frame size
+        bytes_seen = 24
         while True:
+            if result.packets_processed >= max_packets:
+                _mark_truncated(result, f"exceeded max packet limit ({max_packets:,})")
+                break
             packet_header = f.read(16)
+            if not packet_header:
+                break
             if len(packet_header) < 16:
+                _mark_truncated(result, "partial capture (truncated trailing packet record)")
                 break
 
             _, _, incl_len, _ = struct.unpack(endian + "IIII", packet_header)
             if incl_len > max_packet_size:
                 break  # Reject oversized packets to prevent memory exhaustion
+            next_bytes = bytes_seen + 16 + incl_len
+            if next_bytes > max_pcap_bytes:
+                _mark_truncated(
+                    result,
+                    f"exceeded max capture read limit ({_format_bytes(max_pcap_bytes)})",
+                )
+                break
             packet_data = f.read(incl_len)
             if len(packet_data) < incl_len:
+                _mark_truncated(result, "partial capture (truncated trailing packet record)")
                 break
+            bytes_seen = next_bytes
+            result.packets_processed += 1
 
             # Basic Ethernet + IP parsing
             if len(packet_data) >= 34:  # Ethernet header (14) + IP header (20)
@@ -255,57 +572,88 @@ def _parse_basic(pcap_path: Path) -> AuditResult:
                     pkt_len = len(packet_data) - 14
 
                     if _is_private_ip(dst_ip):
-                        result.local_dest_ips[dst_ip] += 1
-                        result.local_bytes_sent[dst_ip] += pkt_len
+                        _record_ip_traffic(
+                            result.local_dest_ips,
+                            result.local_bytes_sent,
+                            dst_ip,
+                            pkt_len,
+                            max_entries,
+                            result,
+                        )
                     else:
-                        result.dest_ips[dst_ip] += 1
-                        result.bytes_sent[dst_ip] += pkt_len
+                        _record_ip_traffic(
+                            result.dest_ips,
+                            result.bytes_sent,
+                            dst_ip,
+                            pkt_len,
+                            max_entries,
+                            result,
+                        )
                 elif ethertype == 0x86DD and len(packet_data) >= 54:  # IPv6 (14 + 40)
                     dst_ip = socket.inet_ntop(socket.AF_INET6, packet_data[38:54])
                     pkt_len = len(packet_data) - 14
                     if _is_private_ipv6(dst_ip):
-                        result.local_dest_ips[dst_ip] += 1
-                        result.local_bytes_sent[dst_ip] += pkt_len
+                        _record_ip_traffic(
+                            result.local_dest_ips,
+                            result.local_bytes_sent,
+                            dst_ip,
+                            pkt_len,
+                            max_entries,
+                            result,
+                        )
                     else:
-                        result.dest_ips[dst_ip] += 1
-                        result.bytes_sent[dst_ip] += pkt_len
+                        _record_ip_traffic(
+                            result.dest_ips,
+                            result.bytes_sent,
+                            dst_ip,
+                            pkt_len,
+                            max_entries,
+                            result,
+                        )
 
     return result
 
 
+def _is_non_public_ipv4(addr: ipaddress.IPv4Address) -> bool:
+    """Return True for private, loopback, link-local, CGNAT, multicast, reserved, or unspecified IPv4."""
+    return (
+        not addr.is_global
+        or addr.is_private
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_multicast
+        or addr.is_reserved
+        or addr.is_unspecified
+    )
+
+
 def _is_private_ip(ip: str) -> bool:
-    """Check if an IPv4 address is private/local."""
+    """Check if an IPv4 address is non-public (private/local/CGNAT/reserved/multicast)."""
     try:
-        parts = [int(p) for p in ip.split(".")]
-        if len(parts) != 4:
-            return False  # Malformed IP
+        addr = ipaddress.IPv4Address(ip)
     except ValueError:
-        return False  # Malformed IP (non-numeric parts)
-    if parts[0] == 10:
-        return True
-    if parts[0] == 172 and 16 <= parts[1] <= 31:
-        return True
-    if parts[0] == 192 and parts[1] == 168:
-        return True
-    if parts[0] == 127:
-        return True
-    if parts[0] == 169 and parts[1] == 254:
-        return True
-    return False
+        return False  # Malformed IP
+    return _is_non_public_ipv4(addr)
 
 
 def _is_private_ipv6(ip: str) -> bool:
-    """Check if an IPv6 address is private/local."""
-    ip_lower = ip.lower()
-    if ip_lower.startswith("fe80:"):  # Link-local
-        return True
-    if ip_lower.startswith("fc") or ip_lower.startswith("fd"):  # Unique local
-        return True
-    if ip_lower == "::1":  # Loopback
-        return True
-    if ip_lower.startswith("ff"):  # Multicast
-        return True
-    return False
+    """Check if an IPv6 address is non-public (including IPv4-mapped, fe80::/10, fec0::/10)."""
+    try:
+        addr = ipaddress.IPv6Address(ip)
+    except ValueError:
+        return False  # Malformed IP
+    if addr.ipv4_mapped is not None:
+        return _is_non_public_ipv4(addr.ipv4_mapped)
+    return (
+        not addr.is_global
+        or addr.is_private
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_site_local
+        or addr.is_multicast
+        or addr.is_reserved
+        or addr.is_unspecified
+    )
 
 
 def _format_bytes(num_bytes: int) -> str:
@@ -398,6 +746,18 @@ def print_audit_summary(
     if pcap_path and pcap_path.exists():
         print(f"\nCapture file: {pcap_path}")
         print("  (open in Wireshark for detailed analysis)")
+
+    if result.truncated:
+        reason = result.truncation_reason or "configured limit reached"
+        print(
+            f"\nWARNING: Audit analysis truncated ({reason}); summary is incomplete."
+        )
+
+    if result.untrusted_dns_responses_ignored > 0:
+        print(
+            f"\nNote: Ignored {result.untrusted_dns_responses_ignored} untrusted/unmatched "
+            "DNS response packet(s) to prevent hostname attribution spoofing."
+        )
 
     has_public = bool(result.dest_ips or result.bytes_recv)
     has_local = bool(result.local_dest_ips or result.local_bytes_recv)

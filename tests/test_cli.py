@@ -280,7 +280,7 @@ class TestListProfiles:
         list_profiles(profiles_dir)
 
         captured = capsys.readouterr()
-        assert "Profiles:" in captured.out
+        assert "Policies:" in captured.out
         assert "untrusted" in captured.out
         assert "ai-cli" in captured.out
         assert "ai-gui-electron" in captured.out
@@ -294,7 +294,7 @@ class TestListProfiles:
         list_profiles(profiles_dir)
 
         captured = capsys.readouterr()
-        assert "Profiles:" in captured.out
+        assert "Policies:" in captured.out
         assert "untrusted" in captured.out
         assert "browser" in captured.out
 
@@ -309,7 +309,7 @@ class TestListProfiles:
         list_profiles(profiles_dir)
 
         captured = capsys.readouterr()
-        assert "No profiles found" in captured.out
+        assert "No policies found" in captured.out
 
     def test_lists_profiles(self, tmp_path, capsys):
         """Lists custom and built-in profiles."""
@@ -320,18 +320,19 @@ class TestListProfiles:
         list_profiles(profiles_dir)
 
         captured = capsys.readouterr()
-        assert "Profiles:" in captured.out
+        assert "Policies:" in captured.out
         assert "untrusted" in captured.out
         assert "dev" in captured.out
-        assert "Profile directory:" in captured.out
+        assert "Policy directory:" in captured.out
 
     def test_list_profiles_exits(self):
-        """--list-profiles flag exits."""
-        with patch.object(sys, "argv", ["bui", "--list-profiles"]):
-            with patch("bui.cli.list_profiles") as mock_list:
-                with pytest.raises(SystemExit):
-                    parse_args()
-                mock_list.assert_called_once()
+        """--list-policies and deprecated --list-profiles flags exit."""
+        for flag in ("--list-policies", "--list-profiles"):
+            with patch.object(sys, "argv", ["bui", flag]):
+                with patch("bui.cli.list_profiles") as mock_list:
+                    with pytest.raises(SystemExit):
+                        parse_args()
+                    mock_list.assert_called_once()
 
 
 class TestExecuteBwrapErrorHandling:
@@ -383,7 +384,9 @@ class TestProfileSubcommandAndCoreHelp:
         help_text = create_parser().format_help()
         core_section = help_text.split("Core:\n", 1)[1].split("\n\n", 1)[0]
         assert "bui shell" in core_section
-        assert "bui profile" in core_section
+        assert "bui policy" in core_section
+        assert "bui --policy" in help_text
+        assert "--list-policies" in help_text
 
     def test_profile_cli_list_show_delete_and_edit_dispatch(self, tmp_path, capsys):
         import json
@@ -407,7 +410,7 @@ class TestProfileSubcommandAndCoreHelp:
         custom.write_text(json.dumps(shown))
         handle_profile_command(["delete", "custom"], profiles_dir=profiles_dir)
         assert not custom.exists()
-        assert "Deleted profile: custom" in capsys.readouterr().out
+        assert "Deleted policy: custom" in capsys.readouterr().out
 
         # bare `bui profile`, `bui profile browser`, and `bui profile edit browser` dispatch to editor
         with patch("bui.cli.profiles._launch_profile_editor") as mock_edit:
@@ -419,23 +422,33 @@ class TestProfileSubcommandAndCoreHelp:
         assert mock_edit.call_args_list[2].args == ("ai-cli",)
 
     def test_profile_cli_dispatch_via_parse_args(self):
-        with patch.object(sys, "argv", ["bui", "profile", "list"]), \
-             patch("bui.cli.handle_profile_command") as mock_handler:
-            with pytest.raises(SystemExit) as exc:
-                parse_args()
-            assert exc.value.code == 0
-            mock_handler.assert_called_once_with(["list"])
+        for subcmd in ("policy", "profile"):
+            with patch.object(sys, "argv", ["bui", subcmd, "list"]), \
+                 patch("bui.cli.handle_profile_command") as mock_handler:
+                with pytest.raises(SystemExit) as exc:
+                    parse_args()
+                assert exc.value.code == 0
+                mock_handler.assert_called_once_with(["list"])
+
+        # Both --policy and deprecated --profile parse identically
+        for flag in ("--policy", "--profile"):
+            with patch.object(sys, "argv", ["bui", flag, "untrusted", "--", "/bin/true"]):
+                parsed = parse_args()
+                assert parsed.profile_path == "untrusted"
+                assert parsed.command == ["/bin/true"]
 
     def test_profile_shell_completions(self, tmp_path):
         from bui.cli.completion import complete_words
 
-        profiles_dir = tmp_path / "profiles"
-        assert "profile" in complete_words(["bui", "pr"], 1, profiles_dir=profiles_dir)
-        cands = complete_words(["bui", "profile", ""], 2, profiles_dir=profiles_dir)
+        profiles_dir = tmp_path / "policies"
+        assert "policy" in complete_words(["bui", "po"], 1, profiles_dir=profiles_dir)
+        cands = complete_words(["bui", "policy", ""], 2, profiles_dir=profiles_dir)
         assert "list" in cands
         assert "edit" in cands
         assert "browser" in cands
+        assert "browser" in complete_words(["bui", "policy", "edit", "br"], 3, profiles_dir=profiles_dir)
         assert "browser" in complete_words(["bui", "profile", "edit", "br"], 3, profiles_dir=profiles_dir)
+        assert "ai-cli" in complete_words(["bui", "--policy", "ai"], 2, profiles_dir=profiles_dir)
         assert "ai-cli" in complete_words(["bui", "--profile", "ai"], 2, profiles_dir=profiles_dir)
 
     @pytest.mark.asyncio
@@ -458,7 +471,7 @@ class TestProfileSubcommandAndCoreHelp:
             await pilot.pause()
             # Header reflects edit-only profile mode
             header = str(app.query_one("#header-title", Label).render())
-            assert header == "bui profile — browser"
+            assert header == "bui policy — browser"
             # Footer has Save + Close, NOT Execute
             assert len(app.query("#execute-btn")) == 0
             assert app.query_one("#footer-save-btn", Button) is not None
@@ -479,7 +492,7 @@ class TestProfileSubcommandAndCoreHelp:
             await pilot.pause()
 
             assert (profiles_dir / "my-browser.json").exists()
-            assert str(app.query_one("#header-title", Label).render()) == "bui profile — my-browser"
+            assert str(app.query_one("#header-title", Label).render()) == "bui policy — my-browser"
 
 
 class TestManagerFlagsOnBui:

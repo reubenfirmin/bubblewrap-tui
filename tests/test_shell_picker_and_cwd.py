@@ -289,6 +289,44 @@ class TestCompartmentPickerAndShellMenu:
             await pilot.pause()
         assert app3.return_value is None
 
+    @pytest.mark.asyncio
+    async def test_picker_aligns_columns_truncates_long_names_and_fits_hint(self, tmp_path):
+        from rich.cells import cell_len
+        from textual.widgets import Static
+
+        comps = [
+            create_compartment("chrome", policy="browser", description="for running browser", base_dir=tmp_path),
+            create_compartment("my-project-compartment", policy="ai-cli", base_dir=tmp_path),
+            create_compartment("tuneconsole", policy="ai-cli", base_dir=tmp_path),
+            create_compartment("a" * 40, policy="very-long-custom-policy-name", base_dir=tmp_path),
+        ]
+        app = CompartmentPickerApp(compartments=comps, running_names={"tuneconsole"})
+        lines = [app._format_option(c).plain for c in comps]
+
+        policy_offsets = {line.index("[") for line in lines}
+        assert len(policy_offsets) == 1, f"policy columns misaligned: {lines}"
+
+        status_offsets = {
+            line.index("● running") if "● running" in line else line.index("○ stopped")
+            for line in lines
+        }
+        assert len(status_offsets) == 1, f"status columns misaligned: {lines}"
+        assert "…" in lines[-1]
+        assert "for running browser" not in lines[0]
+
+        async with app.run_test(size=(78, 20)) as pilot:
+            await pilot.pause()
+            desc = app.query_one("#picker-desc", Static)
+            assert "for running browser" in str(desc.render())
+            await pilot.press("down")
+            await pilot.pause()
+            assert "No description" in str(desc.render())
+            assert "for running browser" not in str(desc.render())
+            hint = app.query_one("#picker-hint", Static)
+            hint_text = str(hint.render())
+            assert "Esc cancel" in hint_text
+            assert cell_len(hint_text) <= hint.content_size.width
+
     def test_shell_without_compartment_uses_picker_on_tty_and_lists_on_non_tty(self, tmp_path, capsys):
         comp_root = tmp_path / "compartments"
         create_compartment("tuneconsole", policy="ai-cli", base_dir=comp_root)
@@ -386,6 +424,7 @@ class TestInteractiveUserShellAndPrompt:
         assert fish_cmd[1] == "--init-command"
         assert "set_color --bold green" in fish_cmd[2]
         assert "$BUI_COMPARTMENT" in fish_cmd[2]
+        assert 'printf "[bui:%s]\\n" "$BUI_COMPARTMENT";' in fish_cmd[2]
         assert fish_env["BUI_COMPARTMENT"] == "tuneconsole"
         assert fish_env["BUI_COLOR"] == "green"
         assert fish_env["SHELL"] == str(tmp_path / "fish")
@@ -396,18 +435,20 @@ class TestInteractiveUserShellAndPrompt:
         assert bash_cmd == [str(tmp_path / "bash")]
         assert "[bui:tuneconsole]" in bash_env["PS1"]
         assert "1;31m" in bash_env["PS1"]
+        assert "\\w\\n\\$ " in bash_env["PS1"]
 
         zsh_cmd, zsh_env = build_interactive_shell_command(
             "tuneconsole", color="purple", shell_path=str(tmp_path / "zsh")
         )
         assert zsh_cmd == [str(tmp_path / "zsh")]
         assert "%F{magenta}[bui:tuneconsole]%f" in zsh_env["PROMPT"]
+        assert "%~\n%# " in zsh_env["PROMPT"]
 
         dash_cmd, dash_env = build_interactive_shell_command(
             "tuneconsole", color="blue", shell_path=str(tmp_path / "dash")
         )
         assert dash_cmd == [str(tmp_path / "dash")]
-        assert dash_env["PS1"] == "[bui:tuneconsole] $ "
+        assert dash_env["PS1"] == "[bui:tuneconsole]\n$ "
 
     def test_compartment_sets_env_metadata_and_hostname(self, tmp_path, untrusted_config):
         from bui.core.compartments import apply_compartment_to_config
@@ -604,3 +645,37 @@ class TestColoredCommandOutput:
         err_plain = capsys.readouterr().err
         assert "\033[" not in err_plain
         assert "CWD not auto-mounted" in err_plain
+
+    def test_compact_header_for_execution_and_audit(self, monkeypatch, capsys, tmp_path):
+        from bui.core.commandoutput import print_audit_header, print_execution_header
+
+        monkeypatch.setenv("NO_COLOR", "1")
+        print_execution_header(
+            ["bwrap", "--ro-bind", "/usr", "/usr", "--", "/bin/sh"],
+            sandbox_name="my-project",
+            compact=True,
+        )
+        out = capsys.readouterr().out
+        assert (
+            "Running in a bui compartment: [my-project]. "
+            "This compartment has limited filesystem and network access."
+        ) in out
+        assert "bwrap" not in out
+        assert "pasta" not in out
+
+        pcap = tmp_path / "audit.pcap"
+        print_audit_header(
+            ["bwrap", "--ro-bind", "/usr", "/usr", "--", "/bin/sh"],
+            pcap_path=pcap,
+            sandbox_name="my-project",
+            max_pcap_bytes=4096,
+            compact=True,
+        )
+        audit_out = capsys.readouterr().out
+        assert (
+            "Running in a bui compartment: [my-project]. "
+            "This compartment has limited filesystem and network access."
+        ) in audit_out
+        assert str(pcap) in audit_out
+        assert "4.0 KB" in audit_out
+        assert "bwrap" not in audit_out

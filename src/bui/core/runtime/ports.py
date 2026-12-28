@@ -320,7 +320,12 @@ def inspect_instance_ports(
             for addr, port, inode in parse_proc_net_file(net_dir / proto, proto=proto):
                 if inode in dns_proxy_inodes:
                     continue
-                if has_internal_dns and proto == "udp" and addr == "127.0.0.1" and port == 53:
+                if (
+                    has_internal_dns
+                    and proto in ("udp", "tcp", "udp6", "tcp6")
+                    and addr in ("127.0.0.1", "::1")
+                    and port == 53
+                ):
                     owner_check = inode_to_proc.get(inode)
                     if owner_check is None or is_dns_proxy_proc(owner_check):
                         continue

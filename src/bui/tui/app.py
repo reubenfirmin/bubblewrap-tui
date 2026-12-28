@@ -6,12 +6,14 @@ import logging
 import os
 from pathlib import Path
 
+from rich.text import Text
 from textual import events, on
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Container, Horizontal
 from textual.css.query import NoMatches
 from textual.reactive import reactive
+from textual.screen import Screen
 from textual.widgets import Button, Label, Static, Tabs
 
 from bui.core.detection import bind_command_executable
@@ -74,6 +76,7 @@ def _configure_tui_logging() -> None:
 
 # Load CSS from package resource file (also shared with PolicyEditorModal)
 APP_CSS = (Path(__file__).parent / "ui" / "styles.css").read_text(encoding="utf-8")
+COMPACT_UI_WIDTH = 105
 
 
 class BubblewrapTUI(App):
@@ -159,14 +162,14 @@ class BubblewrapTUI(App):
 
     def _header_title_text(self) -> str:
         if self._edit_only:
-            label = self._profile_name or "New Profile"
-            return f"bui profile — {label}"
+            label = self._profile_name or "New Policy"
+            return f"bui policy — {label}"
         return f"bui - {' '.join(self.config.command)}"
 
     def compose(self) -> ComposeResult:
         with Container(id="bui-app-root"):
             yield Horizontal(
-                Label(self._header_title_text(), id="header-title"),
+                Label(Text(self._header_title_text(), no_wrap=True, overflow="ellipsis"), id="header-title"),
                 Button("Load", id="load-profile-btn", variant="default"),
                 Button("Save", id="save-profile-btn", variant="default"),
                 id="header-container",
@@ -296,7 +299,9 @@ class BubblewrapTUI(App):
             self._get_profile_manager().load_profile(profile_path)
             if self._edit_only:
                 try:
-                    self.query_one("#header-title", Label).update(self._header_title_text())
+                    self.query_one("#header-title", Label).update(
+                        Text(self._header_title_text(), no_wrap=True, overflow="ellipsis")
+                    )
                 except NoMatches:
                     pass
 
@@ -332,6 +337,17 @@ class BubblewrapTUI(App):
     # Lifecycle & Responsive Layout (#17)
     # =========================================================================
 
+    def _sync_compact_class(self, width: int | None = None) -> None:
+        w = width if width is not None else self.size.width
+        is_compact = w < COMPACT_UI_WIDTH
+        for scr in self.screen_stack:
+            scr.set_class(is_compact, "compact")
+
+    def push_screen(self, screen, callback=None, wait_for_dismiss=False):
+        if isinstance(screen, Screen):
+            screen.set_class(self.size.width < COMPACT_UI_WIDTH, "compact")
+        return super().push_screen(screen, callback=callback, wait_for_dismiss=wait_for_dismiss)
+
     def _apply_responsive_layout(
         self,
         width: int | None = None,
@@ -341,10 +357,12 @@ class BubblewrapTUI(App):
             return
         w = width if width is not None else self.size.width
         h = height if height is not None else self.size.height
+        self._sync_compact_class(w)
         self.editor.apply_responsive_layout(w, h)
 
     def on_mount(self) -> None:
         self._mounted = True
+        self._sync_compact_class()
         if self._loaded_from_profile and self.config.bound_dirs:
             self.editor.sync_shortcuts_from_bound_dirs()
         self.editor.sync_from_config()

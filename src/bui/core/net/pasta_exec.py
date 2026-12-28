@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import errno
+import inspect
 import logging
+import os
+import resource
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -100,7 +104,7 @@ def _wrap_scope_if_needed(
 def _run_pasta_detached(
     full_cmd: list[str],
     *,
-    tmp_dir: str,
+    tmp_dir: str | None,
     bwrap_cmd: list[str] | None = None,
     extra_pass_fds: tuple[int, ...] = (),
     on_spawn: Callable[[int], None] | None = None,
@@ -112,9 +116,12 @@ def _run_pasta_detached(
     terminate_pids: tuple[int | str, ...] = (),
     git_snapshot_path: str | None = None,
     on_cleanup_handoff: Callable[[], None] | None = None,
+    preexec_fn: Callable[[], None] | None = None,
 ) -> int:
     """Launch a pasta command detached, wiring redacted logs and temp-dir cleanup."""
     run_kwargs: dict[str, Any] = {}
+    if preexec_fn is not None:
+        run_kwargs["preexec_fn"] = preexec_fn
     if extra_pass_fds:
         run_kwargs["extra_pass_fds"] = extra_pass_fds
     if on_spawn is not None:
@@ -132,7 +139,9 @@ def _run_pasta_detached(
         run_kwargs["log_header"] = log_header
     if crash_check_seconds > 0:
         run_kwargs["crash_check_seconds"] = crash_check_seconds
-    all_cleanup = tuple(dict.fromkeys([*cleanup_paths, tmp_dir]))
+    all_cleanup = tuple(
+        dict.fromkeys([*cleanup_paths, *([tmp_dir] if tmp_dir is not None else [])])
+    )
     if all_cleanup:
         run_kwargs["cleanup_paths"] = all_cleanup
     if terminate_pids:
@@ -168,6 +177,7 @@ def execute_with_pasta(
     terminate_pids: tuple[int | str, ...] = (),
     git_snapshot_path: str | None = None,
     on_cleanup_handoff: Callable[[], None] | None = None,
+    compact_header: bool = False,
 ) -> int:
     """Execute bwrap with network filtering via pasta spawn mode.
 
@@ -219,10 +229,28 @@ def execute_with_pasta(
     tmp_path = Path(tmp_dir)
     seccomp_filter_path = file_map.get("/seccomp.bpf") if file_map else None
 
+    use_auto_expose = pasta_supports_scoped_auto()
+    try:
+        busy_expose_specs = _check_port_availability(
+            nf,
+            auto_expose=use_auto_expose,
+            quiet=quiet,
+        )
+    except BaseException:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
+
+    active_expose_ports = [
+        entry
+        for entry in nf.port_forwarding.expose_ports
+        if use_auto_expose or parse_expose_port_spec(entry) not in busy_expose_specs
+    ]
+
     try:
         wrapper_kwargs: dict[str, Any] = {
             "seccomp_filter_path": seccomp_filter_path,
             "dns_forwarding": dns_forwarding,
+            "active_expose_ports": active_expose_ports,
         }
         if net_control_socket is not None:
             wrapper_kwargs["control_socket_path"] = net_control_socket
@@ -244,17 +272,6 @@ def execute_with_pasta(
         print("=" * 60, file=sys.stderr)
         sys.exit(1)
 
-    use_auto_expose = pasta_supports_scoped_auto()
-    try:
-        busy_expose_specs = _check_port_availability(
-            nf,
-            auto_expose=use_auto_expose,
-            quiet=quiet,
-        )
-    except BaseException:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-        raise
-
     bwrap_cmd = prepare_bwrap_command(bwrap_cmd, tmp_dir)
     if not quiet and not detach:
         from bui.core.commandoutput import print_execution_header
@@ -269,6 +286,8 @@ def execute_with_pasta(
             hdr_kwargs["resource_limits"] = resource_limits
         if secret_keys:
             hdr_kwargs["secret_keys"] = secret_keys
+        if compact_header:
+            hdr_kwargs["compact"] = True
         print_execution_header(bwrap_cmd, **hdr_kwargs)
 
     # Use /bin/sh to execute wrapper.sh so SELinux contexts allow execution under pasta.
@@ -320,6 +339,32 @@ def execute_with_pasta(
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
+def _make_audit_pasta_preexec(max_pcap_bytes: int) -> Callable[[], None]:
+    """Return a ``preexec_fn`` enforcing private 0600 capture mode and kernel RLIMIT_FSIZE cap (#219)."""
+    limit_bytes = max(1, int(max_pcap_bytes))
+
+    def _preexec() -> None:
+        os.umask(0o077)
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        _soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+        cap = min(limit_bytes, hard) if hard != resource.RLIM_INFINITY else limit_bytes
+        resource.setrlimit(resource.RLIMIT_FSIZE, (cap, hard))
+
+    return _preexec
+
+
+def _supports_preexec_fn(func: Any) -> bool:
+    """Return True if ``func`` accepts a ``preexec_fn`` keyword argument (handles test mocks)."""
+    try:
+        sig = inspect.signature(func)
+    except (TypeError, ValueError):
+        return True
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == "preexec_fn":
+            return True
+    return False
+
+
 def _prepare_audit_child_cmd(
     cmd: list[str],
     file_map: dict[str, str] | None,
@@ -327,8 +372,10 @@ def _prepare_audit_child_cmd(
     *,
     iptables_script: str = "",
     dns_proxy_setup: str = "",
+    restore_umask: int | None = None,
+    restore_fsize_soft: int | None = None,
 ) -> tuple[list[str], list[str]]:
-    """Build audit-mode bwrap command and wrapper script for baseline firewall, DNS proxy & FDs.
+    """Build audit-mode bwrap command and wrapper script for baseline firewall, DNS proxy, FDs & limits.
 
     Returns ``(display_bwrap_cmd, audit_child_cmd)``.
     """
@@ -345,13 +392,20 @@ def _prepare_audit_child_cmd(
                 "--perms",
                 "0600",
                 "--file",
-                "11",
+                "9",
                 SANDBOX_SECRETS_PATH,
                 *cmd[i + 3 :],
             ]
             break
 
-    if not iptables_script and not dns_proxy_setup and not seccomp_filter_path and not host_secrets_path:
+    if (
+        not iptables_script
+        and not dns_proxy_setup
+        and not seccomp_filter_path
+        and not host_secrets_path
+        and restore_umask is None
+        and restore_fsize_soft is None
+    ):
         return cmd, cmd
 
     from bui.core.fileutils import write_file_atomic
@@ -365,10 +419,20 @@ def _prepare_audit_child_cmd(
         fd_lines.append("# DNS proxy for .local/.arpa blocking and custom dns_server (#201)")
         fd_lines.append(dns_proxy_setup)
     if seccomp_filter_path:
-        fd_lines.append(f"exec 10<{shlex.quote(seccomp_filter_path)}")
-        wrapped_bwrap = [wrapped_bwrap[0], "--seccomp", "10", *wrapped_bwrap[1:]]
+        # Single-digit FDs (0-9) for POSIX /bin/sh (dash) compatibility
+        fd_lines.append(f"exec 8<{shlex.quote(seccomp_filter_path)}")
+        wrapped_bwrap = [wrapped_bwrap[0], "--seccomp", "8", *wrapped_bwrap[1:]]
     if host_secrets_path:
-        fd_lines.append(f"exec 11<{shlex.quote(host_secrets_path)}")
+        fd_lines.append(f"exec 9<{shlex.quote(host_secrets_path)}")
+    if restore_umask is not None:
+        fd_lines.append(f"umask {restore_umask:04o}")
+    if restore_fsize_soft is not None:
+        fd_lines.append("trap - XFSZ 2>/dev/null || true")
+        if restore_fsize_soft == resource.RLIM_INFINITY:
+            fd_lines.append("ulimit -S -f unlimited 2>/dev/null || true")
+        else:
+            blocks = max(1, (restore_fsize_soft + 511) // 512)
+            fd_lines.append(f"ulimit -S -f {blocks} 2>/dev/null || true")
     fd_lines.append(f"exec {shlex.join(wrapped_bwrap)}")
     wrapper_path = tmp_path / "audit-wrapper.sh"
     write_file_atomic(wrapper_path, "\n".join(fd_lines) + "\n", 0o700)
@@ -378,15 +442,16 @@ def _prepare_audit_child_cmd(
 def _build_audit_baseline_filter(
     *,
     dns_server: str = "",
+    allow_loopback: bool | None = None,
     quiet: bool = False,
     warnings_out: list[str] | None = None,
 ) -> "NetworkFilter":
-    """Return baseline private/LAN/metadata + dynamic host/on-link DROP filter for Audit mode (#195)."""
+    """Return baseline private/LAN/metadata + dynamic host/on-link DROP filter for Audit mode (#195, #219)."""
     from bui.core.default_profiles import _private_network_cidrs
     from bui.core.model.network_filter import FilterMode, IPFilter, NetworkFilter, NetworkMode
     from bui.core.net.utils import discover_host_and_lan_cidrs_with_status, merge_dynamic_host_lan_cidrs
 
-    base_cidrs = _private_network_cidrs(include_loopback=True)
+    base_cidrs = _private_network_cidrs(include_loopback=(allow_loopback is not True))
     discovered, disc_warnings = discover_host_and_lan_cidrs_with_status()
     for warn in disc_warnings:
         print(f"Warning: {warn}", file=sys.stderr)
@@ -397,6 +462,7 @@ def _build_audit_baseline_filter(
         mode=NetworkMode.FILTER,
         ip_filter=IPFilter(mode=FilterMode.BLACKLIST, cidrs=merged_cidrs),
         dns_server=dns_server,
+        allow_loopback=allow_loopback,
     )
 
 
@@ -422,10 +488,17 @@ def execute_with_audit(
     terminate_pids: tuple[int | str, ...] = (),
     git_snapshot_path: str | None = None,
     on_cleanup_handoff: Callable[[], None] | None = None,
+    max_pcap_bytes: int | None = None,
+    compact_header: bool = False,
 ) -> int:
     """Execute bwrap with network auditing via pasta (keeping baseline host/LAN blocking) and summarize pcap."""
     from bui.core.fileutils import write_file_atomic
-    from bui.core.net.audit import parse_pcap, print_audit_summary
+    from bui.core.net.audit import (
+        DEFAULT_MAX_PCAP_BYTES,
+        _format_bytes,
+        parse_pcap,
+        print_audit_summary,
+    )
     from bui.core.net.filtering import _setup_dns_proxy_files, _validate_bwrap_isolation
     from bui.core.net.iptables import generate_init_script
 
@@ -434,6 +507,7 @@ def execute_with_audit(
     audit_warnings: list[str] = []
     audit_fw = _build_audit_baseline_filter(
         dns_server=custom_dns,
+        allow_loopback=getattr(nf, "allow_loopback", None),
         quiet=quiet,
         warnings_out=audit_warnings,
     )
@@ -451,7 +525,20 @@ def execute_with_audit(
 
     tmp_dir = tempfile.mkdtemp(prefix="bui-audit-")
     tmp_path = Path(tmp_dir)
+    try:
+        os.chmod(tmp_dir, 0o700)
+    except OSError:
+        pass
     pcap_path = nf.audit.pcap_path or (tmp_path / "audit.pcap")
+    effective_max_pcap_bytes = (
+        int(max_pcap_bytes)
+        if max_pcap_bytes is not None
+        else int(getattr(nf.audit, "max_pcap_bytes", DEFAULT_MAX_PCAP_BYTES))
+    )
+    orig_umask = os.umask(0o077)
+    os.umask(orig_umask)
+    orig_fsize_soft, _orig_fsize_hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+    audit_preexec = _make_audit_pasta_preexec(effective_max_pcap_bytes)
 
     enable_dns_proxy = bool(custom_dns) or (dns_forwarding is not None)
     dns_files = _setup_dns_proxy_files(
@@ -482,17 +569,22 @@ def execute_with_audit(
         tmp_path,
         iptables_script=iptables_script,
         dns_proxy_setup=dns_files.setup_commands,
+        restore_umask=orig_umask,
+        restore_fsize_soft=orig_fsize_soft,
     )
 
     if not quiet and not detach:
         from bui.core.commandoutput import print_audit_header
 
-        print_audit_header(
-            cmd,
-            pcap_path=pcap_path,
-            sandbox_name=sandbox_name,
-            overlay_dirs=overlay_dirs,
-        )
+        audit_hdr_kw: dict[str, Any] = {
+            "pcap_path": pcap_path,
+            "sandbox_name": sandbox_name,
+            "overlay_dirs": overlay_dirs,
+            "max_pcap_bytes": effective_max_pcap_bytes,
+        }
+        if compact_header:
+            audit_hdr_kw["compact"] = True
+        print_audit_header(cmd, **audit_hdr_kw)
 
     pasta_args = generate_pasta_args(nf, pcap_path, dns_forwarding)
     full_cmd = _wrap_scope_if_needed(
@@ -503,24 +595,57 @@ def execute_with_audit(
 
     if detach:
         effective_log_details = list(log_details or ()) + discovery_warning_lines
+        audit_notice_lines = [
+            f"[bui] Audit capture file (retained on exit, mode 0600): {pcap_path}",
+            f"[bui] Audit recording byte cap: {_format_bytes(effective_max_pcap_bytes)} (partial capture if exceeded)",
+            "[bui] Cleanup: bui --clean skips retained audit captures; delete manually when done.",
+            "[bui] Summary: foreground/interrupted runs print a summary; detached runs retain the capture without an automatic exit summary.",
+        ]
+        effective_log_details.extend(audit_notice_lines)
+        if log_path is None and not quiet:
+            for line in audit_notice_lines:
+                print(line, file=sys.stderr)
+        try:
+            pcap_in_tmp = pcap_path.resolve().is_relative_to(tmp_path.resolve())
+        except OSError:
+            pcap_in_tmp = True
+        if pcap_in_tmp:
+            helper_cleanups = tuple(
+                str(tmp_path / name)
+                for name in (
+                    "audit-wrapper.sh",
+                    "resolv.conf",
+                    "dns_config.json",
+                    "dns_rules.json",
+                    "dns_proxy.pid",
+                    "dns_log.jsonl",
+                )
+            )
+            detached_tmp_dir: str | None = None
+            detached_cleanup = (*cleanup_paths, *helper_cleanups)
+        else:
+            detached_tmp_dir = tmp_dir
+            detached_cleanup = cleanup_paths
         return _run_pasta_detached(
             full_cmd,
-            tmp_dir=tmp_dir,
+            tmp_dir=detached_tmp_dir,
             extra_pass_fds=extra_pass_fds,
             on_spawn=on_spawn,
             log_path=log_path,
             log_header=log_header,
             log_details=effective_log_details,
             crash_check_seconds=crash_check_seconds,
-            cleanup_paths=cleanup_paths,
+            cleanup_paths=detached_cleanup,
             terminate_pids=terminate_pids,
             git_snapshot_path=git_snapshot_path,
             on_cleanup_handoff=on_cleanup_handoff,
+            preexec_fn=audit_preexec,
         )
 
     try:
         if on_spawn is not None and hasattr(subprocess, "Popen"):
-            proc = subprocess.Popen(full_cmd)
+            popen_kw = {"preexec_fn": audit_preexec} if _supports_preexec_fn(subprocess.Popen) else {}
+            proc = subprocess.Popen(full_cmd, **popen_kw)
             try:
                 try:
                     on_spawn(proc.pid)
@@ -545,7 +670,8 @@ def execute_with_audit(
                     pass
                 exit_code = 130
         else:
-            result = subprocess.run(full_cmd)
+            run_kw = {"preexec_fn": audit_preexec} if _supports_preexec_fn(subprocess.run) else {}
+            result = subprocess.run(full_cmd, **run_kw)
             exit_code = result.returncode
     except KeyboardInterrupt:
         print("\nInterrupted by user")
@@ -566,7 +692,24 @@ def execute_with_audit(
 
     if pcap_path.exists():
         try:
-            audit_result = parse_pcap(pcap_path)
+            if pcap_path.resolve().is_relative_to(tmp_path.resolve()):
+                os.chmod(pcap_path, 0o600)
+        except OSError:
+            pass
+        trusted_dns_ips: set[str] = set()
+        if enable_dns_proxy:
+            trusted_dns_ips.update(("127.0.0.1", "::1"))
+        if custom_dns:
+            trusted_dns_ips.add(custom_dns)
+        if dns_forwarding is not None:
+            for addr, _upstream in dns_forwarding.servers:
+                trusted_dns_ips.add(addr)
+        try:
+            audit_result = parse_pcap(
+                pcap_path,
+                trusted_dns_ips=frozenset(trusted_dns_ips),
+                max_pcap_bytes=effective_max_pcap_bytes,
+            )
             print_audit_summary(audit_result, pcap_path)
         except Exception as e:
             print(f"\nWarning: Failed to parse pcap: {e}", file=sys.stderr)

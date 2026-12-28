@@ -88,7 +88,9 @@ def generate_badged_icon(
         "</svg>\n"
     )
 
+    from bui.core.fileutils import write_text_atomic_replace
+
     icons_dir.mkdir(parents=True, exist_ok=True, mode=0o755)
     out_path = icons_dir / f"{entry_id}.svg"
-    out_path.write_text(svg, encoding="utf-8")
+    write_text_atomic_replace(out_path, svg, 0o644, private_dir=False)
     return out_path

@@ -175,7 +175,7 @@ class TestGetDnsProxyInitCommands:
             pid_file="/tmp/my pid.pid",
         )
         expected = (
-            f"{shlex.quote(sys.executable)} {shlex.quote(str(DNS_PROXY_SCRIPT_PATH))} "
+            f"{shlex.quote(sys.executable)} -I {shlex.quote(str(DNS_PROXY_SCRIPT_PATH))} "
             "--config '/tmp/dir with space/dns_config.json' "
             "--ready-file '/tmp/dir with space/dns_config.json.ready' &"
         )

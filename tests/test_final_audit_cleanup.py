@@ -631,16 +631,80 @@ class TestReleaseHardeningAndPinnedDocs:
         assert "\n  live-sandbox:\n" in test_text
         assert "bubblewrap" in test_text and "passt" in test_text
         assert 'BUI_TEST_NETWORK: "1"' in test_text
+        assert 'BUI_TEST_HOST_DNS: "0"' in test_text
         assert 'BUI_FAIL_ON_UNEXPECTED_SKIP: "1"' in test_text
+        assert 'BUI_TEST_NETWORK: "1"' in rel_text
+        assert 'BUI_TEST_HOST_DNS: "0"' in rel_text
         assert 'BUI_FAIL_ON_UNEXPECTED_SKIP: "1"' in rel_text
+        assert "dbus" in test_text and "xdg-dbus-proxy" in test_text
+        assert "dbus" in rel_text and "xdg-dbus-proxy" in rel_text
+        assert "scripts/run_live_tests.py" in test_text
+        assert "scripts/run_live_tests.py" in rel_text
+        assert "scripts/check_proxy_coverage.py" in test_text
+        assert "scripts/check_proxy_coverage.py" in rel_text
         assert "cba357068dc586e7540971eb40bb56c5e62c4de1" in test_text
         assert "cba357068dc586e7540971eb40bb56c5e62c4de1" in rel_text
-        assert "tests/test_security_invariants.py" in test_text
+        runner_text = (REPO_ROOT / "scripts" / "run_live_tests.py").read_text(encoding="utf-8")
+        for expected_file in (
+            "tests/test_security_invariants.py",
+            "tests/test_executable_binding.py",
+            "tests/test_alpha2_batch2.py",
+            "tests/test_proxy_lifecycle.py",
+        ):
+            assert expected_file in runner_text
+        check_res = subprocess.run(
+            [sys.executable, str(REPO_ROOT / "scripts" / "run_live_tests.py"), "--check-only"],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+        )
+        assert check_res.returncode == 0, check_res.stdout + check_res.stderr
         assert '"2.*"' in test_text
         uses_refs = re.findall(r"uses:\s*([^\s#]+)", test_text)
         assert uses_refs
         for ref in uses_refs:
             assert re.search(r"@[0-9a-f]{40}$", ref), f"Action not SHA-pinned: {ref}"
+
+    @pytest.mark.parametrize(
+        "deselected_nodeid",
+        [
+            "tests/test_executable_binding.py::test_executable_runs_without_implicit_sibling_access[symlink-cwd]",
+            "tests/test_alpha2_batch2.py::TestAuditHardening::test_live_shell_launch_carries_profile_max_pcap_bytes[True]",
+            "tests/test_proxy_lifecycle.py::TestProcessRunnerAndDetachHolder::test_run_detached_crash_snippet_and_cleanup_on_errors",
+            "tests/test_proxy_lifecycle.py::TestProcessRunnerAndDetachHolder::test_detach_holder_log_relay_signals_quarantine_and_main",
+        ],
+    )
+    def test_run_live_tests_rejects_deselected_parameterized_variant(self, deselected_nodeid):
+        """Regression (#229): --check-only fails if any required live or helper variant is deselected."""
+        env = dict(os.environ)
+        env["PYTEST_ADDOPTS"] = f"--deselect={deselected_nodeid}"
+        res = subprocess.run(
+            [sys.executable, str(REPO_ROOT / "scripts" / "run_live_tests.py"), "--check-only"],
+            cwd=str(REPO_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert res.returncode != 0, f"Expected failure when deselecting {deselected_nodeid}"
+        assert deselected_nodeid in res.stderr
+
+    def test_run_live_tests_exec_rejects_deselected_helper_cleanup(self):
+        """Regression (#229): invoking run_live_tests.py directly fails before pytest runs if helper cleanup is deselected."""
+        nodeid = (
+            "tests/test_proxy_lifecycle.py::TestProcessRunnerAndDetachHolder"
+            "::test_run_detached_crash_snippet_and_cleanup_on_errors"
+        )
+        env = dict(os.environ)
+        env["PYTEST_ADDOPTS"] = f"--deselect={nodeid}"
+        res = subprocess.run(
+            [sys.executable, str(REPO_ROOT / "scripts" / "run_live_tests.py")],
+            cwd=str(REPO_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert res.returncode != 0
+        assert f"Missing required live test node ID: {nodeid}" in res.stderr
 
     def test_readme_and_site_pin_v2_0_0_and_drop_moving_release_branch(self):
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")

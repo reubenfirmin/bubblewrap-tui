@@ -549,8 +549,10 @@ def _read_log_snippet(log_path: Path, offset: int, *, max_lines: int = 8) -> str
     """Read lines written to ``log_path`` since ``offset``, sanitized for host terminals."""
     from bui.core.fileutils import sanitize_terminal_text
 
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
     try:
-        with log_path.open("rb") as f:
+        rfd = os.open(str(log_path), os.O_RDONLY | o_nofollow)
+        with os.fdopen(rfd, "rb") as f:
             f.seek(max(0, offset))
             chunk = f.read(16384)
     except OSError:
@@ -585,6 +587,7 @@ def _run_detached(
     terminate_pids: tuple[int | str, ...] = (),
     git_snapshot_path: str | None = None,
     on_cleanup_handoff: Callable[[], None] | None = None,
+    preexec_fn: Callable[[], None] | None = None,
 ) -> int:
     """Spawn command detached in a new session, logging output and holding lifecycle FDs."""
     from bui.core.compartments.secrets import cleanup_scoped_secrets_file
@@ -673,15 +676,17 @@ def _run_detached(
     proc = None
     on_spawn_error: BaseException | None = None
     try:
-        proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=out_target,
-            stderr=out_target,
-            start_new_session=True,
-            close_fds=True,
-            pass_fds=proc_pass_fds,
-        )
+        popen_kwargs: dict[str, Any] = {
+            "stdin": subprocess.DEVNULL,
+            "stdout": out_target,
+            "stderr": out_target,
+            "start_new_session": True,
+            "close_fds": True,
+            "pass_fds": proc_pass_fds,
+        }
+        if preexec_fn is not None:
+            popen_kwargs["preexec_fn"] = preexec_fn
+        proc = subprocess.Popen(cmd, **popen_kwargs)
         # Close parent's write end immediately so detach_holder sees EOF as soon as child exits
         if log_pipe_w is not None:
             try:

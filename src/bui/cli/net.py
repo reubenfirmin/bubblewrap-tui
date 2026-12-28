@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from bui.core.compartments import CompartmentError, load_compartment, save_compartment
+from bui.core.compartments import CompartmentError, update_compartment
 from bui.core.fileutils import sanitize_terminal_text
 from bui.core.net import (
     ExposePortSpec,
@@ -19,6 +19,11 @@ from bui.core.net import (
     list_instance_forwards,
     parse_expose_port_spec,
     unexpose_instance_port,
+)
+from bui.core.net.port_forwarder import (
+    PortForwardClient,
+    PortForwardNotFoundError,
+    get_port_forward_socket_path,
 )
 from bui.core.runtime import (
     RunningInstance,
@@ -36,22 +41,24 @@ def _persist_expose_port(
 ) -> bool:
     if not compartment_name:
         return False
-    comp = load_compartment(compartment_name, base_dir=base_dir)
     val = spec.to_config_value()
-    cleaned: list[int | str] = []
-    for existing in comp.network.expose_ports:
-        try:
-            ex = parse_expose_port_spec(existing)
-            if (ex.bind_addr == spec.bind_addr and ex.host_port == spec.host_port) or (
-                ex.sandbox_port == spec.sandbox_port and ex.bind_addr == spec.bind_addr
-            ):
-                continue
-        except ValueError:
-            pass
-        cleaned.append(existing)
-    cleaned.append(val)
-    comp.network.expose_ports = cleaned
-    save_compartment(comp, base_dir=base_dir)
+
+    def _mutate(comp) -> None:
+        cleaned: list[int | str] = []
+        for existing in comp.network.expose_ports:
+            try:
+                ex = parse_expose_port_spec(existing)
+                if (ex.bind_addr == spec.bind_addr and ex.host_port == spec.host_port) or (
+                    ex.sandbox_port == spec.sandbox_port and ex.bind_addr == spec.bind_addr
+                ):
+                    continue
+            except ValueError:
+                pass
+            cleaned.append(existing)
+        cleaned.append(val)
+        comp.network.expose_ports = cleaned
+
+    update_compartment(compartment_name, _mutate, base_dir=base_dir)
     return True
 
 
@@ -63,21 +70,24 @@ def _unpersist_expose_port(
 ) -> bool:
     if not compartment_name:
         return False
-    comp = load_compartment(compartment_name, base_dir=base_dir)
-    kept: list[int | str] = []
     removed = False
-    for existing in comp.network.expose_ports:
-        try:
-            ex = parse_expose_port_spec(existing)
-            if ex.sandbox_port == port or ex.host_port == port:
-                removed = True
-                continue
-        except ValueError:
-            pass
-        kept.append(existing)
-    if removed:
-        comp.network.expose_ports = kept
-        save_compartment(comp, base_dir=base_dir)
+
+    def _mutate(comp) -> None:
+        nonlocal removed
+        kept: list[int | str] = []
+        for existing in comp.network.expose_ports:
+            try:
+                ex = parse_expose_port_spec(existing)
+                if ex.sandbox_port == port or ex.host_port == port:
+                    removed = True
+                    continue
+            except ValueError:
+                pass
+            kept.append(existing)
+        if removed:
+            comp.network.expose_ports = kept
+
+    update_compartment(compartment_name, _mutate, base_dir=base_dir)
     return removed
 
 
@@ -272,8 +282,23 @@ def _cmd_ports(
     for inst in matches:
         snap = inspect_instance(inst, proc_root=proc_root)
         listening = inspect_instance_ports(snap, proc_root=proc_root)
-        live_forwards = list_instance_forwards(inst, running_dir=running_dir)
+
+        live_forwards: list[dict[str, Any]] = []
+        live_state = "ok"
+        live_error: str | None = None
+        fwd_sock = get_port_forward_socket_path(inst.instance_id, running_dir=running_dir)
+        if fwd_sock.exists():
+            try:
+                live_forwards = PortForwardClient(fwd_sock, timeout=0.75).list_forwards()
+            except PortForwardError as e:
+                live_state = "unavailable"
+                live_error = str(e)
+        else:
+            live_forwards = list_instance_forwards(inst, running_dir=running_dir)
+
         static_specs: list[dict[str, Any]] = []
+        static_state = "ok"
+        static_error: str | None = None
         if inst.net_control_socket:
             try:
                 st = connect_instance_net_control(inst).status()
@@ -286,15 +311,26 @@ def _cmd_ports(
                         "sandbox_port": sp.sandbox_port,
                         "source": "static",
                     })
-            except (NetControlError, ValueError):
-                pass
+            except (NetControlError, ValueError) as e:
+                static_state = "unavailable"
+                static_error = str(e)
+        elif inst.network_mode in ("off", "full"):
+            static_state = "none"
+        else:
+            static_state = "unavailable"
+            static_error = "no network control socket"
+
         report.append({
             "instance_id": inst.instance_id,
             "compartment": inst.compartment,
             "network_mode": inst.network_mode,
             "listening": [p.to_dict() for p in listening],
             "live_forwards": live_forwards,
+            "live_state": live_state,
+            "live_error": live_error,
             "static_forwards": static_specs,
+            "static_state": static_state,
+            "static_error": static_error,
         })
 
     if as_json:
@@ -302,20 +338,40 @@ def _cmd_ports(
         return
 
     any_rows = False
+    any_unavailable = False
     for item in report:
-        live_by_sp = {int(f["sandbox_port"]): f for f in item["live_forwards"]}
-        static_by_sp = {int(f["sandbox_port"]): f for f in item["static_forwards"]}
+        live_by_sp: dict[int, list[dict[str, Any]]] = {}
+        for f in item["live_forwards"]:
+            live_by_sp.setdefault(int(f["sandbox_port"]), []).append(f)
+        static_by_sp: dict[int, list[dict[str, Any]]] = {}
+        for f in item["static_forwards"]:
+            static_by_sp.setdefault(int(f["sandbox_port"]), []).append(f)
+        listening_ports = {int(lp["port"]) for lp in item["listening"]}
+
         for lp in item["listening"]:
             any_rows = True
             sp = int(lp["port"])
             if item["network_mode"] == "full":
                 exp = "shared (host net)"
-            elif sp in live_by_sp:
-                exp = f"exposed -> {live_by_sp[sp]['host_label']} (live)"
-            elif sp in static_by_sp:
-                exp = f"exposed -> {static_by_sp[sp]['host_label']} (static)"
             else:
-                exp = "not exposed"
+                labels: list[str] = []
+                for lf in live_by_sp.get(sp, []):
+                    labels.append(f"{lf['host_label']} (live)")
+                for sf in static_by_sp.get(sp, []):
+                    labels.append(f"{sf['host_label']} (static)")
+                unverified: list[str] = []
+                if item["static_state"] == "unavailable":
+                    unverified.append("static")
+                if item["live_state"] == "unavailable":
+                    unverified.append("live")
+                if labels and unverified:
+                    exp = f"exposed -> {', '.join(labels)} ({'/'.join(unverified)} unverified)"
+                elif labels:
+                    exp = f"exposed -> {', '.join(labels)}"
+                elif unverified:
+                    exp = f"unknown ({'/'.join(unverified)} unavailable)"
+                else:
+                    exp = "not exposed"
             safe_proc_name = sanitize_terminal_text(str(lp.get("process_name", "(unknown)")))
             proc_label = (
                 f"{safe_proc_name} (pid {lp['pid']})"
@@ -330,13 +386,36 @@ def _cmd_ports(
                 f"{lp['proto']:<5} {addr_disp:<22} {proc_label:<24} {exp}  (id={item['instance_id']})"
             )
         for fwd in item["live_forwards"]:
-            if not any(int(lp["port"]) == int(fwd["sandbox_port"]) for lp in item["listening"]):
+            sp = int(fwd["sandbox_port"])
+            if sp not in listening_ports:
                 any_rows = True
                 print(
-                    f"tcp   sandbox:{fwd['sandbox_port']:<14} {'(not listening)':<24} "
+                    f"tcp   sandbox:{sp:<14} {'(not listening)':<24} "
                     f"exposed -> {fwd['host_label']} (live)  (id={item['instance_id']})"
                 )
-    if not any_rows:
+        for fwd in item["static_forwards"]:
+            sp = int(fwd["sandbox_port"])
+            if sp not in listening_ports:
+                any_rows = True
+                print(
+                    f"tcp   sandbox:{sp:<14} {'(not listening)':<24} "
+                    f"exposed -> {fwd['host_label']} (static, restart to remove)  (id={item['instance_id']})"
+                )
+        if item["static_state"] == "unavailable":
+            any_unavailable = True
+            print(
+                f"Warning: static pasta forward state unavailable for {item['instance_id']}: "
+                f"{item['static_error']}",
+                file=sys.stderr,
+            )
+        if item["live_state"] == "unavailable":
+            any_unavailable = True
+            print(
+                f"Warning: live port forwarder state unavailable for {item['instance_id']}: "
+                f"{item['live_error']}",
+                file=sys.stderr,
+            )
+    if not any_rows and not any_unavailable:
         print("No listening ports or active forwards")
 
 
@@ -381,23 +460,54 @@ def _cmd_unexpose(
 ) -> None:
     removed_total = 0
     last_err: str | None = None
+    active_static: list[tuple[RunningInstance, ExposePortSpec]] = []
+    unverified_controllers: list[tuple[RunningInstance, str]] = []
+    unverified_forwarders: list[tuple[RunningInstance, str]] = []
+
     for inst in matches:
         try:
             removed = unexpose_instance_port(inst, sandbox_port=args.port, running_dir=running_dir)
             removed_total += len(removed)
-        except PortForwardError:
+        except PortForwardNotFoundError as e:
+            last_err = str(e)
             try:
                 removed = unexpose_instance_port(inst, host_port=args.port, running_dir=running_dir)
                 removed_total += len(removed)
-            except PortForwardError as e:
-                last_err = str(e)
+            except PortForwardNotFoundError as e2:
+                last_err = str(e2)
+            except PortForwardError as e2:
+                unverified_forwarders.append((inst, str(e2)))
+        except PortForwardError as e:
+            last_err = str(e)
+            unverified_forwarders.append((inst, str(e)))
+
+        if inst.net_control_socket:
+            try:
+                st = connect_instance_net_control(inst).status()
+                for raw_spec in st.get("ports", {}).get("static_expose_ports", []):
+                    sp = parse_expose_port_spec(raw_spec)
+                    if sp.sandbox_port == args.port or sp.host_port == args.port:
+                        active_static.append((inst, sp))
+            except (NetControlError, ValueError) as e:
+                unverified_controllers.append((inst, str(e)))
+        else:
+            if inst.network_mode not in ("off", "full"):
+                unverified_controllers.append((inst, "no network control socket"))
 
     persisted_removed = False
     if args.persist:
-        comp_name = next((i.compartment for i in matches if i.compartment), None)
-        persisted_removed = _unpersist_expose_port(comp_name, args.port, base_dir=base_dir)
+        comp_names = list(dict.fromkeys(i.compartment for i in matches if i.compartment))
+        for comp_name in comp_names:
+            if _unpersist_expose_port(comp_name, args.port, base_dir=base_dir):
+                persisted_removed = True
 
-    if removed_total == 0 and not persisted_removed:
+    if (
+        removed_total == 0
+        and not persisted_removed
+        and not active_static
+        and not unverified_controllers
+        and not unverified_forwarders
+    ):
         raise PortForwardError(last_err or f"No active forward found for port {args.port}")
 
     parts = []
@@ -405,7 +515,46 @@ def _cmd_unexpose(
         parts.append(f"stopped {removed_total} live forward(s)")
     if persisted_removed:
         parts.append("removed from compartment")
-    print(f"Unexposed port {args.port}: {', '.join(parts)}")
+    if parts:
+        print(f"Unexposed port {args.port}: {', '.join(parts)}")
+
+    had_partial = False
+    if active_static:
+        had_partial = True
+        targets = ", ".join(
+            f"{inst.instance_id} ({sp.host_label()} -> sandbox:{sp.sandbox_port})"
+            for inst, sp in active_static
+        )
+        persist_hint = "" if args.persist else " (pass --persist to remove it from compartment.json)"
+        print(
+            f"Warning: Port {args.port} is still open as a launch-time static pasta forward on: "
+            f"{targets}. Static pasta -t forwards cannot be closed dynamically; stop/restart the "
+            f"compartment to close the host listener{persist_hint}.",
+            file=sys.stderr,
+        )
+
+    if unverified_forwarders:
+        had_partial = True
+        details = ", ".join(
+            f"{inst.instance_id} ({err})" for inst, err in unverified_forwarders
+        )
+        print(
+            f"Warning: Could not check or stop live port forwarder for: {details}",
+            file=sys.stderr,
+        )
+
+    if unverified_controllers:
+        had_partial = True
+        details = ", ".join(
+            f"{inst.instance_id} ({err})" for inst, err in unverified_controllers
+        )
+        print(
+            f"Warning: Could not verify launch-time static pasta forwards for: {details}",
+            file=sys.stderr,
+        )
+
+    if had_partial:
+        sys.exit(2)
 
 
 def handle_net_command(

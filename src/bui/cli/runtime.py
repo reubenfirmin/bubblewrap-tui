@@ -206,14 +206,20 @@ def _create_shell_parser() -> argparse.ArgumentParser:
         help="Compartment name (omit for interactive picker)",
     )
     parser.add_argument("--no-pty", action="store_true", help="Run shell in foreground without allocating a PTY")
-    parser.add_argument("--profile", default=None, help="Optional profile override")
+    parser.add_argument(
+        "--policy",
+        "--profile",
+        dest="profile",
+        default=None,
+        help="Optional policy override",
+    )
     parser.add_argument("--bind", action="append", default=[], metavar="PATH", help="Extra read-only host path")
     parser.add_argument("--bind-rw", action="append", default=[], metavar="PATH", help="Extra read-write host path")
     parser.add_argument(
         "--bind-cwd",
         action="store_true",
         default=None,
-        help="Bind current working directory read-write (default unless disabled by profile)",
+        help="Bind current working directory read-write (default unless disabled by policy)",
     )
     parser.add_argument(
         "--no-bind-cwd",
@@ -233,6 +239,19 @@ def _create_shell_parser() -> argparse.ArgumentParser:
         default=[],
         metavar="KEY",
         help="Inject only the named compartment secret key (repeatable)",
+    )
+    parser.add_argument(
+        "--compact-header",
+        dest="compact_header",
+        action="store_true",
+        default=None,
+        help="Print a concise compartment reminder instead of full bwrap/pasta commands",
+    )
+    parser.add_argument(
+        "--verbose-header",
+        dest="compact_header",
+        action="store_false",
+        help="Print the full bwrap/pasta command header (overrides compartment compact_header)",
     )
     return parser
 
@@ -331,19 +350,22 @@ def handle_shell_command(
 
     import bui.cli as cli_pkg
 
-    cli_pkg.run_compartment_command(
-        compartment_name=compartment,
-        command=shell_cmd,
-        profile_override=args.profile,
-        bind_cwd=args.bind_cwd,
-        bind_paths=bind_paths,
-        bind_rw_paths=bind_rw_paths,
-        bind_env=[*shell_env_specs, *args.bind_env],
-        base_dir=base_dir,
-        use_pty=not args.no_pty,
-        no_secrets=args.no_secrets,
-        secret_names=args.secret,
-    )
+    shell_kwargs: dict[str, Any] = {
+        "compartment_name": compartment,
+        "command": shell_cmd,
+        "profile_override": args.profile,
+        "bind_cwd": args.bind_cwd,
+        "bind_paths": bind_paths,
+        "bind_rw_paths": bind_rw_paths,
+        "bind_env": [*shell_env_specs, *args.bind_env],
+        "base_dir": base_dir,
+        "use_pty": not args.no_pty,
+        "no_secrets": args.no_secrets,
+        "secret_names": args.secret,
+    }
+    if args.compact_header is not None:
+        shell_kwargs["compact_header"] = args.compact_header
+    cli_pkg.run_compartment_command(**shell_kwargs)
 
 
 def handle_logs_command(

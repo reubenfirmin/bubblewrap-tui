@@ -19,6 +19,7 @@ from bui.core.profiles import (
     ProfileError,
     ProfileValidationError,
     deserialize,
+    resolve_legacy_policy_path,
     validate_config,
     validate_profile_name,
 )
@@ -45,6 +46,11 @@ def _resolve_profile_data_and_config(
         path = Path(name).expanduser().resolve()
         stem = path.stem
 
+    if not path.exists() and is_bare:
+        legacy_path = resolve_legacy_policy_path(profiles_dir, stem)
+        if legacy_path is not None:
+            path = legacy_path
+
     if path.exists():
         raw_text = path.read_text(encoding="utf-8")
         raw_data = json.loads(raw_text)
@@ -63,7 +69,7 @@ def _resolve_profile_data_and_config(
                 print(f"Warning: {warning}", file=sys.stderr)
             return stem, builtin, config
 
-    raise ProfileError(f"Profile not found: {name}")
+    raise ProfileError(f"Policy not found: {name}")
 
 
 def _launch_profile_editor(
@@ -100,15 +106,15 @@ def _launch_profile_editor(
 
 def _create_profile_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="bui profile",
-        description="Open the Profile Editor TUI or list, inspect, and delete profiles.",
+        prog="bui policy",
+        description="Open the Policy Editor TUI or list, inspect, and delete policies.",
         epilog=(
             "Examples:\n"
-            "  bui profile                  Open the visual Profile Editor TUI\n"
-            "  bui profile browser          Edit the 'browser' profile in the TUI\n"
-            "  bui profile list             List all available profiles\n"
-            "  bui profile show ai-cli      Print the JSON definition of 'ai-cli'\n"
-            "  bui profile delete my-prof   Delete ~/.config/bui/profiles/my-prof.json\n"
+            "  bui policy                   Open the visual Policy Editor TUI\n"
+            "  bui policy browser           Edit the 'browser' policy in the TUI\n"
+            "  bui policy list              List all available policies\n"
+            "  bui policy show ai-cli       Print the JSON definition of 'ai-cli'\n"
+            "  bui policy delete my-pol     Delete ~/.config/bui/policies/my-pol.json\n"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -116,13 +122,13 @@ def _create_profile_parser() -> argparse.ArgumentParser:
         "action_or_name",
         nargs="?",
         metavar="ACTION|NAME",
-        help="Subcommand (edit, list, show, delete) or a profile name to edit directly",
+        help="Subcommand (edit, list, show, delete) or a policy name to edit directly",
     )
     parser.add_argument(
         "name",
         nargs="?",
         metavar="NAME",
-        help="Profile name (for edit, show, or delete)",
+        help="Policy name (for edit, show, or delete)",
     )
     return parser
 
@@ -146,8 +152,12 @@ def handle_profile_command(
 
     if first in ("list", "ls"):
         if second is not None:
-            parser.error("list does not take a profile name")
-        list_profiles(target_dir)
+            parser.error("list does not take a policy name")
+        try:
+            list_profiles(target_dir)
+        except ProfileError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            sys.exit(1)
         return
 
     if first == "edit":
@@ -156,7 +166,7 @@ def handle_profile_command(
 
     if first == "show":
         if not second:
-            parser.error("show requires a profile name")
+            parser.error("show requires a policy name")
         try:
             _stem, raw_data, _cfg = _resolve_profile_data_and_config(
                 second,
@@ -170,23 +180,23 @@ def handle_profile_command(
 
     if first in ("delete", "rm"):
         if not second:
-            parser.error(f"{first} requires a profile name")
+            parser.error(f"{first} requires a policy name")
         try:
             stem = validate_profile_name(second)
-        except ProfileValidationError as e:
+            ensure_profiles_initialized(target_dir)
+        except (ProfileValidationError, ProfileError) as e:
             print(f"Error: {e}", file=sys.stderr)
             sys.exit(1)
-        ensure_profiles_initialized(target_dir)
         path = target_dir / f"{stem}.json"
         if not path.exists():
-            print(f"Error: Saved profile not found: {path}", file=sys.stderr)
+            print(f"Error: Saved policy not found: {path}", file=sys.stderr)
             sys.exit(1)
         try:
             Profile(path).delete()
         except ProfileError as e:
             print(f"Error: {e}", file=sys.stderr)
             sys.exit(1)
-        print(f"Deleted profile: {stem}")
+        print(f"Deleted policy: {stem}")
         return
 
     # Shorthand: `bui profile <name>` opens the editor pre-loaded with <name>

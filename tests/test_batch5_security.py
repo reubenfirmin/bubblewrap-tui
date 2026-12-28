@@ -127,11 +127,24 @@ class TestLaunchersShimsAndDesktop:
             "Exec=/usr/bin/demo --pct 50% %u\n"
         )
 
-        # Pre-plant a symlink at the target output path; atomic replace must replace the link, not overwrite target
+        # Pre-plant a symlink at the target output path; must be refused without touching victim (#224)
         victim = tmp_path / "victim.txt"
         victim.write_text("UNTOUCHED")
-        (user_apps / "bui-work-demo.desktop").symlink_to(victim)
+        planted_link = user_apps / "bui-work-demo.desktop"
+        planted_link.symlink_to(victim)
 
+        with pytest.raises(DesktopEntryError, match="symlink"):
+            add_desktop_entry(
+                "work",
+                str(src_desktop),
+                base_dir=comp_root,
+                applications_dir=user_apps,
+                icons_dir=icons_dir,
+            )
+        assert victim.read_text() == "UNTOUCHED"
+        assert planted_link.is_symlink()
+
+        planted_link.unlink()
         entry = add_desktop_entry(
             "work",
             str(src_desktop),
@@ -250,7 +263,7 @@ class TestBoundedLogsLimitsAndAuditCleanup:
         monkeypatch.setattr(pasta_exec, "validate_filtering_requirements", lambda _f: ("/sbin/iptables", "/sbin/ip6tables", False))
         monkeypatch.setattr(pasta_exec, "generate_pasta_args", lambda *_a, **_k: ["pasta"])
         monkeypatch.setattr(pasta_exec, "subprocess", SimpleNamespace(Popen=_fake_popen, run=Mock(), SubprocessError=OSError))
-        monkeypatch.setattr("bui.core.net.audit.parse_pcap", lambda _p: None)
+        monkeypatch.setattr("bui.core.net.audit.parse_pcap", lambda _p, **_k: None)
         monkeypatch.setattr("bui.core.net.audit.print_audit_summary", lambda *_a, **_k: None)
 
         rc = pasta_exec.execute_with_audit(

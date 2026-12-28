@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
+import os
 import re
+import stat
 import types
 from dataclasses import fields, is_dataclass
 from enum import Enum
@@ -13,7 +16,7 @@ from typing import Any, Union, get_args, get_origin, get_type_hints
 
 from bui.core.constants import MAX_UID_GID
 from bui.core.model import SandboxConfig, SectionBase
-from bui.core.paths import get_profiles_dir
+from bui.core.paths import get_policies_dir
 
 log = logging.getLogger(__name__)
 
@@ -23,16 +26,20 @@ class ProfileValidationError(Exception):
 
 
 class ProfileError(Exception):
-    """Raised when profile loading or saving fails."""
+    """Raised when policy loading or saving fails."""
+
+
+class LegacyPolicyMigrationError(ProfileError):
+    """Raised when migrating legacy ``profiles/`` to ``policies/`` fails or is refused (#218)."""
 
 
 _PROFILE_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
 
 
 def validate_profile_name(name: str) -> str:
-    """Validate a bare profile name against path traversal and unsafe characters."""
+    """Validate a bare policy name against path traversal and unsafe characters."""
     if not isinstance(name, str):
-        raise ProfileValidationError("Profile name must be a string")
+        raise ProfileValidationError("Policy name must be a string")
     cleaned = name.strip()
     if cleaned.endswith(".json"):
         cleaned = cleaned[:-5]
@@ -44,7 +51,7 @@ def validate_profile_name(name: str) -> str:
         or not _PROFILE_NAME_RE.match(cleaned)
     ):
         raise ProfileValidationError(
-            f"Invalid profile name {name!r}: must start with a letter or digit, "
+            f"Invalid policy name {name!r}: must start with a letter or digit, "
             "be 1-64 chars of [a-zA-Z0-9._-], and contain no path traversal ('..')."
         )
     return cleaned
@@ -71,7 +78,7 @@ def validate_config(config: SandboxConfig, profile_name: str | None = None) -> l
     )
 
     warnings = []
-    prefix = f"Profile '{profile_name}': " if profile_name else ""
+    prefix = f"Policy '{profile_name}': " if profile_name else ""
 
     # Enforce strict runtime field types across all persisted sections (#203)
     for section in config.persisted_sections():
@@ -135,6 +142,13 @@ def validate_config(config: SandboxConfig, profile_name: str | None = None) -> l
                 f"{prefix}Invalid network.dns_server: {raw_dns_server!r} "
                 "(loopback, unspecified, and multicast addresses are not allowed)"
             )
+
+    # Validate audit recording byte cap (#219)
+    raw_max_pcap = config.network.max_pcap_bytes
+    if isinstance(raw_max_pcap, bool) or not isinstance(raw_max_pcap, int) or raw_max_pcap < 1:
+        raise ProfileValidationError(
+            f"{prefix}Invalid network.max_pcap_bytes: {raw_max_pcap!r} (must be a positive integer)"
+        )
 
     # Validate D-Bus filter names and call rules
     for dbus_field in ("dbus_talk", "dbus_own", "dbus_see"):
@@ -214,8 +228,36 @@ def validate_config(config: SandboxConfig, profile_name: str | None = None) -> l
 
     return warnings
 
-# Default profiles directory
-BUI_PROFILES_DIR = get_profiles_dir()
+# Default policies directory (with backwards-compatible alias)
+BUI_POLICIES_DIR = get_policies_dir()
+BUI_PROFILES_DIR = BUI_POLICIES_DIR
+
+
+def resolve_legacy_policy_path(policies_dir: Path, stem: str) -> Path | None:
+    """Safely look up ``<stem>.json`` in sibling legacy ``profiles/`` dir if present (#213).
+
+    Only checks sibling ``profiles/`` when ``policies_dir.name == 'policies'``.
+    Refuses symlinked directories, symlinked files, non-regular files, and
+    entries not owned by the current user.
+    """
+    if policies_dir.name != "policies":
+        return None
+    legacy_dir = policies_dir.parent / "profiles"
+    my_uid = os.getuid()
+    try:
+        dir_st = os.lstat(legacy_dir)
+    except OSError:
+        return None
+    if stat.S_ISLNK(dir_st.st_mode) or not stat.S_ISDIR(dir_st.st_mode) or dir_st.st_uid != my_uid:
+        return None
+    candidate = legacy_dir / f"{stem}.json"
+    try:
+        file_st = os.lstat(candidate)
+    except OSError:
+        return None
+    if stat.S_ISLNK(file_st.st_mode) or not stat.S_ISREG(file_st.st_mode) or file_st.st_uid != my_uid:
+        return None
+    return candidate
 
 # Fields excluded from profile JSON (system_paths is UI-only, derived from bound_dirs)
 EXCLUDE_FIELDS = {"command", "system_paths", "runtime_bindings"}
@@ -378,6 +420,143 @@ def _deserialize_value(value: Any, field_type: Any, *, field_name: str = "value"
     return value
 
 
+def repair_managed_profile_permissions(
+    profile_path: Path,
+    *,
+    managed_profiles_dir: Path | None = None,
+) -> tuple[list[str], list[str]]:
+    """Safely tighten a managed profiles dir to ``0o700`` and profile file to ``0o600`` (#222).
+
+    Never follows symlinks and never touches files outside ``managed_profiles_dir``.
+    Returns ``(repaired_notices, error_warnings)`` with no environment values included.
+    """
+    managed_dir = managed_profiles_dir if managed_profiles_dir is not None else BUI_PROFILES_DIR
+    if profile_path.parent != managed_dir:
+        return [], []
+
+    repaired: list[str] = []
+    errors: list[str] = []
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_directory = getattr(os, "O_DIRECTORY", 0)
+    my_uid = os.getuid()
+
+    # 1. Open and verify managed profiles directory ONCE (dir_fd + O_NOFOLLOW) (#222).
+    # Stop immediately if the parent cannot be trusted so we never chmod outside it.
+    try:
+        dfd = os.open(str(managed_dir), os.O_RDONLY | o_directory | o_nofollow)
+    except OSError as e:
+        if e.errno in (errno.ELOOP, errno.ENOTDIR):
+            errors.append(
+                f"Managed policies directory {managed_dir} is a symlink or non-directory; "
+                "refusing automatic chmod. Replace it with a user-owned 0700 directory."
+            )
+        else:
+            errors.append(
+                f"Could not inspect managed policies directory {managed_dir} ({e}); "
+                f"ensure it exists and run: chmod 700 {managed_dir}"
+            )
+        return repaired, errors
+
+    try:
+        try:
+            dir_st = os.fstat(dfd)
+        except OSError as e:
+            errors.append(
+                f"Could not inspect managed policies directory {managed_dir} ({e}); "
+                f"ensure it exists and run: chmod 700 {managed_dir}"
+            )
+            return repaired, errors
+
+        if not stat.S_ISDIR(dir_st.st_mode):
+            errors.append(
+                f"Managed policies directory {managed_dir} is a symlink or non-directory; "
+                "refusing automatic chmod. Replace it with a user-owned 0700 directory."
+            )
+            return repaired, errors
+        if dir_st.st_uid != my_uid:
+            errors.append(
+                f"Managed policies directory {managed_dir} is not owned by the current user; "
+                "refusing automatic chmod."
+            )
+            return repaired, errors
+
+        old_dir_mode = stat.S_IMODE(dir_st.st_mode)
+        if old_dir_mode & 0o077:
+            try:
+                os.fchmod(dfd, 0o700)
+                check_st = os.fstat(dfd)
+                if stat.S_IMODE(check_st.st_mode) & 0o077:
+                    raise OSError(f"mode remained {oct(stat.S_IMODE(check_st.st_mode))}")
+                repaired.append(
+                    f"Tightened managed policies directory {managed_dir} from {oct(old_dir_mode)} to 0o700."
+                )
+            except OSError as e:
+                errors.append(
+                    f"Could not tighten {managed_dir} from {oct(old_dir_mode)} to 0o700 ({e}); "
+                    f"run: chmod 700 {managed_dir}"
+                )
+
+        # 2. Managed policy JSON file (0o600), opened strictly relative to verified dir_fd
+        try:
+            rfd = os.open(profile_path.name, os.O_RDONLY | o_nofollow, dir_fd=dfd)
+        except OSError as e:
+            if e.errno == errno.ELOOP:
+                errors.append(
+                    f"Managed policy {profile_path} is a symlink or non-regular file; "
+                    "refusing automatic chmod. Replace it with a regular 0600 file."
+                )
+            else:
+                errors.append(
+                    f"Could not inspect managed policy {profile_path} ({e}); "
+                    f"ensure it exists and run: chmod 600 {profile_path}"
+                )
+            return repaired, errors
+
+        try:
+            try:
+                file_st = os.fstat(rfd)
+            except OSError as e:
+                errors.append(
+                    f"Could not inspect managed policy {profile_path} ({e}); "
+                    f"ensure it exists and run: chmod 600 {profile_path}"
+                )
+                return repaired, errors
+
+            if not stat.S_ISREG(file_st.st_mode):
+                errors.append(
+                    f"Managed policy {profile_path} is a symlink or non-regular file; "
+                    "refusing automatic chmod. Replace it with a regular 0600 file."
+                )
+            elif file_st.st_uid != my_uid:
+                errors.append(
+                    f"Managed policy {profile_path} is not owned by the current user; "
+                    "refusing automatic chmod."
+                )
+            else:
+                old_mode = stat.S_IMODE(file_st.st_mode)
+                if old_mode & 0o077:
+                    try:
+                        os.fchmod(rfd, 0o600)
+                        check_st = os.fstat(rfd)
+                        if stat.S_IMODE(check_st.st_mode) & 0o077:
+                            raise OSError(f"mode remained {oct(stat.S_IMODE(check_st.st_mode))}")
+                        repaired.append(
+                            f"Tightened policy '{profile_path.stem}' ({profile_path}) "
+                            f"from {oct(old_mode)} to 0o600."
+                        )
+                    except OSError as e:
+                        errors.append(
+                            f"Could not tighten {profile_path} from {oct(old_mode)} to 0o600 ({e}); "
+                            f"run: chmod 600 {profile_path}"
+                        )
+        finally:
+            os.close(rfd)
+    finally:
+        os.close(dfd)
+
+    return repaired, errors
+
+
 class Profile:
     """Handles saving and loading sandbox profiles."""
 
@@ -390,13 +569,15 @@ class Profile:
         return self.path.stem
 
     def save(self, config: SandboxConfig) -> None:
-        """Save config to profile file."""
+        """Save config atomically to profile file with private 0700 dir / 0600 file modes (#222)."""
+        from bui.core.fileutils import ensure_private_dir, write_text_atomic_replace
+
         data = serialize(config)
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            self.path.write_text(json.dumps(data, indent=2))
-        except OSError as e:
-            raise ProfileError(f"Failed to save profile to {self.path}: {e}") from e
+            ensure_private_dir(self.path.parent)
+            write_text_atomic_replace(self.path, json.dumps(data, indent=2), 0o600)
+        except (OSError, PermissionError) as e:
+            raise ProfileError(f"Failed to save policy to {self.path}: {e}") from e
 
     def load(self, command: list[str]) -> tuple[SandboxConfig, list[str]]:
         """Load profile and create config with given command.
@@ -409,13 +590,26 @@ class Profile:
             ProfileValidationError: For critical validation failures.
         """
         try:
-            data = json.loads(self.path.read_text())
+            data = json.loads(self.path.read_text(encoding="utf-8"))
         except json.JSONDecodeError as e:
-            raise ProfileError(f"Corrupted profile {self.path}: {e}") from e
+            raise ProfileError(f"Corrupted policy {self.path}: {e}") from e
         except OSError as e:
-            raise ProfileError(f"Failed to read profile {self.path}: {e}") from e
+            raise ProfileError(f"Failed to read policy {self.path}: {e}") from e
         config = deserialize(SandboxConfig, data, command=command)
         warnings = validate_config(config, profile_name=self.name)
+        try:
+            mode = stat.S_IMODE(os.stat(self.path).st_mode)
+            if mode & 0o077:
+                warnings.append(
+                    f"Policy '{self.name}' ({self.path}) has overly permissive mode "
+                    f"{oct(mode)} (expected 0o600); run 'chmod 600 {self.path}' or "
+                    "re-save to protect custom env_vars."
+                )
+        except OSError:
+            pass
+        from bui.core.default_profiles import detect_legacy_starter_security_regressions
+
+        warnings.extend(detect_legacy_starter_security_regressions(self.path, config))
         return config, warnings
 
     def delete(self) -> None:

@@ -53,16 +53,43 @@ class CompartmentNotFoundError(CompartmentError):
     """Raised when a requested compartment does not exist."""
 
 
+def slugify_compartment_name(name: str) -> str:
+    """Normalize arbitrary user input into a valid compartment name slug."""
+    if not isinstance(name, str):
+        return ""
+    stripped = name.strip()
+    if stripped and _NAME_RE.match(stripped) and ".." not in stripped:
+        return stripped
+    slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", stripped)
+    slug = re.sub(r"\.{2,}", ".", slug)
+    slug = re.sub(r"-{2,}", "-", slug)
+    slug = re.sub(r"^[^a-zA-Z0-9]+", "", slug)
+    slug = slug.rstrip(".-")[:64].rstrip(".-")
+    return slug
+
+
 def validate_compartment_name(name: str) -> str:
     """Validate and return a safe compartment name."""
     if not isinstance(name, str) or not _NAME_RE.match(name):
+        hint = ""
+        if isinstance(name, str):
+            suggestion = slugify_compartment_name(name)
+            if suggestion and suggestion != name and _NAME_RE.match(suggestion) and ".." not in suggestion:
+                hint = f" Try {suggestion!r}."
         raise CompartmentValidationError(
             f"Invalid compartment name {name!r}: must be 1-64 characters, "
             "start with a letter or digit, and contain only letters, digits, '.', '_', or '-'."
+            f"{hint}"
         )
     if ".." in name:
+        suggestion = slugify_compartment_name(name)
+        hint = (
+            f" Try {suggestion!r}."
+            if suggestion and suggestion != name and _NAME_RE.match(suggestion) and ".." not in suggestion
+            else ""
+        )
         raise CompartmentValidationError(
-            f"Invalid compartment name {name!r}: '..' is not allowed."
+            f"Invalid compartment name {name!r}: '..' is not allowed.{hint}"
         )
     return name
 
@@ -135,10 +162,13 @@ class NetworkOverrides:
     network_mode: str | None = None  # "off", "filter", "audit"
     hostname_mode: str | None = None  # "off", "whitelist", "blacklist"
     extra_hosts: list[str] = field(default_factory=list)
+    extra_hosts_mode: str | None = None  # Intended mode when extra_hosts was saved (#216)
     deny_hosts: list[str] = field(default_factory=list)
     replace_hosts: bool = False
     ip_mode: str | None = None  # "off", "whitelist", "blacklist"
     extra_cidrs: list[str] = field(default_factory=list)
+    extra_cidrs_mode: str | None = None  # Intended mode when extra_cidrs was saved (#216)
+    replace_cidrs: bool = False
     allow_loopback: bool | None = None  # True=allow lo, False=block lo, None=inherit policy
     expose_ports: list[int | str] = field(default_factory=list)
     host_ports: list[int] = field(default_factory=list)
@@ -155,10 +185,16 @@ class NetworkOverrides:
             "expose_ports": list(self.expose_ports),
             "host_ports": list(self.host_ports),
         }
+        if self.extra_hosts_mode is not None:
+            result["extra_hosts_mode"] = self.extra_hosts_mode
+        if self.extra_cidrs_mode is not None:
+            result["extra_cidrs_mode"] = self.extra_cidrs_mode
         if self.deny_hosts:
             result["deny_hosts"] = list(self.deny_hosts)
         if self.replace_hosts:
             result["replace_hosts"] = True
+        if self.replace_cidrs:
+            result["replace_cidrs"] = True
         return result
 
     @classmethod
@@ -213,15 +249,34 @@ class NetworkOverrides:
         if not isinstance(replace_hosts, bool):
             raise CompartmentValidationError("network.replace_hosts must be a boolean")
 
+        replace_cidrs = data.get("replace_cidrs", False)
+        if not isinstance(replace_cidrs, bool):
+            raise CompartmentValidationError("network.replace_cidrs must be a boolean")
+
+        extra_hosts_mode = data.get("extra_hosts_mode")
+        if extra_hosts_mode is not None and extra_hosts_mode not in _VALID_FILTER_MODES:
+            raise CompartmentValidationError(
+                f"Invalid extra_hosts_mode override: {extra_hosts_mode!r}"
+            )
+
+        extra_cidrs_mode = data.get("extra_cidrs_mode")
+        if extra_cidrs_mode is not None and extra_cidrs_mode not in _VALID_FILTER_MODES:
+            raise CompartmentValidationError(
+                f"Invalid extra_cidrs_mode override: {extra_cidrs_mode!r}"
+            )
+
         return cls(
             share_net=share_net,
             network_mode=network_mode,
             hostname_mode=hostname_mode,
             extra_hosts=_require_str_list(data.get("extra_hosts", []), "network.extra_hosts"),
+            extra_hosts_mode=extra_hosts_mode,
             deny_hosts=_require_str_list(data.get("deny_hosts", []), "network.deny_hosts"),
             replace_hosts=replace_hosts,
             ip_mode=ip_mode,
             extra_cidrs=_require_str_list(data.get("extra_cidrs", []), "network.extra_cidrs"),
+            extra_cidrs_mode=extra_cidrs_mode,
+            replace_cidrs=replace_cidrs,
             allow_loopback=allow_loopback,
             expose_ports=expose_ports,
             host_ports=host_ports,
@@ -273,6 +328,7 @@ class Compartment:
     description: str = ""
     created_at: str = field(default_factory=utc_now_iso)
     media_id: str = field(default_factory=new_media_id)
+    compact_header: bool = False
 
     def __post_init__(self) -> None:
         validate_compartment_name(self.name)
@@ -282,6 +338,8 @@ class Compartment:
             raise CompartmentValidationError("Compartment policy must be a non-empty string")
         if not isinstance(self.disposable, bool):
             raise CompartmentValidationError("Compartment disposable flag must be a boolean")
+        if not isinstance(self.compact_header, bool):
+            raise CompartmentValidationError("Compartment compact_header flag must be a boolean")
 
     def get_dir(self, base_dir: Path | None = None) -> Path:
         """Return this compartment's root state directory."""
@@ -307,6 +365,7 @@ class Compartment:
             "policy": self.policy,
             "color": self.color,
             "disposable": self.disposable,
+            "compact_header": self.compact_header,
             "description": self.description,
             "created_at": self.created_at,
             "media_id": self.media_id,
@@ -377,6 +436,10 @@ class Compartment:
         else:
             media_id = validate_media_id(raw_media_id)
 
+        compact_header = data.get("compact_header", False)
+        if not isinstance(compact_header, bool):
+            raise CompartmentValidationError("Compartment compact_header flag must be a boolean")
+
         return cls(
             name=data["name"],
             policy=data.get("policy", "untrusted"),
@@ -392,4 +455,5 @@ class Compartment:
             description=description,
             created_at=created_at,
             media_id=media_id,
+            compact_header=compact_header,
         )

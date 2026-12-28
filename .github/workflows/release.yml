@@ -49,7 +49,11 @@ jobs:
         run: uv sync --dev --locked
 
       - name: Run tests
-        run: uv run pytest tests/ -v
+        run: uv run pytest tests/ -v --cov=bui --cov-branch --cov-report=json:coverage.json
+
+      - name: Enforce proxy and helper coverage floor
+        if: matrix.python-version == '3.12'
+        run: uv run python scripts/check_proxy_coverage.py --from-json coverage.json
 
   live-sandbox:
     runs-on: ubuntu-latest
@@ -70,7 +74,7 @@ jobs:
       - name: Install sandbox system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y bubblewrap passt iptables xdg-dbus-proxy build-essential
+          sudo apt-get install -y bubblewrap passt iptables xdg-dbus-proxy dbus build-essential
 
       - name: Ensure pasta supports port-scoped ,auto forwarding
         run: |
@@ -96,19 +100,12 @@ jobs:
       - name: Sync dependencies
         run: uv sync --dev --locked
 
-      - name: Run live bubblewrap and network isolation tests
+      - name: Run live bubblewrap, network, and proxy isolation tests
         env:
           BUI_TEST_NETWORK: "1"
+          BUI_TEST_HOST_DNS: "0"
           BUI_FAIL_ON_UNEXPECTED_SKIP: "1"
-        run: |
-          uv run pytest \
-            tests/test_security_invariants.py \
-            tests/test_git_protect_and_limits.py \
-            tests/test_batch6_security.py \
-            tests/test_final_audit_cleanup.py \
-            tests/test_live_network.py \
-            tests/test_live_dns.py \
-            -v
+        run: uv run python scripts/run_live_tests.py
 
   build:
     needs: [test, live-sandbox]

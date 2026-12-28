@@ -111,7 +111,9 @@ class TestCompartmentSecretsCore:
         finally:
             os.close(sfd)
 
-        # Pasta mode: wrapper.sh opens FD 11 and uses --perms 0600 --file 11
+        # Pasta mode: wrapper.sh opens FD 9 (single-digit for dash) and uses --perms 0600 --file 9
+        import re
+
         pasta_dir = tmp_path / "pasta-sec"
         pasta_dir.mkdir()
         wrapper = create_wrapper_script(
@@ -123,8 +125,9 @@ class TestCompartmentSecretsCore:
             tmp_path=pasta_dir,
         )
         wtext = wrapper.read_text()
-        assert "exec 11<" in wtext
-        assert "--perms 0600 --file 11 /run/bui-secrets.env" in wtext
+        assert "exec 9<" in wtext
+        assert "--perms 0600 --file 9 /run/bui-secrets.env" in wtext
+        assert not re.search(r"\bexec\s+[1-9][0-9]+[<>]", wtext)
 
     def test_clone_does_not_copy_secrets_and_destroy_removes_them(self, tmp_path):
         create_compartment("src", policy="ai-cli", base_dir=tmp_path)
@@ -279,15 +282,15 @@ class TestSecretsInspectorTabUI:
             }
             table = app.screen.query_one("#secrets-table", DataTable)
             assert table.row_count == 1
-            assert table.get_row("GH_TOKEN") == ["GH_TOKEN", "••••••••"]
+            assert [c.plain if hasattr(c, "plain") else c for c in table.get_row("GH_TOKEN")] == ["GH_TOKEN", "••••••••"]
 
             # Test eyeball Reveal / Hide toggle in SecretsTab table
             await pilot.click("#btn-toggle-reveal-secret")
             await pilot.pause(0.35)
-            assert table.get_row("GH_TOKEN") == ["GH_TOKEN", "ghp_ui_secret_123"]
+            assert [c.plain if hasattr(c, "plain") else c for c in table.get_row("GH_TOKEN")] == ["GH_TOKEN", "ghp_ui_secret_123"]
             await pilot.click("#btn-toggle-reveal-secret")
             await pilot.pause(0.35)
-            assert table.get_row("GH_TOKEN") == ["GH_TOKEN", "••••••••"]
+            assert [c.plain if hasattr(c, "plain") else c for c in table.get_row("GH_TOKEN")] == ["GH_TOKEN", "••••••••"]
 
             # 2. Import from host env via checkbox
             await pilot.click("#btn-add-secret")

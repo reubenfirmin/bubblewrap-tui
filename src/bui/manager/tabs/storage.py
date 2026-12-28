@@ -13,14 +13,19 @@ from bui.core.compartments import (
     Compartment,
     CompartmentError,
     reset_compartment,
-    save_compartment,
+    update_compartment,
 )
 from bui.core.fileutils import dir_usage
 from bui.core.model.bound_directory import BoundDirectory
 from bui.core.runtime import format_bytes
 from bui.manager.inspector_modals import AddMountModal
 from bui.manager.modals import ConfirmActionModal
-from bui.manager.tabs.messages import InspectorStatus, RefreshRequested, RestartRequired
+from bui.manager.tabs.messages import (
+    CompartmentUpdated,
+    InspectorStatus,
+    RefreshRequested,
+    RestartRequired,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -110,9 +115,24 @@ class StorageTab(Vertical):
         def _on_result(bd: BoundDirectory | None) -> None:
             if bd is None or self._compartment is None:
                 return
-            self._compartment.bound_dirs.append(bd)
-            save_compartment(self._compartment, base_dir=self.manager_app.base_dir)
-            self.render_storage(self._compartment, recalc_usage=False)
+            expected_media_id = self._compartment.media_id
+
+            def _add_mount(fresh: Compartment) -> None:
+                fresh.bound_dirs.append(bd)
+
+            try:
+                updated = update_compartment(
+                    self.compartment_name,
+                    _add_mount,
+                    base_dir=self.manager_app.base_dir,
+                    expected_media_id=expected_media_id,
+                )
+            except CompartmentError as e:
+                self.post_message(InspectorStatus(f"Error: {e}"))
+                return
+            self._compartment = updated
+            self.render_storage(updated, recalc_usage=False)
+            self.post_message(CompartmentUpdated(recalc_usage=False))
             self.post_message(RestartRequired())
             self.post_message(InspectorStatus(f"Added mount: {bd}"))
 
@@ -127,11 +147,42 @@ class StorageTab(Vertical):
         idx = table.cursor_row
         if idx is None or idx < 0 or idx >= len(self._compartment.bound_dirs):
             idx = 0
-        removed = self._compartment.bound_dirs.pop(idx)
-        save_compartment(self._compartment, base_dir=self.manager_app.base_dir)
-        self.render_storage(self._compartment, recalc_usage=False)
+        expected_media_id = self._compartment.media_id
+        target = self._compartment.bound_dirs[idx]
+        target_key = (target.path, target.readonly, target.device)
+
+        def _remove_mount(fresh: Compartment) -> None:
+            match_idx: int | None = None
+            if idx < len(fresh.bound_dirs):
+                cand = fresh.bound_dirs[idx]
+                if (cand.path, cand.readonly, cand.device) == target_key:
+                    match_idx = idx
+            if match_idx is None:
+                for i, cand in enumerate(fresh.bound_dirs):
+                    if (cand.path, cand.readonly, cand.device) == target_key:
+                        match_idx = i
+                        break
+            if match_idx is None:
+                raise CompartmentError(
+                    f"Mount '{target.path}' is no longer present on disk — refresh Inspector"
+                )
+            fresh.bound_dirs.pop(match_idx)
+
+        try:
+            updated = update_compartment(
+                self.compartment_name,
+                _remove_mount,
+                base_dir=self.manager_app.base_dir,
+                expected_media_id=expected_media_id,
+            )
+        except CompartmentError as e:
+            self.post_message(InspectorStatus(f"Error: {e}"))
+            return
+        self._compartment = updated
+        self.render_storage(updated, recalc_usage=False)
+        self.post_message(CompartmentUpdated(recalc_usage=False))
         self.post_message(RestartRequired())
-        self.post_message(InspectorStatus(f"Removed mount: {removed}"))
+        self.post_message(InspectorStatus(f"Removed mount: {target}"))
 
     @on(Button.Pressed, "#btn-inspector-reset")
     def _on_reset_home(self) -> None:

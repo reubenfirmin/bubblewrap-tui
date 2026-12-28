@@ -224,6 +224,14 @@ def _is_allowed_live_skip(nodeid: str, reason: str) -> bool:
             or "BUI_TEST_HOST_DNS=0" in reason
         ):
             return True
+    if (
+        nodeid.endswith("::test_live_bwrap_gpu_sysfs_symlinks_resolve")
+        and "no host GPU render node" in reason
+    ):
+        from bui.core.detection import find_gpu_paths
+
+        if not find_gpu_paths()[0]:
+            return True
     return False
 
 

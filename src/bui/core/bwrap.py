@@ -12,6 +12,8 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from rich.markup import escape as escape_markup
+
 from bui.core.model.groups import COLORS, DEFAULT_COLOR
 
 log = logging.getLogger(__name__)
@@ -309,7 +311,7 @@ class BubblewrapSerializer:
             color_idx += 1
 
             for arg in args:
-                parts.append(f"[{color}]{shlex.quote(arg)}[/]")
+                parts.append(f"[{color}]{escape_markup(shlex.quote(arg))}[/]")
 
         # Partition and sort bound directories (matching serialize())
         def _fmt_dest(bd: Any) -> Path:
@@ -343,7 +345,7 @@ class BubblewrapSerializer:
             color = COLORS[color_idx % len(COLORS)]
             color_idx += 1
             for arg in pre_dir_args:
-                parts.append(f"[{color}]{shlex.quote(arg)}[/]")
+                parts.append(f"[{color}]{escape_markup(shlex.quote(arg))}[/]")
 
         # Overlays (get their own color)
         overlay_args = []
@@ -353,7 +355,7 @@ class BubblewrapSerializer:
             color = COLORS[color_idx % len(COLORS)]
             color_idx += 1
             for arg in overlay_args:
-                parts.append(f"[{color}]{shlex.quote(arg)}[/]")
+                parts.append(f"[{color}]{escape_markup(shlex.quote(arg))}[/]")
 
         # Post-overlay protection binds (e.g. .git RO anchors, host $PATH, command executable)
         post_dir_args = []
@@ -363,7 +365,7 @@ class BubblewrapSerializer:
             color = COLORS[color_idx % len(COLORS)]
             color_idx += 1
             for arg in post_dir_args:
-                parts.append(f"[{color}]{shlex.quote(arg)}[/]")
+                parts.append(f"[{color}]{escape_markup(shlex.quote(arg))}[/]")
 
         # Capability drops (always drop ALL plus any explicit entries)
         cap_args = ["--cap-drop", "ALL"]
@@ -374,12 +376,12 @@ class BubblewrapSerializer:
             color = COLORS[color_idx % len(COLORS)]
             color_idx += 1
             for arg in cap_args:
-                parts.append(f"[{color}]{shlex.quote(arg)}[/]")
+                parts.append(f"[{color}]{escape_markup(shlex.quote(arg))}[/]")
 
         # Separator and command (white, not colored - it's what the user asked to run)
         parts.append("[dim]--[/]")
         for arg in self.config.command:
-            parts.append(shlex.quote(arg))
+            parts.append(escape_markup(shlex.quote(arg)))
 
         result = " ".join(parts)
 
@@ -392,7 +394,7 @@ class BubblewrapSerializer:
             pasta_args = generate_pasta_args(nf)
             # Skip first element (pasta itself) since we handle it specially
             for arg in pasta_args[1:]:
-                pasta_parts.append(f"[{color}]{arg}[/]")
+                pasta_parts.append(f"[{color}]{escape_markup(arg)}[/]")
             # Add placeholder for the bwrap command
             pasta_parts.append("[dim]--[/]")
             pasta_parts.append("[dim]<bwrap...>[/]")
@@ -547,11 +549,12 @@ class BubblewrapSummarizer:
 
             # Handle multi-line summaries - add bullets to top-level lines only
             for line in summary.split("\n"):
+                safe_line = escape_markup(line)
                 # Add bullet to lines that don't start with whitespace (not nested items)
                 if line and not line[0].isspace():
-                    lines.append(f"[{color}]• {line}[/]")
+                    lines.append(f"[{color}]• {safe_line}[/]")
                 else:
-                    lines.append(f"[{color}]{line}[/]")
+                    lines.append(f"[{color}]{safe_line}[/]")
 
         # Overlays
         if self.config.overlays:
@@ -559,10 +562,13 @@ class BubblewrapSummarizer:
             color_idx += 1
             lines.append(f"[{color}]• Overlays ({len(self.config.overlays)}):[/]")
             for ov in self.config.overlays:
+                src = escape_markup(str(ov.source))
+                dst = escape_markup(str(ov.dest))
                 if ov.mode == "tmpfs":
-                    lines.append(f"[{color}]  - {ov.source} → {ov.dest}: Changes stored in RAM, discarded on exit[/]")
+                    lines.append(f"[{color}]  - {src} → {dst}: Changes stored in RAM, discarded on exit[/]")
                 else:
-                    lines.append(f"[{color}]  - {ov.source} → {ov.dest}: Changes saved to {ov.write_dir}, originals untouched[/]")
+                    wdir = escape_markup(str(ov.write_dir))
+                    lines.append(f"[{color}]  - {src} → {dst}: Changes saved to {wdir}, originals untouched[/]")
 
         # Capabilities
         if self.config.drop_caps:
@@ -571,14 +577,14 @@ class BubblewrapSummarizer:
             lines.append(f"[{color}]• Sandbox CANNOT:[/]")
             for cap in sorted(self.config.drop_caps):
                 desc = ALL_CAPS.get(cap, "unknown")
-                lines.append(f"[{color}]  ✗ {desc.capitalize()}[/]")
+                lines.append(f"[{color}]  ✗ {escape_markup(desc.capitalize())}[/]")
 
         # Bound directories
         if self.config.bound_dirs:
             color = COLORS[color_idx % len(COLORS)]
             color_idx += 1
-            ro_dirs = [str(d.path) for d in self.config.bound_dirs if d.readonly]
-            rw_dirs = [str(d.path) for d in self.config.bound_dirs if not d.readonly]
+            ro_dirs = [escape_markup(str(d.path)) for d in self.config.bound_dirs if d.readonly]
+            rw_dirs = [escape_markup(str(d.path)) for d in self.config.bound_dirs if not d.readonly]
             if ro_dirs:
                 lines.append(f"[{color}]• Host paths (read-only): {', '.join(ro_dirs)} — sandbox cannot modify[/]")
             if rw_dirs:
@@ -591,9 +597,9 @@ class BubblewrapSummarizer:
             color_idx += 1
             lines.append(f"[{color}]• Network filtering (pasta):[/]")
             for summary_line in nf.get_filtering_summary():
-                lines.append(f"[{color}]  - {summary_line}[/]")
+                lines.append(f"[{color}]  - {escape_markup(summary_line)}[/]")
 
         # Command (white, not colored - it's what the user asked to run)
-        lines.append(f"• Running: {' '.join(self.config.command)}")
+        lines.append(f"• Running: {escape_markup(' '.join(self.config.command))}")
 
         return "\n".join(lines)

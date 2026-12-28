@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from rich.text import Text
 from textual import events, on
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical
@@ -67,7 +68,12 @@ class SandboxAppPickerModal(ModalScreen[DesktopEntryInfo | None]):
         table = self.query_one("#host-apps-table", DataTable)
         table.clear(columns=False)
         for entry in self._filtered:
-            table.add_row(entry.name, entry.desktop_id, entry.comment[:40], key=entry.desktop_id)
+            table.add_row(
+                Text(entry.name),
+                Text(entry.desktop_id),
+                Text(entry.comment[:40]),
+                key=entry.desktop_id,
+            )
         if self._filtered:
             table.move_cursor(row=0)
 
@@ -280,7 +286,10 @@ class PolicyEditorModal(ModalScreen[bool]):
 
     def compose(self) -> ComposeResult:
         with Vertical(classes="manager-modal policy-editor-modal", id="policy-editor-modal"):
-            yield Label(f"Edit Base Profile: {self._profile.name}", classes="modal-title")
+            yield Label(
+                Text(f"Edit Base Policy: {self._profile.name}", no_wrap=True, overflow="ellipsis"),
+                classes="modal-title",
+            )
             yield ProfileEditorTabs(
                 self._config,
                 version=BUI_VERSION,
@@ -291,7 +300,7 @@ class PolicyEditorModal(ModalScreen[bool]):
             with Horizontal(classes="modal-buttons"):
                 yield Static("", id="policy-editor-status")
                 yield Button("Cancel", id="policy-editor-cancel-btn", variant="default")
-                yield Button("Save Profile", id="policy-editor-save-btn", variant="success")
+                yield Button("Save Policy", id="policy-editor-save-btn", variant="success")
 
     def on_mount(self) -> None:
         self.editor.sync_shortcuts_from_bound_dirs()

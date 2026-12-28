@@ -75,6 +75,15 @@ class CompartmentPickerApp(App[str | None]):
         height: 1fr;
         border: solid $primary-darken-2;
     }
+    #picker-desc {
+        height: auto;
+        min-height: 1;
+        max-height: 3;
+        margin-top: 1;
+        padding: 0 1;
+        background: $boost;
+        color: $text-muted;
+    }
     #picker-hint {
         height: 1;
         margin-top: 1;
@@ -99,12 +108,15 @@ class CompartmentPickerApp(App[str | None]):
         self._running_names = set(running_names or ())
         self._filtered: list[Compartment] = list(compartments)
         self._title_text = title
+        self._name_width = min(28, max((len(c.name) for c in self._all), default=12))
+        self._policy_width = min(18, max((len(f"[{c.policy}]") for c in self._all), default=8))
 
     def compose(self) -> ComposeResult:
         with Vertical(id="picker-box"):
             yield Label(self._title_text, id="picker-title")
-            yield Input(placeholder="Type to filter (fuzzy match, ↑/↓ move, Enter select, Esc cancel)...", id="picker-input")
+            yield Input(placeholder="Filter compartments (fuzzy match)...", id="picker-input")
             yield OptionList(id="picker-list")
+            yield Static("", id="picker-desc")
             yield Static("", id="picker-hint")
 
     def on_mount(self) -> None:
@@ -113,17 +125,41 @@ class CompartmentPickerApp(App[str | None]):
 
     def _format_option(self, comp: Compartment) -> Text:
         hex_col = COLOR_HEX.get(comp.color, "#3B82F6")
-        t = Text()
+        name = comp.name
+        if len(name) > self._name_width:
+            name = f"{name[: self._name_width - 1]}…"
+        policy_label = f"[{comp.policy}]"
+        if len(policy_label) > self._policy_width:
+            policy_label = f"[{comp.policy[: self._policy_width - 3]}…]"
+        t = Text(no_wrap=True, overflow="ellipsis")
         t.append("● ", style=f"bold {hex_col}")
-        t.append(f"{comp.name:<20}", style="bold")
-        t.append(f" [{comp.policy}]", style="cyan")
+        t.append(f"{name:<{self._name_width}}", style="bold")
+        t.append("  ")
+        t.append(f"{policy_label:<{self._policy_width}}", style="cyan")
         if comp.name in self._running_names:
             t.append("  ● running", style="bold #22C55E")
         else:
             t.append("  ○ stopped", style="dim")
-        if comp.description:
-            t.append(f"  — {comp.description[:32]}", style="dim")
         return t
+
+    def _update_description(self, index: int | None = None) -> None:
+        desc_widget = self.query_one("#picker-desc", Static)
+        if not self._filtered:
+            desc_widget.update(Text("No matching compartments", style="dim"))
+            return
+        if index is None:
+            index = self.query_one("#picker-list", OptionList).highlighted
+        if index is None or not 0 <= index < len(self._filtered):
+            index = 0
+        comp = self._filtered[index]
+        if comp.description:
+            txt = Text()
+            txt.append(comp.name, style="bold")
+            txt.append(": ")
+            txt.append(comp.description)
+            desc_widget.update(txt)
+        else:
+            desc_widget.update(Text("No description", style="dim"))
 
     def _rebuild_options(self, query: str) -> None:
         self._filtered = filter_compartments(self._all, query)
@@ -133,9 +169,14 @@ class CompartmentPickerApp(App[str | None]):
             opt_list.add_option(Option(self._format_option(comp), id=comp.name))
         if self._filtered:
             opt_list.highlighted = 0
+        self._update_description(0 if self._filtered else None)
         hint = self.query_one("#picker-hint", Static)
         hint.update(
-            f"Showing {len(self._filtered)} of {len(self._all)} compartment(s)   •   ↑/↓ navigate   •   Enter launch   •   Esc cancel"
+            Text(
+                f"{len(self._filtered)}/{len(self._all)} compartments • ↑/↓ move • Enter select • Esc cancel",
+                no_wrap=True,
+                overflow="ellipsis",
+            )
         )
 
     @on(Input.Changed, "#picker-input")
@@ -145,6 +186,10 @@ class CompartmentPickerApp(App[str | None]):
     @on(Input.Submitted, "#picker-input")
     def _on_input_submitted(self) -> None:
         self._select_highlighted()
+
+    @on(OptionList.OptionHighlighted, "#picker-list")
+    def _on_option_highlighted(self, event: OptionList.OptionHighlighted) -> None:
+        self._update_description(event.option_index)
 
     @on(OptionList.OptionSelected, "#picker-list")
     def _on_option_selected(self, event: OptionList.OptionSelected) -> None:
@@ -159,21 +204,25 @@ class CompartmentPickerApp(App[str | None]):
             event.prevent_default()
             cur = opt_list.highlighted or 0
             opt_list.highlighted = min(cur + 1, len(self._filtered) - 1)
+            self._update_description(opt_list.highlighted)
         elif event.key == "up":
             event.stop()
             event.prevent_default()
             cur = opt_list.highlighted or 0
             opt_list.highlighted = max(cur - 1, 0)
+            self._update_description(opt_list.highlighted)
         elif event.key == "pagedown":
             event.stop()
             event.prevent_default()
             cur = opt_list.highlighted or 0
             opt_list.highlighted = min(cur + 5, len(self._filtered) - 1)
+            self._update_description(opt_list.highlighted)
         elif event.key == "pageup":
             event.stop()
             event.prevent_default()
             cur = opt_list.highlighted or 0
             opt_list.highlighted = max(cur - 5, 0)
+            self._update_description(opt_list.highlighted)
 
     def _select_highlighted(self) -> None:
         if not self._filtered:

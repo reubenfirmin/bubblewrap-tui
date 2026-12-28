@@ -25,12 +25,12 @@ Quick validation tests for bubblewrap-tui core functionality.
 
 ---
 
-## 2. Built-in Profile Usage
+## 2. Built-in Policy Usage
 
-**Prerequisites:** bui installed with untrusted profile (`~/.config/bui/profiles/untrusted.json`)
+**Prerequisites:** bui installed with untrusted policy (`~/.config/bui/policies/untrusted.json`)
 
 **Steps:**
-1. Run `bui --profile untrusted -- bash`
+1. Run `bui --policy untrusted -- bash`
 2. Inside sandbox, run:
    - `whoami` (should show `sandbox`)
    - `echo $HOME` (should show `/home/sandbox`)
@@ -40,14 +40,14 @@ Quick validation tests for bubblewrap-tui core functionality.
 4. Check if `testfile` persists
 
 **Expected Result:**
-- Profile loads without TUI interaction
+- Policy loads without TUI interaction
 - User identity is `sandbox` with home at `/home/sandbox`
 - Host binaries accessible via bound `/usr`, `/bin`
 - Files written to home persist across sessions (persistent overlay)
 
 ---
 
-## 3. Save and Load Custom Profile
+## 3. Save and Load Custom Policy
 
 **Prerequisites:** bui installed
 
@@ -59,13 +59,13 @@ Quick validation tests for bubblewrap-tui core functionality.
    - Sandbox tab: set username to `testuser`
 3. Click "Save" in header, enter name `mytest`
 4. Click "Cancel" to exit without executing
-5. Verify profile exists: `cat ~/.config/bui/profiles/mytest.json`
-6. Run `bui --profile mytest -- bash`
+5. Verify policy exists: `cat ~/.config/bui/policies/mytest.json`
+6. Run `bui --policy mytest -- bash`
 7. Inside sandbox: `echo $MYVAR`
 
 **Expected Result:**
-- Profile saves to `~/.config/bui/profiles/mytest.json`
-- Profile loads successfully via `--profile mytest`
+- Policy saves to `~/.config/bui/policies/mytest.json`
+- Policy loads successfully via `--policy mytest`
 - Custom environment variable `MYVAR=testing` is present
 
 ---
@@ -75,14 +75,14 @@ Quick validation tests for bubblewrap-tui core functionality.
 **Prerequisites:** bui installed, network access
 
 **Steps:**
-1. Run with untrusted profile to fetch and execute an install script:
+1. Run with untrusted policy to fetch and execute an install script:
    ```bash
-   bui --profile untrusted -- 'curl -fsSL https://deno.land/install.sh | sh'
+   bui --policy untrusted -- 'curl -fsSL https://deno.land/install.sh | sh'
    ```
 2. Wait for installation to complete
 3. Verify deno binary exists in overlay:
    ```bash
-   bui --profile untrusted -- ls -la /home/sandbox/.deno/bin/
+   bui --policy untrusted -- ls -la /home/sandbox/.deno/bin/
    ```
 
 **Expected Result:**
@@ -100,7 +100,7 @@ Quick validation tests for bubblewrap-tui core functionality.
 **Steps:**
 1. Create a managed sandbox and install Claude Code:
    ```bash
-   bui --profile untrusted --sandbox claude \
+   bui --policy untrusted --sandbox claude \
        --bind $(dirname $(which npm)) \
        --bind-env 'NPM_CONFIG_PREFIX=/home/sandbox/.npm-global' \
        -- npm install -g @anthropic-ai/claude-code
@@ -243,7 +243,7 @@ Quick validation tests for bubblewrap-tui core functionality.
 **Create sandbox:**
 1. Run a command in a named sandbox:
    ```bash
-   bui --profile untrusted --sandbox lifecycle-test -- bash -c 'echo "test" > /home/sandbox/marker'
+   bui --policy untrusted --sandbox lifecycle-test -- bash -c 'echo "test" > /home/sandbox/marker'
    ```
 2. Verify overlay directory created:
    ```bash
@@ -253,7 +253,7 @@ Quick validation tests for bubblewrap-tui core functionality.
 **Install wrapper:**
 3. Create a simple script in the sandbox:
    ```bash
-   bui --profile untrusted --sandbox lifecycle-test -- bash -c 'mkdir -p /home/sandbox/bin && echo "#!/bin/sh\necho hello from sandbox" > /home/sandbox/bin/hello && chmod +x /home/sandbox/bin/hello'
+   bui --policy untrusted --sandbox lifecycle-test -- bash -c 'mkdir -p /home/sandbox/bin && echo "#!/bin/sh\necho hello from sandbox" > /home/sandbox/bin/hello && chmod +x /home/sandbox/bin/hello'
    ```
 4. Install wrapper:
    ```bash
@@ -285,8 +285,8 @@ Quick validation tests for bubblewrap-tui core functionality.
 | Test | Primary Feature | Key Commands |
 |------|-----------------|--------------|
 | 1 | TUI Navigation | `bui -- /bin/bash` |
-| 2 | Profile Loading | `bui --profile untrusted -- bash` |
-| 3 | Profile Save/Load | TUI Save button, `--profile` |
+| 2 | Policy Loading | `bui --policy untrusted -- bash` |
+| 3 | Policy Save/Load | TUI Save button, `--policy` |
 | 4 | Script Execution | `bui -- 'curl ... \| sh'` |
 | 5 | Code Agent Setup | `--sandbox`, `--bind`, `--bind-env` |
 | 6 | Network Whitelist | Network tab, hostname filter |

@@ -134,9 +134,44 @@ def write_file_atomic(path: Path, content: str, mode: int) -> None:
     """
     fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
     try:
-        os.write(fd, content.encode())
+        data = content.encode("utf-8")
+        view = memoryview(data)
+        total = 0
+        while total < len(data):
+            written = os.write(fd, view[total:])
+            if written <= 0:
+                raise OSError("Short write: os.write returned 0 bytes")
+            total += written
     finally:
         os.close(fd)
+
+
+def write_text_atomic_replace(
+    path: Path,
+    content: str,
+    mode: int = 0o600,
+    *,
+    private_dir: bool = True,
+) -> None:
+    """Atomically write/replace ``path`` with ``content`` at ``mode`` via temp file + ``os.replace``.
+
+    Enforces a ``0o700`` non-symlink parent directory when ``private_dir=True``
+    (default, for profiles/state). Pass ``private_dir=False`` for shared desktop
+    entry/icon directories that must keep ``0o755`` permissions. Removes the temp
+    file on any ``BaseException`` (including ``KeyboardInterrupt``) so interrupted
+    writes always leave the prior file intact (#218, #222, #224).
+    """
+    if private_dir:
+        ensure_private_dir(path.parent)
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+    tmp_path = path.parent / f".{path.name}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        write_file_atomic(tmp_path, content, mode)
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def atomic_write_json(path: Path, data: dict[str, Any], mode: int = 0o600) -> None:
@@ -344,6 +379,10 @@ def clean_temp_files(
                 continue
             if item.name in active_names:
                 print(f"  Skipped (in use): {item}")
+                skipped_active += 1
+                continue
+            if item.name.startswith("bui-audit-") and (item / "audit.pcap").exists():
+                print(f"  Skipped (retained audit capture): {item}")
                 skipped_active += 1
                 continue
             try:
