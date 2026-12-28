@@ -21,6 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 import ipaddress
 import json
 import os
+import queue
 import signal
 import socket
 import struct
@@ -376,6 +377,9 @@ class DnsProxy:
 
         self._state_lock = threading.Lock()
         self._log_lock = threading.Lock()
+        self._log_queue: queue.Queue[str] = queue.Queue(maxsize=1024)
+        self._log_writer_started: bool = False
+        self._log_writer_start_lock = threading.Lock()
         self._allow_lock = threading.Lock()
         self._reload_event = threading.Event()
         self._inflight_sem = threading.Semaphore(MAX_INFLIGHT_QUERIES)
@@ -626,6 +630,7 @@ class DnsProxy:
         added_rules: list[tuple[bool, str, int]] = []
         rollback_rules: list[tuple[bool, str, int]] = []
         timed_out = False
+        indeterminate_appends = False
         try:
             if expected_generation is not None and self._generation != expected_generation:
                 if qname is None or self.mode != "whitelist" or self._should_block_locked(qname):
@@ -665,27 +670,58 @@ class DnsProxy:
                             self._grant_seqs[(is_v6, norm)] = self._grant_seq
                             self._pending_removals.pop((is_v6, norm), None)
                             continue
-                        rem = (deadline - time.monotonic()) if deadline is not None else None
-                        if rem is not None and rem <= 0:
-                            timed_out = True
-                            break
-                        ok = self._run_ipt(
-                            is_v6,
-                            ["-A", DNS_ALLOW_CHAIN, "-d", f"{norm}{suffix}", "-j", "ACCEPT"],
-                            timeout=rem,
-                        )
-                        self._grant_seq += 1
-                        seq = self._grant_seq
-                        if deadline is not None and time.monotonic() >= deadline:
-                            if ok:
-                                rollback_rules.append((is_v6, norm, seq))
-                            timed_out = True
-                            break
-                        if not ok:
-                            if deadline is not None:
+
+                        reused_existing = False
+                        if (is_v6, norm) in self._pending_removals:
+                            chk_rem = (deadline - time.monotonic()) if deadline is not None else None
+                            if chk_rem is not None and chk_rem <= 0:
                                 timed_out = True
                                 break
-                            continue
+                            exists = self._rule_exists(is_v6, f"{norm}{suffix}", timeout=chk_rem)
+                            if deadline is not None and time.monotonic() >= deadline:
+                                timed_out = True
+                                break
+                            if exists is True:
+                                reused_existing = True
+                            elif exists is False:
+                                self._pending_removals.pop((is_v6, norm), None)
+                            else:
+                                # Indeterminate rule state: refuse to append a duplicate rule (#193).
+                                if deadline is not None:
+                                    timed_out = True
+                                    break
+                                continue
+
+                        if reused_existing:
+                            self._grant_seq += 1
+                            seq = self._grant_seq
+                        else:
+                            rem = (deadline - time.monotonic()) if deadline is not None else None
+                            if rem is not None and rem <= 0:
+                                timed_out = True
+                                break
+                            ok = self._run_ipt(
+                                is_v6,
+                                ["-A", DNS_ALLOW_CHAIN, "-d", f"{norm}{suffix}", "-j", "ACCEPT"],
+                                timeout=rem,
+                            )
+                            self._grant_seq += 1
+                            seq = self._grant_seq
+                            if deadline is not None and time.monotonic() >= deadline:
+                                # Queue rollback even when ok is False: a timed-out helper may
+                                # have applied the ACCEPT rule before exiting (#193).
+                                rollback_rules.append((is_v6, norm, seq))
+                                timed_out = True
+                                break
+                            if not ok:
+                                # Indeterminate append outcome: track until verified absent (#193).
+                                if deadline is not None:
+                                    rollback_rules.append((is_v6, norm, seq))
+                                    timed_out = True
+                                    break
+                                self._pending_removals[(is_v6, norm)] = seq
+                                indeterminate_appends = True
+                                continue
                         cache[norm] = expires_at
                         self._grant_seqs[(is_v6, norm)] = seq
                         self._pending_removals.pop((is_v6, norm), None)
@@ -721,10 +757,9 @@ class DnsProxy:
         finally:
             self._state_lock.release()
 
-        if timed_out:
+        if timed_out or indeterminate_appends:
             self._drain_pending_removals_async()
-            return False
-        return True
+        return not timed_out
 
     def _is_ip_blacklisted_locked(self, ip_obj: Any) -> bool:
         blocked_nets = self._blocked_nets_v6 if ip_obj.version == 6 else self._blocked_nets_v4
@@ -920,19 +955,8 @@ class DnsProxy:
         except (OSError, json.JSONDecodeError, ValueError):
             pass
 
-    def log_query(self, hostname: str, blocked: bool) -> None:
-        """Append a structured DNS query event to ``log_file`` with bounded disk usage."""
-        if not self.log_file:
-            return
+    def _write_log_entry(self, entry: str) -> None:
         try:
-            with self._state_lock:
-                current_mode = self.mode
-            entry = json.dumps({
-                "ts": round(time.time(), 3),
-                "hostname": hostname,
-                "action": "block" if blocked else "allow",
-                "mode": current_mode,
-            }) + "\n"
             with self._log_lock:
                 try:
                     if os.path.exists(self.log_file) and os.path.getsize(self.log_file) >= self.max_log_bytes:
@@ -950,6 +974,62 @@ class DnsProxy:
         except OSError:
             pass
 
+    def _log_writer_loop(self) -> None:
+        while True:
+            entry = self._log_queue.get()
+            try:
+                self._write_log_entry(entry)
+            finally:
+                self._log_queue.task_done()
+
+    def _ensure_log_writer(self) -> None:
+        if self._log_writer_started:
+            return
+        with self._log_writer_start_lock:
+            if not self._log_writer_started:
+                self._log_writer_started = True
+                threading.Thread(target=self._log_writer_loop, daemon=True).start()
+
+    def log_query(
+        self,
+        hostname: str,
+        blocked: bool,
+        *,
+        deadline: float | None = None,
+        mode: str | None = None,
+    ) -> None:
+        """Append a structured DNS query event to ``log_file`` with bounded disk usage.
+
+        When ``deadline`` is provided (TCP worker path), enqueues asynchronously
+        so holding ``_log_lock`` or slow disk I/O can never stall TCP worker
+        permits past the connection budget (#201).
+        """
+        if not self.log_file:
+            return
+        if mode is not None:
+            current_mode = mode
+        else:
+            if not self._acquire_lock_with_deadline(self._state_lock, deadline):
+                return
+            try:
+                current_mode = self.mode
+            finally:
+                self._state_lock.release()
+        entry = json.dumps({
+            "ts": round(time.time(), 3),
+            "hostname": hostname,
+            "action": "block" if blocked else "allow",
+            "mode": current_mode,
+        }) + "\n"
+        if deadline is not None:
+            self._ensure_log_writer()
+            try:
+                self._log_queue.put_nowait(entry)
+            except queue.Full:
+                pass
+            return
+        self._write_log_entry(entry)
+
     def _process_query(
         self,
         data: bytes,
@@ -962,17 +1042,18 @@ class DnsProxy:
             return b""
         qname, valid = parse_query(data)
         if not valid:
-            self.log_query("<malformed>", True)
+            self.log_query("<malformed>", True, deadline=deadline)
             return make_error_response(data, rcode=1)
 
         if not self._acquire_lock_with_deadline(self._state_lock, deadline):
             return b""
         try:
             query_gen = self._generation
+            current_mode = self.mode
             blocked = self._should_block_locked(qname)
         finally:
             self._state_lock.release()
-        self.log_query(qname, blocked)
+        self.log_query(qname, blocked, deadline=deadline, mode=current_mode)
 
         if blocked:
             return make_nxdomain(data)
@@ -986,6 +1067,7 @@ class DnsProxy:
         if not self._acquire_lock_with_deadline(self._state_lock, deadline):
             return b""
         try:
+            current_mode = self.mode
             deny_patterns = list(self.deny_hosts)
             if self.mode == "blacklist":
                 deny_patterns.extend(self.hosts)
@@ -997,7 +1079,7 @@ class DnsProxy:
             deny_hosts=deny_patterns,
         )
         if hit_denied:
-            self.log_query(qname, True)
+            self.log_query(qname, True, deadline=deadline, mode=current_mode)
             return make_nxdomain(data)
         if ipv4s or ipv6s:
             committed = self.allow_resolved_ips(
@@ -1012,7 +1094,7 @@ class DnsProxy:
             if not committed:
                 if deadline is not None and time.monotonic() >= deadline:
                     return b""
-                self.log_query(qname, True)
+                self.log_query(qname, True, deadline=deadline, mode=current_mode)
                 return make_nxdomain(data)
         return response
 

@@ -748,13 +748,15 @@ class TestDnsProxyHardening:
             c_right2.close()
 
     def test_partial_grant_rollback_retains_pending_removal_and_protects_newer_grant(self):
-        """Regression (#193): failed rollback (exit 4) retries until deleted without deleting newer grants."""
+        """Regression (#193): multiset chain prevents duplicate rules on renew and tracks timed-out appends."""
         import subprocess
         import time
         from bui.core.net.dns_proxy_script import DNS_ALLOW_CHAIN
 
-        rules: set[str] = set()
-        mode = {"delete_rc": 4, "check_rc": 4, "fail_second_append": True}
+        # Use a list (multiset) to mirror real iptables chains where duplicate -A adds 2 rules
+        # and a single -D removes only 1 copy.
+        rules: list[str] = []
+        mode = {"delete_rc": 4, "check_rc": 4, "fail_second_append": True, "timeout_after_append": False}
         appends = {"n": 0}
 
         def _fake_subproc(cmd, **_kw):
@@ -763,14 +765,20 @@ class TestDnsProxyHardening:
                 if mode["fail_second_append"] and appends["n"] == 2:
                     return subprocess.CompletedProcess(cmd, 1, "", "")
                 ip_cidr = cmd[cmd.index("-d") + 1]
-                rules.add(ip_cidr)
+                rules.append(ip_cidr)
+                if mode["timeout_after_append"]:
+                    # Helper applied the rule then timed out before reporting success
+                    time.sleep(0.06)
+                    raise subprocess.TimeoutExpired(cmd, timeout=0.02)
                 return subprocess.CompletedProcess(cmd, 0, "", "")
             if "-D" in cmd and DNS_ALLOW_CHAIN in cmd:
                 if mode["delete_rc"] != 0:
                     return subprocess.CompletedProcess(cmd, mode["delete_rc"], "", "")
                 ip_cidr = cmd[cmd.index("-d") + 1]
-                rules.discard(ip_cidr)
-                return subprocess.CompletedProcess(cmd, 0, "", "")
+                if ip_cidr in rules:
+                    rules.remove(ip_cidr)
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                return subprocess.CompletedProcess(cmd, 1, "", "")
             if "-C" in cmd and DNS_ALLOW_CHAIN in cmd:
                 if mode["check_rc"] != 0:
                     return subprocess.CompletedProcess(cmd, mode["check_rc"], "", "")
@@ -785,52 +793,140 @@ class TestDnsProxyHardening:
             iptables_path="/sbin/iptables",
         )
         with patch("bui.core.net.dns_proxy_script.subprocess.run", side_effect=_fake_subproc):
+            # 1. Partial two-address commit with exit-4 failure on rollback -D and -C
             ok = proxy.allow_resolved_ips(
                 ["93.184.216.34", "93.184.216.35"],
                 [],
+                now=100.0,
                 deadline=time.monotonic() + 2.0,
             )
             assert ok is False
-            assert "93.184.216.34/32" in rules
+            assert rules.count("93.184.216.34/32") == 1
             assert "93.184.216.34" not in proxy._allowed_v4
             assert (False, "93.184.216.34") in proxy._pending_removals
 
-            # Retry while still returning exit 4 -> removal stays queued and rule remains tracked
-            proxy.prune_expired()
+            # 2. Retry while still returning exit 4 -> stays queued
+            proxy.prune_expired(now=101.0)
             assert (False, "93.184.216.34") in proxy._pending_removals
-            assert "93.184.216.34/32" in rules
+            assert rules.count("93.184.216.34/32") == 1
 
-            # Once firewall accepts -D -> rule deleted and pending queue drained
-            mode["delete_rc"] = 0
-            proxy.prune_expired()
-            assert (False, "93.184.216.34") not in proxy._pending_removals
-            assert "93.184.216.34/32" not in rules
-
-            # Newer grant supersedes stale pending removal (must NOT delete newer grant)
-            mode["delete_rc"] = 4
-            mode["check_rc"] = 4
-            mode["fail_second_append"] = True
-            appends["n"] = 0
+            # 3. Renewing while -C is indeterminate (exit 4) refuses to append a duplicate
+            mode["fail_second_append"] = False
             assert proxy.allow_resolved_ips(
-                ["93.184.216.34", "93.184.216.35"],
+                ["93.184.216.34"],
                 [],
+                now=102.0,
                 deadline=time.monotonic() + 2.0,
             ) is False
+            assert rules.count("93.184.216.34/32") == 1
             assert (False, "93.184.216.34") in proxy._pending_removals
 
-            # Superseding grant succeeds
-            mode["fail_second_append"] = False
-            assert proxy.allow_resolved_ips(["93.184.216.34"], [], deadline=time.monotonic() + 2.0) is True
+            # 4. Renewing when -C confirms existing rule (rc=0) reuses single rule (count stays 1, NOT 2)
+            mode["check_rc"] = 0
+            assert proxy.allow_resolved_ips(
+                ["93.184.216.34"],
+                [],
+                now=105.0,
+                v4_ttls={"93.184.216.34": 60},
+                deadline=time.monotonic() + 2.0,
+            ) is True
+            assert rules.count("93.184.216.34/32") == 1
             assert "93.184.216.34" in proxy._allowed_v4
             assert (False, "93.184.216.34") not in proxy._pending_removals
 
-            # Even if a stale removal entry survived with an older seq, drain must NOT delete newer grant
+            # 5. Even if a stale removal existed with an older seq, drain must NOT delete newer grant
             proxy._pending_removals[(False, "93.184.216.34")] = 0
             mode["delete_rc"] = 0
-            proxy.prune_expired()
-            assert "93.184.216.34/32" in rules
+            proxy.prune_expired(now=110.0)
+            assert rules.count("93.184.216.34/32") == 1
             assert "93.184.216.34" in proxy._allowed_v4
             assert (False, "93.184.216.34") not in proxy._pending_removals
+
+            # 6. After renewed TTL expires -> chain holds ZERO rules
+            proxy.prune_expired(now=200.0)
+            assert rules.count("93.184.216.34/32") == 0
+            assert "93.184.216.34" not in proxy._allowed_v4
+            assert (False, "93.184.216.34") not in proxy._pending_removals
+
+            # 7. Indeterminate append (helper adds rule then times out) MUST be queued and cleaned up
+            rules.clear()
+            mode["delete_rc"] = 4
+            mode["check_rc"] = 4
+            mode["timeout_after_append"] = True
+            assert proxy.allow_resolved_ips(
+                ["93.184.216.36"],
+                [],
+                now=210.0,
+                deadline=time.monotonic() + 0.04,
+            ) is False
+            assert rules.count("93.184.216.36/32") == 1
+            assert "93.184.216.36" not in proxy._allowed_v4
+            assert (False, "93.184.216.36") in proxy._pending_removals
+
+            mode["timeout_after_append"] = False
+            mode["delete_rc"] = 0
+            mode["check_rc"] = 0
+            proxy.prune_expired(now=211.0)
+            assert rules.count("93.184.216.36/32") == 0
+            assert (False, "93.184.216.36") not in proxy._pending_removals
+
+    def test_tcp_worker_does_not_stall_when_log_lock_held(self, tmp_path):
+        """Regression (#201): held _log_lock never stalls TCP worker permits past budget."""
+        import threading
+        import time
+
+        def _make_synthetic_a_resp(query: bytes, ip: str = "93.184.216.34") -> bytes:
+            hdr = query[:2] + b"\x84\x00\x00\x01\x00\x01\x00\x00\x00\x00"
+            question = query[12:]
+            answer = b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04" + socket.inet_aton(ip)
+            return hdr + question + answer
+
+        log_file = tmp_path / "dns.jsonl"
+        proxy = DnsProxy(
+            upstream_dns="127.0.0.1",
+            mode="whitelist",
+            hosts=["example.com"],
+            log_file=str(log_file),
+        )
+        proxy.forward_tcp = lambda data, deadline=None: _make_synthetic_a_resp(data)  # type: ignore[method-assign]
+        q = build_dns_query("example.com")
+
+        # Hold _log_lock for 300ms while TCP worker runs with 50ms budget
+        proxy._log_lock.acquire()
+        released = threading.Event()
+
+        def _release():
+            time.sleep(0.30)
+            proxy._log_lock.release()
+            released.set()
+
+        t = threading.Thread(target=_release, daemon=True)
+        t.start()
+        c_left, c_right = socket.socketpair()
+        try:
+            c_right.sendall(struct.pack("!H", len(q)) + q)
+            assert proxy._tcp_inflight_sem.acquire(blocking=False)
+            start = time.monotonic()
+            proxy.handle_tcp_client(c_left, total_timeout=0.05)
+            elapsed = time.monotonic() - start
+            c_right.settimeout(0.1)
+            resp = c_right.recv(4096)
+            assert len(resp) > 2
+            assert elapsed < 0.05, f"held _log_lock stalled TCP worker for {elapsed:.3f}s"
+            # Permit must be released immediately on completion
+            assert proxy._tcp_inflight_sem.acquire(blocking=False)
+            proxy._tcp_inflight_sem.release()
+        finally:
+            c_right.close()
+            released.wait(timeout=1.0)
+            t.join(timeout=1.0)
+
+        # Once _log_lock is released, background writer flushes the queued entry to disk
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and not log_file.exists():
+            time.sleep(0.01)
+        assert log_file.exists()
+        assert "example.com" in log_file.read_text(encoding="utf-8")
 
     def test_tcp_worker_bounds_state_lock_wait_and_cache_eviction(self, tmp_path):
         """Regression (#201): held state lock and slow eviction helper both respect TCP deadline."""
