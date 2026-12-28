@@ -69,6 +69,7 @@ def build_dns_proxy_config(
     ip6tables_path: str = "",
     is_multicall: bool = False,
     blocked_cidrs: list[str] | None = None,
+    allowed_cidrs: list[str] | None = None,
 ) -> dict[str, Any]:
     """Build a JSON-serializable configuration dict for ``dns_proxy_script.py``."""
     from bui.core.model.network_filter import FilterMode
@@ -90,19 +91,21 @@ def build_dns_proxy_config(
         upstream_dns = nameservers[0]
 
     upstream_dns = _validate_dns_server(upstream_dns)
+    effective_deny = list(deny_hosts) if deny_hosts is not None else list(hostname_filter.deny_hosts)
 
     return {
         "upstream_dns": upstream_dns,
         "upstream_port": int(upstream_port),
         "mode": mode,
         "hosts": list(hostname_filter.hosts),
-        "deny_hosts": list(deny_hosts or []),
+        "deny_hosts": effective_deny,
         "rules_file": rules_file,
         "log_file": log_file,
         "iptables_path": iptables_path or "",
         "ip6tables_path": ip6tables_path or "",
         "is_multicall": bool(is_multicall),
         "blocked_cidrs": list(blocked_cidrs or []),
+        "allowed_cidrs": list(allowed_cidrs or []),
     }
 
 
@@ -111,28 +114,65 @@ def get_dns_proxy_init_commands(
     *,
     pid_file: str | None = None,
     script_path: Path | str | None = None,
+    ready_file: str | None = None,
+    ready_timeout_ticks: int = 500,
 ) -> str:
-    """Generate shell commands to start ``dns_proxy_script.py`` in the wrapper script."""
+    """Generate shell commands to start ``dns_proxy_script.py`` and await UDP+TCP readiness."""
     quoted_py = shlex.quote(sys.executable)
     quoted_script = shlex.quote(str(script_path if script_path is not None else DNS_PROXY_SCRIPT_PATH))
     quoted_config = shlex.quote(config_path)
-    pid_record = f'\necho "$DNS_PROXY_PID" > {shlex.quote(pid_file)}' if pid_file else ""
+    effective_ready = ready_file if ready_file is not None else f"{config_path}.ready"
+    quoted_ready = shlex.quote(effective_ready)
+    max_ticks = max(1, int(ready_timeout_ticks))
+    if pid_file:
+        quoted_pid = shlex.quote(pid_file)
+        pid_record = (
+            '\n(\n'
+            '  _bui_stat=$(cat "/proc/$DNS_PROXY_PID/stat" 2>/dev/null || true)\n'
+            '  _bui_rest=${_bui_stat##*) }\n'
+            '  _bui_start=""\n'
+            '  if [ -n "$_bui_rest" ] && [ "$_bui_rest" != "$_bui_stat" ]; then\n'
+            '    set -- $_bui_rest\n'
+            '    if [ $# -ge 20 ]; then\n'
+            '      shift 19\n'
+            '      _bui_start="$1"\n'
+            '    fi\n'
+            '  fi\n'
+            '  if [ -n "$_bui_start" ]; then\n'
+            f'    printf "%s:%s\\n" "$DNS_PROXY_PID" "$_bui_start" > {quoted_pid}\n'
+            '  else\n'
+            f'    printf "%s\\n" "$DNS_PROXY_PID" > {quoted_pid}\n'
+            '  fi\n'
+            ')'
+        )
+    else:
+        pid_record = ""
     return f'''
 # DNS Proxy Setup
 # Note: /etc/resolv.conf is ro-bind mounted by bwrap pointing to 127.0.0.1
 
+# Remove any stale readiness marker before launching proxy
+rm -f {quoted_ready}
+
 # Start DNS proxy in background
-{quoted_py} {quoted_script} --config {quoted_config} &
+{quoted_py} {quoted_script} --config {quoted_config} --ready-file {quoted_ready} &
 DNS_PROXY_PID=$!{pid_record}
 
-# Give proxy time to bind (port 53 binding is fast)
-sleep 0.1
-
-# Verify proxy is running
-if ! kill -0 $DNS_PROXY_PID 2>/dev/null; then
-    echo "Error: DNS proxy failed to start" >&2
-    exit 1
-fi
+# Wait (bounded) until both UDP and TCP listeners signal readiness (#207)
+_bui_dns_wait=0
+while [ ! -f {quoted_ready} ]; do
+    if ! kill -0 $DNS_PROXY_PID 2>/dev/null; then
+        echo "Error: DNS proxy failed to start" >&2
+        exit 1
+    fi
+    if [ "$_bui_dns_wait" -ge {max_ticks} ]; then
+        echo "Error: Timed out waiting for DNS proxy listeners" >&2
+        kill $DNS_PROXY_PID 2>/dev/null || true
+        exit 1
+    fi
+    sleep 0.01
+    _bui_dns_wait=$((_bui_dns_wait + 1))
+done
 '''
 
 

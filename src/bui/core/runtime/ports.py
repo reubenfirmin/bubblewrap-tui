@@ -174,22 +174,24 @@ def _collect_process_socket_inodes(
     processes: list[ProcessInfo],
     *,
     proc_root: Path,
+    host_netns: str | None = None,
 ) -> tuple[dict[int, ProcessInfo], set[int]]:
     """Map socket inodes to owning ``ProcessInfo`` and track internal DNS proxy inodes.
 
-    Skips ``pasta`` (host-side sockets) and ``control_server.py``/``bwrap`` so
-    user-facing ports map cleanly to the sandboxed application process. When
-    multiple worker processes share a listening socket inode, the lowest host
-    PID wins for deterministic attribution.
+    Skips host-PID-ns ``pasta``, ``control_server.py``, and ``bwrap`` so
+    user-facing ports map cleanly to sandboxed application processes without
+    letting sandboxed processes spoof ``comm``/``cmdline`` to hide sockets (#200).
     """
     inode_to_proc: dict[int, ProcessInfo] = {}
     dns_proxy_inodes: set[int] = set()
 
     for proc in sorted(processes, key=lambda p: p.pid):
-        if is_pasta_proc(proc):
+        if is_pasta_proc(proc, proc_root=proc_root, host_netns=host_netns):
             continue
         is_dns_proxy = is_dns_proxy_proc(proc)
-        is_other_infra = (not is_dns_proxy) and is_infra_proc(proc)
+        is_other_infra = (not is_dns_proxy) and is_infra_proc(
+            proc, proc_root=proc_root, host_netns=host_netns
+        )
         if is_other_infra:
             continue
 
@@ -226,13 +228,19 @@ def _select_netns_representatives(
 ) -> list[int]:
     """Choose one host PID per distinct sandbox network namespace to inspect."""
     mode = snapshot.instance.network_mode
-    non_pasta = [p for p in snapshot.processes if not is_pasta_proc(p)]
+    non_pasta = [
+        p for p in snapshot.processes
+        if not is_pasta_proc(p, proc_root=proc_root, host_netns=host_netns)
+    ]
     if not non_pasta:
         return []
 
     if mode == "full":
         # Shared host netns: any single non-infra PID suffices; filtering uses inode ownership.
-        app_procs = [p for p in non_pasta if not is_infra_proc(p)]
+        app_procs = [
+            p for p in non_pasta
+            if not is_infra_proc(p, proc_root=proc_root, host_netns=host_netns)
+        ]
         chosen = app_procs[0] if app_procs else non_pasta[0]
         return [chosen.pid]
 
@@ -245,8 +253,8 @@ def _select_netns_representatives(
     ordered = sorted(
         non_pasta,
         key=lambda p: (
-            0 if not is_infra_proc(p) else 1,
-            0 if (p.ns_pid is not None and p.ns_pid != p.pid) else 1,
+            0 if not is_infra_proc(p, proc_root=proc_root, host_netns=host_netns) else 1,
+            0 if (p.in_inner_pidns or (p.ns_pid is not None and p.ns_pid != p.pid)) else 1,
             p.pid,
         ),
     )
@@ -265,7 +273,9 @@ def _select_netns_representatives(
                 reps.append(proc.pid)
         else:
             # ns/net symlink unreadable (e.g. non-dumpable or minimal fake /proc in tests)
-            if not is_infra_proc(proc) or (proc.ns_pid is not None and proc.ns_pid != proc.pid):
+            if not is_infra_proc(proc, proc_root=proc_root, host_netns=host_netns) or (
+                proc.in_inner_pidns or (proc.ns_pid is not None and proc.ns_pid != proc.pid)
+            ):
                 fallback_pids.append(proc.pid)
 
     if not reps and fallback_pids:
@@ -287,6 +297,7 @@ def inspect_instance_ports(
     inode_to_proc, dns_proxy_inodes = _collect_process_socket_inodes(
         snapshot.processes,
         proc_root=proc_root,
+        host_netns=host_netns,
     )
     rep_pids = _select_netns_representatives(
         snapshot,

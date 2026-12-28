@@ -72,6 +72,7 @@ def wrap_with_systemd_scope(
     description: str | None = None,
     systemd_run_bin: str | None = None,
     resource_limits: dict[str, str] | None = None,
+    delegate: bool = False,
 ) -> list[str]:
     """Wrap a command in ``systemd-run --user --scope`` with optional cgroup limits."""
     binary = systemd_run_bin or find_systemd_run()
@@ -88,6 +89,8 @@ def wrap_with_systemd_scope(
         f"--unit={unit_name}",
         f"--description={desc}",
     ]
+    if delegate:
+        args.extend(["-p", "Delegate=yes"])
     for prop, value in (resource_limits or {}).items():
         if value:
             args.extend(["-p", f"{prop}={value}"])

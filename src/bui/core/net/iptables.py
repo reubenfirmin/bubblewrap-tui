@@ -121,13 +121,13 @@ class _FilterTargets:
         return any(_overlaps_loopback_v6(ip) for ip in self.v6_block)
 
 
-def _safe_ip(ip: str) -> str | None:
-    """Defense-in-depth validation before interpolating an IP/CIDR into shell commands."""
+def _safe_ip(ip: str) -> str:
+    """Fail-closed validation before interpolating an IP/CIDR into iptables rules (#196)."""
     from bui.core.net.utils import validate_ip_for_shell
 
     validated = validate_ip_for_shell(ip)
     if validated is None:
-        logger.warning(f"Skipping invalid IP for iptables rule: {ip!r}")
+        raise ValueError(f"Invalid IP/CIDR for iptables rule: {ip!r}")
     return validated
 
 
@@ -174,16 +174,21 @@ def _add_base_and_dns_rules(
     from bui.core.model.network_filter import FilterMode
     from bui.core.net.utils import is_ipv6
 
-    # 1. Always allow loopback INPUT, check live kill switch, and allow replies
-    # to established connections. Allowing ESTABLISHED,RELATED on OUTPUT ensures
-    # replies from exposed sandbox servers survive loopback/RFC1918 blacklists
-    # while NEW sandbox-initiated connections stay blocked.
+    # 1. Hook live kill switch into INPUT & OUTPUT first, then allow loopback INPUT.
+    v4_rules.append(f"iptables -A INPUT -j {KILLSWITCH_CHAIN}")
+    v6_rules.append(f"ip6tables -A INPUT -j {KILLSWITCH_CHAIN}")
     v4_rules.append("iptables -A INPUT -i lo -j ACCEPT")
     v6_rules.append("ip6tables -A INPUT -i lo -j ACCEPT")
     v4_rules.append(f"iptables -A OUTPUT -j {KILLSWITCH_CHAIN}")
     v6_rules.append(f"ip6tables -A OUTPUT -j {KILLSWITCH_CHAIN}")
-    v4_rules.append("iptables -A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT")
-    v6_rules.append("ip6tables -A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT")
+
+    # Allow IPv6 Neighbor Discovery (RFC 4861 NS/NA) on OUTPUT so blacklisting
+    # fe80::/10, fc00::/7, or ff00::/8 (or default-DROP whitelist) does not
+    # break Layer-2 gateway MAC resolution (analogous to IPv4 ARP; pasta
+    # terminates NDP locally on its tap device). Placed after KILLSWITCH_CHAIN
+    # so live network cut still drops everything.
+    v6_rules.append("ip6tables -A OUTPUT -p icmpv6 --icmpv6-type neighbor-solicitation -j ACCEPT")
+    v6_rules.append("ip6tables -A OUTPUT -p icmpv6 --icmpv6-type neighbor-advertisement -j ACCEPT")
 
     # Pasta translates just these DNS destinations to host resolvers. Permit
     # UDP and TCP DNS before the blacklist, and reserve every other port on
@@ -252,16 +257,35 @@ def _add_filter_policy_rules(
     """Emit blacklist DROP, remaining loopback OUTPUT, whitelist ACCEPT, and default DROP."""
     from bui.core.model.network_filter import FilterMode
 
-    # 3. Blacklist DROP rules - MUST come before general loopback accept AND before
-    # BUI_DNS_ALLOW so DNS rebinding to private/loopback/metadata IPs is blocked.
+    # 3a. Non-loopback blacklist DROP rules come BEFORE ESTABLISHED,RELATED so live
+    # IP/CIDR blocks immediately sever active connections (#193).
+    v4_loopback_blocks: list[str] = []
     for ip in targets.v4_block:
         validated = _safe_ip(ip)
-        if validated:
+        if _overlaps_loopback_v4(validated):
+            v4_loopback_blocks.append(validated)
+        else:
             v4_rules.append(f"iptables -A OUTPUT -d {validated} -j DROP")
+
+    v6_loopback_blocks: list[str] = []
     for ip in targets.v6_block:
         validated = _safe_ip(ip)
-        if validated:
+        if _overlaps_loopback_v6(validated):
+            v6_loopback_blocks.append(validated)
+        else:
             v6_rules.append(f"ip6tables -A OUTPUT -d {validated} -j DROP")
+
+    # 3b. Allow established replies to loopback ONLY (keeps exposed sandbox servers
+    # replying to host over lo even when 127.0.0.0/8 is blacklisted, while ensuring
+    # revoking any external IP or BUI_DNS_ALLOW entry severs active external flows).
+    v4_rules.append("iptables -A OUTPUT -d 127.0.0.0/8 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT")
+    v6_rules.append("ip6tables -A OUTPUT -d ::1/128 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT")
+
+    # 3c. Loopback-overlapping blacklist DROP rules (after loopback established replies)
+    for validated in v4_loopback_blocks:
+        v4_rules.append(f"iptables -A OUTPUT -d {validated} -j DROP")
+    for validated in v6_loopback_blocks:
+        v6_rules.append(f"ip6tables -A OUTPUT -d {validated} -j DROP")
 
     # 4. Allow remaining loopback OUTPUT (only if not blocking loopback entirely)
     if not targets.blocks_loopback_v4:
@@ -313,7 +337,7 @@ def generate_iptables_rules(
 
     v4_rules: list[str] = []
     v6_rules: list[str] = []
-    dns_proxy_active = force_dns_proxy or needs_dns_proxy(nf.hostname_filter)
+    dns_proxy_active = force_dns_proxy or needs_dns_proxy(nf.hostname_filter) or bool(nf.dns_server)
     targets = _collect_filter_targets(nf, dns_proxy_active=dns_proxy_active)
 
     _add_base_and_dns_rules(v4_rules, v6_rules, nf, dns_forwarding, dns_proxy_active=dns_proxy_active)

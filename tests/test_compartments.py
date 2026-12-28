@@ -251,7 +251,7 @@ class TestCompartmentStorageLifecycle:
         shim = bin_dir / "chatgpt-sb"
         shim.write_text("#!/bin/sh\n# bui-managed-shim: compartment=chatgpt target=/usr/bin/chatgpt\nexec bui-launch chatgpt -- /usr/bin/chatgpt \"$@\"\n")
         desktop = apps_dir / "bui-chatgpt-app.desktop"
-        desktop.write_text("[Desktop Entry]\n")
+        desktop.write_text("[Desktop Entry]\nName=ChatGPT [chatgpt]\nX-Bui-Compartment=chatgpt\n")
         untouched = bin_dir / "unrelated"
         untouched.write_text("keep")
 
@@ -567,3 +567,89 @@ class TestCompartmentCLI:
         with patch("bui.core.runtime.lifecycle.kill_instance") as mock_kill2:
             destroy_compartment("fifo-box", base_dir=tmp_path, running_dir=rdir)
             mock_kill2.assert_called_once()
+
+    def test_clone_refuses_live_home_preserves_symlinks_and_persists_deny_hosts(
+        self, tmp_path, untrusted_config
+    ):
+        """Regression (#191, #193): refuse cloning live home, preserve symlinks O_NOFOLLOW, persist deny_hosts."""
+        from bui.core.runtime import RunningInstance, register_running_instance
+
+        rdir = tmp_path / "running"
+        rdir.mkdir()
+        src = create_compartment(
+            "live-box",
+            network=NetworkOverrides(
+                hostname_mode="whitelist",
+                extra_hosts=["github.com"],
+                deny_hosts=["gist.github.com"],
+                replace_hosts=True,
+            ),
+            base_dir=tmp_path,
+        )
+        host_secret = tmp_path / "host-secret.txt"
+        host_secret.write_text("TOP-SECRET")
+        (src.get_home_dir(tmp_path) / "link").symlink_to(host_secret)
+        (src.get_home_dir(tmp_path) / "real.txt").write_text("ok")
+
+        # Register live instance -> copy_home=True refused; copy_home=False allowed
+        register_running_instance(
+            RunningInstance(instance_id="live1", compartment="live-box", command=["sh"], root_pid=os.getpid()),
+            running_dir=rdir,
+        )
+        with pytest.raises(CompartmentError, match="running instance"):
+            clone_compartment("live-box", "clone-fail", copy_home=True, base_dir=tmp_path, running_dir=rdir)
+        meta_clone = clone_compartment("live-box", "clone-meta", copy_home=False, base_dir=tmp_path, running_dir=rdir)
+        assert meta_clone.network.deny_hosts == ["gist.github.com"]
+        assert meta_clone.network.replace_hosts is True
+
+        # Stopped -> copy_home=True copies real file and preserves symlink verbatim without dereferencing
+        empty_rdir = tmp_path / "running-empty"
+        empty_rdir.mkdir()
+        full_clone = clone_compartment("live-box", "clone-ok", copy_home=True, base_dir=tmp_path, running_dir=empty_rdir)
+        cloned_link = full_clone.get_home_dir(tmp_path) / "link"
+        assert cloned_link.is_symlink()
+        assert os.readlink(cloned_link) == str(host_secret)
+        assert (full_clone.get_home_dir(tmp_path) / "real.txt").read_text() == "ok"
+
+        # Applying compartment honors replace_hosts and deny_hosts
+        untrusted_config.network.hostname_hosts = ["old-base.example"]
+        apply_compartment_to_config(untrusted_config, full_clone, base_dir=tmp_path)
+        assert untrusted_config.network.hostname_hosts == ["github.com"]
+        assert untrusted_config.network.hostname_deny_hosts == ["gist.github.com"]
+
+    def test_compartment_preserves_empty_tmpfs_and_layer_after_overlays(self, tmp_path, untrusted_config):
+        """Regression (#203): empty_tmpfs and layer_after_overlays survive save, reload, merge, and command."""
+        secret_dir = tmp_path / "secret"
+        secret_dir.mkdir()
+        (secret_dir / "hidden.txt").write_text("do-not-expose")
+
+        comp = create_compartment(
+            "masked-box",
+            bound_dirs=[
+                BoundDirectory(
+                    path=secret_dir,
+                    readonly=True,
+                    empty_tmpfs=True,
+                    layer_after_overlays=True,
+                )
+            ],
+            base_dir=tmp_path,
+        )
+        # Save -> reload preserves both flags
+        save_compartment(comp, base_dir=tmp_path)
+        reloaded = load_compartment("masked-box", base_dir=tmp_path)
+        assert len(reloaded.bound_dirs) == 1
+        bd = reloaded.bound_dirs[0]
+        assert bd.readonly is True
+        assert bd.empty_tmpfs is True
+        assert bd.layer_after_overlays is True
+
+        # Merge -> build_command emits --tmpfs + --remount-ro AFTER overlays, never --ro-bind
+        apply_compartment_to_config(untrusted_config, reloaded, base_dir=tmp_path)
+        cmd = untrusted_config.build_command()
+        triples = list(zip(cmd, cmd[1:], cmd[2:]))
+        assert ("--ro-bind", str(secret_dir), str(secret_dir)) not in triples
+        pairs = list(zip(cmd, cmd[1:]))
+        assert ("--tmpfs", str(secret_dir)) in pairs
+        assert ("--remount-ro", str(secret_dir)) in pairs
+        assert pairs.index(("--tmpfs", str(secret_dir))) < pairs.index(("--remount-ro", str(secret_dir)))

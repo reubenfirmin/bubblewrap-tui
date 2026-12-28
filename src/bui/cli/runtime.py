@@ -62,6 +62,7 @@ def handle_ps_command(
     *,
     running_dir: Path | None = None,
     proc_root: Path = Path("/proc"),
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
 ) -> None:
     """Handle ``bui ps [--tree] [--json]``."""
     parser = argparse.ArgumentParser(prog="bui ps", description="List running compartments.")
@@ -69,7 +70,7 @@ def handle_ps_command(
     parser.add_argument("--json", action="store_true", dest="as_json", help="Output as JSON")
     args = parser.parse_args(argv)
 
-    snapshots = inspect_all_running(running_dir=running_dir, proc_root=proc_root)
+    snapshots = inspect_all_running(running_dir=running_dir, proc_root=proc_root, cgroup_root=cgroup_root)
     if args.as_json:
         print(json.dumps([s.to_dict() for s in snapshots], indent=2))
         return
@@ -81,6 +82,7 @@ def handle_top_command(
     *,
     running_dir: Path | None = None,
     proc_root: Path = Path("/proc"),
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
 ) -> None:
     """Handle ``bui top [--interval N] [--once] [--json]``."""
     parser = argparse.ArgumentParser(prog="bui top", description="Live resource monitor for running compartments.")
@@ -90,14 +92,14 @@ def handle_top_command(
     args = parser.parse_args(argv)
 
     if args.as_json:
-        snapshots = inspect_all_running(running_dir=running_dir, proc_root=proc_root)
+        snapshots = inspect_all_running(running_dir=running_dir, proc_root=proc_root, cgroup_root=cgroup_root)
         print(json.dumps([s.to_dict() for s in snapshots], indent=2))
         return
 
     tracker = CpuRateTracker()
     try:
         while True:
-            snapshots = inspect_all_running(running_dir=running_dir, proc_root=proc_root)
+            snapshots = inspect_all_running(running_dir=running_dir, proc_root=proc_root, cgroup_root=cgroup_root)
             tracker.apply_to_snapshots(snapshots)
             if not args.once and sys.stdout.isatty():
                 sys.stdout.write("\x1b[2J\x1b[H")
@@ -116,6 +118,7 @@ def handle_lifecycle_command(
     *,
     running_dir: Path | None = None,
     proc_root: Path = Path("/proc"),
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
 ) -> None:
     """Handle ``bui pause|resume|kill <target>``."""
     parser = argparse.ArgumentParser(prog=f"bui {action}", description=f"{action.capitalize()} a running compartment.")
@@ -125,7 +128,12 @@ def handle_lifecycle_command(
         parser.add_argument("--force", "-9", action="store_true", help="Send SIGKILL (with --pid)")
     args = parser.parse_args(argv)
 
-    matches = get_running_instances_for(args.target, running_dir=running_dir)
+    matches = get_running_instances_for(
+        args.target,
+        running_dir=running_dir,
+        proc_root=proc_root,
+        cgroup_root=cgroup_root,
+    )
     if not matches:
         print(f"Error: No running compartment found matching '{args.target}'", file=sys.stderr)
         sys.exit(1)
@@ -133,11 +141,21 @@ def handle_lifecycle_command(
     try:
         if action == "pause":
             for inst in matches:
-                method = pause_instance(inst, proc_root=proc_root)
+                method = pause_instance(
+                    inst,
+                    running_dir=running_dir,
+                    proc_root=proc_root,
+                    cgroup_root=cgroup_root,
+                )
                 print(f"Paused {inst.compartment or inst.instance_id} ({inst.instance_id}) via {method}")
         elif action == "resume":
             for inst in matches:
-                method = resume_instance(inst, proc_root=proc_root)
+                method = resume_instance(
+                    inst,
+                    running_dir=running_dir,
+                    proc_root=proc_root,
+                    cgroup_root=cgroup_root,
+                )
                 print(f"Resumed {inst.compartment or inst.instance_id} ({inst.instance_id}) via {method}")
         elif action == "kill":
             if args.pid is not None:
@@ -146,7 +164,13 @@ def handle_lifecycle_command(
                 last_err: Exception | None = None
                 for inst in matches:
                     try:
-                        kill_pid_in_instance(inst, args.pid, sig=sig, proc_root=proc_root)
+                        kill_pid_in_instance(
+                            inst,
+                            args.pid,
+                            sig=sig,
+                            proc_root=proc_root,
+                            cgroup_root=cgroup_root,
+                        )
                         print(f"Sent {sig.name} to PID {args.pid} in {inst.instance_id}")
                         killed = True
                         break
@@ -157,7 +181,12 @@ def handle_lifecycle_command(
                     sys.exit(1)
             else:
                 for inst in matches:
-                    kill_instance(inst, running_dir=running_dir, proc_root=proc_root)
+                    kill_instance(
+                        inst,
+                        running_dir=running_dir,
+                        proc_root=proc_root,
+                        cgroup_root=cgroup_root,
+                    )
                     print(f"Killed {inst.compartment or inst.instance_id} ({inst.instance_id})")
     except RuntimeControlError as e:
         print(f"Error: {e}", file=sys.stderr)
@@ -193,6 +222,18 @@ def _create_shell_parser() -> argparse.ArgumentParser:
         help="Do not bind current working directory into the compartment",
     )
     parser.add_argument("--bind-env", action="append", default=[], metavar="VAR=VALUE", help="Extra env var")
+    parser.add_argument(
+        "--no-secrets",
+        action="store_true",
+        help="Do not inject stored compartment secrets into this shell",
+    )
+    parser.add_argument(
+        "--secret",
+        action="append",
+        default=[],
+        metavar="KEY",
+        help="Inject only the named compartment secret key (repeatable)",
+    )
     return parser
 
 
@@ -300,6 +341,8 @@ def handle_shell_command(
         bind_env=[*shell_env_specs, *args.bind_env],
         base_dir=base_dir,
         use_pty=not args.no_pty,
+        no_secrets=args.no_secrets,
+        secret_names=args.secret,
     )
 
 
@@ -346,25 +389,120 @@ def handle_logs_command(
         log_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         log_path.touch(mode=0o600, exist_ok=True)
 
-    text = sanitize_terminal_text(
-        log_path.read_text(encoding="utf-8", errors="replace"),
-        preserve_newlines=True,
-    )
-    lines = text.splitlines()
-    shown = lines if args.lines <= 0 else lines[-args.lines :]
-    if shown:
-        print("\n".join(shown))
+    if args.lines > 0:
+        # Read backwards in bounded chunks so large logs are never loaded whole into RAM (#204)
+        max_scan = 4 * 1024 * 1024
+        chunk_size = 65536
+        buf = bytearray()
+        with log_path.open("rb") as f:
+            f.seek(0, 2)
+            pos = f.tell()
+            scanned = 0
+            while pos > 0 and scanned < max_scan and buf.count(b"\n") <= args.lines:
+                step = min(chunk_size, pos, max_scan - scanned)
+                pos -= step
+                f.seek(pos)
+                data = f.read(step)
+                buf[0:0] = data
+                scanned += len(data)
+        text = sanitize_terminal_text(
+            buf.decode("utf-8", errors="replace"),
+            preserve_newlines=True,
+        )
+        shown = text.splitlines()[-args.lines :]
+        if shown:
+            print("\n".join(shown))
+    else:
+        # Stream line-by-line when showing all lines (--lines 0)
+        with log_path.open("r", encoding="utf-8", errors="replace") as f:
+            for raw_line in f:
+                sys.stdout.write(sanitize_terminal_text(raw_line, preserve_newlines=True))
+            sys.stdout.flush()
 
     if args.follow:
+        follow_log_stream(log_path, sys.stdout)
+
+
+def _unseen_suffix_after_overlap(recent_emitted: str, content: str) -> str:
+    """Return the portion of ``content`` not already overlapping the tail of ``recent_emitted``."""
+    if not recent_emitted or not content:
+        return content
+    max_overlap = min(len(recent_emitted), len(content))
+    for overlap in range(max_overlap, 0, -1):
+        if recent_emitted.endswith(content[:overlap]):
+            return content[overlap:]
+    return content
+
+
+def follow_log_stream(
+    log_path: Path,
+    out,
+    *,
+    poll_interval: float = 0.2,
+    max_idle_polls: int | None = None,
+) -> None:
+    """Follow ``log_path`` across atomic rotations/truncations without dropping new output (#204)."""
+    import os
+
+    max_recent = 65536
+    recent_emitted = ""
+
+    def _emit(raw_text: str) -> None:
+        nonlocal recent_emitted
+        if not raw_text:
+            return
+        safe = sanitize_terminal_text(raw_text, preserve_newlines=True)
+        out.write(safe)
+        out.flush()
+        recent_emitted = (recent_emitted + raw_text)[-max_recent:]
+
+    f = log_path.open("r", encoding="utf-8", errors="replace")
+    try:
+        st = os.fstat(f.fileno())
+        cur_dev, cur_ino = st.st_dev, st.st_ino
+        f.seek(0, 2)
+        idle_polls = 0
+        while True:
+            line = f.readline()
+            if line:
+                idle_polls = 0
+                _emit(line)
+                continue
+
+            try:
+                path_st = os.stat(log_path)
+            except FileNotFoundError:
+                path_st = None
+            except OSError:
+                path_st = None
+
+            if path_st is not None and (
+                (path_st.st_dev, path_st.st_ino) != (cur_dev, cur_ino)
+                or path_st.st_size < f.tell()
+            ):
+                # Drain any final lines from the replaced descriptor before reopening
+                if (path_st.st_dev, path_st.st_ino) != (cur_dev, cur_ino):
+                    rem = f.read()
+                    if rem:
+                        _emit(rem)
+                f.close()
+                f = log_path.open("r", encoding="utf-8", errors="replace")
+                new_st = os.fstat(f.fileno())
+                cur_dev, cur_ino = new_st.st_dev, new_st.st_ino
+                content = f.read()
+                if content:
+                    _emit(_unseen_suffix_after_overlap(recent_emitted, content))
+                idle_polls = 0
+                continue
+
+            idle_polls += 1
+            if max_idle_polls is not None and idle_polls >= max_idle_polls:
+                return
+            time.sleep(poll_interval)
+    except KeyboardInterrupt:
+        pass
+    finally:
         try:
-            with log_path.open("r", encoding="utf-8", errors="replace") as f:
-                f.seek(0, 2)
-                while True:
-                    line = f.readline()
-                    if line:
-                        sys.stdout.write(sanitize_terminal_text(line, preserve_newlines=True))
-                        sys.stdout.flush()
-                    else:
-                        time.sleep(0.2)
-        except KeyboardInterrupt:
+            f.close()
+        except OSError:
             pass

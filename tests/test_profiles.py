@@ -609,3 +609,10 @@ class TestProfileSecurityValidation:
         cfg_call.desktop.dbus_call = ["not-a-valid-call"]
         with pytest.raises(ProfileValidationError, match="Invalid D-Bus call"):
             validate_config(cfg_call)
+
+        # Loopback / unspecified / multicast network.dns_server rejected (#201)
+        for bad_dns in ("127.0.0.1", "::1", "0.0.0.0", "::", "224.0.0.1"):
+            cfg_dns = SandboxConfig(command=["bash"])
+            cfg_dns.network.dns_server = bad_dns
+            with pytest.raises(ProfileValidationError, match="not allowed"):
+                validate_config(cfg_dns)

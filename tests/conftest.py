@@ -19,9 +19,13 @@ from bui.core.model import (
 
 
 @pytest.fixture(autouse=True)
-def _disable_update_check_by_default(monkeypatch):
-    """Keep tests offline and deterministic; test_update_check opts in explicitly."""
+def _disable_update_check_by_default(monkeypatch, tmp_path):
+    """Keep tests offline, deterministic, and isolated from host compartment locks."""
     monkeypatch.setenv("BUI_NO_UPDATE_CHECK", "1")
+    monkeypatch.setattr(
+        "bui.core.compartments.model.BUI_COMPARTMENTS_DIR",
+        tmp_path / "bui-compartments-default",
+    )
 
 
 @pytest.fixture
@@ -200,3 +204,55 @@ def network_filter_blacklist():
             cidrs=["10.0.0.0/8", "192.168.0.0/16"],
         ),
     )
+
+
+_UNEXPECTED_SKIPS: list[tuple[str, str]] = []
+
+
+def _extract_skip_reason(report: pytest.TestReport) -> str:
+    longrepr = report.longrepr
+    if isinstance(longrepr, tuple) and len(longrepr) >= 3:
+        return str(longrepr[2])
+    return str(longrepr)
+
+
+def _is_allowed_live_skip(nodeid: str, reason: str) -> bool:
+    if os.environ.get("BUI_TEST_HOST_DNS") != "1":
+        if (
+            nodeid.endswith("::test_untrusted_with_host_dns_and_https")
+            or "BUI_TEST_HOST_DNS=1" in reason
+            or "BUI_TEST_HOST_DNS=0" in reason
+        ):
+            return True
+    return False
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    _UNEXPECTED_SKIPS.clear()
+
+
+def pytest_runtest_logreport(report: pytest.TestReport) -> None:
+    if os.environ.get("BUI_FAIL_ON_UNEXPECTED_SKIP") != "1":
+        return
+    if report.when not in ("setup", "call"):
+        return
+    if not report.skipped or getattr(report, "wasxfail", False):
+        return
+    reason = _extract_skip_reason(report)
+    if not _is_allowed_live_skip(report.nodeid, reason):
+        _UNEXPECTED_SKIPS.append((report.nodeid, reason))
+
+
+def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
+    if os.environ.get("BUI_FAIL_ON_UNEXPECTED_SKIP") != "1":
+        return
+    if _UNEXPECTED_SKIPS and exitstatus == pytest.ExitCode.OK:
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED
+
+
+def pytest_terminal_summary(terminalreporter, exitstatus: int, config: pytest.Config) -> None:
+    if os.environ.get("BUI_FAIL_ON_UNEXPECTED_SKIP") != "1" or not _UNEXPECTED_SKIPS:
+        return
+    terminalreporter.section("unexpected skips (BUI_FAIL_ON_UNEXPECTED_SKIP=1)")
+    for nodeid, reason in _UNEXPECTED_SKIPS:
+        terminalreporter.write_line(f"SKIPPED: {nodeid} ({reason})")

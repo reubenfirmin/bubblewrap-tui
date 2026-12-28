@@ -25,6 +25,7 @@ from bui import BUI_VERSION
 from bui.cli.compartments import handle_compartment_command
 from bui.cli.completion import handle_complete_internal, handle_completion_command
 from bui.cli.desktop import handle_desktop_command, handle_shim_command
+from bui.cli.media import handle_media_command
 from bui.cli.net import handle_net_command
 from bui.cli.profiles import handle_profile_command
 from bui.cli.runtime import (
@@ -67,6 +68,7 @@ __all__ = [
     "handle_desktop_command",
     "handle_lifecycle_command",
     "handle_logs_command",
+    "handle_media_command",
     "handle_net_command",
     "handle_profile_command",
     "handle_ps_command",
@@ -101,6 +103,8 @@ class ParsedArgs:
     detach: bool = False
     use_pty: bool = True
     quiet: bool = False
+    no_secrets: bool = False
+    secret_names: list[str] = field(default_factory=list)
     open_manager: bool = False
     refresh_interval: float = 2.0
 
@@ -127,6 +131,8 @@ class BuiHelpFormatter(argparse.RawDescriptionHelpFormatter):
             "  bui --bind-cwd                        Bind CWD read-write (default for compartments)",
             "  bui --no-bind-cwd                     Disable automatic CWD bind in compartments",
             "  bui --bind-env <VAR=VALUE>            Set env var inside compartment (repeatable)",
+            "  bui --no-secrets                      Suppress compartment secrets for this launch",
+            "  bui --secret <KEY>                    Inject only the named compartment secret (repeatable)",
             "  bui --detach, -d                      Launch detached without PTY (for GUI apps)",
             "  bui --no-pty                          Run foreground without allocating a PTY",
             "  bui --list-profiles                   List available profiles (alias for `bui profile list`)",
@@ -165,6 +171,7 @@ class BuiHelpFormatter(argparse.RawDescriptionHelpFormatter):
             "  bui net log|status <target> [--json]  Inspect live DNS queries & firewall state",
             "  bui net ports <target> [--json]       List open compartment ports & active host forwards",
             "  bui net expose|unexpose <t> <port>    Live host port forwarding (--host-port, --bind, --persist)",
+            "  bui media status|setup|set ...        PipeWire-only Speaker/Camera/Mic controls (OFF by default)",
             "",
             "Built-in Starter Profiles:",
             "  untrusted         General-purpose isolated CLI policy blocking localhost/private networks",
@@ -276,6 +283,9 @@ def parse_args() -> ParsedArgs:
         if subcmd == "net":
             handle_net_command(bui_args[1:])
             sys.exit(0)
+        if subcmd == "media":
+            handle_media_command(bui_args[1:])
+            sys.exit(0)
         if subcmd == "secret":
             handle_secret_command(bui_args[1:])
             sys.exit(0)
@@ -326,17 +336,46 @@ def parse_args() -> ParsedArgs:
         detach=args.detach,
         use_pty=not args.no_pty,
         quiet=args.quiet,
+        no_secrets=args.no_secrets,
+        secret_names=args.secret,
     )
 
 
 def execute_bwrap(config: SandboxConfig) -> None:
-    """Execute bwrap directly via ``os.execvp`` with virtual files."""
+    """Execute bwrap via ``os.execvp`` after validation, git protection, and FD prep (#206)."""
+    from bui.core.git_protect import GitProtectionError, apply_git_protection
+    from bui.core.process_runner import prepare_secrets_fd, prepare_seccomp_fd
+    from bui.core.profiles import ProfileValidationError, validate_config
+
+    try:
+        validate_config(config)
+    except ProfileValidationError as e:
+        print(f"Profile validation error: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    if config.process.protect_git:
+        try:
+            apply_git_protection(config)
+        except GitProtectionError as e:
+            print(f"Error: Git protection failed: {e}", file=sys.stderr)
+            sys.exit(1)
+
     vfiles = setup_virtual_files(config)
     file_map = vfiles.get_file_map()
     cmd = config.build_command(file_map if file_map else None)
+    seccomp_fd: int | None = None
+    secrets_fd: int | None = None
     try:
+        cmd, seccomp_fd = prepare_seccomp_fd(cmd, file_map if file_map else None)
+        cmd, secrets_fd = prepare_secrets_fd(cmd)
         os.execvp(cmd[0], cmd)
     except OSError as e:
+        for fd in (seccomp_fd, secrets_fd):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
         print(f"Error: Failed to execute bwrap: {e}", file=sys.stderr)
         sys.exit(1)
 
@@ -354,6 +393,7 @@ _CLI_SUBCOMMANDS = frozenset(
         "kill",
         "shell",
         "logs",
+        "media",
         "net",
         "secret",
         "completion",
@@ -428,8 +468,14 @@ def main() -> None:
                 detach=args.detach,
                 use_pty=args.use_pty,
                 quiet=args.quiet,
+                no_secrets=args.no_secrets,
+                secret_names=args.secret_names,
             )
             return
+
+        if args.secret_names:
+            print("Error: --secret requires --compartment.", file=sys.stderr)
+            sys.exit(1)
 
         if args.profile_path:
             run_profile_command(
@@ -453,6 +499,10 @@ def main() -> None:
         app.run()
 
         if app._execute_command:
+            from bui.core.launch import prepare_ephemeral_config
+
+            overlay_dirs = prepare_ephemeral_config(app.config)
+
             if not validate_network_filter(app.config):
                 sys.exit(1)
 
@@ -464,7 +514,7 @@ def main() -> None:
                 file_map if file_map else None,
                 _build_bwrap_command,
                 sandbox_name=None,
-                overlay_dirs=[],
+                overlay_dirs=overlay_dirs,
             )
         else:
             print("Cancelled.")

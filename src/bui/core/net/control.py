@@ -16,6 +16,16 @@ class NetControlError(Exception):
     """Raised when communicating with a sandbox's live network controller fails."""
 
 
+def is_status_partially_cut(status: dict[str, Any]) -> bool:
+    """Return True when a single controller status reports a partial or unknown family cut (#192)."""
+    if status.get("cut"):
+        return False
+    if status.get("partial_cut"):
+        return True
+    families = status.get("cut_families") or {}
+    return isinstance(families, dict) and any(v in ("cut", "unknown") for v in families.values())
+
+
 def get_net_control_socket_path(
     instance_id: str,
     *,
@@ -90,11 +100,23 @@ class NetControlClient:
     def restore_network(self) -> dict[str, Any]:
         return self.request({"cmd": "network.restore"})
 
+    def reconcile_policy(self) -> dict[str, Any]:
+        return self.request({"cmd": "policy.reconcile"})
+
     def reload_firewall(self, ip_mode: str, ip_cidrs: list[str]) -> dict[str, Any]:
         return self.request({"cmd": "firewall.reload", "ip_mode": ip_mode, "ip_cidrs": list(ip_cidrs)})
 
-    def reload_dns(self, mode: str, hosts: list[str]) -> dict[str, Any]:
-        return self.request({"cmd": "dns.reload", "mode": mode, "hosts": list(hosts)})
+    def reload_dns(
+        self,
+        mode: str,
+        hosts: list[str],
+        *,
+        deny_hosts: list[str] | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"cmd": "dns.reload", "mode": mode, "hosts": list(hosts)}
+        if deny_hosts is not None:
+            payload["deny_hosts"] = list(deny_hosts)
+        return self.request(payload)
 
     def allow_host(self, host: str) -> dict[str, Any]:
         return self.request({"cmd": "dns.allow", "host": host})

@@ -4,8 +4,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import ipaddress
+import json
+import shutil
 import socket
+import subprocess
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from bui.core.model.network_filter import NetworkFilter
 
 # Kernel-enforced SO_MARK (requires CAP_NET_ADMIN in pasta's userns) used by
 # control_server.py when dialing sandbox listeners for live host port forwards.
@@ -254,3 +261,203 @@ def validate_ip_for_shell(ip: str) -> str | None:
         return str(network)
     except ValueError:
         return None
+
+
+_PRIVATE_LAN_MARKER_CIDRS = frozenset({
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "169.254.0.0/16",
+    "fc00::/7",
+    "fe80::/10",
+})
+
+
+def _parse_ip_addr_json(raw_json: str) -> tuple[list[ipaddress.IPv4Network], list[ipaddress.IPv6Network]]:
+    """Extract non-loopback/non-link-local host interface IPs as /32 and /128 networks."""
+    v4: list[ipaddress.IPv4Network] = []
+    v6: list[ipaddress.IPv6Network] = []
+    try:
+        data = json.loads(raw_json)
+    except (ValueError, TypeError):
+        return v4, v6
+    if not isinstance(data, list):
+        return v4, v6
+
+    for iface in data:
+        if not isinstance(iface, dict) or iface.get("ifname") == "lo":
+            continue
+        for addr in iface.get("addr_info") or ():
+            if not isinstance(addr, dict):
+                continue
+            local = addr.get("local")
+            if not isinstance(local, str):
+                continue
+            try:
+                ip_obj = ipaddress.ip_address(local)
+            except ValueError:
+                continue
+            if ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_unspecified:
+                continue
+            if isinstance(ip_obj, ipaddress.IPv4Address):
+                v4.append(ipaddress.IPv4Network((ip_obj, 32)))
+            else:
+                v6.append(ipaddress.IPv6Network((ip_obj, 128)))
+    return v4, v6
+
+
+def _parse_ip_route_json(
+    raw_json: str,
+    *,
+    ipv6: bool,
+) -> tuple[list[ipaddress.IPv4Network], list[ipaddress.IPv6Network]]:
+    """Extract directly-connected on-link prefixes (no gateway, never default /0)."""
+    v4: list[ipaddress.IPv4Network] = []
+    v6: list[ipaddress.IPv6Network] = []
+    try:
+        data = json.loads(raw_json)
+    except (ValueError, TypeError):
+        return v4, v6
+    if not isinstance(data, list):
+        return v4, v6
+
+    for route in data:
+        if not isinstance(route, dict):
+            continue
+        if route.get("dev") == "lo" or route.get("gateway"):
+            continue
+        dst = route.get("dst")
+        if not isinstance(dst, str) or dst == "default":
+            continue
+        scope = str(route.get("scope", ""))
+        proto = str(route.get("protocol", ""))
+        if scope != "link" and proto not in ("kernel", "ra", "static", "boot"):
+            continue
+        try:
+            net = ipaddress.ip_network(dst, strict=False)
+        except ValueError:
+            continue
+        if (net.version == 6) != ipv6:
+            continue
+        if net.prefixlen == 0:
+            continue
+        if net.version == 4 and net.prefixlen < 8:
+            continue
+        if net.version == 6 and net.prefixlen < 16:
+            continue
+        if net.is_loopback or net.is_link_local or net.is_multicast or net.is_unspecified:
+            continue
+        if isinstance(net, ipaddress.IPv4Network):
+            v4.append(net)
+        else:
+            v6.append(net)
+    return v4, v6
+
+
+def discover_host_and_lan_cidrs_with_status() -> tuple[list[str], list[str]]:
+    """Discover active host IPs and on-link/tunnel IPv4/IPv6 prefixes, returning ``(cidrs, warnings)`` (#195)."""
+    ip_bin = shutil.which("ip")
+    if not ip_bin:
+        return [], ["'ip' command not found; dynamic host/LAN prefix blocking is degraded"]
+
+    v4_nets: list[ipaddress.IPv4Network] = []
+    v6_nets: list[ipaddress.IPv6Network] = []
+    warnings: list[str] = []
+
+    def _run_ip(args: list[str], label: str) -> str:
+        try:
+            with subprocess.Popen(
+                [ip_bin, *args],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+            ) as proc:
+                try:
+                    stdout, _ = proc.communicate(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.communicate()
+                    warnings.append(f"Timed out querying host {label} via 'ip'")
+                    return ""
+                if proc.returncode != 0:
+                    warnings.append(f"Failed querying host {label} via 'ip' (exit {proc.returncode})")
+                    return ""
+                return stdout if isinstance(stdout, str) else ""
+        except (OSError, subprocess.SubprocessError) as e:
+            warnings.append(f"Error querying host {label} via 'ip': {e}")
+            return ""
+
+    addr_out = _run_ip(["-j", "addr", "show"], "addresses")
+    if addr_out:
+        a4, a6 = _parse_ip_addr_json(addr_out)
+        v4_nets.extend(a4)
+        v6_nets.extend(a6)
+
+    r4_out = _run_ip(["-4", "-j", "route", "show"], "IPv4 routes")
+    if r4_out:
+        rt4, _ = _parse_ip_route_json(r4_out, ipv6=False)
+        v4_nets.extend(rt4)
+
+    r6_out = _run_ip(["-6", "-j", "route", "show"], "IPv6 routes")
+    if r6_out:
+        _, rt6 = _parse_ip_route_json(r6_out, ipv6=True)
+        v6_nets.extend(rt6)
+
+    collapsed_v4 = [str(n) for n in ipaddress.collapse_addresses(v4_nets)] if v4_nets else []
+    collapsed_v6 = [str(n) for n in ipaddress.collapse_addresses(v6_nets)] if v6_nets else []
+    return collapsed_v4 + collapsed_v6, warnings
+
+
+def discover_host_and_lan_cidrs() -> list[str]:
+    """Dynamically discover active host interface IPs and on-link IPv4/IPv6 LAN prefixes (#195).
+
+    Covers global unicast IPv6 (``2000::/3``) LAN ``/64`` subnets, VPN/static
+    on-link prefixes, and public/multi-homed host IPs that cannot be expressed
+    in static RFC1918/ULA blocklists. Never includes default routes.
+    """
+    cidrs, _warnings = discover_host_and_lan_cidrs_with_status()
+    return cidrs
+
+
+def should_auto_block_host_lan(nf: "NetworkFilter") -> bool:
+    """Return True when ``nf`` is a private-network blacklist that should auto-include host/LAN CIDRs."""
+    from bui.core.model.network_filter import FilterMode
+
+    if not nf.is_filter_mode() or nf.ip_filter.mode != FilterMode.BLACKLIST:
+        return False
+    return any(str(c).strip().lower() in _PRIVATE_LAN_MARKER_CIDRS for c in nf.ip_filter.cidrs)
+
+
+def merge_dynamic_host_lan_cidrs(
+    existing_cidrs: list[str],
+    dynamic_cidrs: list[str],
+) -> tuple[list[str], list[str]]:
+    """Return ``(merged_cidrs, newly_added_dynamic_cidrs)`` omitting CIDRs already covered by ``existing_cidrs``."""
+    existing_v4: list[ipaddress.IPv4Network] = []
+    existing_v6: list[ipaddress.IPv6Network] = []
+    for raw in existing_cidrs:
+        try:
+            net = ipaddress.ip_network(str(raw).strip(), strict=False)
+        except ValueError:
+            continue
+        if isinstance(net, ipaddress.IPv4Network):
+            existing_v4.append(net)
+        else:
+            existing_v6.append(net)
+
+    merged = list(existing_cidrs)
+    added: list[str] = []
+    for raw in dynamic_cidrs:
+        try:
+            net = ipaddress.ip_network(str(raw).strip(), strict=False)
+        except ValueError:
+            continue
+        pool = existing_v4 if isinstance(net, ipaddress.IPv4Network) else existing_v6
+        if any(net.subnet_of(ex) for ex in pool):
+            continue
+        norm = str(net)
+        if norm not in merged:
+            merged.append(norm)
+            added.append(norm)
+            pool.append(net)
+    return merged, added

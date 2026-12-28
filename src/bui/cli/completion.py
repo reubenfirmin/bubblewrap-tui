@@ -27,6 +27,7 @@ TOP_LEVEL_SUBCOMMANDS: tuple[str, ...] = (
     "resume",
     "kill",
     "logs",
+    "media",
     "net",
     "completion",
 )
@@ -37,6 +38,7 @@ SUBCOMMAND_ACTIONS: dict[str, tuple[str, ...]] = {
     "secret": ("set", "list", "remove"),
     "desktop": ("list-host", "add", "list", "remove"),
     "shim": ("add", "list", "remove"),
+    "media": ("status", "setup", "set"),
     "net": ("status", "cut", "restore", "allow-host", "block-host", "log", "ports", "expose", "unexpose"),
     "completion": ("bash", "zsh", "fish"),
 }
@@ -48,6 +50,8 @@ SHELL_FLAGS: tuple[str, ...] = (
     "--bind",
     "--bind-rw",
     "--bind-env",
+    "--no-secrets",
+    "--secret",
     "--profile",
 )
 
@@ -59,6 +63,8 @@ LAUNCH_FLAGS: tuple[str, ...] = (
     "--bind-cwd",
     "--no-bind-cwd",
     "--bind-env",
+    "--no-secrets",
+    "--secret",
     "--detach",
     "--no-pty",
     "--quiet",
@@ -156,6 +162,19 @@ def complete_words(
         if cur.startswith("-"):
             return _filter(("--lines", "--follow", "--path", "--clear"))
         return _filter(_compartment_names(base_dir))
+
+    if sub == "media":
+        if cword == 2:
+            return _filter(SUBCOMMAND_ACTIONS["media"])
+        action = words[2] if len(words) > 2 else ""
+        if action == "set":
+            if cword == 3:
+                return _filter(["global", *_compartment_names(base_dir)])
+            if cword == 4:
+                return _filter(("speaker", "camera", "mic"))
+            if cword == 5:
+                return _filter(("on", "off"))
+        return []
 
     if sub == "net":
         if cword == 2:

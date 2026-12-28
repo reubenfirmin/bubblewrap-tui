@@ -12,6 +12,40 @@ Screen {
     border-bottom: solid $primary-darken-2;
 }
 
+#media-mixer-bar, #inspector-media-bar {
+    height: auto;
+    padding: 0 2;
+    margin-top: 1;
+    align: left middle;
+}
+
+.media-label {
+    width: auto;
+    padding: 0 1 0 0;
+    color: $text-muted;
+    text-style: bold;
+}
+
+.media-btn {
+    height: 1;
+    min-height: 1;
+    min-width: 9;
+    border: none;
+    margin-right: 1;
+}
+
+#media-divider {
+    width: auto;
+    padding: 0 1;
+    color: $surface-lighten-2;
+}
+
+.media-hint {
+    width: 1fr;
+    color: $text-muted;
+    padding-left: 1;
+}
+
 #compartments-table {
     height: 1fr;
     margin: 1 2 0 2;
@@ -356,5 +390,14 @@ DnsLogPanel {
 
 .narrow #action-bar Button {
     min-width: 5;
+    margin-right: 0;
+}
+
+.narrow #media-mixer-bar, .narrow #inspector-media-bar {
+    padding: 0 1;
+}
+
+.narrow .media-btn {
+    min-width: 7;
     margin-right: 0;
 }

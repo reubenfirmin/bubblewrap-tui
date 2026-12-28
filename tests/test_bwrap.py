@@ -152,12 +152,12 @@ class TestFilesystemBinds:
         assert args[tmpfs_idx + 1] == "/tmp"
 
     def test_mount_tmp_with_size(self):
-        """mount_tmp=True with size produces --size X --tmpfs /tmp."""
+        """mount_tmp=True with size converts suffix to integer bytes for bwrap --size (#202)."""
         config = make_config(filesystem={"mount_tmp": True, "tmpfs_size": "100M"})
         args = BubblewrapSerializer(config).serialize()
         assert "--size" in args
         size_idx = args.index("--size")
-        assert args[size_idx + 1] == "100M"
+        assert args[size_idx + 1] == str(100 * 1024 * 1024)
         assert args[size_idx + 2] == "--tmpfs"
         assert args[size_idx + 3] == "/tmp"
 

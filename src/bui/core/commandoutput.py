@@ -383,7 +383,9 @@ def print_execution_header(
     else:
         full_cmd = cmd
 
-    print(format_command_colored(full_cmd, color=color))
+    from bui.core.process_runner import redact_command_for_log
+
+    print(format_command_colored(redact_command_for_log(full_cmd), color=color))
     legend = _format_legend(color)
     if legend:
         print(legend)
@@ -422,8 +424,10 @@ def print_audit_header(
     color = use_color(sys.stdout)
     title = f"bui · {sandbox_name} (network auditing)" if sandbox_name else "bui (network auditing)"
 
+    from bui.core.process_runner import redact_command_for_log
+
     print(_rule(title, color=color))
-    print(format_command_colored(cmd, color=color))
+    print(format_command_colored(redact_command_for_log(cmd), color=color))
     legend = _format_legend(color)
     if legend:
         print(legend)

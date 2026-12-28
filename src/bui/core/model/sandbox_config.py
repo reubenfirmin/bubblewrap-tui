@@ -38,6 +38,7 @@ class SandboxConfig:
     overlays: list[OverlayConfig] = field(default_factory=list)
     drop_caps: set[str] = field(default_factory=set)
     runtime_bindings: RuntimeBindings | None = field(default=None, repr=False)
+    git_protection_snapshot: object | None = field(default=None, repr=False)
 
     # Typed configuration sections
     vfs: VfsConfig = field(default_factory=VfsConfig)
@@ -62,6 +63,7 @@ class SandboxConfig:
             hostname_filter=HostnameFilter(
                 mode=FilterMode(self.network.hostname_mode),
                 hosts=self.network.hostname_hosts,
+                deny_hosts=self.network.hostname_deny_hosts,
             ),
             ip_filter=IPFilter(
                 mode=FilterMode(self.network.ip_mode),
@@ -71,6 +73,7 @@ class SandboxConfig:
                 expose_ports=self.network.expose_ports,
                 host_ports=self.network.host_ports,
             ),
+            dns_server=self.network.dns_server,
         )
 
     def persisted_sections(self) -> list[SectionBase]:

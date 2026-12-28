@@ -139,7 +139,11 @@ class StorageTab(Vertical):
             if not confirmed:
                 return
             try:
-                reset_compartment(self.compartment_name, base_dir=self.manager_app.base_dir)
+                reset_compartment(
+                    self.compartment_name,
+                    base_dir=self.manager_app.base_dir,
+                    running_dir=self.manager_app.running_dir,
+                )
                 self._cached_usage = None
                 self.post_message(RefreshRequested(recalc_usage=True))
                 self.post_message(InspectorStatus(f"Reset home directory for '{self.compartment_name}'"))

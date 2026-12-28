@@ -58,6 +58,9 @@ def apply_compartment_to_config(
     host_home_dir: Path | None = None
     if compartment.disposable:
         home_overlay = OverlayConfig(source="", dest=home_dest, mode="tmpfs")
+        # Disposable compartments must not auto-mount the host working directory RW (#186);
+        # users can still opt in explicitly via `--bind-cwd`.
+        config.process.bind_cwd = False
     else:
         host_home_dir = compartment.get_home_dir(base_dir)
         host_home_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -81,7 +84,14 @@ def apply_compartment_to_config(
 
     for bd in compartment.bound_dirs:
         config.bound_dirs.append(
-            BoundDirectory(path=bd.path, readonly=bd.readonly, device=bd.device)
+            BoundDirectory(
+                path=bd.path,
+                readonly=bd.readonly,
+                device=bd.device,
+                dest=bd.dest,
+                empty_tmpfs=bd.empty_tmpfs,
+                layer_after_overlays=bd.layer_after_overlays,
+            )
         )
 
     for key, value in compartment.env_vars.items():
@@ -94,8 +104,12 @@ def apply_compartment_to_config(
         config.network.network_mode = net.network_mode
     if net.hostname_mode is not None:
         config.network.hostname_mode = net.hostname_mode
-    if net.extra_hosts:
+    if net.replace_hosts:
+        config.network.hostname_hosts = list(net.extra_hosts)
+    elif net.extra_hosts:
         _extend_unique(config.network.hostname_hosts, net.extra_hosts)
+    if net.deny_hosts:
+        _extend_unique(config.network.hostname_deny_hosts, net.deny_hosts)
     if net.ip_mode is not None:
         config.network.ip_mode = net.ip_mode
     if net.extra_cidrs:

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -29,6 +31,7 @@ COMPARTMENT_COLORS: tuple[str, ...] = (
 
 # Valid compartment name: 1-64 chars, starts with alphanumeric, no slashes/spaces
 _NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
+_MEDIA_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
 
 _VALID_NETWORK_MODES = {"off", "filter", "audit"}
 _VALID_FILTER_MODES = {"off", "whitelist", "blacklist"}
@@ -64,6 +67,26 @@ def validate_compartment_name(name: str) -> str:
     return name
 
 
+def new_media_id() -> str:
+    """Generate a fresh unique stable PipeWire media identity for a compartment (#209)."""
+    return uuid.uuid4().hex
+
+
+def validate_media_id(media_id: str) -> str:
+    """Validate a compartment PipeWire media identity (no colons, slashes, or traversal)."""
+    if not isinstance(media_id, str) or not _MEDIA_ID_RE.match(media_id) or ".." in media_id:
+        raise CompartmentValidationError(
+            f"Invalid media_id {media_id!r}: must be 1-64 characters of letters, digits, '.', '_', or '-'."
+        )
+    return media_id
+
+
+def legacy_media_id(name: str, created_at: str) -> str:
+    """Deterministic fallback media identity for read-only legacy compartment.json files."""
+    digest = hashlib.sha256(f"{name}:{created_at}".encode("utf-8")).hexdigest()[:32]
+    return f"legacy-{digest}"
+
+
 def validate_compartment_color(color: str) -> str:
     """Validate compartment color tag."""
     if not isinstance(color, str) or color not in COMPARTMENT_COLORS:
@@ -92,6 +115,18 @@ def get_compartment_log_path(name: str, base_dir: Path | None = None) -> Path:
     return get_compartment_dir(name, base_dir) / "launch.log"
 
 
+def _require_str_list(raw: Any, field_name: str) -> list[str]:
+    """Validate that ``raw`` is a list of strings without coercion."""
+    if not isinstance(raw, list):
+        raise CompartmentValidationError(f"{field_name} must be a list")
+    for item in raw:
+        if not isinstance(item, str):
+            raise CompartmentValidationError(
+                f"{field_name} entries must be strings, got {type(item).__name__} ({item!r})"
+            )
+    return list(raw)
+
+
 @dataclass
 class NetworkOverrides:
     """Per-compartment overrides applied on top of the base policy's network config."""
@@ -100,6 +135,8 @@ class NetworkOverrides:
     network_mode: str | None = None  # "off", "filter", "audit"
     hostname_mode: str | None = None  # "off", "whitelist", "blacklist"
     extra_hosts: list[str] = field(default_factory=list)
+    deny_hosts: list[str] = field(default_factory=list)
+    replace_hosts: bool = False
     ip_mode: str | None = None  # "off", "whitelist", "blacklist"
     extra_cidrs: list[str] = field(default_factory=list)
     allow_loopback: bool | None = None  # True=allow lo, False=block lo, None=inherit policy
@@ -107,7 +144,7 @@ class NetworkOverrides:
     host_ports: list[int] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        result: dict[str, Any] = {
             "share_net": self.share_net,
             "network_mode": self.network_mode,
             "hostname_mode": self.hostname_mode,
@@ -118,6 +155,11 @@ class NetworkOverrides:
             "expose_ports": list(self.expose_ports),
             "host_ports": list(self.host_ports),
         }
+        if self.deny_hosts:
+            result["deny_hosts"] = list(self.deny_hosts)
+        if self.replace_hosts:
+            result["replace_hosts"] = True
+        return result
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> NetworkOverrides:
@@ -146,23 +188,43 @@ class NetworkOverrides:
         if allow_loopback is not None and not isinstance(allow_loopback, bool):
             raise CompartmentValidationError("network.allow_loopback must be a boolean or null")
 
+        raw_expose = data.get("expose_ports", [])
+        if not isinstance(raw_expose, list):
+            raise CompartmentValidationError("network.expose_ports must be a list")
         expose_ports: list[int | str] = []
-        for raw_port in data.get("expose_ports", []):
+        for raw_port in raw_expose:
             try:
                 expose_ports.append(parse_expose_port_spec(raw_port).to_config_value())
             except ValueError as e:
                 raise CompartmentValidationError(f"Invalid expose_ports entry {raw_port!r}: {e}") from e
 
+        raw_host_ports = data.get("host_ports", [])
+        if not isinstance(raw_host_ports, list):
+            raise CompartmentValidationError("network.host_ports must be a list")
+        host_ports: list[int] = []
+        for raw_hp in raw_host_ports:
+            if isinstance(raw_hp, bool) or not isinstance(raw_hp, int):
+                raise CompartmentValidationError(
+                    f"network.host_ports entries must be integers, got {type(raw_hp).__name__} ({raw_hp!r})"
+                )
+            host_ports.append(raw_hp)
+
+        replace_hosts = data.get("replace_hosts", False)
+        if not isinstance(replace_hosts, bool):
+            raise CompartmentValidationError("network.replace_hosts must be a boolean")
+
         return cls(
             share_net=share_net,
             network_mode=network_mode,
             hostname_mode=hostname_mode,
-            extra_hosts=[str(h) for h in data.get("extra_hosts", [])],
+            extra_hosts=_require_str_list(data.get("extra_hosts", []), "network.extra_hosts"),
+            deny_hosts=_require_str_list(data.get("deny_hosts", []), "network.deny_hosts"),
+            replace_hosts=replace_hosts,
             ip_mode=ip_mode,
-            extra_cidrs=[str(c) for c in data.get("extra_cidrs", [])],
+            extra_cidrs=_require_str_list(data.get("extra_cidrs", []), "network.extra_cidrs"),
             allow_loopback=allow_loopback,
             expose_ports=expose_ports,
-            host_ports=[int(p) for p in data.get("host_ports", [])],
+            host_ports=host_ports,
         )
 
 
@@ -186,8 +248,10 @@ class TrackedLaunchers:
         if not isinstance(data, dict):
             raise CompartmentValidationError("launchers must be a JSON object")
         return cls(
-            desktop_entries=[str(x) for x in data.get("desktop_entries", [])],
-            shims=[str(x) for x in data.get("shims", [])],
+            desktop_entries=_require_str_list(
+                data.get("desktop_entries", []), "launchers.desktop_entries"
+            ),
+            shims=_require_str_list(data.get("shims", []), "launchers.shims"),
         )
 
 
@@ -208,10 +272,12 @@ class Compartment:
     launchers: TrackedLaunchers = field(default_factory=TrackedLaunchers)
     description: str = ""
     created_at: str = field(default_factory=utc_now_iso)
+    media_id: str = field(default_factory=new_media_id)
 
     def __post_init__(self) -> None:
         validate_compartment_name(self.name)
         validate_compartment_color(self.color)
+        validate_media_id(self.media_id)
         if not isinstance(self.policy, str) or not self.policy.strip():
             raise CompartmentValidationError("Compartment policy must be a non-empty string")
         if not isinstance(self.disposable, bool):
@@ -243,11 +309,15 @@ class Compartment:
             "disposable": self.disposable,
             "description": self.description,
             "created_at": self.created_at,
+            "media_id": self.media_id,
             "bound_dirs": [
                 {
                     "path": str(bd.path),
                     "readonly": bd.readonly,
                     "device": bd.device,
+                    **({"dest": str(bd.dest)} if bd.dest is not None else {}),
+                    **({"empty_tmpfs": True} if bd.empty_tmpfs else {}),
+                    **({"layer_after_overlays": True} if bd.layer_after_overlays else {}),
                 }
                 for bd in self.bound_dirs
             ],
@@ -274,20 +344,38 @@ class Compartment:
 
         bound_dirs: list[BoundDirectory] = []
         for entry in raw_dirs:
-            if not isinstance(entry, dict) or "path" not in entry:
-                raise CompartmentValidationError(f"Invalid bound_dirs entry: {entry!r}")
-            bound_dirs.append(
-                BoundDirectory(
-                    path=Path(entry["path"]),
-                    readonly=bool(entry.get("readonly", True)),
-                    device=bool(entry.get("device", False)),
-                )
-            )
+            try:
+                bound_dirs.append(BoundDirectory.from_dict(entry))
+            except ValueError as e:
+                raise CompartmentValidationError(str(e)) from e
 
         raw_env = data.get("env_vars", {})
         if not isinstance(raw_env, dict):
             raise CompartmentValidationError("env_vars must be a JSON object")
-        env_vars = {str(k): str(v) for k, v in raw_env.items()}
+        env_vars: dict[str, str] = {}
+        for k, v in raw_env.items():
+            if not isinstance(k, str) or not isinstance(v, str):
+                raise CompartmentValidationError(
+                    f"env_vars entries must map strings to strings, got {k!r}: {v!r}"
+                )
+            env_vars[k] = v
+
+        raw_description = data.get("description", "")
+        if raw_description is None:
+            description = ""
+        elif isinstance(raw_description, str):
+            description = raw_description
+        else:
+            raise CompartmentValidationError(
+                f"description must be a string, got {type(raw_description).__name__}"
+            )
+
+        created_at = str(data.get("created_at") or utc_now_iso())
+        raw_media_id = data.get("media_id")
+        if raw_media_id is None or raw_media_id == "":
+            media_id = legacy_media_id(str(data["name"]), created_at)
+        else:
+            media_id = validate_media_id(raw_media_id)
 
         return cls(
             name=data["name"],
@@ -297,10 +385,11 @@ class Compartment:
             bound_dirs=bound_dirs,
             env_vars=env_vars,
             network=NetworkOverrides.from_dict(data.get("network")),
-            dbus_talk=[str(x) for x in data.get("dbus_talk", [])],
-            dbus_own=[str(x) for x in data.get("dbus_own", [])],
-            dbus_see=[str(x) for x in data.get("dbus_see", [])],
+            dbus_talk=_require_str_list(data.get("dbus_talk", []), "dbus_talk"),
+            dbus_own=_require_str_list(data.get("dbus_own", []), "dbus_own"),
+            dbus_see=_require_str_list(data.get("dbus_see", []), "dbus_see"),
             launchers=TrackedLaunchers.from_dict(data.get("launchers")),
-            description=str(data.get("description", "")),
-            created_at=str(data.get("created_at") or utc_now_iso()),
+            description=description,
+            created_at=created_at,
+            media_id=media_id,
         )

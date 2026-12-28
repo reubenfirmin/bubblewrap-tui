@@ -78,6 +78,8 @@ class DisplayServerInfo:
     type: str | None = None
     paths: list[str] = field(default_factory=list)
     env_vars: list[str] = field(default_factory=list)
+    xauthority_path: str | None = None
+    readonly_paths: set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -145,6 +147,7 @@ def detect_display_server() -> DisplayServerInfo:
             lock_path = Path(runtime_dir) / f"{wayland_display}.lock"
             if lock_path.exists():
                 result.paths.append(str(lock_path))
+                result.readonly_paths.add(str(lock_path))
 
             # Wayland apps need XDG_RUNTIME_DIR for the socket
             if "XDG_RUNTIME_DIR" not in result.env_vars:
@@ -180,12 +183,17 @@ def detect_display_server() -> DisplayServerInfo:
             xauth = os.environ.get("XAUTHORITY")
             if xauth and Path(xauth).exists():
                 result.paths.append(xauth)
+                result.xauthority_path = xauth
+                result.readonly_paths.add(xauth)
                 result.env_vars.append("XAUTHORITY")
             else:
                 # Check default location
                 default_xauth = Path.home() / ".Xauthority"
                 if default_xauth.exists():
-                    result.paths.append(str(default_xauth))
+                    default_xauth_str = str(default_xauth)
+                    result.paths.append(default_xauth_str)
+                    result.xauthority_path = default_xauth_str
+                    result.readonly_paths.add(default_xauth_str)
 
     # Determine display type
     if wayland_detected and x11_detected:
@@ -223,13 +231,25 @@ def filter_display_for_wayland(display_info: DisplayServerInfo) -> DisplayServer
     if display_info.type != "both":
         return display_info
     x11_env = {"DISPLAY", "XAUTHORITY"}
+    xauth_env = os.environ.get("XAUTHORITY")
     wayland_paths = [
         p for p in display_info.paths
-        if not p.startswith("/tmp/.X11-unix") and not p.endswith(".Xauthority")
-        and p != os.environ.get("XAUTHORITY")
+        if not p.startswith("/tmp/.X11-unix")
+        and not p.endswith(".Xauthority")
+        and p != display_info.xauthority_path
+        and (not xauth_env or p != xauth_env)
     ]
     wayland_env = [v for v in display_info.env_vars if v not in x11_env]
-    return DisplayServerInfo(type="wayland", paths=wayland_paths, env_vars=wayland_env)
+    wayland_ro = {
+        p for p in display_info.readonly_paths
+        if p in wayland_paths
+    }
+    return DisplayServerInfo(
+        type="wayland",
+        paths=wayland_paths,
+        env_vars=wayland_env,
+        readonly_paths=wayland_ro,
+    )
 
 
 def find_gpu_paths() -> tuple[list[str], list[str]]:
@@ -251,43 +271,31 @@ def find_gpu_paths() -> tuple[list[str], list[str]]:
 
 
 def detect_audio_server(*, include_pipewire_raw: bool = False) -> AudioServerInfo:
-    """Detect PulseAudio (default) and optional raw PipeWire sockets in XDG_RUNTIME_DIR.
+    """Detect PipeWire audio socket in XDG_RUNTIME_DIR (PipeWire-only; PulseAudio removed).
 
-    By default only ``pulse/native`` (provided by PipeWire's ``pipewire-pulse``
-    compatibility daemon or PulseAudio) is exposed. Raw ``pipewire-0`` grants
-    unrestricted PipeWire manager/graph/camera/microphone control and requires
-    explicit opt-in via ``include_pipewire_raw=True``.
+    Raw PulseAudio (``pulse/native``) is intentionally never exposed because
+    same-UID ``SO_PEERCRED`` authentication allows module loading inside the
+    host audio daemon and cross-compartment monitor/microphone capture (#190).
+
+    Raw ``pipewire-0`` grants unrestricted PipeWire manager/graph/camera/mic
+    control and is only returned when explicitly requested via
+    ``include_pipewire_raw=True``. Mediated PipeWire ``SecurityContext`` audio
+    is tracked separately (#209).
     """
     info = AudioServerInfo()
+    if not include_pipewire_raw:
+        return info
+
     try:
         runtime_dir = get_runtime_dir()
     except RuntimeDirError:
         return info
 
-    has_pipewire = False
-    has_pulse = False
-
-    if include_pipewire_raw:
-        pw_sock = runtime_dir / "pipewire-0"
-        if pw_sock.exists():
-            has_pipewire = True
-            info.paths.append(str(pw_sock))
-
-    pulse_sock = runtime_dir / "pulse" / "native"
-    if pulse_sock.exists():
-        has_pulse = True
-        info.paths.append(str(pulse_sock))
-        info.env_vars["PULSE_SERVER"] = f"unix:{pulse_sock}"
-
-    if has_pipewire or has_pulse:
-        info.env_vars["XDG_RUNTIME_DIR"] = str(runtime_dir)
-
-    if has_pipewire and has_pulse:
-        info.type = "both"
-    elif has_pipewire:
+    pw_sock = runtime_dir / "pipewire-0"
+    if pw_sock.exists():
         info.type = "pipewire"
-    elif has_pulse:
-        info.type = "pulse"
+        info.paths.append(str(pw_sock))
+        info.env_vars["XDG_RUNTIME_DIR"] = str(runtime_dir)
 
     return info
 

@@ -81,13 +81,20 @@ def _wrap_scope_if_needed(
     cmd: list[str],
     scope_unit: str | None,
     resource_limits: dict[str, str] | None,
+    *,
+    delegate: bool = False,
 ) -> list[str]:
     """Wrap ``cmd`` in ``systemd-run --user --scope`` when a scope unit is configured."""
     if not scope_unit:
         return cmd
     from bui.core.runtime.scope import wrap_with_systemd_scope
 
-    return wrap_with_systemd_scope(cmd, scope_unit, resource_limits=resource_limits)
+    return wrap_with_systemd_scope(
+        cmd,
+        scope_unit,
+        resource_limits=resource_limits,
+        delegate=delegate,
+    )
 
 
 def _run_pasta_detached(
@@ -102,6 +109,9 @@ def _run_pasta_detached(
     log_details: Sequence[str] | None = None,
     crash_check_seconds: float = 0.0,
     cleanup_paths: tuple[str, ...] = (),
+    terminate_pids: tuple[int | str, ...] = (),
+    git_snapshot_path: str | None = None,
+    on_cleanup_handoff: Callable[[], None] | None = None,
 ) -> int:
     """Launch a pasta command detached, wiring redacted logs and temp-dir cleanup."""
     run_kwargs: dict[str, Any] = {}
@@ -125,6 +135,12 @@ def _run_pasta_detached(
     all_cleanup = tuple(dict.fromkeys([*cleanup_paths, tmp_dir]))
     if all_cleanup:
         run_kwargs["cleanup_paths"] = all_cleanup
+    if terminate_pids:
+        run_kwargs["terminate_pids"] = terminate_pids
+    if git_snapshot_path:
+        run_kwargs["git_snapshot_path"] = git_snapshot_path
+    if on_cleanup_handoff is not None:
+        run_kwargs["on_cleanup_handoff"] = on_cleanup_handoff
     return _run_detached(full_cmd, **run_kwargs)
 
 
@@ -149,6 +165,9 @@ def execute_with_pasta(
     log_details: Sequence[str] | None = None,
     crash_check_seconds: float = 0.0,
     cleanup_paths: tuple[str, ...] = (),
+    terminate_pids: tuple[int | str, ...] = (),
+    git_snapshot_path: str | None = None,
+    on_cleanup_handoff: Callable[[], None] | None = None,
 ) -> int:
     """Execute bwrap with network filtering via pasta spawn mode.
 
@@ -156,10 +175,37 @@ def execute_with_pasta(
     The wrapper applies iptables rules, starts DNS proxy if needed, then execs bwrap.
     """
     nf = config.network_filter
-    iptables_path, ip6tables_path, is_multicall = validate_filtering_requirements(nf)
+    effective_nf = nf
+    dynamic_host_lan_cidrs: list[str] = []
+
+    from bui.core.net.utils import (
+        discover_host_and_lan_cidrs_with_status,
+        merge_dynamic_host_lan_cidrs,
+        should_auto_block_host_lan,
+    )
+
+    discovery_warning_lines: list[str] = []
+    if should_auto_block_host_lan(nf):
+        discovered, disc_warnings = discover_host_and_lan_cidrs_with_status()
+        for warn in disc_warnings:
+            print(f"Warning: {warn}", file=sys.stderr)
+            discovery_warning_lines.append(f"[bui] Warning: {warn}")
+        merged_cidrs, added_dyn = merge_dynamic_host_lan_cidrs(nf.ip_filter.cidrs, discovered)
+        if added_dyn:
+            from dataclasses import replace
+
+            effective_nf = replace(
+                nf,
+                ip_filter=replace(nf.ip_filter, cidrs=merged_cidrs),
+            )
+            dynamic_host_lan_cidrs = added_dyn
+
+    iptables_path, ip6tables_path, is_multicall = validate_filtering_requirements(effective_nf)
 
     dns_forwarding = None
-    if config.network.bind_resolv_conf or needs_dns_proxy(nf.hostname_filter):
+    if not effective_nf.dns_server and (
+        config.network.bind_resolv_conf or needs_dns_proxy(effective_nf.hostname_filter)
+    ):
         try:
             dns_forwarding = read_dns_forwarding()
             if ip6tables_path is None and any(":" in addr for addr, _ in dns_forwarding.servers):
@@ -180,8 +226,10 @@ def execute_with_pasta(
         }
         if net_control_socket is not None:
             wrapper_kwargs["control_socket_path"] = net_control_socket
+        if dynamic_host_lan_cidrs:
+            wrapper_kwargs["dynamic_host_lan_cidrs"] = dynamic_host_lan_cidrs
         wrapper_script_path = create_wrapper_script(
-            nf, bwrap_cmd, iptables_path, ip6tables_path, is_multicall, tmp_path,
+            effective_nf, bwrap_cmd, iptables_path, ip6tables_path, is_multicall, tmp_path,
             **wrapper_kwargs,
         )
     except HostnameResolutionError as e:
@@ -235,11 +283,13 @@ def execute_with_pasta(
         pasta_args + ["--", "/bin/sh", str(wrapper_script_path)],
         scope_unit,
         resource_limits,
+        delegate=True,
     )
 
     sys.stdout.flush()
     sys.stderr.flush()
     if detach:
+        effective_log_details = list(log_details or ()) + discovery_warning_lines
         return _run_pasta_detached(
             full_cmd,
             tmp_dir=tmp_dir,
@@ -248,9 +298,12 @@ def execute_with_pasta(
             on_spawn=on_spawn,
             log_path=log_path,
             log_header=log_header,
-            log_details=log_details,
+            log_details=effective_log_details,
             crash_check_seconds=crash_check_seconds,
             cleanup_paths=cleanup_paths,
+            terminate_pids=terminate_pids,
+            git_snapshot_path=git_snapshot_path,
+            on_cleanup_handoff=on_cleanup_handoff,
         )
 
     run_kwargs: dict[str, Any] = {}
@@ -271,8 +324,11 @@ def _prepare_audit_child_cmd(
     cmd: list[str],
     file_map: dict[str, str] | None,
     tmp_path: Path,
+    *,
+    iptables_script: str = "",
+    dns_proxy_setup: str = "",
 ) -> tuple[list[str], list[str]]:
-    """Build audit-mode bwrap command and wrapper script for seccomp/secrets FDs.
+    """Build audit-mode bwrap command and wrapper script for baseline firewall, DNS proxy & FDs.
 
     Returns ``(display_bwrap_cmd, audit_child_cmd)``.
     """
@@ -295,13 +351,19 @@ def _prepare_audit_child_cmd(
             ]
             break
 
-    if not seccomp_filter_path and not host_secrets_path:
+    if not iptables_script and not dns_proxy_setup and not seccomp_filter_path and not host_secrets_path:
         return cmd, cmd
 
     from bui.core.fileutils import write_file_atomic
 
     wrapped_bwrap = list(cmd)
     fd_lines = ["#!/bin/sh", "set -e"]
+    if iptables_script:
+        fd_lines.append("# Baseline host/LAN/metadata blocking during audit (#195)")
+        fd_lines.append(iptables_script)
+    if dns_proxy_setup:
+        fd_lines.append("# DNS proxy for .local/.arpa blocking and custom dns_server (#201)")
+        fd_lines.append(dns_proxy_setup)
     if seccomp_filter_path:
         fd_lines.append(f"exec 10<{shlex.quote(seccomp_filter_path)}")
         wrapped_bwrap = [wrapped_bwrap[0], "--seccomp", "10", *wrapped_bwrap[1:]]
@@ -311,6 +373,31 @@ def _prepare_audit_child_cmd(
     wrapper_path = tmp_path / "audit-wrapper.sh"
     write_file_atomic(wrapper_path, "\n".join(fd_lines) + "\n", 0o700)
     return cmd, ["/bin/sh", str(wrapper_path)]
+
+
+def _build_audit_baseline_filter(
+    *,
+    dns_server: str = "",
+    quiet: bool = False,
+    warnings_out: list[str] | None = None,
+) -> "NetworkFilter":
+    """Return baseline private/LAN/metadata + dynamic host/on-link DROP filter for Audit mode (#195)."""
+    from bui.core.default_profiles import _private_network_cidrs
+    from bui.core.model.network_filter import FilterMode, IPFilter, NetworkFilter, NetworkMode
+    from bui.core.net.utils import discover_host_and_lan_cidrs_with_status, merge_dynamic_host_lan_cidrs
+
+    base_cidrs = _private_network_cidrs(include_loopback=True)
+    discovered, disc_warnings = discover_host_and_lan_cidrs_with_status()
+    for warn in disc_warnings:
+        print(f"Warning: {warn}", file=sys.stderr)
+        if warnings_out is not None:
+            warnings_out.append(warn)
+    merged_cidrs, _ = merge_dynamic_host_lan_cidrs(base_cidrs, discovered)
+    return NetworkFilter(
+        mode=NetworkMode.FILTER,
+        ip_filter=IPFilter(mode=FilterMode.BLACKLIST, cidrs=merged_cidrs),
+        dns_server=dns_server,
+    )
 
 
 def execute_with_audit(
@@ -332,17 +419,70 @@ def execute_with_audit(
     log_details: Sequence[str] | None = None,
     crash_check_seconds: float = 0.0,
     cleanup_paths: tuple[str, ...] = (),
+    terminate_pids: tuple[int | str, ...] = (),
+    git_snapshot_path: str | None = None,
+    on_cleanup_handoff: Callable[[], None] | None = None,
 ) -> int:
-    """Execute bwrap with network auditing via pasta and summarize captured pcap."""
+    """Execute bwrap with network auditing via pasta (keeping baseline host/LAN blocking) and summarize pcap."""
+    from bui.core.fileutils import write_file_atomic
     from bui.core.net.audit import parse_pcap, print_audit_summary
+    from bui.core.net.filtering import _setup_dns_proxy_files, _validate_bwrap_isolation
+    from bui.core.net.iptables import generate_init_script
 
     nf = config.network_filter
+    custom_dns = (nf.dns_server or "").strip()
+    audit_warnings: list[str] = []
+    audit_fw = _build_audit_baseline_filter(
+        dns_server=custom_dns,
+        quiet=quiet,
+        warnings_out=audit_warnings,
+    )
+    discovery_warning_lines = [f"[bui] Warning: {w}" for w in audit_warnings]
+    iptables_path, ip6tables_path, is_multicall = validate_filtering_requirements(audit_fw)
+
+    dns_forwarding = None
+    if not custom_dns and config.network.bind_resolv_conf:
+        try:
+            dns_forwarding = read_dns_forwarding()
+            if ip6tables_path is None and any(":" in addr for addr, _ in dns_forwarding.servers):
+                raise DNSConfigurationError("IPv6 DNS forwarding requires ip6tables.")
+        except DNSConfigurationError:
+            dns_forwarding = None
+
     tmp_dir = tempfile.mkdtemp(prefix="bui-audit-")
     tmp_path = Path(tmp_dir)
     pcap_path = nf.audit.pcap_path or (tmp_path / "audit.pcap")
 
+    enable_dns_proxy = bool(custom_dns) or (dns_forwarding is not None)
+    dns_files = _setup_dns_proxy_files(
+        audit_fw,
+        tmp_path,
+        enable_dns_proxy=enable_dns_proxy,
+        iptables_path=iptables_path,
+        ip6tables_path=ip6tables_path,
+        is_multicall=is_multicall,
+        dns_forwarding=dns_forwarding,
+        control_socket_path=None,
+    )
+
+    iptables_script = generate_init_script(
+        audit_fw,
+        iptables_path,
+        ip6tables_path,
+        is_multicall,
+        dns_forwarding,
+        force_dns_proxy=enable_dns_proxy,
+    )
+
     cmd = prepare_bwrap_command(build_command_fn(config, file_map), tmp_dir)
-    cmd, audit_child_cmd = _prepare_audit_child_cmd(cmd, file_map, tmp_path)
+    _validate_bwrap_isolation(cmd)
+    cmd, audit_child_cmd = _prepare_audit_child_cmd(
+        cmd,
+        file_map,
+        tmp_path,
+        iptables_script=iptables_script,
+        dns_proxy_setup=dns_files.setup_commands,
+    )
 
     if not quiet and not detach:
         from bui.core.commandoutput import print_audit_header
@@ -354,7 +494,7 @@ def execute_with_audit(
             overlay_dirs=overlay_dirs,
         )
 
-    pasta_args = generate_pasta_args(nf, pcap_path)
+    pasta_args = generate_pasta_args(nf, pcap_path, dns_forwarding)
     full_cmd = _wrap_scope_if_needed(
         pasta_args + ["--"] + audit_child_cmd,
         scope_unit,
@@ -362,6 +502,7 @@ def execute_with_audit(
     )
 
     if detach:
+        effective_log_details = list(log_details or ()) + discovery_warning_lines
         return _run_pasta_detached(
             full_cmd,
             tmp_dir=tmp_dir,
@@ -369,14 +510,43 @@ def execute_with_audit(
             on_spawn=on_spawn,
             log_path=log_path,
             log_header=log_header,
-            log_details=log_details,
+            log_details=effective_log_details,
             crash_check_seconds=crash_check_seconds,
             cleanup_paths=cleanup_paths,
+            terminate_pids=terminate_pids,
+            git_snapshot_path=git_snapshot_path,
+            on_cleanup_handoff=on_cleanup_handoff,
         )
 
     try:
-        result = subprocess.run(full_cmd)
-        exit_code = result.returncode
+        if on_spawn is not None and hasattr(subprocess, "Popen"):
+            proc = subprocess.Popen(full_cmd)
+            try:
+                try:
+                    on_spawn(proc.pid)
+                except BaseException:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=1.5)
+                    except (OSError, subprocess.SubprocessError):
+                        try:
+                            proc.kill()
+                            proc.wait(timeout=1.5)
+                        except (OSError, subprocess.SubprocessError):
+                            pass
+                    raise
+                exit_code = proc.wait()
+            except KeyboardInterrupt:
+                print("\nInterrupted by user")
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=2.0)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+                exit_code = 130
+        else:
+            result = subprocess.run(full_cmd)
+            exit_code = result.returncode
     except KeyboardInterrupt:
         print("\nInterrupted by user")
         exit_code = 130
@@ -387,12 +557,25 @@ def execute_with_audit(
         print(f"Error: Failed to run command: {e}", file=sys.stderr)
         exit_code = 1
 
+    # Always clean up temporary helper scripts/configs (audit-wrapper.sh, resolv.conf, dns_config.json) (#204)
+    for helper_name in ("audit-wrapper.sh", "resolv.conf", "dns_config.json"):
+        try:
+            (tmp_path / helper_name).unlink(missing_ok=True)
+        except OSError:
+            pass
+
     if pcap_path.exists():
         try:
             audit_result = parse_pcap(pcap_path)
             print_audit_summary(audit_result, pcap_path)
         except Exception as e:
             print(f"\nWarning: Failed to parse pcap: {e}", file=sys.stderr)
+        # If pcap was written outside tmp_dir, remove the now-empty temp dir too
+        try:
+            if not pcap_path.resolve().is_relative_to(tmp_path.resolve()):
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+        except OSError:
+            pass
     else:
         try:
             shutil.rmtree(tmp_dir)

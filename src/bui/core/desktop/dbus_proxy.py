@@ -32,7 +32,12 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from bui.core.detection import detect_dbus_session, format_package_install_hint, get_runtime_dir
+from bui.core.detection import (
+    RuntimeDirError,
+    detect_dbus_session,
+    format_package_install_hint,
+    get_runtime_dir,
+)
 
 log = logging.getLogger(__name__)
 

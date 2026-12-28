@@ -37,16 +37,65 @@ class PortForwardError(Exception):
     """Raised when managing or communicating with a live port forwarder fails."""
 
 
-def _pid_alive(pid: int) -> bool:
+def _read_pid_starttime(pid: int) -> int | None:
+    """Read Linux ``/proc/<pid>/stat`` field 22 (``starttime`` in clock ticks)."""
+    if pid <= 0:
+        return None
+    try:
+        stat_text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except OSError:
+        return None
+    rparen = stat_text.rfind(")")
+    if rparen == -1:
+        return None
+    fields = stat_text[rparen + 2 :].split()
+    if len(fields) > 19 and fields[19].isdigit():
+        return int(fields[19])
+    return None
+
+
+def _pid_alive(pid: int, *, expected_starttime: int | None = None) -> bool:
     if pid <= 0:
         return True
     try:
         os.kill(pid, 0)
-        return True
     except ProcessLookupError:
         return False
     except PermissionError:
-        return True
+        return expected_starttime is None
+    if expected_starttime is not None:
+        actual = _read_pid_starttime(pid)
+        if actual is None or actual != expected_starttime:
+            return False
+    return True
+
+
+def _query_net_cut_active(net_socket_path: Path, timeout: float = 0.3) -> bool | None:
+    """Query ``control_server.py`` for cut/partial_cut state (returns None if unreachable)."""
+    if not net_socket_path.exists():
+        return None
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(timeout)
+    try:
+        sock.connect(str(net_socket_path))
+        sock.sendall(b'{"cmd": "status"}\n')
+        data = b""
+        while b"\n" not in data and len(data) < 65536:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+        line = data.split(b"\n", 1)[0].decode("utf-8", errors="replace").strip()
+        if not line:
+            return None
+        resp = json.loads(line)
+        if not isinstance(resp, dict) or not resp.get("ok"):
+            return None
+        return bool(resp.get("cut") or resp.get("partial_cut"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return None
+    finally:
+        sock.close()
 
 
 def _dial_via_net_socket(
@@ -126,10 +175,12 @@ class _ForwardEntry:
     host_port: int
     sandbox_addr: str
     sandbox_port: int
-    server: asyncio.AbstractServer
+    server: asyncio.AbstractServer | None
     created_at: float = field(default_factory=time.time)
     total_connections: int = 0
     active_tasks: set[asyncio.Task[Any]] = field(default_factory=set)
+    suspended: bool = False
+    rebind_error: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -142,6 +193,8 @@ class _ForwardEntry:
             "active_connections": len(self.active_tasks),
             "total_connections": self.total_connections,
             "created_at": round(self.created_at, 3),
+            "suspended": self.suspended,
+            **({"rebind_error": self.rebind_error} if self.rebind_error else {}),
         }
 
 
@@ -157,16 +210,68 @@ class HostPortForwarderServer:
         control_socket: Path,
         net_socket: Path,
         watch_pid: int = 0,
+        watch_pid_starttime: int | None = None,
         exit_when_empty: bool = True,
         max_connections: int = MAX_FORWARDER_CONNECTIONS,
     ) -> None:
         self.control_socket = control_socket
         self.net_socket = net_socket
         self.watch_pid = watch_pid
+        self.watch_pid_starttime = watch_pid_starttime
         self.exit_when_empty = exit_when_empty
         self.max_connections = max(1, int(max_connections))
         self._forwards: dict[tuple[str, int], _ForwardEntry] = {}
         self._stop_event = asyncio.Event()
+        self._net_cut: bool = False
+        self._manual_paused: bool = False
+
+    @property
+    def is_suspended(self) -> bool:
+        return self._net_cut or self._manual_paused
+
+    async def _bind_entry_server(self, entry: _ForwardEntry) -> bool:
+        family = socket.AF_INET6 if ":" in entry.host_addr else socket.AF_INET
+        srv_sock = socket.socket(family, socket.SOCK_STREAM)
+        try:
+            srv_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if family == socket.AF_INET6 and hasattr(socket, "IPV6_V6ONLY"):
+                try:
+                    srv_sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                except OSError:
+                    pass
+            srv_sock.bind((entry.host_addr, entry.host_port))
+            srv_sock.listen(64)
+            srv_sock.setblocking(False)
+        except OSError as e:
+            srv_sock.close()
+            entry.rebind_error = str(e)
+            return False
+
+        def _cb(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+            self._on_client_connected(entry, r, w)
+
+        entry.server = await asyncio.start_server(_cb, sock=srv_sock)
+        entry.suspended = False
+        entry.rebind_error = None
+        return True
+
+    async def _sync_suspension(self) -> None:
+        want_suspended = self.is_suspended
+        for entry in list(self._forwards.values()):
+            if want_suspended:
+                entry.suspended = True
+                if entry.server is not None:
+                    srv = entry.server
+                    entry.server = None
+                    srv.close()
+                    try:
+                        await srv.wait_closed()
+                    except (OSError, asyncio.CancelledError):
+                        pass
+                for task in list(entry.active_tasks):
+                    task.cancel()
+            elif entry.server is None:
+                await self._bind_entry_server(entry)
 
     def list_forwards(self) -> list[dict[str, Any]]:
         entries = sorted(
@@ -242,7 +347,7 @@ class HostPortForwarderServer:
         client_reader: asyncio.StreamReader,
         client_writer: asyncio.StreamWriter,
     ) -> None:
-        if self._total_active_connections() >= self.max_connections:
+        if self.is_suspended or self._total_active_connections() >= self.max_connections:
             try:
                 client_writer.close()
             except OSError:
@@ -254,6 +359,11 @@ class HostPortForwarderServer:
         task.add_done_callback(entry.active_tasks.discard)
 
     async def _add_forward(self, req: dict[str, Any]) -> dict[str, Any]:
+        if self.is_suspended:
+            return {
+                "ok": False,
+                "error": "Port forwarding is suspended while network is cut or instance is paused",
+            }
         raw_sport = req.get("sandbox_port")
         raw_hport = req.get("host_port", raw_sport)
         if isinstance(raw_sport, bool) or isinstance(raw_hport, bool):
@@ -359,13 +469,15 @@ class HostPortForwarderServer:
         for key in to_remove:
             entry = self._forwards.pop(key)
             removed.append(entry.to_dict())
-            entry.server.close()
+            if entry.server is not None:
+                entry.server.close()
             for task in list(entry.active_tasks):
                 task.cancel()
-            try:
-                await entry.server.wait_closed()
-            except (OSError, asyncio.CancelledError):
-                pass
+            if entry.server is not None:
+                try:
+                    await entry.server.wait_closed()
+                except (OSError, asyncio.CancelledError):
+                    pass
 
         should_exit = self.exit_when_empty and not self._forwards
         resp = {"ok": True, "removed": removed, "forwards": self.list_forwards()}
@@ -390,11 +502,25 @@ class HostPortForwarderServer:
             else:
                 cmd = req.get("cmd") if isinstance(req, dict) else None
                 if cmd in ("status", "list"):
-                    resp = {"ok": True, "forwards": self.list_forwards()}
+                    resp = {
+                        "ok": True,
+                        "suspended": self.is_suspended,
+                        "net_cut": self._net_cut,
+                        "paused": self._manual_paused,
+                        "forwards": self.list_forwards(),
+                    }
                 elif cmd == "expose":
                     resp = await self._add_forward(req)
                 elif cmd == "unexpose":
                     resp = await self._remove_forward(req)
+                elif cmd == "pause":
+                    self._manual_paused = True
+                    await self._sync_suspension()
+                    resp = {"ok": True, "suspended": self.is_suspended, "forwards": self.list_forwards()}
+                elif cmd == "resume":
+                    self._manual_paused = False
+                    await self._sync_suspension()
+                    resp = {"ok": True, "suspended": self.is_suspended, "forwards": self.list_forwards()}
                 elif cmd == "shutdown":
                     resp = {"ok": True, "forwards": []}
                     self._stop_event.set()
@@ -412,13 +538,21 @@ class HostPortForwarderServer:
                 pass
 
     async def _watch_loop(self) -> None:
+        loop = asyncio.get_running_loop()
         while not self._stop_event.is_set():
-            if self.watch_pid > 0 and not _pid_alive(self.watch_pid):
+            if self.watch_pid > 0 and not _pid_alive(
+                self.watch_pid,
+                expected_starttime=self.watch_pid_starttime,
+            ):
                 self._stop_event.set()
                 break
             if not self.net_socket.exists():
                 self._stop_event.set()
                 break
+            cut_state = await loop.run_in_executor(None, _query_net_cut_active, self.net_socket)
+            if cut_state is not None and cut_state != self._net_cut:
+                self._net_cut = cut_state
+                await self._sync_suspension()
             await asyncio.sleep(0.25)
 
     async def serve(self) -> None:
@@ -453,13 +587,15 @@ class HostPortForwarderServer:
             except (OSError, asyncio.CancelledError):
                 pass
             for entry in list(self._forwards.values()):
-                entry.server.close()
+                if entry.server is not None:
+                    entry.server.close()
                 for task in list(entry.active_tasks):
                     task.cancel()
-                try:
-                    await entry.server.wait_closed()
-                except (OSError, asyncio.CancelledError):
-                    pass
+                if entry.server is not None:
+                    try:
+                        await entry.server.wait_closed()
+                    except (OSError, asyncio.CancelledError):
+                        pass
             self._forwards.clear()
             self.control_socket.unlink(missing_ok=True)
 
@@ -556,6 +692,12 @@ class PortForwardClient:
         resp = self.request(payload)
         return list(resp.get("removed", []))
 
+    def pause_forwards(self) -> None:
+        self.request({"cmd": "pause"})
+
+    def resume_forwards(self) -> None:
+        self.request({"cmd": "resume"})
+
     def shutdown(self) -> None:
         self.request({"cmd": "shutdown"})
 
@@ -586,6 +728,9 @@ def ensure_port_forwarder(
         except PortForwardError:
             fwd_sock.unlink(missing_ok=True)
 
+    watch_start = instance.root_pid_starttime
+    if watch_start is None:
+        watch_start = _read_pid_starttime(instance.root_pid)
     cmd = [
         sys.executable,
         str(Path(__file__).resolve()),
@@ -596,6 +741,8 @@ def ensure_port_forwarder(
         "--watch-pid",
         str(instance.root_pid),
     ]
+    if watch_start is not None:
+        cmd.extend(["--watch-pid-starttime", str(watch_start)])
     proc = subprocess.Popen(
         cmd,
         stdin=subprocess.DEVNULL,
@@ -677,6 +824,26 @@ def unexpose_instance_port(
     )
 
 
+def suspend_instance_forwarder(
+    instance_id: str,
+    *,
+    paused: bool,
+    running_dir: Path | None = None,
+) -> None:
+    """Best-effort pause or resume of an instance's live port forwarder daemon (#192)."""
+    fwd_sock = get_port_forward_socket_path(instance_id, running_dir=running_dir)
+    if not fwd_sock.exists():
+        return
+    try:
+        client = PortForwardClient(fwd_sock, timeout=0.5)
+        if paused:
+            client.pause_forwards()
+        else:
+            client.resume_forwards()
+    except PortForwardError:
+        pass
+
+
 def stop_instance_forwarder(
     instance_id: str,
     *,
@@ -698,6 +865,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--socket", required=True, help="Host forwarder control socket path")
     parser.add_argument("--net-socket", required=True, help="Sandbox net control socket path")
     parser.add_argument("--watch-pid", type=int, default=0, help="Exit when this PID terminates")
+    parser.add_argument("--watch-pid-starttime", type=int, default=None, help="Expected /proc/<pid>/stat starttime")
     parser.add_argument("--keep-alive", action="store_true", help="Do not exit when last forward is removed")
     args = parser.parse_args(argv)
 
@@ -705,6 +873,7 @@ def main(argv: list[str] | None = None) -> None:
         control_socket=Path(args.socket),
         net_socket=Path(args.net_socket),
         watch_pid=args.watch_pid,
+        watch_pid_starttime=args.watch_pid_starttime,
         exit_when_empty=not args.keep_alive,
     )
     asyncio.run(server.serve())

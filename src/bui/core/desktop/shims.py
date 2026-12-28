@@ -247,13 +247,23 @@ def add_shim(
     target_bin_dir.mkdir(parents=True, exist_ok=True)
     shim_path = target_bin_dir / final_name
 
-    # Collision protection: never overwrite an unmanaged binary unless --force
+    # Collision protection: never overwrite an unmanaged binary or another compartment's shim unless --force (#205)
+    previous_owner: str | None = None
     if shim_path.exists() or shim_path.is_symlink():
-        if not is_bui_shim(shim_path) and not force:
-            raise ShimError(
-                f"Refusing to overwrite existing non-bui executable at {shim_path}. "
-                "Choose a different name with --as <name> or pass --force."
-            )
+        existing = _parse_shim_metadata(shim_path)
+        if existing is None:
+            if not force:
+                raise ShimError(
+                    f"Refusing to overwrite existing non-bui executable at {shim_path}. "
+                    "Choose a different name with --as <name> or pass --force."
+                )
+        elif existing.compartment != comp.name:
+            if not force:
+                raise ShimError(
+                    f"Shim '{final_name}' is already owned by compartment '{existing.compartment}'. "
+                    "Choose a different name with --as <name> or pass --force to transfer ownership."
+                )
+            previous_owner = existing.compartment
 
     content = render_shim_script(
         comp.name,
@@ -272,6 +282,15 @@ def add_shim(
     except Exception:
         tmp_shim.unlink(missing_ok=True)
         raise
+
+    if previous_owner is not None:
+        try:
+            old_comp = load_compartment(previous_owner, base_dir=base_dir)
+            if final_name in old_comp.launchers.shims:
+                old_comp.launchers.shims.remove(final_name)
+                save_compartment(old_comp, base_dir=base_dir)
+        except CompartmentError:
+            pass
 
     if final_name not in comp.launchers.shims:
         comp.launchers.shims.append(final_name)
@@ -312,6 +331,7 @@ def list_shims(
 def remove_shim(
     shim_name: str,
     *,
+    expected_compartment: str | None = None,
     base_dir: Path | None = None,
     bin_dir: Path | None = None,
 ) -> Path:
@@ -328,6 +348,11 @@ def remove_shim(
     parsed = _parse_shim_metadata(shim_path)
     if parsed is None:
         raise ShimError(f"Refusing to remove non-bui executable: {shim_path}")
+    if expected_compartment is not None and parsed.compartment != expected_compartment:
+        raise ShimError(
+            f"Refusing to remove shim '{shim_name}' owned by '{parsed.compartment}' "
+            f"(expected '{expected_compartment}')"
+        )
 
     shim_path.unlink()
 

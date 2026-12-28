@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,14 @@ _INSTANCE_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 _SCOPE_UNIT_RE = re.compile(r"^bui-[a-zA-Z0-9_-]+\.scope$")
 
 
+class RegistryStateError(OSError):
+    """Raised when runtime registry state cannot be read or verified safely (#191)."""
+
+
+class RuntimeRegistrationError(OSError):
+    """Raised when registering a newly spawned sandbox instance fails (#191)."""
+
+
 def is_valid_instance_id(instance_id: str) -> bool:
     """Return True if ``instance_id`` is a safe single-component identifier."""
     return isinstance(instance_id, str) and bool(_INSTANCE_ID_RE.match(instance_id))
@@ -34,17 +43,56 @@ def is_valid_scope_unit(unit: str | None) -> bool:
     return isinstance(unit, str) and bool(_SCOPE_UNIT_RE.match(unit))
 
 
-def _validate_optional_path(value: Any, field_name: str) -> str | None:
+def _validate_optional_path(value: Any, field_name: str, *, require_absolute: bool = False) -> str | None:
     if value is None:
         return None
     if not isinstance(value, str):
         raise ValueError(f"{field_name} must be a string")
     if "\x00" in value or "\n" in value or "\r" in value:
         raise ValueError(f"Invalid control character in {field_name}")
-    parts = Path(value).parts
+    path = Path(value)
+    if require_absolute and not path.is_absolute():
+        raise ValueError(f"{field_name} must be an absolute path: {value!r}")
+    parts = path.parts
     if ".." in parts:
         raise ValueError(f"Path traversal rejected in {field_name}: {value!r}")
     return value
+
+
+def validate_cgroup_dir(
+    cgroup_path: str | Path | None,
+    *,
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
+) -> Path | None:
+    """Validate that ``cgroup_path`` resolves strictly beneath ``cgroup_root`` without symlinks (#203).
+
+    Returns the resolved cgroup directory ``Path`` if valid and existing as a
+    non-symlink directory strictly inside ``cgroup_root``, else ``None``.
+    """
+    if not cgroup_path:
+        return None
+    try:
+        raw = str(cgroup_path)
+        _validate_optional_path(raw, "cgroup_path", require_absolute=True)
+        p = Path(raw)
+        if p.is_symlink():
+            return None
+        root_resolved = cgroup_root.resolve()
+        resolved = p.resolve()
+        if resolved == root_resolved or not resolved.is_relative_to(root_resolved):
+            return None
+        # Reject any symlink component between cgroup_root and resolved
+        rel = p.relative_to(cgroup_root) if p.is_relative_to(cgroup_root) else resolved.relative_to(root_resolved)
+        cur = root_resolved
+        for part in rel.parts:
+            cur = cur / part
+            if cur.is_symlink():
+                return None
+        if not resolved.is_dir():
+            return None
+        return resolved
+    except (OSError, ValueError):
+        return None
 
 
 def read_pid_starttime(pid: int, *, proc_root: Path = Path("/proc")) -> int | None:
@@ -63,6 +111,96 @@ def read_pid_starttime(pid: int, *, proc_root: Path = Path("/proc")) -> int | No
     # After comm: fields[0] = state (field 3), so field 22 (starttime) is index 19.
     if len(fields) > 19 and fields[19].isdigit():
         return int(fields[19])
+    return None
+
+
+def _validate_private_registry_subdir(path: Path) -> None:
+    """Validate an existing runtime registry subdirectory is user-owned, non-symlink, and mode 0700."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    except OSError as e:
+        raise RegistryStateError(f"Cannot inspect runtime registry path {path}: {e}") from e
+    if stat.S_ISLNK(st.st_mode):
+        raise RegistryStateError(f"Runtime registry path {path} is a symlink")
+    if not stat.S_ISDIR(st.st_mode):
+        raise RegistryStateError(f"Runtime registry path {path} is not a directory")
+    if st.st_uid != os.getuid():
+        raise RegistryStateError(
+            f"Runtime registry path {path} is not owned by uid {os.getuid()} (found {st.st_uid})"
+        )
+    if (st.st_mode & 0o077) != 0:
+        raise RegistryStateError(
+            f"Runtime registry path {path} has insecure permissions {oct(st.st_mode & 0o777)} (expected 0o700)"
+        )
+
+
+def _candidate_running_dirs(
+    running_dir: Path | None = None,
+    *,
+    strict: bool = False,
+) -> list[Path]:
+    """Return candidate runtime registry directories in priority order (#191).
+
+    Covers both ``$XDG_RUNTIME_DIR/bui/running`` and the private fallback
+    ``$XDG_STATE_HOME/bui/runtime/running`` (plus legacy ``$XDG_STATE_HOME/bui/running``)
+    so strict lookups never miss live instances written during a session fallback.
+    When ``strict=True``, an existing but invalid/untrusted ``XDG_RUNTIME_DIR``
+    (or ``bui``/``running`` subdirectory) raises :class:`RegistryStateError`
+    instead of silently skipping that location.
+    """
+    if running_dir is not None:
+        return [running_dir]
+
+    candidates: list[Path] = []
+    seen: set[Path] = set()
+
+    def _add(p: Path) -> None:
+        if p not in seen:
+            seen.add(p)
+            candidates.append(p)
+
+    try:
+        rt_dir = get_runtime_dir()
+    except (RuntimeDirError, OSError, PermissionError) as e:
+        if strict:
+            raw_rt = os.environ.get("XDG_RUNTIME_DIR")
+            if raw_rt:
+                try:
+                    os.lstat(raw_rt)
+                except FileNotFoundError:
+                    pass
+                else:
+                    raise RegistryStateError(
+                        f"Cannot safely inspect runtime registry under XDG_RUNTIME_DIR: {e}"
+                    ) from e
+            elif not isinstance(e, RuntimeDirError):
+                raise RegistryStateError(
+                    f"Cannot safely inspect default runtime registry: {e}"
+                ) from e
+    else:
+        if strict:
+            _validate_private_registry_subdir(rt_dir / "bui")
+            _validate_private_registry_subdir(rt_dir / "bui" / "running")
+        _add(rt_dir / "bui" / "running")
+
+    from bui.core.paths import get_state_dir
+
+    state_dir = get_state_dir()
+    _add(state_dir / "runtime" / "running")
+    _add(state_dir / "running")
+    return candidates
+
+
+def _find_existing_running_dir(running_dir: Path | None = None) -> Path | None:
+    """Locate an existing runtime registry directory without creating dirs on read-only queries."""
+    for candidate in _candidate_running_dirs(running_dir):
+        try:
+            if candidate.exists():
+                return candidate
+        except OSError:
+            continue
     return None
 
 
@@ -95,16 +233,20 @@ class RunningInstance:
     detached: bool = False
     bound_dirs: list[dict[str, Any]] = field(default_factory=list)
     network_mode: str = "off"
+    display_mode: str = "none"
+    media_mode: str = "none"
     dbus_proxy_socket: str | None = None
     net_control_socket: str | None = None
     namespaces: dict[str, int] = field(default_factory=dict)
+    paused_mode: str | None = None
+    paused_pids: list[dict[str, int | None]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if not is_valid_instance_id(self.instance_id):
             raise ValueError(f"Invalid runtime instance_id: {self.instance_id!r}")
         if self.systemd_unit is not None and not is_valid_scope_unit(self.systemd_unit):
             raise ValueError(f"Invalid systemd scope unit name: {self.systemd_unit!r}")
-        self.cgroup_path = _validate_optional_path(self.cgroup_path, "cgroup_path")
+        self.cgroup_path = _validate_optional_path(self.cgroup_path, "cgroup_path", require_absolute=True)
         self.dbus_proxy_socket = _validate_optional_path(self.dbus_proxy_socket, "dbus_proxy_socket")
         self.net_control_socket = _validate_optional_path(self.net_control_socket, "net_control_socket")
 
@@ -124,15 +266,37 @@ class RunningInstance:
             "detached": self.detached,
             "bound_dirs": list(self.bound_dirs),
             "network_mode": self.network_mode,
+            "display_mode": self.display_mode,
+            "media_mode": self.media_mode,
             "dbus_proxy_socket": self.dbus_proxy_socket,
             "net_control_socket": self.net_control_socket,
             "namespaces": dict(self.namespaces),
+            "paused_mode": self.paused_mode,
+            "paused_pids": list(self.paused_pids),
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> RunningInstance:
         if not isinstance(data, dict):
             raise ValueError("Runtime instance metadata must be a JSON object")
+        raw_paused_pids = data.get("paused_pids") or []
+        paused_pids: list[dict[str, int | None]] = []
+        if isinstance(raw_paused_pids, list):
+            for entry in raw_paused_pids:
+                if isinstance(entry, dict) and entry.get("pid") is not None:
+                    try:
+                        pid_val = int(entry["pid"])
+                        st_val = (
+                            int(entry["starttime"])
+                            if entry.get("starttime") is not None
+                            else None
+                        )
+                        paused_pids.append({"pid": pid_val, "starttime": st_val})
+                    except (TypeError, ValueError):
+                        continue
+        raw_paused_mode = data.get("paused_mode")
+        paused_mode = str(raw_paused_mode) if raw_paused_mode in ("cgroup.freeze", "sigstop") else None
+
         return cls(
             instance_id=str(data["instance_id"]),
             compartment=data.get("compartment"),
@@ -151,9 +315,13 @@ class RunningInstance:
             detached=bool(data.get("detached", False)),
             bound_dirs=list(data.get("bound_dirs", [])),
             network_mode=str(data.get("network_mode", "off")),
+            display_mode=str(data.get("display_mode") or "none"),
+            media_mode=str(data.get("media_mode") or "none"),
             dbus_proxy_socket=data.get("dbus_proxy_socket"),
             net_control_socket=data.get("net_control_socket"),
             namespaces={str(k): int(v) for k, v in (data.get("namespaces") or {}).items()},
+            paused_mode=paused_mode,
+            paused_pids=paused_pids,
         )
 
 
@@ -182,20 +350,34 @@ def unregister_running_instance(
     *,
     running_dir: Path | None = None,
 ) -> None:
-    """Remove a running instance record if present."""
+    """Remove a running instance record if present across candidate registry dirs."""
     if not is_valid_instance_id(instance_id):
         return
-    rdir = get_running_dir(running_dir)
-    fwd_sock = rdir / f"{instance_id}.fwd.sock"
-    if fwd_sock.exists():
-        try:
-            from bui.core.net.port_forwarder import PortForwardError, stop_instance_forwarder
+    rdirs: list[Path] = []
+    seen: set[Path] = set()
+    try:
+        primary = get_running_dir(running_dir)
+        rdirs.append(primary)
+        seen.add(primary)
+    except (RuntimeDirError, OSError, PermissionError):
+        pass
+    for candidate in _candidate_running_dirs(running_dir):
+        if candidate not in seen:
+            seen.add(candidate)
+            rdirs.append(candidate)
+    for rdir in rdirs:
+        if not rdir.exists():
+            continue
+        fwd_sock = rdir / f"{instance_id}.fwd.sock"
+        if fwd_sock.exists():
+            try:
+                from bui.core.net.port_forwarder import PortForwardError, stop_instance_forwarder
 
-            stop_instance_forwarder(instance_id, running_dir=rdir)
-        except (PortForwardError, OSError):
-            fwd_sock.unlink(missing_ok=True)
-    (rdir / f"{instance_id}.json").unlink(missing_ok=True)
-    (rdir / f"{instance_id}.net.sock").unlink(missing_ok=True)
+                stop_instance_forwarder(instance_id, running_dir=rdir)
+            except (PortForwardError, OSError):
+                fwd_sock.unlink(missing_ok=True)
+        (rdir / f"{instance_id}.json").unlink(missing_ok=True)
+        (rdir / f"{instance_id}.net.sock").unlink(missing_ok=True)
 
 
 def _is_pid_alive(
@@ -203,6 +385,7 @@ def _is_pid_alive(
     proc_root: Path = Path("/proc"),
     *,
     expected_starttime: int | None = None,
+    strict: bool = False,
 ) -> bool:
     """Return True if ``pid`` exists, is not a zombie, and matches ``expected_starttime``."""
     if pid <= 0:
@@ -230,8 +413,15 @@ def _is_pid_alive(
                     return False
                 if int(fields[19]) != expected_starttime:
                     return False
-    except OSError:
+    except (FileNotFoundError, ProcessLookupError):
         return False
+    except OSError as e:
+        if strict:
+            raise RegistryStateError(
+                f"Cannot verify liveness of PID {pid} ({stat_path}): {e}"
+            ) from e
+        # Non-ENOENT read error on a live PID: conservatively treat as alive/uncertain (#191)
+        return True
 
     return True
 
@@ -240,62 +430,160 @@ def is_instance_alive(
     instance: RunningInstance,
     *,
     proc_root: Path = Path("/proc"),
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
+    strict: bool = False,
 ) -> bool:
     """Check whether a registered sandbox instance still has live processes."""
     # Prefer cgroup v2 membership when available (authoritative across sessions/PID ns)
     if instance.cgroup_path:
-        cgroup_dir = Path(instance.cgroup_path)
-        procs_file = cgroup_dir / "cgroup.procs"
-        if not cgroup_dir.exists():
-            return False
         try:
-            pids = [int(p) for p in procs_file.read_text().split() if p.strip().isdigit()]
-            return len(pids) > 0
-        except OSError:
+            cgroup_dir = validate_cgroup_dir(instance.cgroup_path, cgroup_root=cgroup_root)
+        except OSError as e:
+            if strict:
+                raise RegistryStateError(
+                    f"Cannot validate cgroup {instance.cgroup_path} for instance {instance.instance_id}: {e}"
+                ) from e
+            return True
+        if cgroup_dir is None:
+            if strict:
+                try:
+                    raw_cg = Path(instance.cgroup_path)
+                    root_resolved = cgroup_root.resolve()
+                    if (
+                        raw_cg.is_absolute()
+                        and not raw_cg.is_symlink()
+                        and raw_cg.is_relative_to(root_resolved)
+                    ):
+                        os.lstat(raw_cg)
+                except FileNotFoundError:
+                    return False
+                except OSError as e:
+                    raise RegistryStateError(
+                        f"Cannot inspect cgroup {instance.cgroup_path} for instance {instance.instance_id}: {e}"
+                    ) from e
             return False
+        uncertain_err: OSError | None = None
+        for procs_file in (cgroup_dir / "cgroup.procs", cgroup_dir / "payload" / "cgroup.procs"):
+            try:
+                if procs_file.is_symlink():
+                    continue
+                if procs_file.exists():
+                    pids = [int(p) for p in procs_file.read_text().split() if p.strip().isdigit()]
+                    if pids:
+                        return True
+            except FileNotFoundError:
+                continue
+            except OSError as e:
+                if strict:
+                    raise RegistryStateError(
+                        f"Cannot read cgroup membership {procs_file} for instance {instance.instance_id}: {e}"
+                    ) from e
+                uncertain_err = e
+        if uncertain_err is not None:
+            # Conservatively treat unreadable cgroup membership as uncertain/alive (#191)
+            return True
+        return False
 
     # Fallback: check recorded host PIDs with starttime anti-reuse guard
     if instance.child_pid is not None and _is_pid_alive(
         instance.child_pid,
         proc_root=proc_root,
         expected_starttime=instance.child_pid_starttime,
+        strict=strict,
     ):
         return True
     return _is_pid_alive(
         instance.root_pid,
         proc_root=proc_root,
         expected_starttime=instance.root_pid_starttime,
+        strict=strict,
     )
 
 
 def list_running_instances(
     *,
     prune_stale: bool = True,
+    strict: bool = False,
     running_dir: Path | None = None,
     proc_root: Path = Path("/proc"),
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
 ) -> list[RunningInstance]:
-    """List live running sandbox instances, optionally pruning dead/corrupt records."""
-    rdir = get_running_dir(running_dir)
-    if not rdir.exists():
-        return []
+    """List live running sandbox instances, optionally pruning confirmed-dead records.
 
+    Scans both ``$XDG_RUNTIME_DIR/bui/running`` and the private state fallback
+    ``$XDG_STATE_HOME/bui/runtime/running`` (when ``running_dir`` is omitted).
+    Uses ``os.scandir`` so ``PermissionError`` is never swallowed by ``Path.glob``.
+    Malformed or unreadable ``.json`` records are never deleted (even when
+    ``prune_stale=True``). When ``strict=True``, any malformed/unreadable record,
+    directory listing error, or uncertain liveness check raises
+    :class:`RegistryStateError` (#191).
+    """
     live: list[RunningInstance] = []
-    for entry in sorted(rdir.glob("*.json")):
+    seen_ids: set[str] = set()
+
+    for rdir in _candidate_running_dirs(running_dir, strict=strict):
         try:
-            data = json.loads(entry.read_text())
-            inst = RunningInstance.from_dict(data)
-        except (OSError, ValueError, KeyError):
-            if prune_stale:
-                entry.unlink(missing_ok=True)
+            with os.scandir(rdir) as it:
+                entries = sorted(
+                    (Path(e.path) for e in it if e.name.endswith(".json")),
+                    key=lambda p: p.name,
+                )
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            if strict:
+                raise RegistryStateError(f"Cannot list runtime registry {rdir}: {e}") from e
             continue
 
-        if is_instance_alive(inst, proc_root=proc_root):
-            live.append(inst)
-        elif prune_stale:
-            entry.unlink(missing_ok=True)
+        for entry in entries:
+            try:
+                raw_text = entry.read_text()
+                data = json.loads(raw_text)
+                inst = RunningInstance.from_dict(data)
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError, KeyError) as e:
+                if strict:
+                    raise RegistryStateError(
+                        f"Malformed or unreadable runtime record {entry}: {e}"
+                    ) from e
+                # Never delete malformed or unreadable records (#191)
+                continue
+
+            if is_instance_alive(
+                inst,
+                proc_root=proc_root,
+                cgroup_root=cgroup_root,
+                strict=strict,
+            ):
+                if inst.instance_id not in seen_ids:
+                    seen_ids.add(inst.instance_id)
+                    live.append(inst)
+            elif prune_stale:
+                entry.unlink(missing_ok=True)
 
     live.sort(key=lambda i: (i.started_at, i.instance_id))
     return live
+
+
+def get_running_instances_for_compartment(
+    compartment: str,
+    *,
+    prune_stale: bool = False,
+    strict: bool = True,
+    running_dir: Path | None = None,
+    proc_root: Path = Path("/proc"),
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
+) -> list[RunningInstance]:
+    """Find running instances belonging strictly to ``compartment`` (never matches ``instance_id``)."""
+    instances = list_running_instances(
+        prune_stale=prune_stale,
+        strict=strict,
+        running_dir=running_dir,
+        proc_root=proc_root,
+        cgroup_root=cgroup_root,
+    )
+    return [i for i in instances if i.compartment == compartment]
 
 
 def get_running_instances_for(
@@ -303,9 +591,16 @@ def get_running_instances_for(
     *,
     prune_stale: bool = True,
     running_dir: Path | None = None,
+    proc_root: Path = Path("/proc"),
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
 ) -> list[RunningInstance]:
     """Find running instances matching an exact ``instance_id`` or ``compartment`` name."""
-    instances = list_running_instances(prune_stale=prune_stale, running_dir=running_dir)
+    instances = list_running_instances(
+        prune_stale=prune_stale,
+        running_dir=running_dir,
+        proc_root=proc_root,
+        cgroup_root=cgroup_root,
+    )
     exact = [i for i in instances if i.instance_id == target]
     if exact:
         return exact

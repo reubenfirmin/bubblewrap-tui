@@ -73,11 +73,11 @@ def poll_network_data(
     dns_log_rows: list[tuple[InstanceSnapshot, dict[str, Any]]] = []
     live_forwards: dict[str, list[dict[str, Any]]] = {}
 
-    controllable = [s for s in snapshots if s.instance.net_control_socket and s.status != "paused"]
+    controllable = [s for s in snapshots if s.instance.net_control_socket]
     for snap in controllable:
         try:
             client = connect_instance_net_control(snap.instance)
-            client.timeout = 0.75
+            client.timeout = 0.25 if snap.status == "paused" else 0.75
             st, entries = client.status_with_log(limit=limit)
             net_statuses.append((snap, st))
             for entry in entries:
@@ -296,12 +296,27 @@ def format_network_summary(
         )
 
     if net_statuses:
-        net_cut = any(bool(st.get("cut")) for _, st in net_statuses)
+        from bui.core.net.control import is_status_partially_cut
+
+        cut_count = sum(1 for _, st in net_statuses if bool(st.get("cut")))
+        partial_inst_statuses = [
+            st for _, st in net_statuses if is_status_partially_cut(st)
+        ]
+        partial_inst_count = len(partial_inst_statuses)
+        any_unresolved = any(bool(st.get("policy_unresolved")) for _, st in net_statuses)
+        online_snaps = [
+            s for s in snapshots if getattr(s.instance, "network_mode", "filter") != "offline"
+        ]
+        total_online = max(len(online_snaps), len(net_statuses))
+        all_cut = total_online > 0 and cut_count == total_online
+        partial_cut = (not all_cut) and (cut_count > 0 or partial_inst_count > 0)
+
         first_st = net_statuses[0][1]
         fw = first_st.get("firewall", {})
         dns = first_st.get("dns", {})
         ip_mode = fw.get("ip_mode", "off")
         ip_cidrs = fw.get("ip_cidrs", [])
+        dyn_cidrs = fw.get("dynamic_host_lan_cidrs") or []
         dns_mode = dns.get("mode", "off")
         dns_hosts = dns.get("hosts", [])
 
@@ -310,6 +325,9 @@ def format_network_summary(
             if ip_cidrs
             else ip_mode
         )
+        if dyn_cidrs:
+            dyn_preview = ", ".join(dyn_cidrs[:2]) + ("..." if len(dyn_cidrs) > 2 else "")
+            ip_desc += f" [+ auto host/LAN: {dyn_preview}]"
         dns_desc = (
             f"{dns_mode} ({', '.join(dns_hosts[:4])}{'...' if len(dns_hosts) > 4 else ''})"
             if dns_hosts
@@ -317,16 +335,29 @@ def format_network_summary(
         )
 
         text = Text()
-        if net_cut:
+        if all_cut:
             text.append("⛔ NETWORK CUT", style="bold #EF4444")
+        elif partial_cut:
+            if total_online == 1 and partial_inst_count == 1:
+                fams = partial_inst_statuses[0].get("cut_families") or {}
+                fam_desc = ", ".join(f"{k}={v}" for k, v in sorted(fams.items()))
+                label = f"⚠ PARTIAL CUT ({fam_desc})" if fam_desc else "⚠ PARTIAL CUT"
+            else:
+                affected = cut_count + partial_inst_count
+                label = f"⚠ PARTIAL CUT ({affected}/{total_online})"
+            text.append(label, style="bold #F59E0B")
+        elif any_unresolved:
+            text.append("⚠ POLICY UNRESOLVED", style="bold #F59E0B")
         else:
             text.append("● NETWORK ACTIVE", style="bold #22C55E")
+        if any_unresolved and (all_cut or partial_cut):
+            text.append(" [POLICY UNRESOLVED]", style="bold #F59E0B")
         text.append(
             f"   |   DNS Filter: {dns_desc}   |   IP/CIDR Filter: {ip_desc}"
             f"   |   Ports: {listening_count} listening, {exposed_count} exposed"
             f"{traffic_line}"
         )
-        return text, net_cut
+        return text, all_cut
 
     if has_paused_ctrl:
         return (

@@ -13,10 +13,14 @@ from typing import Any, ClassVar
 from bui.core.model.fields import (
     # Desktop
     allow_audio,
+    allow_camera,
     allow_dbus,
     allow_display,
     allow_gpu,
+    allow_mic,
     allow_pipewire_raw,
+    allow_speaker,
+    allow_x11,
     bind_fonts,
     bind_user_config,
     dbus_raw,
@@ -105,27 +109,135 @@ class SectionBase:
         return {f.name: getattr(self, f.name) for f in dc_fields(self)}
 
     def apply_dict(self, values: dict[str, Any]) -> None:
-        """Apply serialized field values into this section.
+        """Apply serialized field values into this section with strict type checks.
 
         Mutates existing ``list`` fields in place so widgets holding references
         to filter/port lists stay synchronized; converts list values to ``set``
         for set-typed fields. Unknown keys are ignored for forward/backward
         compatibility with user profile files.
+
+        Raises:
+            ProfileValidationError: If any known field has an incompatible runtime
+                type (for example, string ``"false"`` for a boolean field).
         """
         valid_fields = {f.name: f for f in dc_fields(self)}
         for key, value in values.items():
             if key not in valid_fields:
                 continue
             current = getattr(self, key)
-            if isinstance(current, list) and isinstance(value, list):
+            validated = self._coerce_and_validate_field(key, current, value)
+            if isinstance(current, list) and isinstance(validated, list):
                 current.clear()
-                current.extend(value)
-            elif isinstance(current, set) and isinstance(value, (list, set)):
-                setattr(self, key, set(value))
-            elif isinstance(current, dict) and isinstance(value, dict):
-                setattr(self, key, dict(value))
+                current.extend(validated)
             else:
-                setattr(self, key, value)
+                setattr(self, key, validated)
+
+    def validate_field_types(self, profile_name: str | None = None) -> None:
+        """Verify all current field values match their declared section defaults."""
+        prefix = f"Profile '{profile_name}': " if profile_name else ""
+        for f in dc_fields(self):
+            current = getattr(self, f.name)
+            if f.default_factory is not MISSING:
+                template = f.default_factory()
+            elif f.default is not MISSING:
+                template = f.default
+            else:
+                continue
+            self._coerce_and_validate_field(f.name, template, current, prefix=prefix)
+
+    def _coerce_and_validate_field(
+        self,
+        key: str,
+        template: Any,
+        value: Any,
+        *,
+        prefix: str = "",
+    ) -> Any:
+        from bui.core.profiles import ProfileValidationError
+
+        if isinstance(template, bool):
+            if not isinstance(value, bool):
+                raise ProfileValidationError(
+                    f"{prefix}Field '{self.section_name}.{key}' must be a boolean, "
+                    f"got {type(value).__name__} ({value!r})"
+                )
+            return value
+
+        if isinstance(template, int):
+            if value is None and self.section_name == "user" and key in ("uid", "gid"):
+                return None
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise ProfileValidationError(
+                    f"{prefix}Field '{self.section_name}.{key}' must be an integer, "
+                    f"got {type(value).__name__} ({value!r})"
+                )
+            return value
+
+        if isinstance(template, str):
+            if not isinstance(value, str):
+                raise ProfileValidationError(
+                    f"{prefix}Field '{self.section_name}.{key}' must be a string, "
+                    f"got {type(value).__name__} ({value!r})"
+                )
+            return value
+
+        if isinstance(template, list):
+            if not isinstance(value, list):
+                raise ProfileValidationError(
+                    f"{prefix}Field '{self.section_name}.{key}' must be a list, "
+                    f"got {type(value).__name__}"
+                )
+            if key == "host_ports":
+                for item in value:
+                    if isinstance(item, bool) or not isinstance(item, int):
+                        raise ProfileValidationError(
+                            f"{prefix}Field '{self.section_name}.{key}' entries must be integers, "
+                            f"got {type(item).__name__} ({item!r})"
+                        )
+            elif key == "expose_ports":
+                for item in value:
+                    if isinstance(item, bool) or not isinstance(item, (int, str)):
+                        raise ProfileValidationError(
+                            f"{prefix}Field '{self.section_name}.{key}' entries must be int or str, "
+                            f"got {type(item).__name__} ({item!r})"
+                        )
+            else:
+                for item in value:
+                    if not isinstance(item, str):
+                        raise ProfileValidationError(
+                            f"{prefix}Field '{self.section_name}.{key}' entries must be strings, "
+                            f"got {type(item).__name__} ({item!r})"
+                        )
+            return list(value)
+
+        if isinstance(template, set):
+            if not isinstance(value, (list, set)):
+                raise ProfileValidationError(
+                    f"{prefix}Field '{self.section_name}.{key}' must be a list/set of strings, "
+                    f"got {type(value).__name__}"
+                )
+            for item in value:
+                if not isinstance(item, str):
+                    raise ProfileValidationError(
+                        f"{prefix}Field '{self.section_name}.{key}' entries must be strings, "
+                        f"got {type(item).__name__} ({item!r})"
+                    )
+            return set(value)
+
+        if isinstance(template, dict):
+            if not isinstance(value, dict):
+                raise ProfileValidationError(
+                    f"{prefix}Field '{self.section_name}.{key}' must be an object/dict, "
+                    f"got {type(value).__name__}"
+                )
+            for k, v in value.items():
+                if not isinstance(k, str) or not isinstance(v, str):
+                    raise ProfileValidationError(
+                        f"{prefix}Field '{self.section_name}.{key}' must map strings to strings"
+                    )
+            return dict(value)
+
+        return value
 
     def reset_to_defaults(self) -> None:
         """Reset all fields to their defaults, clearing lists in place."""
@@ -362,8 +474,10 @@ class NetworkConfig(SectionBase):
     network_mode: str = "off"
     hostname_mode: str = "off"
     hostname_hosts: list[str] = field(default_factory=list)
+    hostname_deny_hosts: list[str] = field(default_factory=list)
     ip_mode: str = "off"
     ip_cidrs: list[str] = field(default_factory=list)
+    dns_server: str = ""
     expose_ports: list[int | str] = field(default_factory=list)
     host_ports: list[int] = field(default_factory=list)
 
@@ -389,8 +503,12 @@ class DesktopConfig(SectionBase):
         allow_display,
         prefer_wayland,
         require_wayland_security_context,
+        allow_x11,
         allow_gpu,
         allow_audio,
+        allow_speaker,
+        allow_camera,
+        allow_mic,
         allow_pipewire_raw,
         bind_fonts,
         bind_user_config,
@@ -401,8 +519,12 @@ class DesktopConfig(SectionBase):
     allow_display: bool = False
     prefer_wayland: bool = True
     require_wayland_security_context: bool = False
+    allow_x11: bool = False
     allow_gpu: bool = False
     allow_audio: bool = False
+    allow_speaker: bool = False
+    allow_camera: bool = False
+    allow_mic: bool = False
     allow_pipewire_raw: bool = False
     bind_fonts: bool = False
     bind_user_config: bool = False
@@ -410,6 +532,13 @@ class DesktopConfig(SectionBase):
     dbus_call: list[str] = field(default_factory=list)
     dbus_own: list[str] = field(default_factory=list)
     dbus_see: list[str] = field(default_factory=list)
+
+    @property
+    def wants_mediated_media(self) -> bool:
+        """Return True if mediated PipeWire SecurityContext media is requested."""
+        return not self.allow_pipewire_raw and bool(
+            self.allow_audio or self.allow_speaker or self.allow_camera or self.allow_mic
+        )
 
     def to_args(self) -> list[str]:
         from bui.core.model.serializers import desktop_to_args

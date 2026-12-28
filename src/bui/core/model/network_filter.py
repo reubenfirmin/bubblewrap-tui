@@ -27,6 +27,7 @@ class HostnameFilter:
 
     mode: FilterMode = FilterMode.OFF
     hosts: list[str] = field(default_factory=list)  # ["github.com", "registry.npmjs.org"]
+    deny_hosts: list[str] = field(default_factory=list)  # Explicit subdomain deny overrides
 
 
 @dataclass
@@ -75,6 +76,7 @@ class NetworkFilter:
     ip_filter: IPFilter = field(default_factory=IPFilter)
     port_forwarding: PortForwarding = field(default_factory=PortForwarding)
     audit: AuditConfig = field(default_factory=AuditConfig)
+    dns_server: str = ""  # Optional explicit upstream DNS IP (bypasses host /etc/resolv.conf, #201)
 
     @property
     def enabled(self) -> bool:
@@ -87,17 +89,13 @@ class NetworkFilter:
         self.mode = NetworkMode.FILTER if value else NetworkMode.OFF
 
     def requires_pasta(self) -> bool:
-        """Returns True if pasta is needed for network isolation."""
-        if self.mode == NetworkMode.OFF:
-            return False
-        if self.mode == NetworkMode.AUDIT:
-            return True
-        # FILTER mode - need pasta if any rules or port forwards
-        return (
-            self.hostname_filter.mode != FilterMode.OFF
-            or self.ip_filter.mode != FilterMode.OFF
-            or self.has_port_forwards()
-        )
+        """Returns True if pasta is needed for network isolation.
+
+        Any active FILTER or AUDIT mode requires pasta so Filter mode never
+        silently downgrades to shared host networking (``--share-net``) and
+        keeps host abstract Unix sockets isolated (#196).
+        """
+        return self.mode in (NetworkMode.FILTER, NetworkMode.AUDIT)
 
     def has_any_rules(self) -> bool:
         """Returns True if any filtering rules are configured."""
@@ -138,6 +136,8 @@ class NetworkFilter:
             else:
                 cidrs = "(empty list - blocks all)" if mode == "whitelist" else "(empty list - no effect)"
             lines.append(f"IP/CIDR {mode}: {cidrs}")
+        if self.dns_server:
+            lines.append(f"Upstream DNS server (non-host): {self.dns_server}")
         if self.port_forwarding.expose_ports:
             ports = ", ".join(str(p) for p in self.port_forwarding.expose_ports)
             lines.append(f"Expose ports (sandbox->host): {ports}")

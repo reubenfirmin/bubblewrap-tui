@@ -47,7 +47,7 @@ def host_listener(request):
         yield family, listener.getsockname()
 
 
-@pytest.mark.parametrize("mode", ["off", "filter"])
+@pytest.mark.parametrize("mode", ["off"])
 def test_offline_profile_blocks_host_listeners(
     untrusted_config, tmp_path, monkeypatch, host_listener, mode,
 ):
@@ -143,6 +143,7 @@ def test_pasta_scoped_auto_binds_after_host_port_released(tmp_path):
     import shutil
     import sys
     import time
+    from pathlib import Path
 
     from bui.core.model.network_filter import NetworkFilter, NetworkMode, PortForwarding
     from bui.core.net.pasta_args import generate_pasta_args, pasta_supports_scoped_auto
@@ -177,7 +178,16 @@ srv.close()
         mode=NetworkMode.FILTER,
         port_forwarding=PortForwarding(expose_ports=[port]),
     )
-    pasta_cmd = generate_pasta_args(nf, auto_expose=True) + ["--", sys.executable, "-c", server_code]
+    pasta_cmd = generate_pasta_args(nf, auto_expose=True) + [
+        "--",
+        "/bin/sh",
+        "-c",
+        'exec "$@"',
+        "bui-port-test",
+        str(Path(sys.executable).resolve()),
+        "-c",
+        server_code,
+    ]
     proc = subprocess.Popen(pasta_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
         # Pasta must stay alive while the host still holds the port

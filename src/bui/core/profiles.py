@@ -73,15 +73,19 @@ def validate_config(config: SandboxConfig, profile_name: str | None = None) -> l
     warnings = []
     prefix = f"Profile '{profile_name}': " if profile_name else ""
 
+    # Enforce strict runtime field types across all persisted sections (#203)
+    for section in config.persisted_sections():
+        section.validate_field_types(profile_name=profile_name)
+
     # Validate UID/GID range (0-65535)
     if config.user.uid is not None:
-        if not (0 <= config.user.uid <= MAX_UID_GID):
+        if isinstance(config.user.uid, bool) or not isinstance(config.user.uid, int) or not (0 <= config.user.uid <= MAX_UID_GID):
             raise ProfileValidationError(
                 f"{prefix}Invalid UID: {config.user.uid} (must be 0-{MAX_UID_GID})"
             )
 
     if config.user.gid is not None:
-        if not (0 <= config.user.gid <= MAX_UID_GID):
+        if isinstance(config.user.gid, bool) or not isinstance(config.user.gid, int) or not (0 <= config.user.gid <= MAX_UID_GID):
             raise ProfileValidationError(
                 f"{prefix}Invalid GID: {config.user.gid} (must be 0-{MAX_UID_GID})"
             )
@@ -115,6 +119,23 @@ def validate_config(config: SandboxConfig, profile_name: str | None = None) -> l
             if not isinstance(raw_val, str) or validator(raw_val) is None:
                 raise ProfileValidationError(f"{prefix}Invalid {field_name}: {raw_val!r}")
 
+    # Validate optional explicit upstream DNS server IP (#201)
+    raw_dns_server = config.network.dns_server
+    if raw_dns_server:
+        import ipaddress
+
+        try:
+            dns_ip = ipaddress.ip_address(raw_dns_server.strip())
+        except ValueError as e:
+            raise ProfileValidationError(
+                f"{prefix}Invalid network.dns_server: {raw_dns_server!r} (must be an IPv4 or IPv6 address)"
+            ) from e
+        if dns_ip.is_loopback or dns_ip.is_unspecified or dns_ip.is_multicast:
+            raise ProfileValidationError(
+                f"{prefix}Invalid network.dns_server: {raw_dns_server!r} "
+                "(loopback, unspecified, and multicast addresses are not allowed)"
+            )
+
     # Validate D-Bus filter names and call rules
     for dbus_field in ("dbus_talk", "dbus_own", "dbus_see"):
         entries = getattr(config.desktop, dbus_field) or []
@@ -143,9 +164,9 @@ def validate_config(config: SandboxConfig, profile_name: str | None = None) -> l
         )
         config.vfs.dev_mode = "minimal"
 
-    # Validate overlay configs
+    # Validate overlay configs (#202: preserve copy-on-write RAM 'overlay' mode)
     for i, overlay in enumerate(config.overlays):
-        if overlay.mode not in ("tmpfs", "persistent"):
+        if overlay.mode not in ("tmpfs", "overlay", "persistent"):
             warnings.append(f"Overlay {i}: unknown mode '{overlay.mode}', using 'tmpfs'")
             overlay.mode = "tmpfs"
         # Validate write_dir doesn't conflict with source/dest (would cause issues)
@@ -164,6 +185,19 @@ def validate_config(config: SandboxConfig, profile_name: str | None = None) -> l
                 raise ProfileValidationError(
                     f"Overlay {i}: write_dir cannot be same as mount point"
                 )
+
+    # Strictly validate all bound directories (types + incompatible flag combos) (#203)
+    from bui.core.model.bound_directory import BoundDirectory
+
+    for i, bd in enumerate(config.bound_dirs):
+        if not isinstance(bd, BoundDirectory):
+            raise ProfileValidationError(
+                f"{prefix}bound_dirs[{i}] must be a BoundDirectory, got {type(bd).__name__}"
+            )
+        try:
+            bd.validate()
+        except ValueError as e:
+            raise ProfileValidationError(f"{prefix}bound_dirs[{i}]: {e}") from e
 
     # Warn about non-existent bound directories (don't fail - they might be created later)
     for bd in config.bound_dirs:
@@ -237,6 +271,9 @@ def serialize(obj: Any) -> dict | list | str | int | float | bool | None:
 
 def deserialize(cls: type, data: dict, **overrides) -> Any:
     """Deserialize a dict into a config instance."""
+    if not isinstance(data, dict):
+        raise ProfileValidationError(f"Expected JSON object for {cls.__name__}, got {type(data).__name__}")
+
     if cls is SandboxConfig:
         return _deserialize_sandbox_config(data, **overrides)
 
@@ -249,40 +286,90 @@ def deserialize(cls: type, data: dict, **overrides) -> Any:
                 continue
             if f.name not in data:
                 continue
-            kwargs[f.name] = _deserialize_value(data[f.name], hints.get(f.name))
-        return cls(**kwargs)
+            kwargs[f.name] = _deserialize_value(data[f.name], hints.get(f.name), field_name=f"{cls.__name__}.{f.name}")
+        try:
+            return cls(**kwargs)
+        except ValueError as e:
+            raise ProfileValidationError(str(e)) from e
 
     raise ValueError(f"Cannot deserialize {cls}")
 
 
-def _deserialize_value(value: Any, field_type: Any) -> Any:
-    """Deserialize a value based on its type hint (for dataclasses)."""
-    if value is None:
-        return None
-
+def _deserialize_value(value: Any, field_type: Any, *, field_name: str = "value") -> Any:
+    """Deserialize a value based on its type hint with strict scalar/container checks."""
     origin = get_origin(field_type)
     args = get_args(field_type)
+
+    if value is None:
+        if field_type is None or field_type is Any:
+            return None
+        if origin in (Union, types.UnionType) and type(None) in args:
+            return None
+        raise ProfileValidationError(f"Field '{field_name}' cannot be null")
 
     if origin in (Union, types.UnionType) and args:
         non_none = [a for a in args if a is not type(None)]
         if len(non_none) == 1:
-            return _deserialize_value(value, non_none[0])
+            return _deserialize_value(value, non_none[0], field_name=field_name)
+
+    if field_type is bool:
+        if not isinstance(value, bool):
+            raise ProfileValidationError(
+                f"Field '{field_name}' must be a boolean, got {type(value).__name__} ({value!r})"
+            )
+        return value
+
+    if field_type is int:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ProfileValidationError(
+                f"Field '{field_name}' must be an integer, got {type(value).__name__} ({value!r})"
+            )
+        return value
+
+    if field_type is str:
+        if not isinstance(value, str):
+            raise ProfileValidationError(
+                f"Field '{field_name}' must be a string, got {type(value).__name__} ({value!r})"
+            )
+        return value
 
     if field_type is not None and isinstance(field_type, type) and issubclass(field_type, Enum):
-        return field_type(value)
+        try:
+            return field_type(value)
+        except ValueError as e:
+            raise ProfileValidationError(f"Invalid enum value for '{field_name}': {value!r}") from e
 
     if origin is list and args:
+        if not isinstance(value, list):
+            raise ProfileValidationError(
+                f"Field '{field_name}' must be a list, got {type(value).__name__}"
+            )
         item_type = args[0]
         if is_dataclass(item_type):
             return [deserialize(item_type, v) for v in value]
         if item_type is Path:
-            return [Path(v) for v in value]
-        return value
+            out: list[Path] = []
+            for v in value:
+                if not isinstance(v, (str, Path)):
+                    raise ProfileValidationError(f"Field '{field_name}' entries must be path strings")
+                out.append(Path(v))
+            return out
+        return [_deserialize_value(v, item_type, field_name=f"{field_name}[]") for v in value]
 
     if origin is set:
+        if not isinstance(value, (list, set)):
+            raise ProfileValidationError(
+                f"Field '{field_name}' must be a list/set, got {type(value).__name__}"
+            )
+        if args:
+            return {_deserialize_value(v, args[0], field_name=f"{field_name}[]") for v in value}
         return set(value)
 
     if field_type is Path:
+        if not isinstance(value, (str, Path)):
+            raise ProfileValidationError(
+                f"Field '{field_name}' must be a path string, got {type(value).__name__}"
+            )
         return Path(value)
 
     if is_dataclass(field_type):
@@ -361,7 +448,7 @@ def _deserialize_sandbox_config(data: dict, **overrides) -> SandboxConfig:
             continue
         if f.name not in data:
             continue
-        kwargs[f.name] = _deserialize_value(data[f.name], hints.get(f.name))
+        kwargs[f.name] = _deserialize_value(data[f.name], hints.get(f.name), field_name=f.name)
 
     config = SandboxConfig(**kwargs)
     _restore_group_values(config, data)
@@ -373,11 +460,25 @@ def _restore_group_values(config: SandboxConfig, data: dict) -> None:
     for attr in _SECTION_ATTRS:
         section: SectionBase = getattr(config, attr)
         raw = None
+        matched_key = None
         for key in (section.wire_key, attr, section.section_name):
-            if key in data and isinstance(data[key], dict):
+            if key in data:
+                matched_key = key
                 raw = data[key]
                 break
-        if raw is None:
+        if matched_key is None:
             continue
-        values = raw["_values"] if "_values" in raw and isinstance(raw["_values"], dict) else raw
+        if not isinstance(raw, dict):
+            raise ProfileValidationError(
+                f"Section '{matched_key}' must be a JSON object, got {type(raw).__name__}"
+            )
+        if "_values" in raw:
+            if not isinstance(raw["_values"], dict):
+                raise ProfileValidationError(
+                    f"Section '{matched_key}._values' must be a JSON object, "
+                    f"got {type(raw['_values']).__name__}"
+                )
+            values = raw["_values"]
+        else:
+            values = raw
         section.apply_dict(values)

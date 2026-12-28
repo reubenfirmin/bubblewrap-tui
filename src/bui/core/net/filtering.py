@@ -60,6 +60,8 @@ def validate_filtering_requirements(nf: "NetworkFilter") -> tuple[str, str | Non
     has_ipv6_filtering = False
     if nf.hostname_filter.mode != FilterMode.OFF:
         has_ipv6_filtering = True
+    if nf.dns_server and ":" in nf.dns_server:
+        has_ipv6_filtering = True
     if nf.ip_filter.mode == FilterMode.WHITELIST:
         has_ipv6_filtering = True
     elif nf.ip_filter.mode != FilterMode.OFF:
@@ -99,8 +101,11 @@ def _setup_dns_proxy_files(
         from bui.core.model.network_filter import FilterMode
 
         dns_config_path = tmp_path / "dns_config.json"
-        upstream = dns_forwarding.servers[0][0] if dns_forwarding else None
+        custom_dns = nf.dns_server.strip() if nf.dns_server else ""
+        upstream = custom_dns or (dns_forwarding.servers[0][0] if dns_forwarding else None)
         blocked_cidrs = list(nf.ip_filter.cidrs) if nf.ip_filter.mode == FilterMode.BLACKLIST else []
+        allowed_cidrs = list(nf.ip_filter.cidrs) if nf.ip_filter.mode == FilterMode.WHITELIST else []
+        deny_hosts = list(nf.hostname_filter.deny_hosts)
         if control_socket_path is not None:
             dns_rules_path = tmp_path / "dns_rules.json"
             dns_pid_path = tmp_path / "dns_proxy.pid"
@@ -110,8 +115,9 @@ def _setup_dns_proxy_files(
                 json.dumps({
                     "mode": nf.hostname_filter.mode.value,
                     "hosts": list(nf.hostname_filter.hosts),
-                    "deny_hosts": [],
+                    "deny_hosts": deny_hosts,
                     "blocked_cidrs": blocked_cidrs,
+                    "allowed_cidrs": allowed_cidrs,
                 }),
                 0o600,
             )
@@ -122,10 +128,12 @@ def _setup_dns_proxy_files(
             upstream_dns=upstream,
             rules_file=str(dns_rules_path) if dns_rules_path else "",
             log_file=str(dns_log_path) if dns_log_path else "",
+            deny_hosts=deny_hosts,
             iptables_path=iptables_path,
             ip6tables_path=ip6tables_path or "",
             is_multicall=is_multicall,
             blocked_cidrs=blocked_cidrs,
+            allowed_cidrs=allowed_cidrs,
         )
         write_file_atomic(dns_config_path, json.dumps(dns_proxy_cfg), 0o600)
         dns_proxy_setup = get_dns_proxy_init_commands(
@@ -133,7 +141,10 @@ def _setup_dns_proxy_files(
             pid_file=str(dns_pid_path) if dns_pid_path else None,
         )
 
-    if dns_forwarding:
+    if nf.dns_server:
+        # Explicit non-host upstream DNS: point sandbox strictly at local DNS proxy
+        write_file_atomic(tmp_path / "resolv.conf", "nameserver 127.0.0.1\n", 0o444)
+    elif dns_forwarding:
         resolv_conf = dns_forwarding.resolv_conf(proxy=enable_dns_proxy)
         write_file_atomic(tmp_path / "resolv.conf", resolv_conf, 0o444)
     elif enable_dns_proxy:
@@ -157,6 +168,7 @@ def _build_control_server_setup(
     is_multicall: bool,
     dns_forwarding: "DNSForwarding | None",
     dns_files: _DnsProxyFiles,
+    dynamic_host_lan_cidrs: list[str] | None = None,
 ) -> str:
     """Write initial live-control state and return the shell launch snippet."""
     if control_socket_path is None:
@@ -169,9 +181,10 @@ def _build_control_server_setup(
             "cut": False,
             "ip_mode": nf.ip_filter.mode.value,
             "ip_cidrs": list(nf.ip_filter.cidrs),
+            "dynamic_host_lan_cidrs": list(dynamic_host_lan_cidrs or []),
             "dns_mode": nf.hostname_filter.mode.value,
             "dns_hosts": list(nf.hostname_filter.hosts),
-            "dns_deny_hosts": [],
+            "dns_deny_hosts": list(nf.hostname_filter.deny_hosts),
             "dns_aliases": [addr for addr, _ in dns_forwarding.servers] if dns_forwarding else [],
             "expose_ports": list(nf.port_forwarding.expose_ports),
             "host_ports": [int(p) for p in nf.port_forwarding.host_ports],
@@ -260,6 +273,7 @@ def create_wrapper_script(
     seccomp_filter_path: str | None = None,
     dns_forwarding: "DNSForwarding | None" = None,
     control_socket_path: Path | None = None,
+    dynamic_host_lan_cidrs: list[str] | None = None,
 ) -> Path:
     """Create the wrapper script that runs iptables/DNS setup then execs bwrap.
 
@@ -296,10 +310,12 @@ def create_wrapper_script(
 
     wrapper_script_path = tmp_path / "wrapper.sh"
 
-    # Start DNS proxy whenever hostname filtering is configured OR live control
-    # is active with DNS forwarding (enabling live DNS logging and live allow/block).
-    enable_dns_proxy = needs_dns_proxy(nf.hostname_filter) or (
-        control_socket_path is not None and dns_forwarding is not None
+    # Start DNS proxy whenever hostname filtering is configured, an explicit
+    # non-host upstream DNS server is set (#201), or live control is active with DNS.
+    enable_dns_proxy = (
+        needs_dns_proxy(nf.hostname_filter)
+        or bool(nf.dns_server)
+        or (control_socket_path is not None and dns_forwarding is not None)
     )
 
     iptables_script = generate_init_script(
@@ -329,6 +345,7 @@ def create_wrapper_script(
         is_multicall=is_multicall,
         dns_forwarding=dns_forwarding,
         dns_files=dns_files,
+        dynamic_host_lan_cidrs=dynamic_host_lan_cidrs,
     )
 
     # The resolver file must exist before prepare_bwrap_command checks for it.
@@ -349,7 +366,19 @@ _bui_stage="dns_proxy"
 {control_setup}
 _bui_stage="seccomp"
 {seccomp_setup}
-{secrets_setup}_bui_stage="bwrap"
+{secrets_setup}_bui_stage="cgroup_payload"
+# Place bwrap into a delegated child cgroup when available so freezing the
+# compartment pauses sandbox processes without freezing control_server.py (#192).
+_bui_cg_rel=$(awk -F: '$1 == "0" {{print $3; exit}}' /proc/self/cgroup 2>/dev/null || true)
+if [ -n "$_bui_cg_rel" ] && [ -w "/sys/fs/cgroup${{_bui_cg_rel}}" ]; then
+    if mkdir -p "/sys/fs/cgroup${{_bui_cg_rel}}/payload" 2>/dev/null; then
+        if ! echo "$$" > "/sys/fs/cgroup${{_bui_cg_rel}}/payload/cgroup.procs" 2>/dev/null; then
+            rmdir "/sys/fs/cgroup${{_bui_cg_rel}}/payload" 2>/dev/null || true
+            echo "[bui-wrapper] warning: failed to move payload into delegated child cgroup; pause will avoid freezing control_server" >&2
+        fi
+    fi
+fi
+_bui_stage="bwrap"
 # Execute bwrap with full namespace isolation
 # --unshare-user creates nested user namespace
 # --disable-userns blocks further namespace creation (prevents escapes)
@@ -372,4 +401,4 @@ def uses_dns_proxy(nf: "NetworkFilter") -> bool:
     Returns:
         True if DNS proxy will be used
     """
-    return needs_dns_proxy(nf.hostname_filter)
+    return needs_dns_proxy(nf.hostname_filter) or bool(nf.dns_server)

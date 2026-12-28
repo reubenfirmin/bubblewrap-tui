@@ -202,8 +202,55 @@ class TestBlockedSyscalls:
         for name in ("keyctl", "ptrace", "bpf", "mount"):
             assert name in pfc
         # TIOCSTI (0x5412 = 21522) and TIOCLINUX (0x541C = 21532) blocked on ioctl
+        # using 32-bit masked comparison (no $a1.hi32 == 0 bypass!)
         assert "ioctl" in pfc
         assert "21522" in pfc or "0x5412" in pfc
-        # AF_PACKET (17) / AF_VSOCK (40) blocked on socket
+        assert "$a1.hi32 & 0x00000000 == 0" in pfc
+        assert "$a1.lo32 & 0xffffffff == 21522" in pfc
+        assert "$a1.hi32 == 0" not in pfc
+        # AF_PACKET (17) / AF_VSOCK (40) blocked on BOTH socket and socketpair with 32-bit mask
         assert "socket" in pfc
-        assert "17" in pfc and "40" in pfc
+        assert "socketpair" in pfc
+        assert "$a0.hi32 & 0x00000000 == 0" in pfc
+        assert "$a0.lo32 & 0xffffffff == 17" in pfc
+        assert "$a0.lo32 & 0xffffffff == 40" in pfc
+        # Newly covered syscalls & personality restriction
+        for name in ("mount_setattr", "quotactl", "quotactl_fd", "pidfd_getfd", "process_madvise", "personality"):
+            assert name in pfc
+        assert "4294967295" in pfc  # personality(0xffffffff) query allowed
+
+    def test_build_seccomp_filter_fails_closed_on_backend_errors(self):
+        """Regression (#189): BADARCH, missing MASKED_EQ, or rule failures raise SeccompError."""
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+
+        from bui.core import seccomp_filter
+        from bui.core.seccomp_filter import SeccompError, build_seccomp_filter
+
+        # 1. ACT_BADARCH set_attr failure raises SeccompError
+        bad_attr_mod = MagicMock()
+        bad_attr_mod.SyscallFilter.return_value.set_attr.side_effect = OSError("badarch failed")
+        with patch.object(seccomp_filter, "_get_seccomp_module", return_value=bad_attr_mod):
+            with pytest.raises(SeccompError, match="ACT_BADARCH"):
+                build_seccomp_filter(blocked=["reboot"])
+
+        # 2. Missing MASKED_EQ raises SeccompError
+        no_mask_mod = SimpleNamespace(
+            ALLOW=1,
+            KILL=2,
+            ERRNO=lambda n: n,
+            Attr=SimpleNamespace(ACT_BADARCH=1),
+            Arg=lambda *a: a,
+            SyscallFilter=lambda _act: MagicMock(),
+        )
+        with patch.object(seccomp_filter, "_get_seccomp_module", return_value=no_mask_mod):
+            with pytest.raises(SeccompError, match="MASKED_EQ"):
+                build_seccomp_filter(blocked=["reboot"])
+
+        # 3. Rule installation failure on a required syscall raises SeccompError
+        bad_rule_mod = MagicMock()
+        bad_rule_mod.resolve_syscall.return_value = 169
+        bad_rule_mod.SyscallFilter.return_value.add_rule.side_effect = OSError("rule failed")
+        with patch.object(seccomp_filter, "_get_seccomp_module", return_value=bad_rule_mod):
+            with pytest.raises(SeccompError, match="reboot"):
+                build_seccomp_filter(blocked=["reboot"])

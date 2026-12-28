@@ -14,6 +14,7 @@ import re
 import shlex
 import uuid
 from pathlib import Path
+from typing import Sequence
 
 from bui.core.compartments.model import (
     CompartmentValidationError,
@@ -174,3 +175,59 @@ def remove_compartment_secret(
     else:
         path.unlink(missing_ok=True)
     return True
+
+
+def is_scoped_secrets_path(path: str | Path) -> bool:
+    """Return True if ``path`` refers to a temporary ``bui-scoped-secrets-*`` copy."""
+    return Path(path).name.startswith("bui-scoped-secrets-")
+
+
+def cleanup_scoped_secrets_file(path: str | Path | None) -> None:
+    """Unlink a temporary scoped secrets file if present; never touch primary ``secrets.env``."""
+    if not path or not is_scoped_secrets_path(path):
+        return
+    try:
+        Path(path).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def write_scoped_secrets_file(
+    compartment_name: str,
+    keys: Sequence[str],
+    *,
+    base_dir: Path | None = None,
+) -> tuple[Path, list[str]]:
+    """Write a private ``0600`` temporary secrets file containing only ``keys``.
+
+    Stored inside the compartment's private ``0700`` directory using the
+    ``bui-scoped-secrets-*`` filename prefix so ``execute_sandbox`` unlinks it
+    automatically after foreground or detached completion (#208).
+    """
+    load_compartment(compartment_name, base_dir=base_dir)
+    stored = load_compartment_secrets(compartment_name, base_dir=base_dir)
+
+    requested: list[str] = []
+    seen: set[str] = set()
+    for raw_key in keys:
+        valid_key = validate_secret_key(raw_key)
+        if valid_key not in seen:
+            seen.add(valid_key)
+            requested.append(valid_key)
+
+    missing = [k for k in requested if k not in stored]
+    if missing:
+        raise CompartmentValidationError(
+            f"Secret(s) not found in compartment '{compartment_name}': {', '.join(missing)}"
+        )
+
+    subset = {k: stored[k] for k in requested}
+    comp_dir = get_compartment_dir(compartment_name, base_dir)
+    comp_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    tmp_path = comp_dir / f"bui-scoped-secrets-{os.getpid()}-{uuid.uuid4().hex[:12]}.env"
+    try:
+        write_file_atomic(tmp_path, _serialize_secrets_env(subset), 0o600)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return tmp_path, sorted(subset)

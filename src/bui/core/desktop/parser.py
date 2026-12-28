@@ -84,14 +84,16 @@ def section_to_dict(items: list[tuple[str, str]]) -> dict[str, str]:
 
 
 def quote_desktop_exec_arg(arg: str) -> str:
-    """Quote an argument according to the Freedesktop Desktop Entry Exec spec."""
+    """Quote an argument according to the Freedesktop Desktop Entry Exec spec (#205)."""
     if arg in _FILE_URL_CODES:
         return arg
-    needs_quote = any(c in arg for c in ' \t\n"\'\\><~|&;$*?#()`')
-    if not needs_quote and arg:
-        return arg
+    # Escape literal '%' as '%%' per Freedesktop Desktop Entry specification.
+    escaped_pct = arg.replace("%", "%%")
+    needs_quote = any(c in escaped_pct for c in ' \t\n"\'\\><~|&;$*?#()`')
+    if not needs_quote and escaped_pct:
+        return escaped_pct
     escaped = (
-        arg.replace("\\", "\\\\")
+        escaped_pct.replace("\\", "\\\\")
         .replace('"', '\\"')
         .replace("`", "\\`")
         .replace("$", "\\$")

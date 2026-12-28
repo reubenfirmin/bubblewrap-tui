@@ -137,10 +137,12 @@ class NetworkConfigTab(Vertical):
                             yield Static(
                                 "Network traffic will be captured to a PCAP file while "
                                 "the sandbox is running.\n\n"
+                                "Host interface IPs, LAN/RFC1918 ranges (including "
+                                "dynamically discovered on-link IPv6 LANs), and cloud "
+                                "metadata (169.254.169.254) stay blocked by default while "
+                                "public internet traffic is allowed and recorded.\n\n"
                                 "When the process exits, traffic will be analyzed and a "
-                                "summary of contacted hosts and IPs will be displayed.\n\n"
-                                "Use this to discover what network connections an "
-                                "application makes before deciding on filter rules.",
+                                "summary of contacted hosts and IPs will be displayed.",
                                 classes="audit-info-text",
                             )
 
@@ -153,6 +155,13 @@ class NetworkConfigTab(Vertical):
                             yield Static(
                                 "Filter by IP or CIDR range (IPv4/IPv6):",
                                 classes="network-hint",
+                            )
+                            yield Static(
+                                "Dynamic host/LAN protection: when private networks are "
+                                "blacklisted, active host interface IPs and on-link "
+                                "IPv4/IPv6 LAN subnets are also auto-blocked at launch.",
+                                classes="network-hint",
+                                id="dynamic-host-lan-hint",
                             )
                             yield FilterModeRadio(
                                 mode=net.ip_mode,

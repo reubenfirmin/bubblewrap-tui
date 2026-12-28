@@ -5,6 +5,7 @@ from __future__ import annotations
 import signal
 from typing import TYPE_CHECKING
 
+from rich.text import Text
 from textual import on
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical
@@ -70,12 +71,12 @@ class ProcessesTab(Vertical):
                 ns_str = str(proc.ns_pid) if proc.ns_pid is not None else "-"
                 rss_str = format_bytes(proc.rss_bytes) if proc.rss_bytes else "-"
                 table.add_row(
-                    tree_label,
+                    Text(tree_label),
                     ns_str,
-                    sanitize_terminal_text(proc.state),
+                    Text(sanitize_terminal_text(proc.state)),
                     rss_str,
-                    snap.instance.instance_id,
-                    sanitize_terminal_text(proc.cmdline),
+                    Text(sanitize_terminal_text(snap.instance.instance_id)),
+                    Text(sanitize_terminal_text(proc.cmdline)),
                 )
 
         if self.proc_rows:

@@ -6,8 +6,10 @@ Uses the group-based architecture for color-matched command/summary display.
 from __future__ import annotations
 
 import logging
+import os
 import shlex
 import sys
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from bui.core.model.groups import COLORS, DEFAULT_COLOR
@@ -178,20 +180,46 @@ class BubblewrapSerializer:
             else:
                 args.extend(group.to_args())
 
-        # Regular bound directories (must come before overlays so overlays can override)
-        for bound_dir in self.config.bound_dirs:
-            if not bound_dir.layer_after_overlays:
-                args.extend(bound_dir.to_args())
+        # Partition bound dirs into pre-overlay and post-overlay phases.
+        # Promote any pre-overlay RO/empty_tmpfs bind that lies at or beneath a
+        # post-overlay RW Git ancestor anchor into the post-overlay phase so an
+        # RW anchor can never shadow an explicit restriction (#186, #188).
+        def _bind_dest_path(bd: Any) -> Path:
+            return Path(os.path.normpath(str(bd.dest if bd.dest is not None else bd.path)))
+
+        def _bind_sort_key(bd: Any) -> tuple[int, int]:
+            return (len(_bind_dest_path(bd).parts), 1 if (bd.readonly or bd.empty_tmpfs) else 0)
+
+        pre_binds = [bd for bd in self.config.bound_dirs if not bd.layer_after_overlays]
+        post_binds = [bd for bd in self.config.bound_dirs if bd.layer_after_overlays]
+        post_rw_dests = [
+            _bind_dest_path(bd)
+            for bd in post_binds
+            if not bd.readonly and not bd.empty_tmpfs
+        ]
+        if post_rw_dests:
+            kept_pre: list[Any] = []
+            for bd in pre_binds:
+                if bd.readonly or bd.empty_tmpfs:
+                    d = _bind_dest_path(bd)
+                    if any(d == p or p in d.parents for p in post_rw_dests):
+                        post_binds.append(bd)
+                        continue
+                kept_pre.append(bd)
+            pre_binds = kept_pre
+
+        for bound_dir in sorted(pre_binds, key=_bind_sort_key):
+            args.extend(bound_dir.to_args())
 
         # Overlays (override bound directories for specific subdirectories)
         for overlay in self.config.overlays:
             args.extend(overlay.to_args())
 
         # Post-overlay protection binds (e.g. .git RO anchors, host $PATH, command executable)
-        # MUST come after overlays so an ancestor overlay cannot shadow read-only protections.
-        for bound_dir in self.config.bound_dirs:
-            if bound_dir.layer_after_overlays:
-                args.extend(bound_dir.to_args())
+        # MUST come after overlays so an ancestor overlay cannot shadow read-only protections,
+        # also depth-sorted so nested guards always layer over shallower ancestors (#186, #188).
+        for bound_dir in sorted(post_binds, key=_bind_sort_key):
+            args.extend(bound_dir.to_args())
 
         # Virtual user setup (must come AFTER overlays so bindings layer on top)
         if file_map:
@@ -222,8 +250,10 @@ class BubblewrapSerializer:
                 "/bin/sh",
                 "-c",
                 (
-                    f'unset ENV BASH_ENV; set -a; . "{SANDBOX_SECRETS_PATH}"; '
-                    f'set +a; rm -f "{SANDBOX_SECRETS_PATH}" 2>/dev/null || true; exec "$@"'
+                    f'unset ENV BASH_ENV; set -a; . "{SANDBOX_SECRETS_PATH}"; set +a; '
+                    f'command -p rm -f "{SANDBOX_SECRETS_PATH}" && [ ! -e "{SANDBOX_SECRETS_PATH}" ] '
+                    f'|| {{ echo "bui: failed to remove secrets file" >&2; exit 1; }}; '
+                    'exec "$@"'
                 ),
                 "bui-secrets",
                 *target_cmd,
@@ -252,6 +282,8 @@ class BubblewrapSerializer:
             wayland_security_socket=bindings.wayland_security_socket if bindings else None,
             wayland_sandbox_path=bindings.wayland_sandbox_path if bindings else None,
             wayland_display_name=bindings.wayland_display_name if bindings else None,
+            pipewire_security_socket=bindings.pipewire_security_socket if bindings else None,
+            pipewire_sandbox_path=bindings.pipewire_sandbox_path if bindings else None,
         )
 
     def serialize_colored(self) -> str:
@@ -279,11 +311,34 @@ class BubblewrapSerializer:
             for arg in args:
                 parts.append(f"[{color}]{shlex.quote(arg)}[/]")
 
-        # Regular bound directories (before overlays, matching serialize())
+        # Partition and sort bound directories (matching serialize())
+        def _fmt_dest(bd: Any) -> Path:
+            return Path(os.path.normpath(str(bd.dest if bd.dest is not None else bd.path)))
+
+        def _fmt_sort_key(bd: Any) -> tuple[int, int]:
+            return (len(_fmt_dest(bd).parts), 1 if (bd.readonly or bd.empty_tmpfs) else 0)
+
+        pre_binds = [bd for bd in self.config.bound_dirs if not bd.layer_after_overlays]
+        post_binds = [bd for bd in self.config.bound_dirs if bd.layer_after_overlays]
+        post_rw_dests = [
+            _fmt_dest(bd)
+            for bd in post_binds
+            if not bd.readonly and not bd.empty_tmpfs
+        ]
+        if post_rw_dests:
+            kept_pre: list[Any] = []
+            for bd in pre_binds:
+                if bd.readonly or bd.empty_tmpfs:
+                    d = _fmt_dest(bd)
+                    if any(d == p or p in d.parents for p in post_rw_dests):
+                        post_binds.append(bd)
+                        continue
+                kept_pre.append(bd)
+            pre_binds = kept_pre
+
         pre_dir_args = []
-        for bound_dir in self.config.bound_dirs:
-            if not bound_dir.layer_after_overlays:
-                pre_dir_args.extend(bound_dir.to_args())
+        for bound_dir in sorted(pre_binds, key=_fmt_sort_key):
+            pre_dir_args.extend(bound_dir.to_args())
         if pre_dir_args:
             color = COLORS[color_idx % len(COLORS)]
             color_idx += 1
@@ -302,9 +357,8 @@ class BubblewrapSerializer:
 
         # Post-overlay protection binds (e.g. .git RO anchors, host $PATH, command executable)
         post_dir_args = []
-        for bound_dir in self.config.bound_dirs:
-            if bound_dir.layer_after_overlays:
-                post_dir_args.extend(bound_dir.to_args())
+        for bound_dir in sorted(post_binds, key=_fmt_sort_key):
+            post_dir_args.extend(bound_dir.to_args())
         if post_dir_args:
             color = COLORS[color_idx % len(COLORS)]
             color_idx += 1
@@ -331,7 +385,7 @@ class BubblewrapSerializer:
 
         # Add pasta command if network filtering is active
         nf = self.config.network_filter
-        if nf.requires_pasta():
+        if self.config.network.share_net and nf.requires_pasta():
             from bui.core.net.pasta_args import generate_pasta_args
             color = COLORS[color_idx % len(COLORS)]
             pasta_parts = [f"[bold {color}]pasta[/]"]
@@ -413,7 +467,7 @@ class BubblewrapSummarizer:
 
         # Network filtering
         nf = self.config.network_filter
-        if nf.requires_pasta():
+        if self.config.network.share_net and nf.requires_pasta():
             lines.append("• Network filtering (pasta):")
             for summary_line in nf.get_filtering_summary():
                 lines.append(f"  - {summary_line}")
@@ -532,7 +586,7 @@ class BubblewrapSummarizer:
 
         # Network filtering
         nf = self.config.network_filter
-        if nf.requires_pasta():
+        if self.config.network.share_net and nf.requires_pasta():
             color = COLORS[color_idx % len(COLORS)]
             color_idx += 1
             lines.append(f"[{color}]• Network filtering (pasta):[/]")

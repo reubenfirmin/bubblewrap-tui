@@ -39,14 +39,16 @@ Organize CLI tools, AI coding agents, browsers, and untrusted apps into color-co
   - `iptables` (and `ip6tables` for IPv6 filtering)
 - For filtered D-Bus in GUI compartments (`browser`, `ai-gui-electron`):
   - `xdg-dbus-proxy`
+- For mediated Speaker, Camera, and Microphone controls in GUI compartments (**PipeWire-only**; PulseAudio is intentionally unsupported):
+  - `pipewire`, `wireplumber` (`>= 0.5.15`), and `pipewire-utils` (`pw-container`, `pw-metadata`)
 - Optional: `systemd --user` (transient scope cgroup v2 resource limits & freeze/kill control; falls back cleanly when unavailable).
 
 ## Installation
 
-Install the latest released, CI-tested & dogfooded build from GitHub (`@release` only advances on tagged releases after tests pass, never on unreleased `main` commits):
+Install a pinned, CI-tested release tag from GitHub (always pin an explicit release tag rather than a moving branch):
 
 ```bash
-uv tool install git+https://github.com/reubenfirmin/bubblewrap-tui@release
+uv tool install git+https://github.com/reubenfirmin/bubblewrap-tui@v2.0.0
 ```
 
 This installs two commands into `~/.local/bin`:
@@ -54,19 +56,15 @@ This installs two commands into `~/.local/bin`:
 - `bui` — Unified CLI and Qubes-style Compartment Manager TUI (default when invoked with no arguments; automatically registers `bui.desktop` on first launch when `~/Desktop` exists)
 - `bui-launch` — Fast headless launcher used by `.desktop` entries and CLI shims (zero Textual import overhead)
 
-Upgrade to the latest released version:
+Upgrade to a newer pinned release tag:
 
 ```bash
-uv tool upgrade bubblewrap-tui
+uv tool install --force git+https://github.com/reubenfirmin/bubblewrap-tui@v<version>
 ```
 
 `bui` checks GitHub Releases at most once every 24 hours (cached in `$XDG_CACHE_HOME/bui/update_check.json`) and prints an upgrade banner on `stderr` when a newer release is available. Set `BUI_NO_UPDATE_CHECK=1` to disable update checks (headless `bui-launch`, `--json`, and `--quiet` skip it automatically).
 
-To pin a specific release tag instead (or install a prebuilt wheel with `SHA256SUMS` from [GitHub Releases](https://github.com/reubenfirmin/bubblewrap-tui/releases)):
-
-```bash
-uv tool install git+https://github.com/reubenfirmin/bubblewrap-tui@v<version>
-```
+You can also download prebuilt wheels from [GitHub Releases](https://github.com/reubenfirmin/bubblewrap-tui/releases) and verify their integrity via `SHA256SUMS` or GitHub SLSA build provenance (`gh attestation verify <wheel> -R reubenfirmin/bubblewrap-tui`).
 
 Starter profiles are seeded automatically on first run into `~/.config/bui/profiles/`. On upgrades, `bui` silently 3-way merges updated defaults into untouched fields of starter profiles while preserving all user edits and respecting deleted starter profiles.
 
@@ -93,7 +91,7 @@ From the dashboard (`bui`) you can create compartments (`n`), inspect processes/
 ## Compartments
 
 A **compartment** pairs a base security policy (profile) with:
-- Its own persistent home directory at `~/.local/state/bui/compartments/<name>/home` (or an in-memory `tmpfs` home if created with `--disposable`)
+- Its own persistent home directory at `~/.local/state/bui/compartments/<name>/home` (or an in-memory `tmpfs` home if created with `--disposable`; note that `--disposable` wipes `/home/sandbox` on exit while host-side metadata — `compartment.json`, stored secrets, and detached `launch.log` — remains until `bui compartment destroy <name>`)
 - A Qubes-style color tag (`blue`, `green`, `yellow`, `orange`, `red`, `purple`, `gray`, `black`)
 - Per-compartment bind mounts, environment variables, network overrides, and D-Bus overrides
 - Masked `0600` per-compartment secrets
@@ -133,10 +131,22 @@ claude
 
 When running in a compartment, `bui` automatically refuses to auto-mount `$HOME` or `/` as CWD unless `--bind-cwd` is passed explicitly.
 
+#### Writable workspaces are a shared trust zone
+
+A directory mounted read-write (the auto-bound CWD, `--bind-rw`, or a compartment mount) is shared between the sandbox and your host. `bui` adds these protections:
+
+- Every existing `.git` directory or `.git` pointer file inside a writable mount is mounted **read-only**, so its `config`, `hooks`, `commondir`, and `worktrees` can't be changed. `[include]` targets inside the workspace are mounted read-only too.
+- When the sandbox exits, any **new** `.git` it created (for example `git init`, or a planted `sub/.git` with `core.fsmonitor`) is renamed to `.git.bui-quarantined` before control returns to you. Detached launches do the same from a background holder process and record it in `bui logs <compartment>`. Inspect a quarantined repo before restoring it with `mv .git.bui-quarantined .git`.
+
+Limits to keep in mind:
+
+- **While a sandbox is running**, a host shell prompt, IDE, or file watcher that runs `git` inside the same writable directory can still pick up a freshly planted `.git` before the exit scan. Avoid running host `git` in directories the sandbox is writing to until it exits.
+- Other files in the workspace that your host later executes are **not** protected: `.envrc`, `.venv/bin/activate`, `Makefile`, `package.json` scripts, `.vscode/tasks.json`, pre-commit config, and similar. Review changes to them before running them on the host.
+
 ### Sandboxing Desktop Apps & Browsers
 
 ```bash
-# Create a browser compartment (Wayland security context, GPU, PipeWire/PulseAudio, filtered D-Bus)
+# Create a browser compartment (Wayland security context, GPU, filtered D-Bus; PipeWire audio opt-in)
 bui compartment create chrome --policy browser --color orange
 
 # Search installed host .desktop entries (e.g. under /usr/share/applications) to find the app ID
@@ -162,12 +172,26 @@ What `bui desktop add chrome google-chrome.desktop` creates:
 GUI policies (`browser`, `ai-gui-electron`) enable:
 - Compositor-enforced `wp_security_context_v1` Wayland isolation when supported (e.g., Sway/wlroots)
 - Filtered D-Bus via `xdg-dbus-proxy` (blocking host `systemd1` escape paths)
-- Selective `/dev/dri` GPU access, PipeWire/PulseAudio sockets, and read-only system fonts
+- Selective `/dev/dri` GPU access, mediated **PipeWire-only** media controls (no PulseAudio; Speaker, Camera, and Mic start **OFF** by default and reset on reboot), and read-only system fonts
 - Opt-in read-only `/opt/<app>` bundle auto-binding (`bind_opt_apps`, toggleable per profile in the Sandbox policy tab)
+
+#### Mediated Media Controls (PipeWire-Only)
+
+`bui` never binds PulseAudio (`pulse/native`). Instead, GUI compartments use a per-instance PipeWire `SecurityContext` (`pw-container`) paired with a WirePlumber `0.5.15+` policy that enforces independent **Speaker** (`Audio/Sink`, blocking `.monitor` eavesdropping), **Camera** (`Video/Source`), and **Microphone** (`Audio/Source`) permissions — failing closed if enforcement is not active.
+
+- **Mixer toggles in `bui`:** Global master (`🔊 📷 🎤`) and per-compartment (`🔊 📷 🎤`) toggles all start **OFF** by default and take effect live without restarting running apps (effective access requires both Global ON and Compartment ON; all runtime toggles reset to OFF on reboot).
+- **Profile defaults:** Customize per-profile media defaults under **Media (PipeWire)** in `bui profile`.
+- **CLI:**
+  ```bash
+  bui media setup                              # install WirePlumber 0.5.15+ policy & reload wireplumber
+  bui media status                             # verify active enforcement and live mixer state
+  bui media set global speaker on              # enable global speaker master
+  bui media set chrome speaker on              # enable speaker for chrome live
+  ```
 
 ### Per-Compartment Secrets
 
-Store API keys or tokens scoped strictly to a single compartment (mode `0600`, masked in UI, never written into CLI args):
+Store API keys or tokens scoped strictly to a single compartment (mode `0600`, masked in UI, never written into `bwrap` CLI args or `/proc/<pid>/cmdline`):
 
 ```bash
 # Prompt securely (hidden input) and store ANTHROPIC_API_KEY in work-ai's 0600 secrets file
@@ -180,6 +204,17 @@ bui secret list work-ai
 bui secret remove work-ai ANTHROPIC_API_KEY
 ```
 
+**Environment propagation & per-launch scoping:** `bui` delivers secrets via a one-shot file descriptor unlinked before `exec` (failing closed if removal fails), then exports them into the sandbox process environment. Any process inside that launch — including package installs, build scripts, or child processes inspecting `/proc/<pid>/environ` — can read the exported variables. Use `--no-secrets` or repeatable `--secret KEY` to restrict which secrets a single launch receives:
+
+```bash
+# Run an untrusted build or package install without exposing any compartment secrets
+bui --compartment work-ai --no-secrets -- npm install
+
+# Expose only a single stored secret for a targeted command (works with bui, bui-launch, and bui shell)
+bui --compartment work-ai --secret GH_TOKEN -- gh pr status
+bui shell work-ai --no-secrets
+```
+
 ## Profiles
 
 Profiles are reusable JSON security policies stored in `~/.config/bui/profiles/`. Compartments reference a profile as their base policy, and you can also launch one-off ephemeral commands directly against a profile. Four starter profiles ship out of the box:
@@ -188,7 +223,7 @@ Profiles are reusable JSON security policies stored in `~/.config/bui/profiles/`
 | --- | --- | --- |
 | `untrusted` | General untrusted CLI tools | Isolated home, loopback/LAN blocked, `disable_userns`, strict seccomp, `.git` protection |
 | `ai-cli` | CLI/TUI coding agents | `untrusted` + host PATH binary dirs RO, `TERM`/`COLORTERM`/`LANG` preserved |
-| `ai-gui-electron` | Electron / Chromium apps | Wayland, GPU, audio, fonts, filtered D-Bus, `/dev/shm`, `/opt` app bundles, `TasksMax=1024` |
+| `ai-gui-electron` | Electron / Chromium apps | Wayland, GPU, PipeWire audio (off by default), fonts, filtered D-Bus, `/dev/shm`, `/opt` app bundles, `TasksMax=1024` |
 | `browser` | Chrome / Firefox / Brave | Same desktop stack as `ai-gui-electron`, no auto-CWD bind, `MOZ_ENABLE_WAYLAND=1` |
 
 Manage profiles from the CLI or visual Profile Editor:
@@ -218,7 +253,7 @@ bui --profile untrusted -- bash
 bui --profile untrusted --bind /path/to/data -- python analyze.py
 ```
 
-You can also edit a compartment's base profile directly from **Inspector → Policy** in `bui`.
+You can also edit a compartment's base profile directly from **Inspector → Policy** in `bui`. Note that passing `--profile <other>` alongside `--compartment <name>` (or `bui shell <name> --profile <other>`) swaps only the base policy for that launch while still inheriting the compartment's home directory, bind mounts, network overrides, and secrets (combine with `--no-secrets` if you do not want the compartment's secrets exposed under the alternate policy).
 
 ## Runtime Monitoring & Control
 
@@ -281,7 +316,7 @@ bui net unexpose <target> 3000 [--persist]
 
 ### Audit Mode
 
-Audit mode captures all network traffic from a compartment to a pcap file without filtering, then prints a summary of contacted hosts, IPs, and byte counts on exit.
+Audit mode captures compartment network traffic to a pcap file while keeping baseline host, LAN, and cloud-metadata IP blocking active (plus `.local`/`.arpa` LAN DNS blocking and any configured `network.dns_server` via the local DNS proxy), then prints a summary of contacted hosts, IPs, and byte counts on exit.
 
 ## Shell Completion
 

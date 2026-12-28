@@ -74,6 +74,10 @@ class SandboxTab(Vertical):
                         yield Label(DesktopConfig.section_title, classes="section-label")
                         yield from self._compose_desktop_cards()
 
+                    with Container(classes="options-section", id="media-options-section"):
+                        yield Label("Media (PipeWire)", classes="section-label")
+                        yield from self._compose_media_cards()
+
                     with Container(classes="options-section"):
                         yield Label(VfsConfig.section_title, classes="section-label")
                         yield DevModeCard(self._on_dev_mode_change)
@@ -177,20 +181,28 @@ class SandboxTab(Vertical):
         yield OptionCard(groups.allow_display, explanation=display_desc)
         yield OptionCard(groups.prefer_wayland)
         yield OptionCard(groups.require_wayland_security_context)
+        yield OptionCard(groups.allow_x11)
 
         gpu_devs, _ = find_gpu_paths()
         gpu_desc = groups.allow_gpu.explanation if gpu_devs else "No /dev/dri detected"
         yield OptionCard(groups.allow_gpu, explanation=gpu_desc)
-
-        audio_info = detect_audio_server()
-        audio_desc = (
-            f"Detected: {audio_info.type} (pulse/native)"
-            if audio_info.type
-            else "No PulseAudio socket detected"
-        )
-        yield OptionCard(groups.allow_audio, explanation=audio_desc)
-        yield OptionCard(groups.allow_pipewire_raw)
         yield OptionCard(groups.bind_fonts)
+
+    def _compose_media_cards(self) -> ComposeResult:
+        from bui.core.desktop.pipewire_media import check_media_policy_status
+
+        status = check_media_policy_status()
+        status_text = (
+            "PipeWire + WirePlumber policy active (Speaker/Camera/Mic reset OFF on reboot)"
+            if status.ready
+            else f"Enforcement inactive: {status.reason}"
+        )
+        yield Static(status_text, id="media-policy-status", classes="option-explanation")
+        yield OptionCard(groups.allow_audio)
+        yield OptionCard(groups.allow_speaker)
+        yield OptionCard(groups.allow_camera)
+        yield OptionCard(groups.allow_mic)
+        yield OptionCard(groups.allow_pipewire_raw)
 
     def _sections(self):
         return (
@@ -326,6 +338,15 @@ class SandboxTab(Vertical):
             self._handle_pid_link(cid, event.value)
         elif cid == ids.OPT_UNSHARE_UTS:
             self._handle_uts_toggle(event.value)
+        elif cid in (ids.OPT_SPEAKER, ids.OPT_CAMERA, ids.OPT_MIC) and event.value:
+            # Enabling any media class default also enables the mediated PipeWire socket
+            try:
+                audio_cb = self.query_one(css(ids.OPT_AUDIO), Checkbox)
+                if not audio_cb.value:
+                    with audio_cb.prevent(Checkbox.Changed):
+                        audio_cb.value = True
+            except NoMatches:
+                pass
 
         self.sync_to_config()
 

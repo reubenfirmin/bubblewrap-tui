@@ -98,6 +98,18 @@ def validate_tmpfs_size(value: str) -> str | None:
     return stripped
 
 
+def parse_tmpfs_size_bytes(value: str) -> int | None:
+    """Convert a validated ``tmpfs_size`` string (e.g. ``'100M'``) to integer bytes for ``bwrap --size`` (#202)."""
+    validated = validate_tmpfs_size(value)
+    if not validated:
+        return None
+    suffix = validated[-1].upper()
+    multipliers = {"K": 1024, "M": 1024 * 1024, "G": 1024 * 1024 * 1024}
+    if suffix in multipliers:
+        return int(validated[:-1]) * multipliers[suffix]
+    return int(validated)
+
+
 def validate_tasks_max(value: str) -> str | None:
     """Validate systemd TasksMax value (empty, 'infinity', or positive integer)."""
     stripped = value.strip()

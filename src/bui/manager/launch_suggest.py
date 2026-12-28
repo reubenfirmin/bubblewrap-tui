@@ -126,8 +126,11 @@ def collect_compartment_suggestions(
         shims = []
 
     for shim in shims:
-        cmd = shim.target_binary.strip()
-        if not cmd or cmd in seen_commands:
+        raw_bin = shim.target_binary.strip()
+        if not raw_bin:
+            continue
+        cmd = shlex.quote(raw_bin)
+        if cmd in seen_commands:
             continue
         seen_commands.add(cmd)
         suggestions.append(
@@ -135,7 +138,7 @@ def collect_compartment_suggestions(
                 label=shim.name,
                 command=cmd,
                 source="compartment",
-                detail=f"shim → {cmd}",
+                detail=f"shim → {raw_bin}",
                 terminal=True,
             )
         )
@@ -174,13 +177,14 @@ def collect_compartment_suggestions(
                     except OSError:
                         continue
                     sandbox_path = f"/home/sandbox/{rel}/{child.name}"
-                    if sandbox_path in seen_commands:
+                    quoted_cmd = shlex.quote(sandbox_path)
+                    if quoted_cmd in seen_commands:
                         continue
-                    seen_commands.add(sandbox_path)
+                    seen_commands.add(quoted_cmd)
                     suggestions.append(
                         LaunchSuggestion(
                             label=child.name,
-                            command=sandbox_path,
+                            command=quoted_cmd,
                             source="home",
                             detail=f"~/{rel}/{child.name}",
                             terminal=True,
@@ -245,7 +249,7 @@ def collect_host_suggestions(
                     suggestions.append(
                         LaunchSuggestion(
                             label=name,
-                            command=name,
+                            command=shlex.quote(name),
                             source="path",
                             detail=de.path,
                             terminal=True,

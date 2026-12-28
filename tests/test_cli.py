@@ -574,3 +574,41 @@ class TestManagerFlagsOnBui:
         assert "--refresh" in cands
         assert "--version" in cands
         assert "--install-desktop" not in cands
+
+    def test_ephemeral_tui_launch_forwards_persistent_overlay_dirs(self, tmp_path):
+        from unittest.mock import MagicMock
+
+        from bui.cli import ParsedArgs, main
+        from bui.core.model import OverlayConfig, SandboxConfig
+
+        write_dir = tmp_path / "ov-writes"
+        cfg = SandboxConfig(
+            command=["/bin/true"],
+            overlays=[
+                OverlayConfig(source="", dest="/home/sandbox", mode="tmpfs"),
+                OverlayConfig(source="", dest="/data", mode="persistent", write_dir=str(write_dir)),
+            ],
+        )
+        fake_app = MagicMock()
+        fake_app._execute_command = True
+        fake_app.config = cfg
+        parsed = ParsedArgs(
+            command=["/bin/true"],
+            profile_path=None,
+            bind_cwd=False,
+            bind_paths=[],
+            bind_env=[],
+        )
+
+        with patch.object(sys, "argv", ["bui", "--", "/bin/true"]), \
+             patch("bui.core.desktop.ensure_manager_desktop_entry"), \
+             patch("bui.cli.parse_args", return_value=parsed), \
+             patch("bui.tui.app.BubblewrapTUI", return_value=fake_app), \
+             patch("bui.cli.validate_network_filter", return_value=True), \
+             patch("bui.cli.setup_virtual_files") as mock_vfiles, \
+             patch("bui.cli.execute_sandbox") as mock_exec:
+            mock_vfiles.return_value.get_file_map.return_value = {}
+            main()
+
+        mock_exec.assert_called_once()
+        assert mock_exec.call_args.kwargs["overlay_dirs"] == [write_dir]

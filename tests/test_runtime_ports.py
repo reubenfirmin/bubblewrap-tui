@@ -147,7 +147,7 @@ class TestInspectInstancePorts:
                 name="python3",
                 state="S",
                 cmdline="python3 /tmp/bui-net-abc/dns_proxy.py",
-                ns_pid=2,
+                ns_pid=101,
             ),
             ProcessInfo(pid=102, ppid=100, name="node", state="S", cmdline="node vite --port 5173", ns_pid=12),
             ProcessInfo(pid=103, ppid=100, name="statsd", state="S", cmdline="statsd", ns_pid=15),

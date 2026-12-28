@@ -257,6 +257,7 @@ def add_desktop_entry(
                 if key in (
                     "Exec",
                     "TryExec",
+                    "Path",
                     "DBusActivatable",
                     "Icon",
                     "X-Bui-Compartment",
@@ -300,8 +301,33 @@ def add_desktop_entry(
                     out_lines.append(f"{key}={val}")
         out_lines.append("")
 
+    import os
+    import uuid
+    from bui.core.fileutils import write_file_atomic
+
     apps_dir.mkdir(parents=True, exist_ok=True, mode=0o755)
-    out_path.write_text("\n".join(out_lines), encoding="utf-8")
+    # Refuse overwriting a desktop entry owned by a different compartment (#205)
+    if out_path.is_file() and not out_path.is_symlink():
+        try:
+            existing_sections = parse_desktop_file(out_path)
+            existing_main = next((items for sname, items in existing_sections if sname == "Desktop Entry"), None)
+            existing_owner = _section_to_dict(existing_main).get("X-Bui-Compartment") if existing_main else None
+            if existing_owner and existing_owner != comp.name:
+                raise DesktopEntryError(
+                    f"Desktop entry '{entry_id}' is already owned by compartment '{existing_owner}'."
+                )
+        except DesktopEntryError:
+            raise
+        except OSError:
+            pass
+
+    tmp_desktop = apps_dir / f".{entry_id}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        write_file_atomic(tmp_desktop, "\n".join(out_lines), 0o644)
+        os.replace(tmp_desktop, out_path)
+    except Exception:
+        tmp_desktop.unlink(missing_ok=True)
+        raise
 
     filename = out_path.name
     if filename not in comp.launchers.desktop_entries:
@@ -427,6 +453,10 @@ def install_manager_desktop_entry(
     exec_cmd: str = "bui",
 ) -> Path:
     """Create a ``.desktop`` launcher so the Compartment Manager TUI opens from desktop menus."""
+    import os
+    import uuid
+    from bui.core.fileutils import write_file_atomic
+
     apps_dir = applications_dir if applications_dir is not None else get_applications_dir()
     apps_dir.mkdir(parents=True, exist_ok=True, mode=0o755)
     desktop_path = apps_dir / "bui.desktop"
@@ -441,7 +471,13 @@ def install_manager_desktop_entry(
         "Categories=System;Security;Utility;\n"
         "Keywords=sandbox;bubblewrap;qubes;bui;compartments;\n"
     )
-    desktop_path.write_text(content, encoding="utf-8")
+    tmp_desktop = apps_dir / f".bui.desktop.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        write_file_atomic(tmp_desktop, content, 0o644)
+        os.replace(tmp_desktop, desktop_path)
+    except Exception:
+        tmp_desktop.unlink(missing_ok=True)
+        raise
     return desktop_path
 
 

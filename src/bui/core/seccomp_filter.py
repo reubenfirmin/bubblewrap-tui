@@ -46,6 +46,8 @@ BLOCKED_SYSCALLS_BASE = [
     # Mount & root-pivot syscalls (note: chroot is exempted only when disable_userns=False
     # so Chromium/Electron's internal namespace sandbox keeps working)
     "mount",
+    "mount_setattr",
+    "umount",
     "umount2",
     "pivot_root",
     "chroot",
@@ -55,6 +57,8 @@ BLOCKED_SYSCALLS_BASE = [
     "fspick",
     "open_tree",
     "move_mount",
+    "quotactl",
+    "quotactl_fd",
 ]
 
 # Exploit primitives & cross-process/keyring syscalls
@@ -62,10 +66,12 @@ BLOCKED_SYSCALLS_STRICT = [
     # Kernel profiling/monitoring & eBPF (exploit primitives)
     "perf_event_open",
     "bpf",
-    # Process inspection / cross-process memory access
+    # Process inspection / cross-process memory & FD access
     "ptrace",
     "process_vm_readv",
     "process_vm_writev",
+    "process_madvise",
+    "pidfd_getfd",
     "kcmp",
     # Kernel session keyring (shared across user namespaces; container escape vector)
     "keyctl",
@@ -85,6 +91,26 @@ BLOCKED_SYSCALLS_STRICT = [
 # Combined list for backward compatibility
 BLOCKED_SYSCALLS = BLOCKED_SYSCALLS_BASE + BLOCKED_SYSCALLS_STRICT
 
+# Newer Linux >= 5.6 or arch-legacy syscalls that may legitimately return -1 from
+# resolve_syscall() on older distro libseccomp builds or non-x86 architectures.
+# Only skipped when libseccomp explicitly reports the syscall unknown (-1); any
+# add_rule() failure on a known syscall still fails closed with SeccompError.
+_OPTIONAL_UNKNOWN_SYSCALLS = frozenset({
+    "mount_setattr",
+    "quotactl_fd",
+    "memfd_secret",
+    "pidfd_getfd",
+    "process_madvise",
+    "vm86",
+    "vm86old",
+    "modify_ldt",
+    "uselib",
+    "umount",
+})
+
+_MASK_32BIT = 0xFFFFFFFF
+_PERSONALITY_QUERY = 0xFFFFFFFF
+
 # Dangerous terminal ioctl request codes blocked on arg 1 of ioctl()
 BLOCKED_IOCTL_REQUESTS: tuple[tuple[str, int], ...] = (
     ("TIOCSTI", 0x5412),
@@ -100,6 +126,15 @@ BLOCKED_SOCKET_FAMILIES: tuple[tuple[str, int], ...] = (
     ("AF_ALG", 38),
     ("AF_VSOCK", 40),
     ("AF_XDP", 44),
+)
+
+# High-risk AF_NETLINK protocols blocked on (arg 0 = AF_NETLINK, arg 2 = protocol)
+# to close nf_tables (CVE-2024-1086 class) and XFRM kernel LPE surfaces even when
+# nested user namespaces are allowed for Chromium/Electron renderer sandboxes (#198).
+AF_NETLINK = 16
+BLOCKED_NETLINK_PROTOCOLS: tuple[tuple[str, int], ...] = (
+    ("NETLINK_XFRM", 6),
+    ("NETLINK_NETFILTER", 12),
 )
 
 
@@ -173,12 +208,31 @@ def _get_install_hint() -> str:
     return "pip install pyseccomp"
 
 
+def _is_unknown_optional_syscall(seccomp, syscall_name: str) -> bool:
+    """Return True only if ``syscall_name`` is explicitly optional and unknown to libseccomp."""
+    if syscall_name not in _OPTIONAL_UNKNOWN_SYSCALLS:
+        return False
+    resolve = getattr(seccomp, "resolve_syscall", None)
+    arch_cls = getattr(seccomp, "Arch", None)
+    native_arch = getattr(arch_cls, "NATIVE", None) if arch_cls is not None else None
+    if not callable(resolve) or native_arch is None:
+        return False
+    try:
+        return resolve(native_arch, syscall_name) == -1
+    except (OSError, ValueError, TypeError):
+        return False
+
+
 def build_seccomp_filter(
     blocked: list[str] | None = None,
     *,
     block_arg_filters: bool = True,
 ):
-    """Build and return a configured ``SyscallFilter`` object, or None if unavailable."""
+    """Build and return a configured ``SyscallFilter`` object, or None if unavailable.
+
+    Fails closed by raising ``SeccompError`` if ``ACT_BADARCH``, required
+    syscalls, or 32-bit masked argument filters fail to install (#189).
+    """
     seccomp = _get_seccomp_module()
     if seccomp is None:
         return None
@@ -190,33 +244,80 @@ def build_seccomp_filter(
     f = seccomp.SyscallFilter(seccomp.ALLOW)
 
     # Explicitly enforce BADARCH -> KILL so 32-bit/compat syscall ABIs cannot bypass rules
-    if hasattr(seccomp, "Attr") and hasattr(seccomp.Attr, "ACT_BADARCH"):
-        try:
-            f.set_attr(seccomp.Attr.ACT_BADARCH, seccomp.KILL)
-        except (OSError, ValueError, RuntimeError):
-            pass
+    if not (hasattr(seccomp, "Attr") and hasattr(seccomp.Attr, "ACT_BADARCH")):
+        raise SeccompError("libseccomp binding lacks Attr.ACT_BADARCH support.")
+    try:
+        f.set_attr(seccomp.Attr.ACT_BADARCH, seccomp.KILL)
+    except (OSError, ValueError, RuntimeError) as e:
+        raise SeccompError(f"Failed to set seccomp ACT_BADARCH=KILL: {e}") from e
 
-    # Block specific syscalls with EPERM
+    # Block specific syscalls with EPERM (fail closed on rule installation errors)
     for syscall_name in blocked:
+        if _is_unknown_optional_syscall(seccomp, syscall_name):
+            continue
         try:
             f.add_rule(seccomp.ERRNO(1), syscall_name)  # EPERM = 1
-        except (OSError, ValueError):
-            # OSError: syscall not found on this architecture
-            # ValueError: invalid syscall name
-            continue
+        except (OSError, ValueError, RuntimeError) as e:
+            raise SeccompError(
+                f"Failed to install seccomp rule for syscall '{syscall_name}': {e}"
+            ) from e
 
-    # Argument-filtered rules for terminal escape ioctls and exotic socket families
-    if block_arg_filters and hasattr(seccomp, "Arg") and hasattr(seccomp, "EQ"):
-        for _name, req_code in BLOCKED_IOCTL_REQUESTS:
+    # Argument-filtered rules using 32-bit MASKED_EQ so upper-32-bit register bits
+    # cannot bypass kernel-truncated int/unsigned-int arguments (CVE-2019-10063 class).
+    if block_arg_filters:
+        if not (
+            hasattr(seccomp, "Arg")
+            and hasattr(seccomp, "MASKED_EQ")
+            and hasattr(seccomp, "NE")
+        ):
+            raise SeccompError("libseccomp binding lacks Arg/MASKED_EQ/NE support.")
+
+        for name, req_code in BLOCKED_IOCTL_REQUESTS:
             try:
-                f.add_rule(seccomp.ERRNO(1), "ioctl", seccomp.Arg(1, seccomp.EQ, req_code))
-            except (OSError, ValueError):
-                continue
-        for _name, family in BLOCKED_SOCKET_FAMILIES:
-            try:
-                f.add_rule(seccomp.ERRNO(1), "socket", seccomp.Arg(0, seccomp.EQ, family))
-            except (OSError, ValueError):
-                continue
+                f.add_rule(
+                    seccomp.ERRNO(1),
+                    "ioctl",
+                    seccomp.Arg(1, seccomp.MASKED_EQ, _MASK_32BIT, req_code),
+                )
+            except (OSError, ValueError, RuntimeError) as e:
+                raise SeccompError(f"Failed to install seccomp ioctl({name}) rule: {e}") from e
+
+        for syscall_name in ("socket", "socketpair"):
+            for name, family in BLOCKED_SOCKET_FAMILIES:
+                try:
+                    f.add_rule(
+                        seccomp.ERRNO(1),
+                        syscall_name,
+                        seccomp.Arg(0, seccomp.MASKED_EQ, _MASK_32BIT, family),
+                    )
+                except (OSError, ValueError, RuntimeError) as e:
+                    raise SeccompError(
+                        f"Failed to install seccomp {syscall_name}({name}) rule: {e}"
+                    ) from e
+
+            for proto_name, proto_num in BLOCKED_NETLINK_PROTOCOLS:
+                try:
+                    f.add_rule(
+                        seccomp.ERRNO(1),
+                        syscall_name,
+                        seccomp.Arg(0, seccomp.MASKED_EQ, _MASK_32BIT, AF_NETLINK),
+                        seccomp.Arg(2, seccomp.MASKED_EQ, _MASK_32BIT, proto_num),
+                    )
+                except (OSError, ValueError, RuntimeError) as e:
+                    raise SeccompError(
+                        f"Failed to install seccomp {syscall_name}(AF_NETLINK, {proto_name}) rule: {e}"
+                    ) from e
+
+        # Block execution-domain changes (e.g. ADDR_NO_RANDOMIZE, READ_IMPLIES_EXEC,
+        # PER_LINUX32) and upper-32-bit values while still allowing personality(0xffffffff) queries.
+        try:
+            f.add_rule(
+                seccomp.ERRNO(1),
+                "personality",
+                seccomp.Arg(0, seccomp.NE, _PERSONALITY_QUERY),
+            )
+        except (OSError, ValueError, RuntimeError) as e:
+            raise SeccompError(f"Failed to install seccomp personality rule: {e}") from e
 
     return f
 

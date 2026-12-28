@@ -15,12 +15,12 @@ import urllib.request
 from pathlib import Path
 from typing import Callable, Mapping, Sequence, TextIO
 
-from bui.core.fileutils import ensure_private_dir, sanitize_terminal_text, write_file_atomic
+from bui.core.fileutils import atomic_write_json, ensure_private_dir, sanitize_terminal_text
 from bui.core.paths import get_cache_dir
 
 BUI_RELEASES_API_URL = "https://api.github.com/repos/reubenfirmin/bubblewrap-tui/releases/latest"
 BUI_RELEASES_PAGE_URL = "https://github.com/reubenfirmin/bubblewrap-tui/releases/latest#release-notes"
-BUI_UPGRADE_CMD = "uv tool upgrade bubblewrap-tui"
+BUI_UPGRADE_CMD = "uv tool install --force git+https://github.com/reubenfirmin/bubblewrap-tui@v"
 UPDATE_CHECK_INTERVAL = 86400.0  # 24 hours
 UPDATE_CHECK_TIMEOUT = 2.0  # seconds
 UPDATE_CHECK_DISABLED_ENV = "BUI_NO_UPDATE_CHECK"
@@ -97,14 +97,14 @@ def _read_cache(cache_path: Path) -> tuple[float | None, str | None]:
 
 
 def _write_cache(cache_path: Path, checked_at: float, latest_version: str | None) -> None:
-    """Atomically persist the update check cache (best-effort, silent on error)."""
+    """Atomically persist the update check cache (overwriting any expired cache) (#207)."""
     try:
         ensure_private_dir(cache_path.parent)
         payload = {
             "checked_at": checked_at,
             "latest_version": latest_version or "",
         }
-        write_file_atomic(cache_path, json.dumps(payload, indent=2) + "\n", 0o600)
+        atomic_write_json(cache_path, payload, mode=0o600)
     except OSError:
         pass
 
@@ -175,13 +175,19 @@ def check_for_update(
     return None
 
 
+def format_upgrade_command(new_version: str) -> str:
+    """Return the tag-pinned ``uv tool install --force`` command for ``new_version``."""
+    return f"{BUI_UPGRADE_CMD}{normalize_version(new_version)}"
+
+
 def format_update_banner(current_version: str, new_version: str) -> str:
     """Render a clean terminal upgrade-available banner."""
     cur = normalize_version(current_version)
     new = normalize_version(new_version)
+    upgrade_cmd = format_upgrade_command(new)
     lines = [
         f"Upgrade available: v{cur} -> v{new}",
-        f"Run: {BUI_UPGRADE_CMD}",
+        f"Run: {upgrade_cmd}",
         f"Notes: {BUI_RELEASES_PAGE_URL}",
     ]
     inner_width = max(len(line) for line in lines) + 4
@@ -195,7 +201,7 @@ def format_update_status_line(current_version: str, new_version: str) -> str:
     """Render a concise single-line upgrade notice for TUI status bars."""
     cur = normalize_version(current_version)
     new = normalize_version(new_version)
-    return f"Upgrade available: v{cur} -> v{new} (run: {BUI_UPGRADE_CMD})"
+    return f"Upgrade available: v{cur} -> v{new} (run: {format_upgrade_command(new)})"
 
 
 def maybe_check_and_notify(
@@ -231,6 +237,7 @@ __all__ = [
     "check_for_update",
     "format_update_banner",
     "format_update_status_line",
+    "format_upgrade_command",
     "is_newer_version",
     "maybe_check_and_notify",
     "normalize_version",
