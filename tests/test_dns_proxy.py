@@ -923,7 +923,9 @@ class TestDnsProxyHardening:
 
         # Once _log_lock is released, background writer flushes the queued entry to disk
         deadline = time.monotonic() + 1.0
-        while time.monotonic() < deadline and not log_file.exists():
+        while time.monotonic() < deadline:
+            if log_file.exists() and "example.com" in log_file.read_text(encoding="utf-8"):
+                break
             time.sleep(0.01)
         assert log_file.exists()
         assert "example.com" in log_file.read_text(encoding="utf-8")
