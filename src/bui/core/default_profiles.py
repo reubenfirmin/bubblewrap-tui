@@ -182,8 +182,9 @@ def build_starter_profiles() -> dict[str, dict]:
     """Build definitions for the out-of-the-box starter profiles."""
     bound_dirs = _default_system_bound_dirs()
 
-    # 1. untrusted: general-purpose safe CLI sandbox
+    # 1. untrusted: general-purpose safe CLI sandbox (explicit-only secret delivery, #236)
     untrusted = _make_base_profile(bound_dirs)
+    untrusted["_environment_group"]["_values"]["secrets_delivery"] = "explicit"
 
     # 2. ai-cli: CLI/TUI coding agents (pi, Claude Code, Codex, etc.)
     # Allow intra-compartment loopback (127.0.0.1 / ::1) so dev servers, pytest

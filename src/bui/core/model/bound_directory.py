@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +17,8 @@ class BoundDirectory:
     dest: Path | None = None  # Optional sandbox destination path (defaults to path)
     layer_after_overlays: bool = False  # Emit after overlays so overlays cannot shadow RO guards
     empty_tmpfs: bool = False  # Mount an empty read-only tmpfs at target path
+    # Trusted internal origin flag (NEVER deserialized from user/saved policy JSON, #248)
+    internal_system: bool = field(default=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         self.validate()
@@ -69,9 +71,26 @@ class BoundDirectory:
         raw_dest = entry.get("dest")
         dest: Path | None = None
         if raw_dest is not None:
+            import os
+
             if not isinstance(raw_dest, str) or not raw_dest.strip() or "\x00" in raw_dest:
                 raise ValueError(
                     f"bound_dirs entry 'dest' must be a non-empty string without NUL: {raw_dest!r}"
+                )
+            if (
+                not raw_dest.startswith("/")
+                or any(part in (".", "..") for part in raw_dest.split("/"))
+            ):
+                raise ValueError(
+                    f"bound_dirs entry 'dest' must be an absolute path without '.' or '..' components: {raw_dest!r}"
+                )
+            canon_dest = os.path.normpath(raw_dest)
+            if canon_dest.startswith("//"):
+                canon_dest = "/" + canon_dest.lstrip("/")
+            if raw_dest != canon_dest:
+                raise ValueError(
+                    f"bound_dirs entry has non-canonical dest {raw_dest!r} "
+                    f"(use normalized path {canon_dest!r} without repeated or trailing slashes)"
                 )
             dest = Path(raw_dest)
 
@@ -112,9 +131,17 @@ class BoundDirectory:
 
     def to_args(self) -> list[str]:
         """Convert to bwrap arguments."""
+        import os
+
         self.validate()
         src_str = str(self.path)
-        dst_str = str(self.dest if self.dest is not None else self.path)
+        dst_raw = str(self.dest if self.dest is not None else self.path)
+        if dst_raw.startswith("/"):
+            dst_str = os.path.normpath(dst_raw)
+            if dst_str.startswith("//"):
+                dst_str = "/" + dst_str.lstrip("/")
+        else:
+            dst_str = dst_raw
 
         if self.empty_tmpfs:
             return ["--tmpfs", dst_str, "--remount-ro", dst_str]

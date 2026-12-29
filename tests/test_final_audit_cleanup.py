@@ -378,23 +378,18 @@ class TestFailClosedSecretsAndCliScoping:
             patch("bui.core.launch.execute_sandbox") as mock_exec,
         ):
             launch.run_compartment_command("work-ai", ["/bin/true"], base_dir=tmp_path, no_secrets=True)
-        assert mock_exec.call_args.kwargs["secrets_file"] is None
+        assert mock_exec.call_args.kwargs["secrets_payload"] is None
         assert mock_exec.call_args.kwargs["secret_keys"] is None
 
-        # 2. --secret GH_TOKEN writes private 0600 scoped file containing ONLY GH_TOKEN
-        scoped_path_holder: list[Path] = []
-
+        # 2. --secret GH_TOKEN delivers ONLY GH_TOKEN in-memory with zero disk copy (#236)
         def fake_exec(*args, **kwargs):
-            sf = Path(kwargs["secrets_file"])
-            scoped_path_holder.append(sf)
-            assert sf.name.startswith("bui-scoped-secrets-")
-            assert (sf.stat().st_mode & 0o777) == 0o600
-            text = sf.read_text(encoding="utf-8")
-            assert "GH_TOKEN=" in text
-            assert "ghp_only_this" in text
-            assert "ANTHROPIC_API_KEY" not in text
-            assert "sk-ant-hidden" not in text
+            payload = kwargs["secrets_payload"]
+            assert "GH_TOKEN=" in payload
+            assert "ghp_only_this" in payload
+            assert "ANTHROPIC_API_KEY" not in payload
+            assert "sk-ant-hidden" not in payload
             assert kwargs["secret_keys"] == ["GH_TOKEN"]
+            assert "secrets_file" not in kwargs
 
         with (
             patch("bui.core.launch.load_profile", return_value=untrusted_config),
@@ -404,7 +399,7 @@ class TestFailClosedSecretsAndCliScoping:
             launch.run_compartment_command(
                 "work-ai", ["/bin/true"], base_dir=tmp_path, secret_names=["GH_TOKEN"]
             )
-        assert len(scoped_path_holder) == 1
+        assert not list((tmp_path / "work-ai").glob("bui-scoped-secrets-*"))
 
         # 3. execute_sandbox unlinks bui-scoped-secrets-* on exit
         scoped_file, scoped_keys = write_scoped_secrets_file("work-ai", ["GH_TOKEN"], base_dir=tmp_path)
@@ -598,12 +593,12 @@ class TestFailClosedSecretsAndCliScoping:
 
 
 # ---------------------------------------------------------------------------
-# #207: Release workflow isolation/attestation, live CI job, and @v2.0.0 pins
+# #207: Release workflow isolation/attestation, live CI job, and v2.0.0 pins
 # ---------------------------------------------------------------------------
 
 
 class TestReleaseHardeningAndPinnedDocs:
-    """Verify CI/release supply-chain hardening and @v2.0.0 install pins (#207)."""
+    """Verify CI/release supply-chain hardening and v2.0.0 install pins (#207)."""
 
     def test_release_workflow_splits_build_and_release_with_attestation_and_no_force_push(self):
         rel_text = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
@@ -706,10 +701,11 @@ class TestReleaseHardeningAndPinnedDocs:
         assert res.returncode != 0
         assert f"Missing required live test node ID: {nodeid}" in res.stderr
 
-    def test_readme_and_site_pin_v2_0_0_and_drop_moving_release_branch(self):
+    def test_readme_pins_pypi_install_and_upgrade_to_v2_0_0(self):
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
-        assert "bubblewrap-tui@v2.0.0" in readme
-        assert "@release" not in readme
+        assert "uv tool install bubblewrap-tui==2.0.0" in readme
+        assert "uv tool install --force bubblewrap-tui==2.0.0" in readme
+        assert "git+https://github.com/reubenfirmin/bubblewrap-tui" not in readme
         assert "--no-secrets" in readme and "--secret" in readme
 
     def test_scoped_secrets_cleaned_on_base_exception_and_unready_holder(self, tmp_path):

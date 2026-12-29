@@ -320,9 +320,12 @@ class TestPipeWireSessionAndSandboxWiring:
         )
         helper_pid = sess2.detach_handover()
         assert helper_pid is not None
+        assert sess2.pid_starttime is not None
+        from bui.core.runtime.detach_holder import format_terminate_target
+
         rc = _run_detached(
             [sys.executable, "-c", "import time; time.sleep(0.15)"],
-            terminate_pids=(helper_pid,),
+            terminate_pids=(format_terminate_target(helper_pid, sess2.pid_starttime),),
             cleanup_paths=(str(sess2.socket_path),),
             log_path=tmp_path / "launch.log",
             crash_check_seconds=0.05,
@@ -378,6 +381,7 @@ class TestPipeWireSessionAndSandboxWiring:
         fake_sess.socket_path = tmp_path / "pw-sec.sock"
         fake_sess.sandbox_socket_path = "/run/user/1000/pipewire-0"
         fake_sess.detach_handover.return_value = 99999
+        fake_sess.pid_starttime = 123456
         bindings2 = RuntimeBindings()
         with (
             patch("bui.core.desktop.pipewire_media.check_media_policy_status", return_value=_ready_status()),
@@ -401,7 +405,7 @@ class TestPipeWireSessionAndSandboxWiring:
             scope_unit=None,
             log_path=tmp_path / "launch.log",
         )
-        assert meta["terminate_pids"] == (99999,)
+        assert meta["terminate_pids"] == ("99999:123456",)
         assert any("media=pipewire-sec" in line for line in meta["log_details"])
 
         # Headless profile (allow_display=False, allow_audio=False) NEVER starts PipeWire session even when ready
@@ -428,12 +432,16 @@ class TestPipeWireSessionAndSandboxWiring:
         mock_eph_start.assert_called_once_with(app_id="ephemeral:inst-xyz", instance_id="inst-xyz")
 
     def test_run_detached_terminates_helpers_if_detach_holder_fails(self, tmp_path):
+        from bui.core.runtime.registry import read_pid_starttime
+
         sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
         try:
+            st = read_pid_starttime(sleeper.pid)
+            assert st is not None
             with patch("bui.core.runtime.detach_holder.spawn_detach_holder", return_value=None):
                 rc = _run_detached(
                     [sys.executable, "-c", "pass"],
-                    terminate_pids=(sleeper.pid,),
+                    terminate_pids=(f"{sleeper.pid}:{st}",),
                     log_path=tmp_path / "launch.log",
                 )
             assert rc == 0
@@ -898,12 +906,85 @@ class TestManagerAndInspectorMixerUI:
                 assert "unknown" in str(screen.query_one("#media-hint", Static).render())
                 assert not screen.query_one("#btn-media-setup").display
                 assert all(b.disabled and str(b.label) == "?" for b in screen.query("#media-controls Button"))
+
+                # Empty metadata (missing policy_version) stays unknown and disabled (#234).
                 read.side_effect = None
-                read.return_value = MediaState()
+                read.return_value = MediaState(policy_version=None)
+                await pilot.press("r")
+                await pilot.pause()
+                assert "unknown" in str(screen.query_one("#media-hint", Static).render())
+                assert all(b.disabled and str(b.label) == "?" for b in screen.query("#media-controls Button"))
+
+                # Changed policy_version stays unknown and disabled (#234).
+                read.return_value = MediaState(policy_version="999")
+                await pilot.press("r")
+                await pilot.pause()
+                assert "unknown" in str(screen.query_one("#media-hint", Static).render())
+                assert all(b.disabled and str(b.label) == "?" for b in screen.query("#media-controls Button"))
+
+                # Valid version with all toggles off recovers cleanly.
+                read.return_value = MediaState(policy_version=BUI_MEDIA_POLICY_VERSION)
                 await pilot.press("r")
                 await pilot.pause()
                 for b in screen.query("#media-controls Button"):
                     assert not b.disabled and str(b.label) == "Off"
+
+    def test_single_snapshot_and_cli_unknown_on_inconsistent_metadata(self, tmp_path, capsys):
+        """Regression (#234): single pw-metadata read supplies status+state; inconsistent version shows UNKNOWN."""
+        from bui.cli import media as media_cli
+        from bui.manager.media_ui import read_media_snapshot
+
+        cfg = tmp_path / "cfg"
+        data = tmp_path / "data"
+        wp_conf = cfg / "wireplumber" / "wireplumber.conf.d" / "50-bui-media.conf"
+        wp_lua = data / "wireplumber" / "scripts" / "client" / "bui-media-access.lua"
+        wp_conf.parent.mkdir(parents=True)
+        wp_lua.parent.mkdir(parents=True)
+        wp_conf.write_text("# conf", encoding="utf-8")
+        wp_lua.write_text("-- lua", encoding="utf-8")
+
+        from bui.core.desktop.pipewire_media import BUI_MEDIA_VERSION_KEY
+
+        meta_out = (
+            f"Found 'bui-media' id=1\n"
+            f"update: id:0 key:'{BUI_MEDIA_VERSION_KEY}' value:'{BUI_MEDIA_POLICY_VERSION}' type:'Spa:String'\n"
+        )
+        with (
+            patch("bui.core.desktop.pipewire_media.detect_pipewire_socket", return_value=tmp_path / "pw-0"),
+            patch("bui.core.desktop.pipewire_media.find_pw_container", return_value="/usr/bin/pw-container"),
+            patch("bui.core.desktop.pipewire_media.find_pw_metadata", return_value="/usr/bin/pw-metadata"),
+            patch("bui.core.desktop.pipewire_media.detect_wireplumber_version", return_value=(0, 5, 19)),
+            patch("bui.core.desktop.pipewire_media.check_wireplumber_access_scripts", return_value=True),
+            patch("bui.core.desktop.pipewire_media.get_wireplumber_policy_paths", return_value=(wp_conf, wp_lua)),
+            patch(
+                "bui.core.desktop.pipewire_media.subprocess.run",
+                return_value=subprocess.CompletedProcess([], 0, stdout=meta_out, stderr=""),
+            ) as mock_run,
+        ):
+            snap = read_media_snapshot()
+        assert snap.status.ready is True
+        assert snap.state is not None and snap.error is None
+        assert mock_run.call_count == 1
+
+        # CLI `bui media status` reports UNKNOWN (not fake all-OFF) on empty/changed metadata.
+        for bad_state in (MediaState(policy_version=None), MediaState(policy_version="other")):
+            with (
+                patch("bui.cli.media.check_media_policy_status", return_value=_ready_status()),
+                patch("bui.cli.media.read_media_state", return_value=bad_state),
+            ):
+                media_cli.handle_media_command(["status"], base_dir=tmp_path)
+            out = capsys.readouterr().out
+            assert "UNKNOWN" in out
+            assert "Global Master:" not in out
+
+            with (
+                patch("bui.cli.media.check_media_policy_status", return_value=_ready_status()),
+                patch("bui.cli.media.read_media_state", return_value=bad_state),
+            ):
+                media_cli.handle_media_command(["status", "--json"], base_dir=tmp_path)
+            payload = json.loads(capsys.readouterr().out)
+            assert payload["state"] is None
+            assert payload["read_error"]
 
 
 class TestSiteAndReadmePipeWireDocs:

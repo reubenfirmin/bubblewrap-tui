@@ -17,6 +17,7 @@ from bui.core.desktop.pipewire_media import (
     read_media_state,
     set_compartment_media_permission,
     set_global_media_permission,
+    validate_media_state_for_status,
 )
 
 
@@ -75,9 +76,18 @@ def handle_media_command(
         read_error: str | None = status.read_error
         if status.policy_active:
             try:
-                media_state = read_media_state(raise_on_error=True)
+                candidate = (
+                    status.state
+                    if status.state is not None
+                    else read_media_state(raise_on_error=True)
+                )
+                media_state = validate_media_state_for_status(status, candidate)
             except MediaReadError as e:
+                media_state = None
                 read_error = str(e)
+                status.policy_active = False
+                status.read_error = read_error
+                status.state = None
 
         id_to_name = {
             c.media_id: c.name for c in list_compartments(base_dir=base_dir)

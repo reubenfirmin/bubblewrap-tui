@@ -13,8 +13,11 @@ from textual.widgets import Button, DataTable, Static
 
 from bui.core.compartments import (
     CompartmentError,
+    detect_keyring_status,
     list_compartment_secret_keys,
+    load_compartment,
     load_compartment_secrets,
+    migrate_compartment_secrets,
     remove_compartment_secret,
     set_compartment_secret,
 )
@@ -34,6 +37,8 @@ class SecretsTab(Vertical):
         self.compartment_name = compartment_name
         self._keys: list[str] = []
         self._revealed: set[str] = set()
+        self._media_id: str | None = None
+        self._backend: str = "plaintext"
 
     @property
     def manager_app(self) -> CompartmentManagerApp:
@@ -50,33 +55,78 @@ class SecretsTab(Vertical):
         with Horizontal(classes="inspector-actions"):
             yield Button("+ Add / Update Secret", id="btn-add-secret", variant="success")
             yield Button("👁 Reveal / Hide", id="btn-toggle-reveal-secret", variant="primary")
+            yield Button("Migrate to Keyring", id="btn-migrate-secrets", variant="warning")
             yield Button("Remove Selected", id="btn-remove-secret", variant="error")
 
     def on_mount(self) -> None:
         self.query_one("#secrets-table", DataTable).add_columns("Variable", "Value")
 
-    def render_secrets(self) -> None:
+    def render_secrets(self, *, expected_media_id: str | None = None) -> str | None:
+        """Refresh backend hint and secrets table. Returns error message if value loading failed."""
+        if expected_media_id is not None:
+            self._media_id = expected_media_id
+        try:
+            comp = load_compartment(self.compartment_name, base_dir=self.manager_app.base_dir)
+            if self._media_id is None:
+                self._media_id = comp.media_id
+            elif comp.media_id != self._media_id:
+                self._revealed.clear()
+                self.post_message(
+                    InspectorStatus(
+                        f"Error: Compartment '{self.compartment_name}' was replaced on disk; reopen Inspector."
+                    )
+                )
+                return f"Compartment '{self.compartment_name}' was replaced on disk"
+            self._backend = comp.secrets_backend
+        except CompartmentError:
+            self._backend = "plaintext"
+
+        kr = detect_keyring_status()
+        hint = self.query_one("#secrets-hint", Static)
+        mig_btn = self.query_one("#btn-migrate-secrets", Button)
+        if self._backend == "keyring":
+            kr_note = "ready" if kr.ready else ("LOCKED" if kr.locked else "unavailable")
+            hint.update(
+                f"Backend: Encrypted Keyring (Secret Service: {kr_note}) — delivered via anonymous "
+                "memfd descriptor (no plaintext secrets.env on disk)."
+            )
+            mig_btn.label = "Migrate to Plaintext"
+        else:
+            hint.update(
+                "Backend: Plaintext secrets.env (0600) — delivered via anonymous memfd descriptor. "
+                "Migrate to Encrypted Keyring when Secret Service is available."
+            )
+            mig_btn.label = "Migrate to Keyring"
+        mig_btn.refresh(layout=True)
+
         table = self.query_one("#secrets-table", DataTable)
         prev_row = table.cursor_row
 
+        load_error: str | None = None
         try:
             self._keys = list_compartment_secret_keys(
                 self.compartment_name,
                 base_dir=self.manager_app.base_dir,
             )
-            values = (
-                load_compartment_secrets(
-                    self.compartment_name,
-                    base_dir=self.manager_app.base_dir,
-                )
-                if self._revealed
-                else {}
-            )
-        except CompartmentError:
+        except CompartmentError as e:
             self._keys = []
-            values = {}
+            load_error = str(e)
+            self.post_message(InspectorStatus(f"Error: {e}"))
 
         self._revealed.intersection_update(self._keys)
+
+        values: dict[str, str] = {}
+        if self._revealed and load_error is None:
+            try:
+                values = load_compartment_secrets(
+                    self.compartment_name,
+                    base_dir=self.manager_app.base_dir,
+                    keys=sorted(self._revealed),
+                )
+            except CompartmentError as e:
+                load_error = str(e)
+                self._revealed.clear()
+                self.post_message(InspectorStatus(f"Error: {e}"))
 
         table.clear()
         for key in self._keys:
@@ -85,6 +135,7 @@ class SecretsTab(Vertical):
 
         if self._keys and prev_row is not None and 0 <= prev_row < len(self._keys):
             table.move_cursor(row=prev_row)
+        return load_error
 
     @on(Button.Pressed, "#btn-toggle-reveal-secret")
     def _on_toggle_reveal(self) -> None:
@@ -95,12 +146,14 @@ class SecretsTab(Vertical):
         key = self._keys[table.cursor_row]
         if key in self._revealed:
             self._revealed.remove(key)
-            self.render_secrets()
-            self.post_message(InspectorStatus(f"Hid secret '{key}'"))
+            err = self.render_secrets()
+            if err is None:
+                self.post_message(InspectorStatus(f"Hid secret '{key}'"))
         else:
             self._revealed.add(key)
-            self.render_secrets()
-            self.post_message(InspectorStatus(f"Revealed secret '{key}'"))
+            err = self.render_secrets()
+            if err is None:
+                self.post_message(InspectorStatus(f"Revealed secret '{key}'"))
 
     @on(Button.Pressed, "#btn-add-secret")
     def _on_add_secret(self) -> None:
@@ -125,6 +178,7 @@ class SecretsTab(Vertical):
                     key,
                     value,
                     base_dir=self.manager_app.base_dir,
+                    expected_media_id=self._media_id,
                 )
             except CompartmentError as e:
                 self.post_message(InspectorStatus(f"Error: {e}"))
@@ -132,9 +186,50 @@ class SecretsTab(Vertical):
 
             self.render_secrets()
             self.post_message(RestartRequired())
-            self.post_message(InspectorStatus(f"Saved secret '{key}' (0600)"))
+            label = "encrypted keyring" if self._backend == "keyring" else "0600"
+            self.post_message(InspectorStatus(f"Saved secret '{key}' ({label})"))
 
         self.app.push_screen(SetSecretModal(), _handle)
+
+    @on(Button.Pressed, "#btn-migrate-secrets")
+    def _on_migrate_secrets(self) -> None:
+        target = "plaintext" if self._backend == "keyring" else "keyring"
+        note = (
+            "Migrate secrets to the host encrypted Secret Service keyring? "
+            "Readback is verified before removing plaintext secrets.env. "
+            "Prior backups may still contain plaintext copies."
+            if target == "keyring"
+            else "Migrate secrets back to plaintext secrets.env (mode 0600)? "
+            "Readback is verified before clearing keyring entries."
+        )
+
+        def _confirm(ok: bool) -> None:
+            if not ok:
+                return
+            try:
+                keys = migrate_compartment_secrets(
+                    self.compartment_name,
+                    target,
+                    base_dir=self.manager_app.base_dir,
+                    expected_media_id=self._media_id,
+                )
+            except CompartmentError as e:
+                self.post_message(InspectorStatus(f"Error: {e}"))
+                return
+            self._revealed.clear()
+            self.render_secrets()
+            self.post_message(
+                InspectorStatus(f"Migrated {len(keys)} secret(s) to {target} backend")
+            )
+
+        self.app.push_screen(
+            ConfirmActionModal(
+                f"Migrate Secrets to {target.title()}?",
+                note,
+                confirm_label="Migrate",
+            ),
+            _confirm,
+        )
 
     @on(Button.Pressed, "#btn-remove-secret")
     def _on_remove_secret(self) -> None:
@@ -152,6 +247,7 @@ class SecretsTab(Vertical):
                     self.compartment_name,
                     key,
                     base_dir=self.manager_app.base_dir,
+                    expected_media_id=self._media_id,
                 )
             except CompartmentError as e:
                 self.post_message(InspectorStatus(f"Error: {e}"))

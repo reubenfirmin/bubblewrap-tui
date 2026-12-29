@@ -35,7 +35,7 @@ TOP_LEVEL_SUBCOMMANDS: tuple[str, ...] = (
 SUBCOMMAND_ACTIONS: dict[str, tuple[str, ...]] = {
     "policy": ("edit", "list", "show", "delete"),
     "compartment": ("create", "list", "show", "clone", "reset", "destroy"),
-    "secret": ("set", "list", "remove"),
+    "secret": ("set", "list", "remove", "status", "migrate"),
     "desktop": ("list-host", "add", "list", "remove"),
     "shim": ("add", "list", "remove"),
     "media": ("status", "setup", "set"),
@@ -205,8 +205,10 @@ def complete_words(
         if cword == 2:
             return _filter(SUBCOMMAND_ACTIONS["secret"])
         action = words[2] if len(words) > 2 else ""
-        if action in ("set", "list", "remove", "rm", "unset") and cword == 3:
+        if action in ("set", "list", "remove", "rm", "unset", "status", "migrate") and cword == 3:
             return _filter(_compartment_names(base_dir))
+        if action == "migrate" and cword == 4:
+            return _filter(("keyring", "plaintext"))
         if action in ("remove", "rm", "unset") and cword == 4:
             from bui.core.compartments import CompartmentError, list_compartment_secret_keys
 

@@ -22,4 +22,5 @@ class RuntimeBindings:
     pipewire_security_socket: str | None = None
     pipewire_sandbox_path: str | None = None
     secrets_file: str | None = None
+    secrets_payload: str | None = None
     secrets_keys: list[str] | None = None

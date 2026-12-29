@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import shutil
 import signal
 import subprocess
+import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from bui.core.runtime.inspector import (
     _resolve_freeze_cgroup,
@@ -25,6 +29,67 @@ from bui.core.runtime.registry import (
 
 class RuntimeControlError(Exception):
     """Raised when inspecting or controlling a running sandbox fails."""
+
+
+_REAL_OS_KILL = os.kill
+
+
+def signal_verified_pid(
+    pid: int,
+    expected_starttime: int | None,
+    sig: int,
+    *,
+    proc_root: Path = Path("/proc"),
+    extra_check: Callable[[], bool] | None = None,
+) -> bool:
+    """Signal ``pid`` only after verifying ``starttime`` (using ``pidfd`` on real ``/proc``) (#259).
+
+    Returns ``True`` if the signal was delivered, ``False`` if the PID identity
+    disappeared/changed or failed ``extra_check`` (never signaling a reused PID).
+    Re-raises ``ProcessLookupError`` / ``PermissionError`` from the kernel.
+    """
+    if pid <= 0 or expected_starttime is None:
+        return False
+    actual = read_pid_starttime(pid, proc_root=proc_root)
+    if actual is None or actual != expected_starttime:
+        return False
+    if extra_check is not None and not extra_check():
+        return False
+
+    pidfd_open = getattr(os, "pidfd_open", None)
+    pidfd_send = getattr(signal, "pidfd_send_signal", None)
+    if (
+        proc_root == Path("/proc")
+        and os.kill is _REAL_OS_KILL
+        and callable(pidfd_open)
+        and callable(pidfd_send)
+    ):
+        pfd: int | None = None
+        try:
+            pfd = int(pidfd_open(pid, 0))
+            if read_pid_starttime(pid, proc_root=proc_root) != expected_starttime:
+                return False
+            if extra_check is not None and not extra_check():
+                return False
+            pidfd_send(pfd, sig)
+            return True
+        except (ProcessLookupError, PermissionError):
+            raise
+        except OSError as e:
+            if e.errno == errno.ESRCH:
+                raise ProcessLookupError(e.errno, e.strerror) from e
+            if e.errno == errno.EPERM:
+                raise PermissionError(e.errno, e.strerror) from e
+            return False
+        finally:
+            if pfd is not None:
+                try:
+                    os.close(pfd)
+                except OSError:
+                    pass
+
+    os.kill(pid, sig)
+    return True
 
 
 def _is_tracked_pid_alive(
@@ -141,13 +206,31 @@ def _suspend_forwarder_best_effort(
     *,
     paused: bool,
     running_dir: Path | None = None,
-) -> None:
+) -> dict[str, Any] | None:
     try:
         from bui.core.net.port_forwarder import PortForwardError, suspend_instance_forwarder
 
-        suspend_instance_forwarder(instance_id, paused=paused, running_dir=running_dir)
-    except (PortForwardError, OSError):
-        pass
+        resp = suspend_instance_forwarder(instance_id, paused=paused, running_dir=running_dir)
+    except (PortForwardError, OSError) as exc:
+        action = "pause" if paused else "resume"
+        print(
+            f"Warning: Failed to {action} live port forwarder for '{instance_id}': {exc}",
+            file=sys.stderr,
+        )
+        return None
+    if isinstance(resp, dict) and resp.get("incomplete"):
+        action = "pause" if paused else "resume"
+        errs = [
+            f"{f.get('host_label', f.get('host_port'))}: {f.get('rebind_error') or f.get('drain_error')}"
+            for f in (resp.get("forwards") or [])
+            if isinstance(f, dict) and (f.get("rebind_error") or f.get("drain_error"))
+        ]
+        detail = f" ({'; '.join(errs)})" if errs else ""
+        print(
+            f"Warning: Live port forwarder {action} for '{instance_id}' completed partially{detail}",
+            file=sys.stderr,
+        )
+    return resp
 
 
 def pause_instance(
@@ -198,24 +281,33 @@ def pause_instance(
         raise RuntimeControlError(f"No live processes found for instance '{instance.instance_id}'")
 
     # When a live net controller exists without a delegated payload cgroup,
-    # target only inner-PID-namespace (or non-controller) processes so control_server stays live.
+    # target only inner-sandbox payload processes (depth >= 3 or nested userns
+    # under pasta) so control_server.py and dns_proxy_script.py stay live (#192, #246).
     target_pids = pids
     if instance.net_control_socket and not has_delegated_payload:
-        inner_pids: list[int] = []
-        non_controller_pids: list[int] = []
-        for pid in pids:
-            info = read_process_info(pid, proc_root=proc_root)
-            if info is None:
-                continue
-            if info.in_inner_pidns:
-                inner_pids.append(pid)
-            cmdline_str = info.cmdline or ""
-            if "control_server.py" not in cmdline_str and info.name != "pasta":
-                non_controller_pids.append(pid)
+        from bui.core.runtime.inspector import (
+            classify_inner_sandbox_pids,
+            is_infra_proc,
+            read_netns_link,
+        )
+
+        host_netns = read_netns_link(proc_root / "self")
+        proc_infos = [
+            info for pid in pids
+            if (info := read_process_info(pid, proc_root=proc_root)) is not None
+        ]
+        inner_pid_set = classify_inner_sandbox_pids(
+            proc_infos, proc_root=proc_root, host_netns=host_netns
+        )
+        inner_pids = [info.pid for info in proc_infos if info.pid in inner_pid_set]
+        non_infra_pids = [
+            info.pid for info in proc_infos
+            if not is_infra_proc(info, proc_root=proc_root, host_netns=host_netns, inner_pids=inner_pid_set)
+        ]
         if inner_pids:
             target_pids = inner_pids
-        elif non_controller_pids:
-            target_pids = non_controller_pids
+        elif non_infra_pids:
+            target_pids = non_infra_pids
         else:
             raise RuntimeControlError(
                 f"Cannot pause instance '{instance.instance_id}' without freezing its network "
@@ -225,9 +317,22 @@ def pause_instance(
     signaled: list[tuple[int, int | None]] = []
     for pid in target_pids:
         start = read_pid_starttime(pid, proc_root=proc_root)
+        member_check = lambda p=pid: p in get_instance_pids(
+            instance, proc_root=proc_root, cgroup_root=cgroup_root
+        )
         try:
-            os.kill(pid, signal.SIGSTOP)
-            signaled.append((pid, start))
+            if start is not None:
+                if signal_verified_pid(
+                    pid,
+                    start,
+                    signal.SIGSTOP,
+                    proc_root=proc_root,
+                    extra_check=member_check,
+                ):
+                    signaled.append((pid, start))
+            elif proc_root != Path("/proc") and member_check():
+                os.kill(pid, signal.SIGSTOP)
+                signaled.append((pid, start))
         except (ProcessLookupError, PermissionError):
             pass
     if not signaled:
@@ -307,8 +412,12 @@ def resume_instance(
             if not _is_tracked_pid_alive(pid, expected_start, proc_root=proc_root):
                 continue
             try:
-                os.kill(pid, signal.SIGCONT)
-                signaled.append((pid, expected_start))
+                if expected_start is not None:
+                    if signal_verified_pid(pid, expected_start, signal.SIGCONT, proc_root=proc_root):
+                        signaled.append((pid, expected_start))
+                elif proc_root != Path("/proc"):
+                    os.kill(pid, signal.SIGCONT)
+                    signaled.append((pid, expected_start))
             except ProcessLookupError:
                 continue
             except OSError as e:
@@ -446,9 +555,22 @@ def kill_instance(
             pid: read_pid_starttime(pid, proc_root=proc_root) for pid in remaining
         }
         for pid in reversed(remaining):
-            if _is_tracked_pid_alive(pid, tracked[pid], proc_root=proc_root):
+            st = tracked[pid]
+            member_check = lambda p=pid: p in get_instance_pids(
+                instance, proc_root=proc_root, cgroup_root=cgroup_root
+            )
+            if _is_tracked_pid_alive(pid, st, proc_root=proc_root):
                 try:
-                    os.kill(pid, signal.SIGTERM)
+                    if st is not None:
+                        signal_verified_pid(
+                            pid,
+                            st,
+                            signal.SIGTERM,
+                            proc_root=proc_root,
+                            extra_check=member_check,
+                        )
+                    elif proc_root != Path("/proc") and member_check():
+                        os.kill(pid, signal.SIGTERM)
                 except (ProcessLookupError, PermissionError):
                     pass
 
@@ -483,9 +605,22 @@ def kill_instance(
                         pass
             failed_kill_pids: list[int] = []
             for pid in reversed(survivors):
-                if _is_tracked_pid_alive(pid, tracked[pid], proc_root=proc_root):
+                st = tracked[pid]
+                member_check = lambda p=pid: p in get_instance_pids(
+                    instance, proc_root=proc_root, cgroup_root=cgroup_root
+                )
+                if _is_tracked_pid_alive(pid, st, proc_root=proc_root):
                     try:
-                        os.kill(pid, signal.SIGKILL)
+                        if st is not None:
+                            signal_verified_pid(
+                                pid,
+                                st,
+                                signal.SIGKILL,
+                                proc_root=proc_root,
+                                extra_check=member_check,
+                            )
+                        elif proc_root != Path("/proc") and member_check():
+                            os.kill(pid, signal.SIGKILL)
                     except ProcessLookupError:
                         pass
                     except PermissionError:
@@ -529,14 +664,31 @@ def kill_pid_in_instance(
     proc_root: Path = Path("/proc"),
     cgroup_root: Path = Path("/sys/fs/cgroup"),
 ) -> None:
-    """Send a signal to a single host PID verified to belong to ``instance``."""
+    """Send a signal to a single host PID verified via pidfd+starttime to belong to ``instance`` (#259)."""
     pids = get_instance_pids(instance, proc_root=proc_root, cgroup_root=cgroup_root)
     if target_pid not in pids:
         raise RuntimeControlError(
             f"PID {target_pid} does not belong to instance '{instance.instance_id}'"
         )
+    expected_start = read_pid_starttime(target_pid, proc_root=proc_root)
+    if expected_start is None and proc_root == Path("/proc"):
+        raise RuntimeControlError(f"PID {target_pid} already exited")
     try:
-        os.kill(target_pid, sig)
+        if expected_start is not None:
+            sent = signal_verified_pid(
+                target_pid,
+                expected_start,
+                sig,
+                proc_root=proc_root,
+                extra_check=lambda: target_pid
+                in get_instance_pids(instance, proc_root=proc_root, cgroup_root=cgroup_root),
+            )
+            if not sent:
+                raise RuntimeControlError(
+                    f"PID {target_pid} exited or no longer belongs to instance '{instance.instance_id}'"
+                )
+        else:
+            os.kill(target_pid, sig)
     except ProcessLookupError as e:
         raise RuntimeControlError(f"PID {target_pid} already exited") from e
     except PermissionError as e:

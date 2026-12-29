@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import shlex
+import shutil
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -13,7 +14,8 @@ from typing import Any
 from bui.core.compartments import (
     CompartmentError,
     load_compartment,
-    save_compartment,
+    update_compartment,
+    validate_secret_key,
 )
 from bui.core.fileutils import write_file_atomic
 from bui.core.paths import get_bin_dir
@@ -74,6 +76,26 @@ def is_bui_shim(path: Path) -> bool:
     return SHIM_MARKER_PREFIX in text
 
 
+def _validate_no_control_chars(value: str, label: str) -> str:
+    """Reject newlines, NULs, and C0/DEL control characters in shim metadata/args (#242)."""
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        raise ShimError(
+            f"Invalid {label} {value!r}: newlines and control characters are not allowed"
+        )
+    return value
+
+
+def resolve_launcher_bin(launcher_bin: str = "bui-launch") -> str:
+    """Resolve bare ``bui-launch`` to an absolute host path when available (#256)."""
+    _validate_no_control_chars(launcher_bin, "launcher binary")
+    if launcher_bin == "bui-launch":
+        found = shutil.which("bui-launch")
+        if found:
+            resolved = str(Path(found).resolve())
+            return _validate_no_control_chars(resolved, "launcher binary")
+    return launcher_bin
+
+
 def _parse_shim_metadata(path: Path) -> ManagedShim | None:
     """Parse compartment and target info from a bui-managed shim script."""
     if not is_bui_shim(path):
@@ -87,7 +109,11 @@ def _parse_shim_metadata(path: Path) -> ManagedShim | None:
     for line in lines:
         if line.startswith(SHIM_MARKER_PREFIX):
             rest = line[len(SHIM_MARKER_PREFIX) :].strip()
-            for part in shlex.split(rest):
+            try:
+                tokens = shlex.split(rest)
+            except ValueError:
+                return None
+            for part in tokens:
                 if "=" in part:
                     k, v = part.split("=", 1)
                     meta[k] = v
@@ -124,12 +150,13 @@ def resolve_target_binary(
     """
     if not binary_spec or not binary_spec.strip():
         raise ShimError("Binary path or name cannot be empty")
+    _validate_no_control_chars(binary_spec, "target binary")
 
     spec = binary_spec.strip()
 
     # 1. Explicit sandbox-local path under /home/sandbox/ (or /root/)
     if spec.startswith("/home/sandbox/") or spec.startswith("/root/"):
-        return spec, Path(spec).name
+        return _validate_no_control_chars(spec, "target binary"), Path(spec).name
 
     # 2. Explicit host path containing a slash
     if "/" in spec:
@@ -137,11 +164,14 @@ def resolve_target_binary(
         if not p.exists():
             raise ShimError(f"Binary not found: {p}")
         resolved = p.resolve()
+        _validate_no_control_chars(str(resolved), "resolved target binary")
         # If the user passed a path inside the compartment's host home dir, map to /home/sandbox/...
         if compartment_home is not None and compartment_home.exists():
             try:
                 rel = resolved.relative_to(compartment_home.resolve())
-                return f"/home/sandbox/{rel}", resolved.name
+                sandbox_target = f"/home/sandbox/{rel}"
+                _validate_no_control_chars(sandbox_target, "sandbox target binary")
+                return sandbox_target, resolved.name
             except ValueError:
                 pass
         if not os.access(resolved, os.X_OK):
@@ -168,13 +198,15 @@ def resolve_target_binary(
             break
 
     if resolved_host is not None:
-        return str(resolved_host), spec
+        return _validate_no_control_chars(str(resolved_host), "resolved target binary"), spec
 
     # 4. Bare command name installed inside the compartment's home directory
     if compartment_home is not None and compartment_home.exists():
         for subdir in (".local/bin", ".deno/bin", ".cargo/bin", ".npm-global/bin", "bin"):
             candidate = compartment_home / subdir / spec
             if candidate.is_file() and os.access(candidate, os.X_OK):
+                resolved_cand = candidate.resolve()
+                _validate_no_control_chars(str(resolved_cand), "resolved target binary")
                 return f"/home/sandbox/{subdir}/{spec}", spec
 
     raise ShimError(f"Executable {spec!r} not found on host PATH or in compartment home")
@@ -187,6 +219,8 @@ def render_shim_script(
     bind_cwd: bool = True,
     extra_binds: list[Path] | None = None,
     extra_env: list[str] | None = None,
+    no_secrets: bool = False,
+    secret_names: list[str] | None = None,
     launcher_bin: str = "bui-launch",
 ) -> str:
     """Render the POSIX ``/bin/sh`` shim wrapper script with strict shell quoting.
@@ -197,12 +231,27 @@ def render_shim_script(
     profile ``bind_cwd: false``). When ``bind_cwd=False``, ``--no-bind-cwd`` is
     passed explicitly.
     """
+    _validate_no_control_chars(compartment, "compartment")
+    _validate_no_control_chars(target_binary, "target binary")
+    _validate_no_control_chars(launcher_bin, "launcher binary")
+    if no_secrets and secret_names:
+        raise ShimError("Cannot combine --no-secrets with --secret")
     parts: list[str] = [shlex.quote(launcher_bin), shlex.quote(compartment)]
     if not bind_cwd:
         parts.append("--no-bind-cwd")
+    if no_secrets:
+        parts.append("--no-secrets")
+    for sec_key in secret_names or []:
+        try:
+            valid_key = validate_secret_key(sec_key)
+        except CompartmentError as e:
+            raise ShimError(str(e)) from e
+        parts.extend(["--secret", shlex.quote(valid_key)])
     for p in extra_binds or []:
-        parts.extend(["--bind", shlex.quote(str(p))])
+        p_str = _validate_no_control_chars(str(p), "extra bind path")
+        parts.extend(["--bind", shlex.quote(p_str)])
     for env_spec in extra_env or []:
+        _validate_no_control_chars(env_spec, "extra env")
         parts.extend(["--bind-env", shlex.quote(env_spec)])
     parts.extend(["--", shlex.quote(target_binary), '"$@"'])
 
@@ -223,6 +272,8 @@ def add_shim(
     bind_cwd: bool = True,
     extra_binds: list[Path] | None = None,
     extra_env: list[str] | None = None,
+    no_secrets: bool = False,
+    secret_names: list[str] | None = None,
     force: bool = False,
     launcher_bin: str = "bui-launch",
     base_dir: Path | None = None,
@@ -236,6 +287,7 @@ def add_shim(
 
     target_bin_dir = bin_dir if bin_dir is not None else BUI_BIN_DIR
     comp_home = None if comp.disposable else comp.get_home_dir(base_dir)
+    resolved_launcher = resolve_launcher_bin(launcher_bin)
 
     target_binary, default_name = resolve_target_binary(
         binary_spec,
@@ -271,7 +323,9 @@ def add_shim(
         bind_cwd=bind_cwd,
         extra_binds=extra_binds,
         extra_env=extra_env,
-        launcher_bin=launcher_bin,
+        no_secrets=no_secrets,
+        secret_names=secret_names,
+        launcher_bin=resolved_launcher,
     )
     # Atomic write + os.replace ensures --force replaces a symlink itself rather than
     # following it and clobbering an unrelated target file.
@@ -285,16 +339,27 @@ def add_shim(
 
     if previous_owner is not None:
         try:
-            old_comp = load_compartment(previous_owner, base_dir=base_dir)
-            if final_name in old_comp.launchers.shims:
-                old_comp.launchers.shims.remove(final_name)
-                save_compartment(old_comp, base_dir=base_dir)
+            def _rm_prev(c) -> None:
+                if final_name in c.launchers.shims:
+                    c.launchers.shims.remove(final_name)
+
+            update_compartment(previous_owner, _rm_prev, base_dir=base_dir)
         except CompartmentError:
             pass
 
-    if final_name not in comp.launchers.shims:
-        comp.launchers.shims.append(final_name)
-        save_compartment(comp, base_dir=base_dir)
+    def _add_shim_meta(c) -> None:
+        if final_name not in c.launchers.shims:
+            c.launchers.shims.append(final_name)
+
+    try:
+        update_compartment(
+            comp.name,
+            _add_shim_meta,
+            base_dir=base_dir,
+            expected_media_id=comp.media_id,
+        )
+    except CompartmentError as e:
+        raise ShimError(str(e)) from e
 
     return ManagedShim(
         name=final_name,
@@ -357,10 +422,11 @@ def remove_shim(
     shim_path.unlink()
 
     try:
-        comp = load_compartment(parsed.compartment, base_dir=base_dir)
-        if shim_name in comp.launchers.shims:
-            comp.launchers.shims.remove(shim_name)
-            save_compartment(comp, base_dir=base_dir)
+        def _rm_shim_meta(c) -> None:
+            if shim_name in c.launchers.shims:
+                c.launchers.shims.remove(shim_name)
+
+        update_compartment(parsed.compartment, _rm_shim_meta, base_dir=base_dir)
     except CompartmentError:
         pass
 

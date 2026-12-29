@@ -62,6 +62,7 @@ class EnvironmentTab(Vertical):
             with Horizontal(id="env-buttons-row"):
                 yield Button("+ Add Variables", id="add-env-btn", variant="success")
                 yield Button("Clear Sandbox Env", id="toggle-clear-btn", variant="error")
+                yield Button("Secrets: All Stored", id="toggle-secrets-delivery-btn", variant="default")
             with VerticalScroll(id="env-grid-scroll"):
                 yield Horizontal(id="env-grid")
 
@@ -92,6 +93,17 @@ class EnvironmentTab(Vertical):
             btn.refresh(layout=True)
         except NoMatches:
             log.debug("Environment button or grid scroll not found")
+        try:
+            sec_btn = self.query_one("#toggle-secrets-delivery-btn", Button)
+            if getattr(self._config.environment, "secrets_delivery", "all") == "explicit":
+                sec_btn.label = "Secrets: Explicit Only"
+                sec_btn.variant = "warning"
+            else:
+                sec_btn.label = "Secrets: All Stored"
+                sec_btn.variant = "default"
+            sec_btn.refresh(layout=True)
+        except NoMatches:
+            pass
 
     def rebuild_grid(self) -> None:
         """Rebuild the responsive column grid from the environment model."""
@@ -191,6 +203,19 @@ class EnvironmentTab(Vertical):
     @on(Button.Pressed, css(ids.TOGGLE_CLEAR_BTN))
     def _on_toggle_clear(self) -> None:
         self.toggle_clear_env()
+
+    @on(Button.Pressed, "#toggle-secrets-delivery-btn")
+    def _on_toggle_secrets_delivery(self) -> None:
+        env_cfg = self._config.environment
+        if getattr(env_cfg, "secrets_delivery", "all") == "explicit":
+            env_cfg.secrets_delivery = "all"
+            msg = "Compartment secrets delivery: all stored secrets"
+        else:
+            env_cfg.secrets_delivery = "explicit"
+            msg = "Compartment secrets delivery: explicit only (--secret KEY)"
+        self._sync_button_state()
+        self.post_message(ConfigChanged())
+        self.post_message(EditorStatus(msg))
 
     @on(Button.Pressed, css(ids.ADD_ENV_BTN))
     def _on_add_env(self) -> None:

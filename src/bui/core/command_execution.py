@@ -69,8 +69,6 @@ class _DesktopSessions:
                 start = getattr(self.pipewire_session, "pid_starttime", None)
                 if isinstance(start, int):
                     pids.append(format_terminate_target(int(pw_pid), start))
-                else:
-                    pids.append(pw_pid)
         return tuple(pids)
 
     def stop_all(self) -> None:
@@ -521,6 +519,7 @@ def execute_sandbox(
     use_pty: bool = True,
     quiet: bool = False,
     secrets_file: str | None = None,
+    secrets_payload: str | None = None,
     secret_keys: list[str] | None = None,
     log_path: Path | None = None,
     compartment_base_dir: Path | None = None,
@@ -598,6 +597,9 @@ def execute_sandbox(
 
         if secrets_file:
             bindings.secrets_file = secrets_file
+            bindings.secrets_keys = list(secret_keys or [])
+        if secrets_payload is not None:
+            bindings.secrets_payload = secrets_payload
             bindings.secrets_keys = list(secret_keys or [])
 
         effective_net_mode = _resolve_effective_net_mode(config)
@@ -774,11 +776,6 @@ def execute_sandbox(
                     continue
                 if expected_start is not None:
                     terminate_verified_pid(term_pid, expected_start)
-                else:
-                    try:
-                        os.kill(term_pid, signal.SIGTERM)
-                    except OSError:
-                        pass
             git_snap = extra_kwargs.get("git_snapshot_path")
             if isinstance(git_snap, str):
                 try:
@@ -869,7 +866,9 @@ def _execute_direct(
 
     try:
         cmd, seccomp_fd = prepare_seccomp_fd(cmd, file_map)
-        cmd, secrets_fd = prepare_secrets_fd(cmd)
+        bindings = getattr(config, "runtime_bindings", None)
+        secrets_payload = getattr(bindings, "secrets_payload", None) if bindings else None
+        cmd, secrets_fd = prepare_secrets_fd(cmd, secrets_payload=secrets_payload)
 
         if secrets_fd is not None:
             if detach:

@@ -83,13 +83,23 @@ def section_to_dict(items: list[tuple[str, str]]) -> dict[str, str]:
     return result
 
 
+def validate_desktop_value(value: str, label: str) -> str:
+    """Reject newlines, carriage returns, NULs, and disallowed control chars in .desktop values (#249)."""
+    if any(ch in ("\n", "\r", "\x00") or (ord(ch) < 0x20 and ch != "\t") or ord(ch) == 0x7F for ch in value):
+        raise DesktopEntryError(
+            f"Invalid {label} {value!r}: control/newline characters are not allowed"
+        )
+    return value
+
+
 def quote_desktop_exec_arg(arg: str) -> str:
-    """Quote an argument according to the Freedesktop Desktop Entry Exec spec (#205)."""
+    """Quote an argument according to the Freedesktop Desktop Entry Exec spec (#205, #249)."""
+    validate_desktop_value(arg, "Exec argument")
     if arg in _FILE_URL_CODES:
         return arg
     # Escape literal '%' as '%%' per Freedesktop Desktop Entry specification.
     escaped_pct = arg.replace("%", "%%")
-    needs_quote = any(c in escaped_pct for c in ' \t\n"\'\\><~|&;$*?#()`')
+    needs_quote = any(c in escaped_pct for c in ' \t"\'\\><~|&;$*?#()`')
     if not needs_quote and escaped_pct:
         return escaped_pct
     escaped = (
@@ -106,10 +116,21 @@ def rewrite_desktop_exec(
     compartment: str,
     *,
     extra_binds: list[Path] | None = None,
+    no_secrets: bool = False,
+    secret_names: list[str] | None = None,
     detach: bool = True,
     launcher_bin: str = "bui-launch",
 ) -> str:
     """Rewrite a ``.desktop`` ``Exec=`` line to run via ``bui-launch``."""
+    validate_desktop_value(original_exec, "Exec line")
+    validate_desktop_value(compartment, "compartment")
+    validate_desktop_value(launcher_bin, "launcher binary")
+    if no_secrets and secret_names:
+        raise DesktopEntryError("Cannot combine no_secrets with secret_names")
+    for bind_path in extra_binds or []:
+        validate_desktop_value(str(bind_path), "extra bind path")
+    for sec_key in secret_names or []:
+        validate_desktop_value(sec_key, "secret key")
     try:
         tokens = shlex.split(original_exec)
     except ValueError as e:
@@ -134,6 +155,10 @@ def rewrite_desktop_exec(
     wrapped: list[str] = [launcher_bin, compartment]
     if detach:
         wrapped.append("--detach")
+    if no_secrets:
+        wrapped.append("--no-secrets")
+    for sec_key in secret_names or []:
+        wrapped.extend(["--secret", sec_key])
     for bind_path in extra_binds or []:
         wrapped.extend(["--bind", str(bind_path)])
     wrapped.append("--")

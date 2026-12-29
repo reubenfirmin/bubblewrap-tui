@@ -11,6 +11,7 @@ import shlex
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -188,6 +189,7 @@ def execute_with_pasta(
     effective_nf = nf
     dynamic_host_lan_cidrs: list[str] = []
 
+    from bui.core.model.network_filter import FilterMode
     from bui.core.net.utils import (
         discover_host_and_lan_cidrs_with_status,
         merge_dynamic_host_lan_cidrs,
@@ -209,6 +211,17 @@ def execute_with_pasta(
                 ip_filter=replace(nf.ip_filter, cidrs=merged_cidrs),
             )
             dynamic_host_lan_cidrs = added_dyn
+    elif nf.is_filter_mode() and (
+        nf.hostname_filter.mode == FilterMode.WHITELIST
+        or net_control_socket is not None
+    ):
+        # Discover host IPs & global IPv6/VPN LAN subnets to block DNS rebinding
+        # into BUI_DNS_ALLOW in hostname-whitelist mode (#250).
+        discovered, disc_warnings = discover_host_and_lan_cidrs_with_status()
+        for warn in disc_warnings:
+            print(f"Warning: {warn}", file=sys.stderr)
+            discovery_warning_lines.append(f"[bui] Warning: {warn}")
+        dynamic_host_lan_cidrs = list(discovered)
 
     iptables_path, ip6tables_path, is_multicall = validate_filtering_requirements(effective_nf)
 
@@ -229,6 +242,34 @@ def execute_with_pasta(
     tmp_path = Path(tmp_dir)
     seccomp_filter_path = file_map.get("/seccomp.bpf") if file_map else None
 
+    secrets_handoff_proc = None
+    secrets_handoff_socket: Path | None = None
+    bindings = getattr(config, "runtime_bindings", None)
+    secrets_payload = getattr(bindings, "secrets_payload", None) if bindings else None
+
+    def _stop_secrets_handoff() -> None:
+        if secrets_handoff_proc is not None:
+            if secrets_handoff_proc.poll() is None:
+                try:
+                    secrets_handoff_proc.terminate()
+                    secrets_handoff_proc.wait(timeout=1.0)
+                except (OSError, subprocess.SubprocessError):
+                    try:
+                        secrets_handoff_proc.kill()
+                        secrets_handoff_proc.wait(timeout=1.0)
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+            else:
+                try:
+                    secrets_handoff_proc.wait(timeout=0.1)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+        if secrets_handoff_socket is not None:
+            try:
+                secrets_handoff_socket.unlink(missing_ok=True)
+            except OSError:
+                pass
+
     use_auto_expose = pasta_supports_scoped_auto()
     try:
         busy_expose_specs = _check_port_availability(
@@ -247,11 +288,26 @@ def execute_with_pasta(
     ]
 
     try:
+        if secrets_payload is not None:
+            from bui.core.compartments.secrets import create_secrets_memfd
+            from bui.core.net.secrets_handoff import spawn_secrets_handoff_server
+
+            secrets_handoff_socket = tmp_path / "secrets.sock"
+            memfd = create_secrets_memfd(secrets_payload)
+            try:
+                secrets_handoff_proc = spawn_secrets_handoff_server(secrets_handoff_socket, memfd)
+            finally:
+                try:
+                    os.close(memfd)
+                except OSError:
+                    pass
         wrapper_kwargs: dict[str, Any] = {
             "seccomp_filter_path": seccomp_filter_path,
             "dns_forwarding": dns_forwarding,
             "active_expose_ports": active_expose_ports,
         }
+        if secrets_handoff_socket is not None:
+            wrapper_kwargs["secrets_handoff_socket"] = secrets_handoff_socket
         if net_control_socket is not None:
             wrapper_kwargs["control_socket_path"] = net_control_socket
         if dynamic_host_lan_cidrs:
@@ -261,6 +317,7 @@ def execute_with_pasta(
             **wrapper_kwargs,
         )
     except HostnameResolutionError as e:
+        _stop_secrets_handoff()
         shutil.rmtree(tmp_dir, ignore_errors=True)
         print("=" * 60, file=sys.stderr)
         print("Error: Hostname resolution failed", file=sys.stderr)
@@ -271,44 +328,62 @@ def execute_with_pasta(
         print("Check your spelling and network connectivity.", file=sys.stderr)
         print("=" * 60, file=sys.stderr)
         sys.exit(1)
+    except BaseException:
+        _stop_secrets_handoff()
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
 
-    bwrap_cmd = prepare_bwrap_command(bwrap_cmd, tmp_dir)
-    if not quiet and not detach:
-        from bui.core.commandoutput import print_execution_header
+    try:
+        bwrap_cmd = prepare_bwrap_command(bwrap_cmd, tmp_dir)
+        if not quiet and not detach:
+            from bui.core.commandoutput import print_execution_header
 
-        hdr_kwargs: dict[str, Any] = {
-            "network_filter": nf,
-            "sandbox_name": sandbox_name,
-            "overlay_dirs": overlay_dirs,
-            "dns_forwarding": dns_forwarding,
-        }
-        if scope_unit and resource_limits:
-            hdr_kwargs["resource_limits"] = resource_limits
-        if secret_keys:
-            hdr_kwargs["secret_keys"] = secret_keys
-        if compact_header:
-            hdr_kwargs["compact"] = True
-        print_execution_header(bwrap_cmd, **hdr_kwargs)
+            hdr_kwargs: dict[str, Any] = {
+                "network_filter": nf,
+                "sandbox_name": sandbox_name,
+                "overlay_dirs": overlay_dirs,
+                "dns_forwarding": dns_forwarding,
+            }
+            if scope_unit and resource_limits:
+                hdr_kwargs["resource_limits"] = resource_limits
+            if secret_keys:
+                hdr_kwargs["secret_keys"] = secret_keys
+            if compact_header:
+                hdr_kwargs["compact"] = True
+            print_execution_header(bwrap_cmd, **hdr_kwargs)
 
-    # Use /bin/sh to execute wrapper.sh so SELinux contexts allow execution under pasta.
-    pasta_args = generate_pasta_args(
-        nf,
-        dns_forwarding=dns_forwarding,
-        ipv4_only=(ip6tables_path is None),
-        auto_expose=use_auto_expose,
-        skip_expose_specs=busy_expose_specs,
-    )
-    full_cmd = _wrap_scope_if_needed(
-        pasta_args + ["--", "/bin/sh", str(wrapper_script_path)],
-        scope_unit,
-        resource_limits,
-        delegate=True,
-    )
+        # Use /bin/sh to execute wrapper.sh so SELinux contexts allow execution under pasta.
+        pasta_args = generate_pasta_args(
+            nf,
+            dns_forwarding=dns_forwarding,
+            ipv4_only=(ip6tables_path is None),
+            auto_expose=use_auto_expose,
+            skip_expose_specs=busy_expose_specs,
+        )
+        full_cmd = _wrap_scope_if_needed(
+            pasta_args + ["--", "/bin/sh", str(wrapper_script_path)],
+            scope_unit,
+            resource_limits,
+            delegate=True,
+        )
+    except BaseException:
+        _stop_secrets_handoff()
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
 
     sys.stdout.flush()
     sys.stderr.flush()
     if detach:
+        from bui.core.runtime.detach_holder import format_terminate_target
+        from bui.core.runtime.registry import read_pid_starttime
+
         effective_log_details = list(log_details or ()) + discovery_warning_lines
+        handoff_term: tuple[str, ...] = ()
+        if secrets_handoff_proc is not None:
+            st = read_pid_starttime(secrets_handoff_proc.pid)
+            if st is not None:
+                handoff_term = (format_terminate_target(secrets_handoff_proc.pid, st),)
+        effective_terminate = tuple(terminate_pids) + handoff_term
         return _run_pasta_detached(
             full_cmd,
             tmp_dir=tmp_dir,
@@ -320,7 +395,7 @@ def execute_with_pasta(
             log_details=effective_log_details,
             crash_check_seconds=crash_check_seconds,
             cleanup_paths=cleanup_paths,
-            terminate_pids=terminate_pids,
+            terminate_pids=effective_terminate,
             git_snapshot_path=git_snapshot_path,
             on_cleanup_handoff=on_cleanup_handoff,
         )
@@ -336,6 +411,7 @@ def execute_with_pasta(
         # PTY mode avoids terminal corruption when bwrap --new-session gets SIGINT (#369)
         return _run_with_pty(full_cmd, **run_kwargs)
     finally:
+        _stop_secrets_handoff()
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
@@ -374,19 +450,29 @@ def _prepare_audit_child_cmd(
     dns_proxy_setup: str = "",
     restore_umask: int | None = None,
     restore_fsize_soft: int | None = None,
+    secrets_handoff_socket: Path | None = None,
 ) -> tuple[list[str], list[str]]:
     """Build audit-mode bwrap command and wrapper script for baseline firewall, DNS proxy, FDs & limits.
 
     Returns ``(display_bwrap_cmd, audit_child_cmd)``.
     """
-    from bui.core.compartments.secrets import SANDBOX_SECRETS_PATH
+    from bui.core.compartments.secrets import (
+        SANDBOX_SECRETS_MEMFD_SENTINEL,
+        SANDBOX_SECRETS_PATH,
+    )
 
     seccomp_filter_path = file_map.get("/seccomp.bpf") if file_map else None
     host_secrets_path: str | None = None
+    use_memfd_handoff = False
     sep = cmd.index("--") if "--" in cmd else len(cmd)
     for i in range(sep - 2):
         if cmd[i] == "--ro-bind" and cmd[i + 2] == SANDBOX_SECRETS_PATH:
-            host_secrets_path = cmd[i + 1]
+            if cmd[i + 1] == SANDBOX_SECRETS_MEMFD_SENTINEL:
+                if secrets_handoff_socket is None:
+                    raise ValueError("Missing secrets handoff socket for memfd secrets sentinel")
+                use_memfd_handoff = True
+            else:
+                host_secrets_path = cmd[i + 1]
             cmd = [
                 *cmd[:i],
                 "--perms",
@@ -403,6 +489,7 @@ def _prepare_audit_child_cmd(
         and not dns_proxy_setup
         and not seccomp_filter_path
         and not host_secrets_path
+        and not use_memfd_handoff
         and restore_umask is None
         and restore_fsize_soft is None
     ):
@@ -433,7 +520,22 @@ def _prepare_audit_child_cmd(
         else:
             blocks = max(1, (restore_fsize_soft + 511) // 512)
             fd_lines.append(f"ulimit -S -f {blocks} 2>/dev/null || true")
-    fd_lines.append(f"exec {shlex.join(wrapped_bwrap)}")
+    if use_memfd_handoff and secrets_handoff_socket is not None:
+        from bui.core.net.secrets_handoff import SECRETS_HANDOFF_SCRIPT
+
+        exec_target = [
+            sys.executable,
+            "-I",
+            str(SECRETS_HANDOFF_SCRIPT),
+            "--recv-exec",
+            str(secrets_handoff_socket),
+            "9",
+            "--",
+            *wrapped_bwrap,
+        ]
+        fd_lines.append(f"exec {shlex.join(exec_target)}")
+    else:
+        fd_lines.append(f"exec {shlex.join(wrapped_bwrap)}")
     wrapper_path = tmp_path / "audit-wrapper.sh"
     write_file_atomic(wrapper_path, "\n".join(fd_lines) + "\n", 0o700)
     return cmd, ["/bin/sh", str(wrapper_path)]
@@ -464,6 +566,71 @@ def _build_audit_baseline_filter(
         dns_server=dns_server,
         allow_loopback=allow_loopback,
     )
+
+
+def _validate_custom_pcap_path(pcap_path: Path) -> None:
+    """Validate and enforce owner-only mode 0600 on custom audit capture paths before recording (#254)."""
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        fd = os.open(str(pcap_path), flags)
+    except FileNotFoundError:
+        return
+    except OSError as e:
+        if e.errno == errno.ELOOP:
+            raise ValueError(f"Refusing symlink audit capture path: {pcap_path}") from e
+        raise ValueError(f"Cannot safely open audit capture path {pcap_path}: {e}") from e
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Refusing non-regular audit capture path: {pcap_path}")
+        if stat.S_IMODE(st.st_mode) & 0o077:
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError as e:
+                raise ValueError(
+                    f"Cannot restrict existing audit capture path {pcap_path} to mode 0600: {e}"
+                ) from e
+            after = os.fstat(fd)
+            if stat.S_IMODE(after.st_mode) & 0o077:
+                raise ValueError(
+                    f"Refusing audit capture path {pcap_path} with group/other permissions "
+                    f"({oct(stat.S_IMODE(after.st_mode))})"
+                )
+    finally:
+        os.close(fd)
+
+
+def _harden_pcap_permissions(pcap_path: Path) -> bool:
+    """Enforce and verify mode 0600 on a regular non-symlink capture file (#254)."""
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        fd = os.open(str(pcap_path), flags)
+    except OSError:
+        return False
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        if stat.S_IMODE(st.st_mode) & 0o077:
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                return False
+            if stat.S_IMODE(os.fstat(fd).st_mode) & 0o077:
+                return False
+        return True
+    finally:
+        os.close(fd)
 
 
 def execute_with_audit(
@@ -503,6 +670,8 @@ def execute_with_audit(
     from bui.core.net.iptables import generate_init_script
 
     nf = config.network_filter
+    if nf.audit.pcap_path is not None:
+        _validate_custom_pcap_path(nf.audit.pcap_path)
     custom_dns = (nf.dns_server or "").strip()
     audit_warnings: list[str] = []
     audit_fw = _build_audit_baseline_filter(
@@ -540,58 +709,131 @@ def execute_with_audit(
     orig_fsize_soft, _orig_fsize_hard = resource.getrlimit(resource.RLIMIT_FSIZE)
     audit_preexec = _make_audit_pasta_preexec(effective_max_pcap_bytes)
 
-    enable_dns_proxy = bool(custom_dns) or (dns_forwarding is not None)
-    dns_files = _setup_dns_proxy_files(
-        audit_fw,
-        tmp_path,
-        enable_dns_proxy=enable_dns_proxy,
-        iptables_path=iptables_path,
-        ip6tables_path=ip6tables_path,
-        is_multicall=is_multicall,
-        dns_forwarding=dns_forwarding,
-        control_socket_path=None,
+    _audit_helper_names = (
+        "audit-wrapper.sh",
+        "resolv.conf",
+        "dns_config.json",
+        "dns_config.json.ready",
+        "dns_rules.json",
+        "dns_proxy.pid",
+        "dns_log.jsonl",
+        "secrets.sock",
     )
 
-    iptables_script = generate_init_script(
-        audit_fw,
-        iptables_path,
-        ip6tables_path,
-        is_multicall,
-        dns_forwarding,
-        force_dns_proxy=enable_dns_proxy,
-    )
+    audit_handoff_proc = None
+    audit_handoff_sock: Path | None = None
+    audit_bindings = getattr(config, "runtime_bindings", None)
+    audit_secrets_payload = getattr(audit_bindings, "secrets_payload", None) if audit_bindings else None
 
-    cmd = prepare_bwrap_command(build_command_fn(config, file_map), tmp_dir)
-    _validate_bwrap_isolation(cmd)
-    cmd, audit_child_cmd = _prepare_audit_child_cmd(
-        cmd,
-        file_map,
-        tmp_path,
-        iptables_script=iptables_script,
-        dns_proxy_setup=dns_files.setup_commands,
-        restore_umask=orig_umask,
-        restore_fsize_soft=orig_fsize_soft,
-    )
+    def _stop_audit_handoff() -> None:
+        if audit_handoff_proc is not None:
+            if audit_handoff_proc.poll() is None:
+                try:
+                    audit_handoff_proc.terminate()
+                    audit_handoff_proc.wait(timeout=1.0)
+                except (OSError, subprocess.SubprocessError):
+                    try:
+                        audit_handoff_proc.kill()
+                        audit_handoff_proc.wait(timeout=1.0)
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+            else:
+                try:
+                    audit_handoff_proc.wait(timeout=0.1)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+        if audit_handoff_sock is not None:
+            try:
+                audit_handoff_sock.unlink(missing_ok=True)
+            except OSError:
+                pass
 
-    if not quiet and not detach:
-        from bui.core.commandoutput import print_audit_header
+    def _cleanup_audit_setup_helpers() -> None:
+        _stop_audit_handoff()
+        try:
+            in_tmp = pcap_path.resolve().is_relative_to(tmp_path.resolve())
+        except OSError:
+            in_tmp = True
+        if in_tmp and pcap_path.exists():
+            for name in _audit_helper_names:
+                try:
+                    (tmp_path / name).unlink(missing_ok=True)
+                except OSError:
+                    pass
+        else:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
-        audit_hdr_kw: dict[str, Any] = {
-            "pcap_path": pcap_path,
-            "sandbox_name": sandbox_name,
-            "overlay_dirs": overlay_dirs,
-            "max_pcap_bytes": effective_max_pcap_bytes,
-        }
-        if compact_header:
-            audit_hdr_kw["compact"] = True
-        print_audit_header(cmd, **audit_hdr_kw)
+    try:
+        if audit_secrets_payload is not None:
+            from bui.core.compartments.secrets import create_secrets_memfd
+            from bui.core.net.secrets_handoff import spawn_secrets_handoff_server
 
-    pasta_args = generate_pasta_args(nf, pcap_path, dns_forwarding)
-    full_cmd = _wrap_scope_if_needed(
-        pasta_args + ["--"] + audit_child_cmd,
-        scope_unit,
-        resource_limits,
-    )
+            audit_handoff_sock = tmp_path / "secrets.sock"
+            memfd = create_secrets_memfd(audit_secrets_payload)
+            try:
+                audit_handoff_proc = spawn_secrets_handoff_server(audit_handoff_sock, memfd)
+            finally:
+                try:
+                    os.close(memfd)
+                except OSError:
+                    pass
+
+        enable_dns_proxy = bool(custom_dns) or (dns_forwarding is not None)
+        dns_files = _setup_dns_proxy_files(
+            audit_fw,
+            tmp_path,
+            enable_dns_proxy=enable_dns_proxy,
+            iptables_path=iptables_path,
+            ip6tables_path=ip6tables_path,
+            is_multicall=is_multicall,
+            dns_forwarding=dns_forwarding,
+            control_socket_path=None,
+        )
+
+        iptables_script = generate_init_script(
+            audit_fw,
+            iptables_path,
+            ip6tables_path,
+            is_multicall,
+            dns_forwarding,
+            force_dns_proxy=enable_dns_proxy,
+        )
+
+        cmd = prepare_bwrap_command(build_command_fn(config, file_map), tmp_dir)
+        _validate_bwrap_isolation(cmd)
+        cmd, audit_child_cmd = _prepare_audit_child_cmd(
+            cmd,
+            file_map,
+            tmp_path,
+            iptables_script=iptables_script,
+            dns_proxy_setup=dns_files.setup_commands,
+            restore_umask=orig_umask,
+            restore_fsize_soft=orig_fsize_soft,
+            secrets_handoff_socket=audit_handoff_sock,
+        )
+
+        if not quiet and not detach:
+            from bui.core.commandoutput import print_audit_header
+
+            audit_hdr_kw: dict[str, Any] = {
+                "pcap_path": pcap_path,
+                "sandbox_name": sandbox_name,
+                "overlay_dirs": overlay_dirs,
+                "max_pcap_bytes": effective_max_pcap_bytes,
+            }
+            if compact_header:
+                audit_hdr_kw["compact"] = True
+            print_audit_header(cmd, **audit_hdr_kw)
+
+        pasta_args = generate_pasta_args(nf, pcap_path, dns_forwarding)
+        full_cmd = _wrap_scope_if_needed(
+            pasta_args + ["--"] + audit_child_cmd,
+            scope_unit,
+            resource_limits,
+        )
+    except BaseException:
+        _cleanup_audit_setup_helpers()
+        raise
 
     if detach:
         effective_log_details = list(log_details or ()) + discovery_warning_lines
@@ -609,23 +851,22 @@ def execute_with_audit(
             pcap_in_tmp = pcap_path.resolve().is_relative_to(tmp_path.resolve())
         except OSError:
             pcap_in_tmp = True
+        helper_cleanups = tuple(str(tmp_path / name) for name in _audit_helper_names)
         if pcap_in_tmp:
-            helper_cleanups = tuple(
-                str(tmp_path / name)
-                for name in (
-                    "audit-wrapper.sh",
-                    "resolv.conf",
-                    "dns_config.json",
-                    "dns_rules.json",
-                    "dns_proxy.pid",
-                    "dns_log.jsonl",
-                )
-            )
             detached_tmp_dir: str | None = None
             detached_cleanup = (*cleanup_paths, *helper_cleanups)
         else:
             detached_tmp_dir = tmp_dir
-            detached_cleanup = cleanup_paths
+            detached_cleanup = (*cleanup_paths, *helper_cleanups)
+        from bui.core.runtime.detach_holder import format_terminate_target
+        from bui.core.runtime.registry import read_pid_starttime
+
+        audit_handoff_term: tuple[str, ...] = ()
+        if audit_handoff_proc is not None:
+            st = read_pid_starttime(audit_handoff_proc.pid)
+            if st is not None:
+                audit_handoff_term = (format_terminate_target(audit_handoff_proc.pid, st),)
+        effective_terminate = tuple(terminate_pids) + audit_handoff_term
         return _run_pasta_detached(
             full_cmd,
             tmp_dir=detached_tmp_dir,
@@ -636,66 +877,69 @@ def execute_with_audit(
             log_details=effective_log_details,
             crash_check_seconds=crash_check_seconds,
             cleanup_paths=detached_cleanup,
-            terminate_pids=terminate_pids,
+            terminate_pids=effective_terminate,
             git_snapshot_path=git_snapshot_path,
             on_cleanup_handoff=on_cleanup_handoff,
             preexec_fn=audit_preexec,
         )
 
     try:
-        if on_spawn is not None and hasattr(subprocess, "Popen"):
-            popen_kw = {"preexec_fn": audit_preexec} if _supports_preexec_fn(subprocess.Popen) else {}
-            proc = subprocess.Popen(full_cmd, **popen_kw)
-            try:
+        try:
+            if on_spawn is not None and hasattr(subprocess, "Popen"):
+                popen_kw = {"preexec_fn": audit_preexec} if _supports_preexec_fn(subprocess.Popen) else {}
+                proc = subprocess.Popen(full_cmd, **popen_kw)
                 try:
-                    on_spawn(proc.pid)
-                except BaseException:
                     try:
-                        proc.terminate()
-                        proc.wait(timeout=1.5)
-                    except (OSError, subprocess.SubprocessError):
+                        on_spawn(proc.pid)
+                    except BaseException:
                         try:
-                            proc.kill()
+                            proc.terminate()
                             proc.wait(timeout=1.5)
                         except (OSError, subprocess.SubprocessError):
-                            pass
-                    raise
-                exit_code = proc.wait()
-            except KeyboardInterrupt:
-                print("\nInterrupted by user")
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=2.0)
-                except (OSError, subprocess.SubprocessError):
-                    pass
-                exit_code = 130
-        else:
-            run_kw = {"preexec_fn": audit_preexec} if _supports_preexec_fn(subprocess.run) else {}
-            result = subprocess.run(full_cmd, **run_kw)
-            exit_code = result.returncode
-    except KeyboardInterrupt:
-        print("\nInterrupted by user")
-        exit_code = 130
-    except FileNotFoundError as e:
-        print(f"Error: Command not found: {e}", file=sys.stderr)
-        exit_code = 127
-    except OSError as e:
-        print(f"Error: Failed to run command: {e}", file=sys.stderr)
-        exit_code = 1
-
-    # Always clean up temporary helper scripts/configs (audit-wrapper.sh, resolv.conf, dns_config.json) (#204)
-    for helper_name in ("audit-wrapper.sh", "resolv.conf", "dns_config.json"):
-        try:
-            (tmp_path / helper_name).unlink(missing_ok=True)
-        except OSError:
-            pass
+                            try:
+                                proc.kill()
+                                proc.wait(timeout=1.5)
+                            except (OSError, subprocess.SubprocessError):
+                                pass
+                        raise
+                    exit_code = proc.wait()
+                except KeyboardInterrupt:
+                    print("\nInterrupted by user")
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=2.0)
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+                    exit_code = 130
+            else:
+                run_kw = {"preexec_fn": audit_preexec} if _supports_preexec_fn(subprocess.run) else {}
+                result = subprocess.run(full_cmd, **run_kw)
+                exit_code = result.returncode
+        except KeyboardInterrupt:
+            print("\nInterrupted by user")
+            exit_code = 130
+        except FileNotFoundError as e:
+            print(f"Error: Command not found: {e}", file=sys.stderr)
+            exit_code = 127
+        except OSError as e:
+            print(f"Error: Failed to run command: {e}", file=sys.stderr)
+            exit_code = 1
+    finally:
+        _stop_audit_handoff()
+        # Always clean up temporary helper scripts/configs (including secrets.sock & dns ready, #204, #232, #236)
+        for helper_name in _audit_helper_names:
+            try:
+                (tmp_path / helper_name).unlink(missing_ok=True)
+            except OSError:
+                pass
+        if not pcap_path.exists():
+            try:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+            except OSError:
+                pass
 
     if pcap_path.exists():
-        try:
-            if pcap_path.resolve().is_relative_to(tmp_path.resolve()):
-                os.chmod(pcap_path, 0o600)
-        except OSError:
-            pass
+        is_safe_pcap = _harden_pcap_permissions(pcap_path)
         trusted_dns_ips: set[str] = set()
         if enable_dns_proxy:
             trusted_dns_ips.update(("127.0.0.1", "::1"))
@@ -704,15 +948,21 @@ def execute_with_audit(
         if dns_forwarding is not None:
             for addr, _upstream in dns_forwarding.servers:
                 trusted_dns_ips.add(addr)
-        try:
-            audit_result = parse_pcap(
-                pcap_path,
-                trusted_dns_ips=frozenset(trusted_dns_ips),
-                max_pcap_bytes=effective_max_pcap_bytes,
+        if is_safe_pcap:
+            try:
+                audit_result = parse_pcap(
+                    pcap_path,
+                    trusted_dns_ips=frozenset(trusted_dns_ips),
+                    max_pcap_bytes=effective_max_pcap_bytes,
+                )
+                print_audit_summary(audit_result, pcap_path)
+            except Exception as e:
+                print(f"\nWarning: Failed to parse pcap: {e}", file=sys.stderr)
+        else:
+            print(
+                f"\nWarning: Refusing to parse unsafe/non-regular capture path: {pcap_path}",
+                file=sys.stderr,
             )
-            print_audit_summary(audit_result, pcap_path)
-        except Exception as e:
-            print(f"\nWarning: Failed to parse pcap: {e}", file=sys.stderr)
         # If pcap was written outside tmp_dir, remove the now-empty temp dir too
         try:
             if not pcap_path.resolve().is_relative_to(tmp_path.resolve()):

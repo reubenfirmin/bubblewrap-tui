@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shlex
 import shutil
 import subprocess
 import sys
@@ -147,13 +148,15 @@ class TestDesktopGenerationValidationAndCleanup:
         assert main["DBusActivatable"] == "false"
         assert "TryExec" not in main
         assert main["X-Bui-Compartment"] == "untrusted-web"
-        assert main["Exec"].startswith("bui-launch untrusted-web --detach -- /usr/bin/google-chrome-stable")
+        assert "untrusted-web --detach -- /usr/bin/google-chrome-stable" in main["Exec"]
+        assert shlex.split(main["Exec"])[0].endswith("bui-launch")
         assert main["Exec"].endswith("%U")
 
         # Action section must ALSO be rewritten through bui-launch
         action_sec = next(items for name, items in sections if name == "Desktop Action new-private-window")
         action_dict = dict(action_sec)
-        assert action_dict["Exec"].startswith("bui-launch untrusted-web --detach -- /usr/bin/google-chrome-stable --incognito")
+        assert "untrusted-web --detach -- /usr/bin/google-chrome-stable --incognito" in action_dict["Exec"]
+        assert shlex.split(action_dict["Exec"])[0].endswith("bui-launch")
 
         # Tracked on compartment metadata
         comp = load_compartment("untrusted-web", base_dir=comp_root)

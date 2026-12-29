@@ -9,6 +9,7 @@ import pty
 import select
 import shlex
 import signal
+import stat
 import subprocess
 import sys
 import termios
@@ -41,22 +42,34 @@ def prepare_seccomp_fd(cmd: list[str], file_map: dict[str, str] | None) -> tuple
     return new_cmd, fd
 
 
-def prepare_secrets_fd(cmd: list[str]) -> tuple[list[str], int | None]:
-    """Upgrade ``--ro-bind <host> /run/bui-secrets.env`` to one-shot ``--perms 0600 --file FD``.
+def prepare_secrets_fd(
+    cmd: list[str],
+    *,
+    secrets_payload: str | None = None,
+) -> tuple[list[str], int | None]:
+    """Upgrade ``--ro-bind <host|sentinel> /run/bui-secrets.env`` to ``--perms 0600 --file FD``.
 
-    Copying secrets via ``--file`` places them in a private regular file inside
-    the sandbox's tmpfs so the launcher wrapper can ``rm -f`` it immediately
-    after sourcing, leaving zero secrets file on disk for the lifetime of the
-    sandbox.
+    When ``secrets_payload`` is provided (or the memfd sentinel is used), writes
+    into an anonymous in-memory descriptor (``memfd``) so decrypted secrets never
+    touch persistent disk (#236).
     """
-    from bui.core.compartments.secrets import SANDBOX_SECRETS_PATH
+    from bui.core.compartments.secrets import (
+        SANDBOX_SECRETS_MEMFD_SENTINEL,
+        SANDBOX_SECRETS_PATH,
+        create_secrets_memfd,
+    )
 
     sep = cmd.index("--") if "--" in cmd else len(cmd)
     for i in range(sep - 2):
         if cmd[i] == "--ro-bind" and cmd[i + 2] == SANDBOX_SECRETS_PATH:
             host_path = cmd[i + 1]
-            fd = os.open(host_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-            os.set_inheritable(fd, True)
+            if host_path == SANDBOX_SECRETS_MEMFD_SENTINEL or secrets_payload is not None:
+                if secrets_payload is None:
+                    raise ValueError("Missing in-memory secrets payload for memfd sentinel")
+                fd = create_secrets_memfd(secrets_payload)
+            else:
+                fd = os.open(host_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                os.set_inheritable(fd, True)
             new_cmd = [
                 *cmd[:i],
                 "--perms",
@@ -123,6 +136,46 @@ def _get_descendants(pid: int) -> list[int]:
     descendants = [p for p in all_pids if p != pid]
     descendants.reverse()
     return descendants
+
+
+def _snapshot_descendants(pid: int) -> list[tuple[int, int]]:
+    """Capture ``(desc_pid, starttime)`` pairs in deepest-first order, verifying membership + identity together (#259).
+
+    Re-checks descendant tree membership and starttime stability AFTER sampling
+    each PID's starttime so a PID that exits and is recycled by an unrelated host
+    process between initial enumeration and starttime read is never admitted.
+    """
+    from bui.core.runtime.registry import read_pid_starttime
+
+    initial = _get_descendants(pid)
+    if not initial:
+        return []
+    candidates: list[tuple[int, int]] = []
+    for desc_pid in initial:
+        st = read_pid_starttime(desc_pid)
+        if st is not None:
+            candidates.append((desc_pid, st))
+    if not candidates:
+        return []
+    confirmed_members = set(_get_descendants(pid))
+    out: list[tuple[int, int]] = []
+    for desc_pid, st in candidates:
+        if desc_pid not in confirmed_members:
+            continue
+        if read_pid_starttime(desc_pid) == st:
+            out.append((desc_pid, st))
+    return out
+
+
+def _signal_tracked_descendants(tracked: list[tuple[int, int]], sig: int) -> None:
+    """Signal tracked ``(pid, starttime)`` descendants safely via ``signal_verified_pid`` (#259)."""
+    from bui.core.runtime.lifecycle import signal_verified_pid
+
+    for desc_pid, expected_start in tracked:
+        try:
+            signal_verified_pid(desc_pid, expected_start, sig)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
 
 
 def _write_stdout_bytes(data: bytes) -> None:
@@ -219,12 +272,8 @@ def _run_with_pty(
             _drain_pty(fd)
             return 0
 
-        descendants = _get_descendants(pid)
-        for desc_pid in descendants:
-            try:
-                os.kill(desc_pid, signal.SIGTERM)
-            except (ProcessLookupError, PermissionError):
-                pass
+        tracked = _snapshot_descendants(pid)
+        _signal_tracked_descendants(tracked, signal.SIGTERM)
         try:
             os.killpg(pid, signal.SIGTERM)
         except (ProcessLookupError, PermissionError):
@@ -242,11 +291,13 @@ def _run_with_pty(
                 _drain_pty(fd)
                 return 0
 
-        for desc_pid in descendants:
-            try:
-                os.kill(desc_pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass
+        # Refresh to catch children forked during the grace period while preserving original starttimes (#259)
+        seen_tracked = {p for p, _ in tracked}
+        for new_p, new_st in _snapshot_descendants(pid):
+            if new_p not in seen_tracked:
+                tracked.insert(0, (new_p, new_st))
+                seen_tracked.add(new_p)
+        _signal_tracked_descendants(tracked, signal.SIGKILL)
         try:
             os.killpg(pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
@@ -375,12 +426,8 @@ def _run_without_pty(
                 pass
 
     def _reap_proc() -> None:
-        descendants = _get_descendants(proc.pid)
-        for desc_pid in descendants:
-            try:
-                os.kill(desc_pid, signal.SIGTERM)
-            except (ProcessLookupError, PermissionError):
-                pass
+        tracked = _snapshot_descendants(proc.pid)
+        _signal_tracked_descendants(tracked, signal.SIGTERM)
         try:
             proc.terminate()
         except OSError:
@@ -388,11 +435,12 @@ def _run_without_pty(
         try:
             proc.wait(timeout=2)
         except subprocess.TimeoutExpired:
-            for desc_pid in descendants:
-                try:
-                    os.kill(desc_pid, signal.SIGKILL)
-                except (ProcessLookupError, PermissionError):
-                    pass
+            seen_tracked = {p for p, _ in tracked}
+            for new_p, new_st in _snapshot_descendants(proc.pid):
+                if new_p not in seen_tracked:
+                    tracked.insert(0, (new_p, new_st))
+                    seen_tracked.add(new_p)
+            _signal_tracked_descendants(tracked, signal.SIGKILL)
             try:
                 proc.kill()
             except OSError:
@@ -417,9 +465,10 @@ MAX_LAUNCH_LOG_BYTES = 1024 * 1024  # 1 MiB cap per compartment launch.log
 
 
 def _read_bounded_tail_bytes(path: Path, max_bytes: int) -> bytes:
-    """Read at most the trailing ``max_bytes`` bytes from ``path`` via seek (never full-file read)."""
-    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
-    rfd = os.open(str(path), os.O_RDONLY | o_nofollow)
+    """Read at most the trailing ``max_bytes`` bytes from ``path`` via seek (dir_fd-anchored, #233)."""
+    from bui.core.runtime.detach_holder import open_safe_log_fd
+
+    rfd = open_safe_log_fd(path, os.O_RDONLY, create_dir=False)
     try:
         size = os.fstat(rfd).st_size
         start = max(0, size - max_bytes)
@@ -439,19 +488,17 @@ def _read_bounded_tail_bytes(path: Path, max_bytes: int) -> bytes:
 
 
 def _open_log_lock(log_path: Path) -> int | None:
-    """Open and exclusively lock the companion ``.<log>.lock`` file used by ``_BoundedLogRelay``."""
-    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    """Open and exclusively lock the companion ``.<log>.lock`` file safely via ``dir_fd`` (#233)."""
+    from bui.core.runtime.detach_holder import open_safe_log_fd
+
     lock_path = log_path.parent / f".{log_path.name}.lock"
     try:
-        log_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        if lock_path.is_symlink():
-            return None
-        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | o_nofollow, 0o600)
+        fd = open_safe_log_fd(lock_path, os.O_CREAT | os.O_RDWR, create_dir=True, mode=0o600)
         try:
-            os.fchmod(fd, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
         except OSError:
-            pass
-        fcntl.flock(fd, fcntl.LOCK_EX)
+            os.close(fd)
+            return None
         return fd
     except OSError:
         return None
@@ -497,11 +544,10 @@ def _open_bounded_log(
     if offset is None:
         return None
 
-    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    from bui.core.runtime.detach_holder import open_safe_log_fd
+
     try:
-        if log_path.is_symlink():
-            return None
-        fd = os.open(str(log_path), os.O_WRONLY | os.O_APPEND | o_nofollow, 0o600)
+        fd = open_safe_log_fd(log_path, os.O_WRONLY | os.O_APPEND, create_dir=False, mode=0o600)
         try:
             os.fchmod(fd, 0o600)
         except OSError:
@@ -546,12 +592,12 @@ def _format_exit_status(rc: int) -> str:
 
 
 def _read_log_snippet(log_path: Path, offset: int, *, max_lines: int = 8) -> str:
-    """Read lines written to ``log_path`` since ``offset``, sanitized for host terminals."""
+    """Read lines written to ``log_path`` since ``offset``, safely via ``dir_fd`` (#233)."""
     from bui.core.fileutils import sanitize_terminal_text
+    from bui.core.runtime.detach_holder import open_safe_log_fd
 
-    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
     try:
-        rfd = os.open(str(log_path), os.O_RDONLY | o_nofollow)
+        rfd = open_safe_log_fd(log_path, os.O_RDONLY, create_dir=False)
         with os.fdopen(rfd, "rb") as f:
             f.seek(max(0, offset))
             chunk = f.read(16384)
@@ -570,6 +616,71 @@ def format_file_link(path: Path, *, osc8: bool = False) -> str:
     if osc8:
         return f"\x1b]8;;{uri}\x1b\\{uri}\x1b]8;;\x1b\\"
     return uri
+
+
+_TRANSIENT_HELPER_FILENAMES = frozenset({
+    "audit-wrapper.sh",
+    "wrapper.sh",
+    "resolv.conf",
+    "dns_config.json",
+    "dns_config.json.ready",
+    "dns_rules.json",
+    "dns_proxy.pid",
+    "dns_log.jsonl",
+    "net_state.json",
+    "secrets.sock",
+})
+
+
+def _cleanup_transient_launch_path(raw_path: str | Path) -> None:
+    """Safely remove a transient bui launch helper/dir while never touching PCAPs or unrelated files (#232)."""
+    from bui.core.compartments.secrets import cleanup_scoped_secrets_file, is_scoped_secrets_path
+    from bui.core.fileutils import safe_rmtree
+
+    p = Path(raw_path)
+    if is_scoped_secrets_path(p):
+        cleanup_scoped_secrets_file(p)
+        return
+    name = p.name
+    if name.endswith(".pcap"):
+        return
+    try:
+        st = os.lstat(p)
+    except OSError:
+        return
+    if stat.S_ISLNK(st.st_mode):
+        return
+    if stat.S_ISDIR(st.st_mode):
+        if name.startswith("bui-net-"):
+            try:
+                safe_rmtree(p)
+            except OSError:
+                pass
+        elif name.startswith("bui-audit-"):
+            # Unlink known transient helpers inside bui-audit-*, then rmdir only if empty
+            # so retained audit.pcap and unrelated files are never removed (#232).
+            for hname in _TRANSIENT_HELPER_FILENAMES:
+                try:
+                    (p / hname).unlink(missing_ok=True)
+                except OSError:
+                    pass
+            try:
+                p.rmdir()
+            except OSError:
+                pass
+        return
+    if name in _TRANSIENT_HELPER_FILENAMES or name.startswith("bui-seccomp-"):
+        try:
+            p.unlink(missing_ok=True)
+        except OSError:
+            pass
+        # If this helper lived in a bui-audit-* temp dir that is now empty (e.g. spawn
+        # failed before audit.pcap was created), remove the empty directory too (#232).
+        if p.parent.name.startswith("bui-audit-"):
+            try:
+                p.parent.rmdir()
+            except OSError:
+                pass
 
 
 def _run_detached(
@@ -599,7 +710,7 @@ def _run_detached(
 
     def _cleanup_failed_handoff() -> None:
         for p in cleanup_paths:
-            cleanup_scoped_secrets_file(p)
+            _cleanup_transient_launch_path(p)
 
     def _terminate_helpers() -> None:
         for raw_target in terminate_pids:
@@ -609,19 +720,10 @@ def _run_detached(
                 continue
             if expected_start is not None:
                 terminate_verified_pid(term_pid, expected_start)
-            else:
-                try:
-                    os.kill(term_pid, signal.SIGTERM)
-                except OSError:
-                    pass
 
     def _reap_detached_proc(target_proc: subprocess.Popen[bytes]) -> None:
-        descendants = _get_descendants(target_proc.pid)
-        for desc_pid in descendants:
-            try:
-                os.kill(desc_pid, signal.SIGTERM)
-            except (ProcessLookupError, PermissionError):
-                pass
+        tracked = _snapshot_descendants(target_proc.pid)
+        _signal_tracked_descendants(tracked, signal.SIGTERM)
         try:
             target_proc.terminate()
         except OSError:
@@ -629,11 +731,12 @@ def _run_detached(
         try:
             target_proc.wait(timeout=1.5)
         except subprocess.TimeoutExpired:
-            for desc_pid in descendants:
-                try:
-                    os.kill(desc_pid, signal.SIGKILL)
-                except (ProcessLookupError, PermissionError):
-                    pass
+            seen_tracked = {p for p, _ in tracked}
+            for new_p, new_st in _snapshot_descendants(target_proc.pid):
+                if new_p not in seen_tracked:
+                    tracked.insert(0, (new_p, new_st))
+                    seen_tracked.add(new_p)
+            _signal_tracked_descendants(tracked, signal.SIGKILL)
             try:
                 target_proc.kill()
             except OSError:
@@ -657,25 +760,25 @@ def _run_detached(
     log_offset = 0
     log_pipe_r: int | None = None
     log_pipe_w: int | None = None
-    if log_path is not None:
-        opened = _open_bounded_log(log_path, header=log_header, details=details_lines)
-        if opened is not None:
-            header_fd, log_offset = opened
-            try:
-                os.close(header_fd)
-            except OSError:
-                pass
-            try:
-                log_pipe_r, log_pipe_w = os.pipe()
-                os.set_inheritable(log_pipe_r, True)
-            except OSError:
-                log_pipe_r = None
-                log_pipe_w = None
-
-    out_target = log_pipe_w if log_pipe_w is not None else subprocess.DEVNULL
     proc = None
     on_spawn_error: BaseException | None = None
     try:
+        if log_path is not None:
+            opened = _open_bounded_log(log_path, header=log_header, details=details_lines)
+            if opened is not None:
+                header_fd, log_offset = opened
+                try:
+                    os.close(header_fd)
+                except OSError:
+                    pass
+                try:
+                    log_pipe_r, log_pipe_w = os.pipe()
+                    os.set_inheritable(log_pipe_r, True)
+                except OSError:
+                    log_pipe_r = None
+                    log_pipe_w = None
+
+        out_target = log_pipe_w if log_pipe_w is not None else subprocess.DEVNULL
         popen_kwargs: dict[str, Any] = {
             "stdin": subprocess.DEVNULL,
             "stdout": out_target,
@@ -773,6 +876,16 @@ def _run_detached(
         _append_log_line(log_path, f"[bui] {msg}")
         print(msg, file=sys.stderr)
         return 1
+    except BaseException:
+        if on_spawn_error is None:
+            _cleanup_failed_handoff()
+            _terminate_helpers()
+            if git_snapshot_path:
+                try:
+                    Path(git_snapshot_path).unlink(missing_ok=True)
+                except OSError:
+                    pass
+        raise
     finally:
         for fd in (log_pipe_r, log_pipe_w):
             if fd is not None:

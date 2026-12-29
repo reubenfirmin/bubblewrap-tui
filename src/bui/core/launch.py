@@ -20,11 +20,9 @@ from bui.core.commandoutput import print_error_box, print_notice_box
 from bui.core.compartments import (
     CompartmentError,
     apply_compartment_to_config,
-    cleanup_scoped_secrets_file,
-    get_secrets_path,
     list_compartment_secret_keys,
     load_compartment,
-    write_scoped_secrets_file,
+    prepare_launch_secrets_payload,
 )
 from bui.core.default_profiles import (
     ensure_profiles_initialized,
@@ -637,13 +635,22 @@ def run_compartment_command(
         for idx, overlay in enumerate(config.overlays):
             if overlay.mode == "persistent" and not overlay.write_dir:
                 norm_dest = os.path.normpath(overlay.dest)
+                if norm_dest.startswith("//"):
+                    norm_dest = "/" + norm_dest.lstrip("/")
+                overlay.dest = norm_dest
                 digest = hashlib.sha256(norm_dest.encode("utf-8")).hexdigest()[:12]
                 safe_prefix = re.sub(r"[^a-zA-Z0-9._-]+", "-", norm_dest.strip("/")) or "root"
                 unique_slug = f"{safe_prefix[:40]}-{digest}"
 
-                legacy_slug = overlay.dest.strip("/").replace("/", "-") or "root"
+                legacy_slug = norm_dest.strip("/").replace("/", "-") or "root"
+                overlays_base_resolved = overlays_base.resolve(strict=False)
                 legacy_dir = overlays_base / legacy_slug
-                if legacy_dir.exists() and legacy_dir not in claimed_write_dirs:
+                legacy_safe = (
+                    legacy_slug not in (".", "..")
+                    and "/" not in legacy_slug
+                    and legacy_dir.resolve(strict=False).parent == overlays_base_resolved
+                )
+                if legacy_safe and legacy_dir.exists() and legacy_dir not in claimed_write_dirs:
                     write_dir = legacy_dir
                 else:
                     write_dir = overlays_base / unique_slug
@@ -670,32 +677,49 @@ def run_compartment_command(
             print("Error: --no-secrets and --secret cannot be combined.", file=sys.stderr)
             sys.exit(1)
 
-        vfiles = setup_virtual_files(config)
-        file_map = vfiles.get_file_map()
-
-        secrets_file: str | None = None
+        secrets_payload: str | None = None
         secret_keys: list[str] | None = None
-        scoped_path: Path | None = None
+        delivery_mode = getattr(config.environment, "secrets_delivery", "all")
+        effective_policy_name = policy
         if no_secrets:
-            secrets_file = None
+            # Never touch or unlock the keyring when --no-secrets is requested (#236).
+            secrets_payload = None
             secret_keys = None
         elif secret_names:
             try:
-                scoped_path, scoped_keys = write_scoped_secrets_file(
+                secrets_payload, secret_keys = prepare_launch_secrets_payload(
                     compartment.name,
-                    secret_names,
+                    keys=secret_names,
                     base_dir=base_dir,
                 )
             except CompartmentError as e:
                 print(f"Error: {e}", file=sys.stderr)
                 sys.exit(1)
-            secrets_file = str(scoped_path)
-            secret_keys = scoped_keys
+        elif delivery_mode == "explicit":
+            # Policy requires explicit --secret KEY selection; do not unlock keyring.
+            stored_keys = list_compartment_secret_keys(compartment.name, base_dir=base_dir)
+            if stored_keys and not quiet:
+                print(
+                    f"Note: policy '{effective_policy_name}' uses explicit secret delivery; "
+                    f"{len(stored_keys)} stored secret(s) withheld (pass --secret KEY to inject).",
+                    file=sys.stderr,
+                )
+            secrets_payload = None
+            secret_keys = None
         else:
-            all_keys = list_compartment_secret_keys(compartment.name, base_dir=base_dir)
-            if all_keys:
-                secrets_file = str(get_secrets_path(compartment.name, base_dir=base_dir))
-                secret_keys = all_keys
+            try:
+                secrets_payload, loaded_keys = prepare_launch_secrets_payload(
+                    compartment.name,
+                    keys=None,
+                    base_dir=base_dir,
+                )
+            except CompartmentError as e:
+                print(f"Error: {e}", file=sys.stderr)
+                sys.exit(1)
+            secret_keys = loaded_keys or None
+
+        vfiles = setup_virtual_files(config)
+        file_map = vfiles.get_file_map()
 
         effective_compact_header = (
             compartment.compact_header if compact_header is None else bool(compact_header)
@@ -703,31 +727,23 @@ def run_compartment_command(
         exec_extra: dict[str, Any] = {}
         if effective_compact_header:
             exec_extra["compact_header"] = True
-        try:
-            execute_sandbox(
-                config,
-                file_map if file_map else None,
-                _build_bwrap_command,
-                compartment.name,
-                overlay_dirs,
-                detach=detach,
-                use_pty=use_pty,
-                quiet=quiet,
-                secrets_file=secrets_file,
-                secret_keys=secret_keys,
-                log_path=compartment.get_log_path(base_dir) if detach else None,
-                compartment_base_dir=base_dir,
-                media_app_id=compartment.media_id,
-                on_registered=_release_lock,
-                **exec_extra,
-            )
-        except SystemExit as exc:
-            if scoped_path is not None and (not detach or exc.code != 0):
-                cleanup_scoped_secrets_file(scoped_path)
-            raise
-        except BaseException:
-            cleanup_scoped_secrets_file(scoped_path)
-            raise
+        execute_sandbox(
+            config,
+            file_map if file_map else None,
+            _build_bwrap_command,
+            compartment.name,
+            overlay_dirs,
+            detach=detach,
+            use_pty=use_pty,
+            quiet=quiet,
+            secrets_payload=secrets_payload,
+            secret_keys=secret_keys,
+            log_path=compartment.get_log_path(base_dir) if detach else None,
+            compartment_base_dir=base_dir,
+            media_app_id=compartment.media_id,
+            on_registered=_release_lock,
+            **exec_extra,
+        )
     finally:
         _release_lock()
 

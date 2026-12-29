@@ -126,7 +126,8 @@ class TestDetectDisplayServer:
         result = detect_display_server()
         assert result.type == "x11"
         assert "DISPLAY" in result.env_vars
-        assert "/tmp/.X11-unix" in result.paths
+        assert "/tmp/.X11-unix/X0" in result.paths
+        assert "/tmp/.X11-unix" not in result.paths
 
     @patch("bui.core.detection.get_runtime_dir")
     @patch("bui.core.detection.Path.exists")

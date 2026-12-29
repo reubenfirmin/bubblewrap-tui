@@ -176,18 +176,21 @@ class TestZeroLeakBwrapInjection:
         self, tmp_path, untrusted_config, monkeypatch
     ):
         create_compartment("tuneconsole", policy="ai-cli", base_dir=tmp_path)
-        secrets_path = set_compartment_secret("tuneconsole", "GH_TOKEN", "ghp_xyz", base_dir=tmp_path)
+        set_compartment_secret("tuneconsole", "GH_TOKEN", "ghp_xyz", base_dir=tmp_path)
         proj = tmp_path / "proj"
         proj.mkdir()
         monkeypatch.chdir(proj)
+        untrusted_config.environment.secrets_delivery = "all"
 
         with patch("bui.core.launch.load_profile", return_value=untrusted_config), \
              patch("bui.core.launch.validate_network_filter", return_value=True), \
              patch("bui.core.launch.execute_sandbox") as mock_exec:
             launch.run_compartment_command("tuneconsole", ["/usr/bin/fish"], base_dir=tmp_path)
 
-        assert mock_exec.call_args.kwargs["secrets_file"] == str(secrets_path)
+        # #236: zero-disk in-memory payload delivered via memfd instead of secrets_file
+        assert "GH_TOKEN=ghp_xyz" in mock_exec.call_args.kwargs["secrets_payload"]
         assert mock_exec.call_args.kwargs["secret_keys"] == ["GH_TOKEN"]
+        assert "secrets_file" not in mock_exec.call_args.kwargs
 
 
 class TestSecretCliAndCompletion:
@@ -227,7 +230,13 @@ class TestSecretCliAndCompletion:
 
         # Tab completion for `bui secret`
         assert "secret" in complete_words(["bui", "se"], 1, base_dir=tmp_path)
-        assert complete_words(["bui", "secret", ""], 2, base_dir=tmp_path) == ["set", "list", "remove"]
+        assert complete_words(["bui", "secret", ""], 2, base_dir=tmp_path) == [
+        "set",
+        "list",
+        "remove",
+        "status",
+        "migrate",
+    ]
         assert complete_words(["bui", "secret", "set", ""], 3, base_dir=tmp_path) == ["tuneconsole"]
         assert complete_words(["bui", "secret", "remove", "tuneconsole", "GH"], 4, base_dir=tmp_path) == ["GH_TOKEN"]
 
@@ -314,3 +323,173 @@ class TestSecretsInspectorTabUI:
 
             assert table.row_count == 1
             assert list_compartment_secret_keys("tuneconsole", base_dir=comp_root) == ["GH_TOKEN"]
+
+
+class TestLockedSecretEditsAndIdentity:
+    """Verify #230: concurrent secret edits serialize under lock and reject stale media_id."""
+
+    def test_concurrent_set_and_remove_never_restore_deleted_key(self, tmp_path):
+        import threading
+        from bui.core.compartments.secrets import (
+            _write_secrets_atomic as orig_write,
+            write_scoped_secrets_file,
+        )
+
+        create_compartment("synccomp", policy="ai-cli", base_dir=tmp_path)
+        set_compartment_secret("synccomp", "K1", "val1", base_dir=tmp_path)
+
+        entered_write = threading.Event()
+        release_write = threading.Event()
+        remove_finished = threading.Event()
+        errors: list[BaseException] = []
+
+        def _paused_write(path, content):
+            if "K2=" in content and not entered_write.is_set():
+                entered_write.set()
+                release_write.wait(timeout=2.0)
+            return orig_write(path, content)
+
+        def _writer_add_k2():
+            try:
+                set_compartment_secret("synccomp", "K2", "val2", base_dir=tmp_path)
+            except BaseException as exc:
+                errors.append(exc)
+
+        def _writer_remove_k1():
+            try:
+                assert entered_write.wait(timeout=2.0)
+                remove_compartment_secret("synccomp", "K1", base_dir=tmp_path)
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                remove_finished.set()
+
+        with patch("bui.core.compartments.secrets._write_secrets_atomic", side_effect=_paused_write):
+            t_add = threading.Thread(target=_writer_add_k2)
+            t_rem = threading.Thread(target=_writer_remove_k1)
+            t_add.start()
+            t_rem.start()
+            assert entered_write.wait(timeout=2.0)
+            # While t_add holds the compartment lock inside _write_secrets_atomic,
+            # t_rem MUST block and must NOT complete before t_add releases the lock.
+            assert not remove_finished.wait(timeout=0.15)
+            release_write.set()
+            t_add.join(timeout=3.0)
+            t_rem.join(timeout=3.0)
+
+        assert not errors
+        assert load_compartment_secrets("synccomp", base_dir=tmp_path) == {"K2": "val2"}
+        # Subsequent default all-keys launch payload contains only K2, never the removed K1 (#230).
+        from bui.core.compartments import prepare_launch_secrets_payload
+
+        payload, all_keys = prepare_launch_secrets_payload("synccomp", keys=None, base_dir=tmp_path)
+        assert all_keys == ["K2"]
+        assert payload is not None
+        assert "K2=" in payload
+        assert "K1=" not in payload
+
+        # Scoped copy also contains only K2, never the removed K1.
+        scoped_path, keys = write_scoped_secrets_file("synccomp", ["K2"], base_dir=tmp_path)
+        try:
+            assert keys == ["K2"]
+            text = scoped_path.read_text(encoding="utf-8")
+            assert "K2=" in text
+            assert "K1=" not in text
+        finally:
+            scoped_path.unlink(missing_ok=True)
+
+        # Removing the last key deletes secrets.env cleanly.
+        assert remove_compartment_secret("synccomp", "K2", base_dir=tmp_path) is True
+        assert not get_secrets_path("synccomp", base_dir=tmp_path).exists()
+        assert list_compartment_secret_keys("synccomp", base_dir=tmp_path) == []
+
+    def test_nested_update_under_compartment_lock_does_not_deadlock(self, tmp_path):
+        from bui.core.compartments.secrets import update_compartment_secrets
+        from bui.core.compartments.storage import compartment_lock
+
+        create_compartment("nested", policy="ai-cli", base_dir=tmp_path)
+        with compartment_lock("nested", base_dir=tmp_path):
+            set_compartment_secret("nested", "A", "1", base_dir=tmp_path)
+            updated = update_compartment_secrets(
+                "nested",
+                lambda s: s.update({"B": "2"}),
+                base_dir=tmp_path,
+            )
+            assert updated == {"A": "1", "B": "2"}
+            assert remove_compartment_secret("nested", "A", base_dir=tmp_path) is True
+        assert load_compartment_secrets("nested", base_dir=tmp_path) == {"B": "2"}
+
+    def test_stale_media_id_rejected_after_destroy_and_recreate(self, tmp_path):
+        from bui.core.compartments import CompartmentError, load_compartment
+
+        old_comp = create_compartment("recreated", policy="ai-cli", base_dir=tmp_path)
+        set_compartment_secret("recreated", "OLD_KEY", "old_val", base_dir=tmp_path)
+
+        destroy_compartment("recreated", base_dir=tmp_path)
+        new_comp = create_compartment("recreated", policy="untrusted", base_dir=tmp_path)
+        assert new_comp.media_id != old_comp.media_id
+        set_compartment_secret(
+            "recreated",
+            "NEW_KEY",
+            "new_val",
+            base_dir=tmp_path,
+            expected_media_id=new_comp.media_id,
+        )
+
+        with pytest.raises(CompartmentError, match="recreated or replaced"):
+            set_compartment_secret(
+                "recreated",
+                "STALE_KEY",
+                "stale_val",
+                base_dir=tmp_path,
+                expected_media_id=old_comp.media_id,
+            )
+        with pytest.raises(CompartmentError, match="recreated or replaced"):
+            remove_compartment_secret(
+                "recreated",
+                "NEW_KEY",
+                base_dir=tmp_path,
+                expected_media_id=old_comp.media_id,
+            )
+        assert load_compartment("recreated", base_dir=tmp_path).media_id == new_comp.media_id
+        assert load_compartment_secrets("recreated", base_dir=tmp_path) == {"NEW_KEY": "new_val"}
+
+    @pytest.mark.asyncio
+    async def test_inspector_secrets_tab_rejects_stale_edit_after_recreate(self, tmp_path):
+        from textual.widgets import Input, TabbedContent
+        from bui.manager.app import CompartmentManagerApp
+
+        comp_root = tmp_path / "compartments"
+        profiles_dir = tmp_path / "profiles"
+        profiles_dir.mkdir(mode=0o700)
+        old_comp = create_compartment("web", policy="ai-cli", base_dir=comp_root)
+        set_compartment_secret("web", "K", "v1", base_dir=comp_root)
+
+        app = CompartmentManagerApp(
+            base_dir=comp_root,
+            running_dir=tmp_path / "running",
+            proc_root=tmp_path / "proc",
+            profiles_dir=profiles_dir,
+            refresh_interval=0,
+        )
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            await pilot.press("i")
+            await pilot.pause()
+            app.screen.query_one("#inspector-tabs", TabbedContent).active = "tab-secrets"
+            await pilot.pause()
+
+            # Recreate the compartment behind the open Inspector.
+            destroy_compartment("web", base_dir=comp_root)
+            new_comp = create_compartment("web", policy="untrusted", base_dir=comp_root)
+            assert new_comp.media_id != old_comp.media_id
+
+            await pilot.click("#btn-add-secret")
+            await pilot.pause()
+            app.screen.query_one("#secret-key-input", Input).value = "STALE"
+            app.screen.query_one("#secret-value-input", Input).value = "nope"
+            await pilot.click("#secret-ok-btn")
+            await pilot.pause()
+
+            assert "recreated or replaced" in str(app.screen.query_one("#inspector-status").render())
+            assert load_compartment_secrets("web", base_dir=comp_root) == {}

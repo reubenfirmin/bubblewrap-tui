@@ -189,3 +189,30 @@ jobs:
           body: |
             ## Release Notes
           generate_release_notes: true
+
+  publish-pypi:
+    needs: release
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/bubblewrap-tui/
+    permissions:
+      id-token: write
+
+    steps:
+      - name: Download built release artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-dist
+          path: release-dist
+
+      - name: Stage and verify Python distributions
+        run: |
+          mkdir dist
+          cp release-dist/*.whl release-dist/*.tar.gz dist/
+          (cd dist && sha256sum -c ../release-dist/SHA256SUMS)
+
+      - name: Publish to PyPI with Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          attestations: true

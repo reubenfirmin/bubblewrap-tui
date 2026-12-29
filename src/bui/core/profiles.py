@@ -150,6 +150,13 @@ def validate_config(config: SandboxConfig, profile_name: str | None = None) -> l
             f"{prefix}Invalid network.max_pcap_bytes: {raw_max_pcap!r} (must be a positive integer)"
         )
 
+    # Validate secrets delivery mode (#236)
+    raw_delivery = getattr(config.environment, "secrets_delivery", "all")
+    if raw_delivery not in ("all", "explicit"):
+        raise ProfileValidationError(
+            f"{prefix}Invalid environment.secrets_delivery: {raw_delivery!r} (must be 'all' or 'explicit')"
+        )
+
     # Validate D-Bus filter names and call rules
     for dbus_field in ("dbus_talk", "dbus_own", "dbus_see"):
         entries = getattr(config.desktop, dbus_field) or []
@@ -178,11 +185,31 @@ def validate_config(config: SandboxConfig, profile_name: str | None = None) -> l
         )
         config.vfs.dev_mode = "minimal"
 
-    # Validate overlay configs (#202: preserve copy-on-write RAM 'overlay' mode)
+    # Validate overlay configs (#202: preserve copy-on-write RAM 'overlay' mode; #243 dest traversal)
     for i, overlay in enumerate(config.overlays):
         if overlay.mode not in ("tmpfs", "overlay", "persistent"):
             warnings.append(f"Overlay {i}: unknown mode '{overlay.mode}', using 'tmpfs'")
             overlay.mode = "tmpfs"
+        dest_raw = getattr(overlay, "dest", "")
+        if (
+            not isinstance(dest_raw, str)
+            or not dest_raw
+            or "\x00" in dest_raw
+            or not dest_raw.startswith("/")
+            or any(part in (".", "..") for part in dest_raw.split("/"))
+        ):
+            raise ProfileValidationError(
+                f"{prefix}Overlay {i}: invalid dest {dest_raw!r} "
+                "(must be an absolute path without '.' or '..' components)"
+            )
+        canon_dest = os.path.normpath(dest_raw)
+        if canon_dest.startswith("//"):
+            canon_dest = "/" + canon_dest.lstrip("/")
+        if dest_raw != canon_dest:
+            raise ProfileValidationError(
+                f"{prefix}Overlay {i}: non-canonical dest {dest_raw!r} "
+                f"(use normalized path {canon_dest!r} without repeated or trailing slashes)"
+            )
         # Validate write_dir doesn't conflict with source/dest (would cause issues)
         # Note: persistent overlays without write_dir are valid - compartments bind
         # their persistent home/overlay dir there at runtime, while ad-hoc profile
@@ -212,6 +239,79 @@ def validate_config(config: SandboxConfig, profile_name: str | None = None) -> l
             bd.validate()
         except ValueError as e:
             raise ProfileValidationError(f"{prefix}bound_dirs[{i}]: {e}") from e
+        # Reject non-canonical bind destinations (e.g. //home/sandbox/ro, /a//b, /a/..)
+        # so mount-order comparisons and bwrap targets always agree (#248).
+        if bd.dest is not None:
+            raw_bd_dest = str(bd.dest)
+            if (
+                not raw_bd_dest.startswith("/")
+                or any(part in (".", "..") for part in raw_bd_dest.split("/"))
+            ):
+                raise ProfileValidationError(
+                    f"{prefix}bound_dirs[{i}]: invalid dest {raw_bd_dest!r} "
+                    "(must be an absolute path without '.' or '..' components)"
+                )
+            canon_bd_dest = os.path.normpath(raw_bd_dest)
+            if canon_bd_dest.startswith("//"):
+                canon_bd_dest = "/" + canon_bd_dest.lstrip("/")
+            if raw_bd_dest != canon_bd_dest:
+                raise ProfileValidationError(
+                    f"{prefix}bound_dirs[{i}]: non-canonical dest {raw_bd_dest!r} "
+                    f"(use normalized path {canon_bd_dest!r} without repeated or trailing slashes)"
+                )
+        else:
+            raw_bd_path = str(bd.path)
+            if raw_bd_path.startswith("//"):
+                canon_bd_path = "/" + os.path.normpath(raw_bd_path).lstrip("/")
+                raise ProfileValidationError(
+                    f"{prefix}bound_dirs[{i}]: non-canonical path {raw_bd_path!r} "
+                    f"(use normalized path {canon_bd_path!r} without leading double slashes)"
+                )
+
+    # Reject user binds targeting $XDG_RUNTIME_DIR / /run/user/<uid> / /run when mediated
+    # desktop services are active, since mounting the host runtime dir exposes raw sockets (#248).
+    mediated_desktop_active = (
+        (config.desktop.allow_dbus and not config.desktop.dbus_raw)
+        or (
+            config.desktop.allow_display
+            and (
+                config.desktop.prefer_wayland is not False
+                or config.desktop.require_wayland_security_context
+            )
+        )
+        or (config.desktop.allow_audio and not config.desktop.allow_pipewire_raw)
+    )
+    if mediated_desktop_active:
+        from bui.core.detection import RuntimeDirError, get_runtime_dir
+
+        protected_runtime_ancestors = {
+            Path("/"),
+            Path("/run"),
+            Path("/run/user"),
+            Path(f"/run/user/{os.getuid()}"),
+        }
+        env_rt = os.environ.get("XDG_RUNTIME_DIR")
+        if env_rt:
+            protected_runtime_ancestors.add(Path(env_rt).resolve(strict=False))
+        try:
+            protected_runtime_ancestors.add(Path(get_runtime_dir()).resolve(strict=False))
+        except RuntimeDirError:
+            pass
+        for i, bd in enumerate(config.bound_dirs):
+            if bd.empty_tmpfs or bd.internal_system:
+                continue
+            src_resolved = bd.path.resolve(strict=False)
+            dest_raw = str(bd.dest if bd.dest is not None else bd.path)
+            dest_norm = os.path.normpath(dest_raw)
+            if dest_norm.startswith("//"):
+                dest_norm = "/" + dest_norm.lstrip("/")
+            dest_resolved = Path(dest_norm)
+            if src_resolved in protected_runtime_ancestors or dest_resolved in protected_runtime_ancestors:
+                raise ProfileValidationError(
+                    f"{prefix}bound_dirs[{i}]: refusing bind on {bd.path} (dest {dest_resolved}) while mediated "
+                    "desktop services (D-Bus/Wayland/PipeWire) are active; this would expose "
+                    "raw host runtime sockets"
+                )
 
     # Warn about non-existent bound directories (don't fail - they might be created later)
     for bd in config.bound_dirs:

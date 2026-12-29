@@ -324,14 +324,20 @@ def _parse_ip_route_json(
     for route in data:
         if not isinstance(route, dict):
             continue
-        if route.get("dev") == "lo" or route.get("gateway"):
+        rtype = str(route.get("type", "")).lower()
+        if rtype and rtype != "unicast":
+            continue
+        dev = route.get("dev")
+        if not dev or dev == "lo" or route.get("gateway") or route.get("nexthops"):
             continue
         dst = route.get("dst")
         if not isinstance(dst, str) or dst == "default":
             continue
-        scope = str(route.get("scope", ""))
-        proto = str(route.get("protocol", ""))
-        if scope != "link" and proto not in ("kernel", "ra", "static", "boot"):
+        scope = str(route.get("scope", "")).lower()
+        proto = str(route.get("protocol", "")).lower()
+        if scope and scope not in ("link", "global", "universe", "site"):
+            continue
+        if scope != "link" and proto not in ("", "kernel", "ra", "static", "boot", "dhcp", "none"):
             continue
         try:
             net = ipaddress.ip_network(dst, strict=False)
@@ -393,12 +399,12 @@ def discover_host_and_lan_cidrs_with_status() -> tuple[list[str], list[str]]:
         v4_nets.extend(a4)
         v6_nets.extend(a6)
 
-    r4_out = _run_ip(["-4", "-j", "route", "show"], "IPv4 routes")
+    r4_out = _run_ip(["-4", "-d", "-j", "route", "show"], "IPv4 routes")
     if r4_out:
         rt4, _ = _parse_ip_route_json(r4_out, ipv6=False)
         v4_nets.extend(rt4)
 
-    r6_out = _run_ip(["-6", "-j", "route", "show"], "IPv6 routes")
+    r6_out = _run_ip(["-6", "-d", "-j", "route", "show"], "IPv6 routes")
     if r6_out:
         _, rt6 = _parse_ip_route_json(r6_out, ipv6=True)
         v6_nets.extend(rt6)

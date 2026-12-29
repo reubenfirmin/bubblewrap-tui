@@ -14,6 +14,7 @@ from bui.core.desktop.pipewire_media import (
     MediaState,
     check_media_policy_status,
     read_media_state,
+    validate_media_state_for_status,
 )
 
 # Pure 1-cell ASCII indicators so Rich cell_len matches every terminal emulator.
@@ -28,13 +29,24 @@ class MediaSnapshot(NamedTuple):
 
 
 def read_media_snapshot() -> MediaSnapshot:
-    """Keep unavailable enforcement distinct from a failed permissions read."""
+    """Derive readiness and permissions from one validated metadata snapshot (#234)."""
     status = check_media_policy_status()
     if not status.ready:
-        # A missing policy also means its metadata may not exist yet.
-        return MediaSnapshot(status, None, status.read_error if status.policy_files_installed else None)
+        # Distinguish an unconfigured host (policy files not installed or missing
+        # PipeWire/WirePlumber prerequisites) from installed policy whose live
+        # metadata is missing, version-mismatched, or unreadable (#234).
+        err: str | None = None
+        if status.policy_files_installed and (
+            status.pipewire_available
+            and status.pw_container_available
+            and status.pw_metadata_available
+            and status.wireplumber_supported
+        ):
+            err = status.read_error or status.reason
+        return MediaSnapshot(status, None, err)
     try:
-        return MediaSnapshot(status, read_media_state(raise_on_error=True))
+        state = status.state if status.state is not None else read_media_state(raise_on_error=True)
+        return MediaSnapshot(status, validate_media_state_for_status(status, state))
     except MediaReadError as exc:
         return MediaSnapshot(status, None, str(exc))
 

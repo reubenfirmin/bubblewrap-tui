@@ -20,7 +20,7 @@ from bui.core.paths import get_cache_dir
 
 BUI_RELEASES_API_URL = "https://api.github.com/repos/reubenfirmin/bubblewrap-tui/releases/latest"
 BUI_RELEASES_PAGE_URL = "https://github.com/reubenfirmin/bubblewrap-tui/releases/latest#release-notes"
-BUI_UPGRADE_CMD = "uv tool install --force git+https://github.com/reubenfirmin/bubblewrap-tui@v"
+BUI_UPGRADE_CMD = "uv tool install --force bubblewrap-tui=="
 UPDATE_CHECK_INTERVAL = 86400.0  # 24 hours
 UPDATE_CHECK_TIMEOUT = 2.0  # seconds
 UPDATE_CHECK_DISABLED_ENV = "BUI_NO_UPDATE_CHECK"
@@ -176,7 +176,7 @@ def check_for_update(
 
 
 def format_upgrade_command(new_version: str) -> str:
-    """Return the tag-pinned ``uv tool install --force`` command for ``new_version``."""
+    """Return the PyPI upgrade command pinned to ``new_version``."""
     return f"{BUI_UPGRADE_CMD}{normalize_version(new_version)}"
 
 

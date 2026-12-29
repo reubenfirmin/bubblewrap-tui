@@ -171,9 +171,12 @@ class TestNetlinkExpansionAndSummary:
             tf.seek(0)
             pfc = tf.read()
 
-        assert f"$a0.lo32 & 0xffffffff == {AF_NETLINK}" in pfc
+        assert f"$a0.lo32 == {AF_NETLINK}" in pfc
+        assert "$a2.hi32 > 0" in pfc
+        assert "$a2.lo32 > 15" in pfc
         for _name, proto in BLOCKED_NETLINK_PROTOCOLS:
-            assert f"$a2.lo32 & 0xffffffff == {proto}" in pfc
+            if proto < 15:
+                assert f"$a2.lo32 == {proto}" in pfc
         assert "socketpair" in pfc
 
     @pytest.mark.parametrize("enable_seccomp", [False, True])

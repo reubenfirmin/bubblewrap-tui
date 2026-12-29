@@ -8,7 +8,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from bui.core.compartments import CompartmentError, load_compartment, save_compartment
+from bui.core.compartments import (
+    CompartmentError,
+    load_compartment,
+    update_compartment,
+    validate_secret_key,
+)
 from bui.core.desktop.icons import (
     BUI_ICONS_DIR,
     COLOR_HEX,
@@ -22,7 +27,9 @@ from bui.core.desktop.parser import (
     rewrite_desktop_exec,
     section_to_dict as _section_to_dict,
     slugify_desktop_id as _slugify,
+    validate_desktop_value,
 )
+from bui.core.desktop.shims import ShimError, resolve_launcher_bin
 from bui.core.paths import get_applications_dir, get_state_dir, get_xdg_data_home
 
 # Default user location per XDG Base Directory Specification
@@ -286,6 +293,8 @@ def add_desktop_entry(
     *,
     custom_name: str | None = None,
     extra_binds: list[Path] | None = None,
+    no_secrets: bool = False,
+    secret_names: list[str] | None = None,
     badge_icon: bool = True,
     launcher_bin: str = "bui-launch",
     base_dir: Path | None = None,
@@ -314,10 +323,25 @@ def add_desktop_entry(
     from bui.core.fileutils import write_text_atomic_replace
 
     display_name = custom_name or f"{host_entry.name} [{comp.name}]"
-    if any(ch in display_name for ch in ("\n", "\r", "\x00")):
-        raise DesktopEntryError(
-            f"Invalid desktop entry name {display_name!r}: control/newline characters not allowed"
-        )
+    validate_desktop_value(display_name, "desktop entry name")
+    validate_desktop_value(str(host_entry.path), "desktop source path")
+    if host_entry.icon:
+        validate_desktop_value(host_entry.icon, "desktop icon")
+    for bind_path in extra_binds or []:
+        validate_desktop_value(str(bind_path), "extra bind path")
+    if no_secrets and secret_names:
+        raise DesktopEntryError("Cannot combine --no-secrets with --secret")
+    validated_secrets: list[str] = []
+    for sec_key in secret_names or []:
+        try:
+            validated_secrets.append(validate_secret_key(sec_key))
+        except CompartmentError as e:
+            raise DesktopEntryError(str(e)) from e
+    try:
+        resolved_launcher = resolve_launcher_bin(launcher_bin)
+    except ShimError as e:
+        raise DesktopEntryError(str(e)) from e
+    validate_desktop_value(resolved_launcher, "launcher binary")
 
     # Verify positive ownership of any existing destination BEFORE generating
     # icons or touching any files on disk (#205, #224).
@@ -333,6 +357,8 @@ def add_desktop_entry(
     badged_icon_path: Path | None = None
     if badge_icon and host_entry.icon:
         badged_icon_path = _generate_badged_icon(host_entry.icon, entry_id, comp.color, ico_dir)
+        if badged_icon_path is not None:
+            validate_desktop_value(str(badged_icon_path), "badged icon path")
 
     out_lines: list[str] = []
     rewritten_main_exec = ""
@@ -360,8 +386,10 @@ def add_desktop_entry(
                 host_entry.exec_line,
                 comp.name,
                 extra_binds=extra_binds,
+                no_secrets=no_secrets,
+                secret_names=validated_secrets or None,
                 detach=detach,
-                launcher_bin=launcher_bin,
+                launcher_bin=resolved_launcher,
             )
             out_lines.append(f"Name={display_name}")
             out_lines.append(f"Exec={rewritten_main_exec}")
@@ -380,8 +408,10 @@ def add_desktop_entry(
                         val,
                         comp.name,
                         extra_binds=extra_binds,
+                        no_secrets=no_secrets,
+                        secret_names=validated_secrets or None,
                         detach=detach,
-                        launcher_bin=launcher_bin,
+                        launcher_bin=resolved_launcher,
                     )
                     out_lines.append(f"Exec={action_exec}")
                 elif key == "TryExec":
@@ -394,9 +424,20 @@ def add_desktop_entry(
     write_text_atomic_replace(out_path, "\n".join(out_lines), 0o644, private_dir=False)
 
     filename = out_path.name
-    if filename not in comp.launchers.desktop_entries:
-        comp.launchers.desktop_entries.append(filename)
-        save_compartment(comp, base_dir=base_dir)
+
+    def _add_entry_meta(c) -> None:
+        if filename not in c.launchers.desktop_entries:
+            c.launchers.desktop_entries.append(filename)
+
+    try:
+        update_compartment(
+            comp.name,
+            _add_entry_meta,
+            base_dir=base_dir,
+            expected_media_id=comp.media_id,
+        )
+    except CompartmentError as e:
+        raise DesktopEntryError(str(e)) from e
 
     _refresh_desktop_database(apps_dir)
 
@@ -498,10 +539,11 @@ def remove_desktop_entry(
 
     if comp_name:
         try:
-            comp = load_compartment(comp_name, base_dir=base_dir)
-            if filename in comp.launchers.desktop_entries:
-                comp.launchers.desktop_entries.remove(filename)
-                save_compartment(comp, base_dir=base_dir)
+            def _remove_entry_meta(c) -> None:
+                if filename in c.launchers.desktop_entries:
+                    c.launchers.desktop_entries.remove(filename)
+
+            update_compartment(comp_name, _remove_entry_meta, base_dir=base_dir)
         except CompartmentError:
             pass
 

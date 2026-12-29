@@ -129,12 +129,12 @@ class TestBannerFormattingAndCli:
     def test_banner_and_status_line_content(self):
         banner = format_update_banner("0.6.7", "2.0.0")
         assert "Upgrade available: v0.6.7 -> v2.0.0" in banner
-        assert BUI_UPGRADE_CMD in banner
+        assert "uv tool install --force bubblewrap-tui==2.0.0" in banner
         assert "releases/latest" in banner
 
         status = format_update_status_line("0.6.7", "2.0.0")
         assert "Upgrade available: v0.6.7 -> v2.0.0" in status
-        assert BUI_UPGRADE_CMD in status
+        assert "uv tool install --force bubblewrap-tui==2.0.0" in status
 
     def test_maybe_check_and_notify_writes_to_stream(self, tmp_path):
         buf = io.StringIO()
@@ -203,7 +203,7 @@ async def test_manager_app_displays_update_notice_in_status_bar(tmp_path):
         rendered = str(status.render())
         assert "Upgrade available:" in rendered
         assert "v99.0.0" in rendered
-        assert BUI_UPGRADE_CMD in rendered
+        assert "uv tool install --force bubblewrap-tui==99.0.0" in rendered
 
 
 class TestLegacyMigrationStub:
@@ -218,9 +218,8 @@ class TestLegacyMigrationStub:
         assert proc.returncode == 0
         assert "non-backwards-compatible upgrade" in proc.stdout
         assert "was NOT modified" in proc.stdout
-        assert "uv tool install --force git+https://github.com/reubenfirmin/bubblewrap-tui@v2.0.0" in proc.stdout
-        assert "@release" not in proc.stdout
-        assert BUI_UPGRADE_CMD in proc.stdout
+        assert "uv tool install --force bubblewrap-tui==2.0.0" in proc.stdout
+        assert "git+" not in proc.stdout
 
     def test_legacy_stub_bare_invocation_exits_nonzero_on_stderr(self):
         script = Path(__file__).resolve().parent.parent / "scripts" / "legacy_update_notice.py"
@@ -233,5 +232,5 @@ class TestLegacyMigrationStub:
         assert proc.returncode == 1
         assert "non-backwards-compatible upgrade" in proc.stderr
         assert "replaced ~/.local/bin/bui with this notice" in proc.stderr
-        assert "uv tool install --force git+https://github.com/reubenfirmin/bubblewrap-tui@v2.0.0" in proc.stderr
-        assert "@release" not in proc.stderr
+        assert "uv tool install --force bubblewrap-tui==2.0.0" in proc.stderr
+        assert "git+" not in proc.stderr

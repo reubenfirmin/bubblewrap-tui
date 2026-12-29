@@ -51,6 +51,8 @@ def handle_desktop_command(
     )
     p_add.add_argument("--name", default=None, help="Custom launcher display name")
     p_add.add_argument("--bind", action="append", default=[], metavar="PATH", help="Extra read-only host path")
+    p_add.add_argument("--no-secrets", action="store_true", help="Suppress compartment secrets for this launcher")
+    p_add.add_argument("--secret", action="append", default=[], metavar="KEY", help="Inject only named compartment secret (repeatable)")
     p_add.add_argument("--no-badge", action="store_true", help="Do not generate a color-badged icon")
 
     p_list = sub.add_parser("list", help="List bui-managed .desktop launchers")
@@ -79,12 +81,17 @@ def handle_desktop_command(
                 print(f"  {entry.desktop_id:<36} {entry.name}")
 
         elif args.action == "add":
+            if args.no_secrets and args.secret:
+                print("Error: --no-secrets and --secret cannot be combined.", file=sys.stderr)
+                sys.exit(1)
             extra_binds = [Path(p).expanduser().resolve() for p in args.bind]
             created = add_desktop_entry(
                 args.compartment,
                 args.app,
                 custom_name=args.name,
                 extra_binds=extra_binds,
+                no_secrets=args.no_secrets,
+                secret_names=args.secret or None,
                 badge_icon=not args.no_badge,
                 base_dir=base_dir,
                 applications_dir=applications_dir,
@@ -146,6 +153,8 @@ def handle_shim_command(
     p_add.add_argument("--no-bind-cwd", action="store_true", help="Do not automatically bind CWD read-write")
     p_add.add_argument("--bind", action="append", default=[], metavar="PATH", help="Extra read-only host path")
     p_add.add_argument("--bind-env", action="append", default=[], metavar="VAR=VALUE", help="Extra env var")
+    p_add.add_argument("--no-secrets", action="store_true", help="Suppress compartment secrets for this shim")
+    p_add.add_argument("--secret", action="append", default=[], metavar="KEY", help="Inject only named compartment secret (repeatable)")
     p_add.add_argument("--force", action="store_true", help="Overwrite an existing non-bui executable")
 
     p_list = sub.add_parser("list", help="List bui-managed CLI shims")
@@ -159,6 +168,9 @@ def handle_shim_command(
 
     try:
         if args.action == "add":
+            if args.no_secrets and args.secret:
+                print("Error: --no-secrets and --secret cannot be combined.", file=sys.stderr)
+                sys.exit(1)
             extra_binds = [Path(p).expanduser().resolve() for p in args.bind]
             shim = add_shim(
                 args.compartment,
@@ -167,6 +179,8 @@ def handle_shim_command(
                 bind_cwd=not args.no_bind_cwd,
                 extra_binds=extra_binds,
                 extra_env=args.bind_env,
+                no_secrets=args.no_secrets,
+                secret_names=args.secret or None,
                 force=args.force,
                 base_dir=base_dir,
                 bin_dir=bin_dir,
