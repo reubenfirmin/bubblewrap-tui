@@ -332,6 +332,9 @@ class Compartment:
     compact_header: bool = False
     secrets_backend: str = "plaintext"
     secret_keys: list[str] = field(default_factory=list)
+    pending_keyring_purge: bool = False
+    pending_keyring_purge_keys: list[str] = field(default_factory=list)
+    pending_keyring_unresolved_keys: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         validate_compartment_name(self.name)
@@ -349,6 +352,18 @@ class Compartment:
             )
         if not isinstance(self.secret_keys, list) or not all(isinstance(k, str) for k in self.secret_keys):
             raise CompartmentValidationError("Compartment secret_keys must be a list of strings")
+        if not isinstance(self.pending_keyring_purge, bool):
+            raise CompartmentValidationError("Compartment pending_keyring_purge must be a boolean")
+        if not isinstance(self.pending_keyring_purge_keys, list) or not all(
+            isinstance(k, str) for k in self.pending_keyring_purge_keys
+        ):
+            raise CompartmentValidationError("Compartment pending_keyring_purge_keys must be a list of strings")
+        if not isinstance(self.pending_keyring_unresolved_keys, list) or not all(
+            isinstance(k, str) for k in self.pending_keyring_unresolved_keys
+        ):
+            raise CompartmentValidationError(
+                "Compartment pending_keyring_unresolved_keys must be a list of strings"
+            )
 
     def get_dir(self, base_dir: Path | None = None) -> Path:
         """Return this compartment's root state directory."""
@@ -380,6 +395,17 @@ class Compartment:
             "media_id": self.media_id,
             **({"secrets_backend": self.secrets_backend} if self.secrets_backend != "plaintext" else {}),
             **({"secret_keys": sorted(set(self.secret_keys))} if self.secret_keys else {}),
+            **({"pending_keyring_purge": True} if self.pending_keyring_purge else {}),
+            **(
+                {"pending_keyring_purge_keys": sorted(set(self.pending_keyring_purge_keys))}
+                if self.pending_keyring_purge_keys
+                else {}
+            ),
+            **(
+                {"pending_keyring_unresolved_keys": sorted(set(self.pending_keyring_unresolved_keys))}
+                if self.pending_keyring_unresolved_keys
+                else {}
+            ),
             "bound_dirs": [
                 {
                     "path": str(bd.path),
@@ -457,6 +483,15 @@ class Compartment:
                 f"Invalid secrets_backend {secrets_backend!r}: must be 'plaintext' or 'keyring'"
             )
         secret_keys = _require_str_list(data.get("secret_keys", []), "secret_keys")
+        pending_keyring_purge = data.get("pending_keyring_purge", False)
+        if not isinstance(pending_keyring_purge, bool):
+            raise CompartmentValidationError("Compartment pending_keyring_purge must be a boolean")
+        pending_keyring_purge_keys = _require_str_list(
+            data.get("pending_keyring_purge_keys", []), "pending_keyring_purge_keys"
+        )
+        pending_keyring_unresolved_keys = _require_str_list(
+            data.get("pending_keyring_unresolved_keys", []), "pending_keyring_unresolved_keys"
+        )
 
         return cls(
             name=data["name"],
@@ -476,4 +511,7 @@ class Compartment:
             compact_header=compact_header,
             secrets_backend=secrets_backend,
             secret_keys=secret_keys,
+            pending_keyring_purge=pending_keyring_purge,
+            pending_keyring_purge_keys=pending_keyring_purge_keys,
+            pending_keyring_unresolved_keys=pending_keyring_unresolved_keys,
         )

@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import array
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import errno
 import ipaddress
 import json
@@ -225,6 +226,7 @@ class _ForwardEntry:
     suspended: bool = False
     rebind_error: str | None = None
     drain_error: str | None = None
+    listener_close_error: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -270,6 +272,11 @@ class HostPortForwarderServer:
         self.shutdown_timeout = max(0.01, float(shutdown_timeout))
         self._forwards: dict[tuple[str, int], _ForwardEntry] = {}
         self._stop_event = asyncio.Event()
+        self._state_lock = asyncio.Lock()
+        self._active_removals: int = 0
+        self._draining_tasks: set[asyncio.Task[Any]] = set()
+        self._relay_executor = ThreadPoolExecutor(max_workers=16, thread_name_prefix="bui-fwd-relay")
+        self._watch_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="bui-fwd-watch")
         self._net_cut: bool = False
         self._manual_paused: bool = False
 
@@ -279,11 +286,13 @@ class HostPortForwarderServer:
 
     def _has_incomplete_transitions(self) -> bool:
         want_suspended = self.is_suspended
+        if self._active_removals > 0 or any(not t.done() for t in self._draining_tasks):
+            return True
         return any(
             e.rebind_error
-            or e.drain_error
+            or e.listener_close_error
             or (not want_suspended and e.server is None)
-            or (want_suspended and e.server is not None)
+            or (want_suspended and (e.server is not None or any(not t.done() for t in e.active_tasks)))
             for e in self._forwards.values()
         )
 
@@ -312,6 +321,7 @@ class HostPortForwarderServer:
         entry.suspended = False
         entry.rebind_error = None
         entry.drain_error = None
+        entry.listener_close_error = None
         return True
 
     async def _close_entry_server_and_relays(
@@ -319,8 +329,9 @@ class HostPortForwarderServer:
         entry: _ForwardEntry,
         *,
         srv: asyncio.AbstractServer | None = None,
+        track_undone_globally: bool = False,
     ) -> bool:
-        """Stop accepting, cancel & drain active relays, then wait_closed with bounds (#231)."""
+        """Stop accepting, cancel & drain active relays, then wait_closed within one shared budget (#231)."""
         if srv is None and entry.server is not None:
             srv = entry.server
             entry.server = None
@@ -330,24 +341,39 @@ class HostPortForwarderServer:
             task.cancel()
         ok = True
         drain_err: str | None = None
+        deadline = time.monotonic() + self.shutdown_timeout
         if tasks:
-            try:
-                await asyncio.wait_for(
-                    asyncio.gather(*tasks, return_exceptions=True),
-                    timeout=self.shutdown_timeout,
-                )
-            except asyncio.TimeoutError:
+            rem = max(0.001, deadline - time.monotonic())
+            _done, pending = await asyncio.wait(tasks, timeout=rem)
+            if pending:
                 ok = False
                 drain_err = "Timed out draining active connections"
+            for t in _done:
+                # Consume any exception so asyncio doesn't log "Task exception was never retrieved"
+                if not t.cancelled():
+                    try:
+                        t.exception()
+                    except BaseException:
+                        pass
+        if track_undone_globally:
+            for task in tasks:
+                if not task.done():
+                    self._draining_tasks.add(task)
+                    task.add_done_callback(self._draining_tasks.discard)
+        close_err: str | None = None
         if srv is not None:
+            rem = deadline - time.monotonic()
             try:
-                await asyncio.wait_for(srv.wait_closed(), timeout=self.shutdown_timeout)
+                await asyncio.wait_for(srv.wait_closed(), timeout=max(0.005, rem))
             except asyncio.TimeoutError:
                 ok = False
                 drain_err = drain_err or "Timed out waiting for listener shutdown"
+                if srv.is_serving():
+                    close_err = "Timed out waiting for listener shutdown"
             except (OSError, asyncio.CancelledError):
                 pass
         entry.drain_error = drain_err
+        entry.listener_close_error = close_err
         return ok
 
     async def _sync_suspension(self) -> None:
@@ -355,9 +381,11 @@ class HostPortForwarderServer:
         entries = list(self._forwards.values())
         if want_suspended:
             # Stop accepting on ALL listeners first before awaiting any relay drain (#231).
+            # Clear stale rebind_error since suspended entries no longer need a bound listener.
             stopped: list[tuple[_ForwardEntry, asyncio.AbstractServer | None]] = []
             for entry in entries:
                 entry.suspended = True
+                entry.rebind_error = None
                 srv = entry.server
                 if srv is not None:
                     entry.server = None
@@ -365,7 +393,12 @@ class HostPortForwarderServer:
                 stopped.append((entry, srv))
             if stopped:
                 await asyncio.gather(
-                    *(self._close_entry_server_and_relays(e, srv=s) for e, s in stopped),
+                    *(
+                        self._close_entry_server_and_relays(
+                            e, srv=s, track_undone_globally=True
+                        )
+                        for e, s in stopped
+                    ),
                     return_exceptions=True,
                 )
         else:
@@ -411,14 +444,33 @@ class HostPortForwarderServer:
         t1: asyncio.Task[Any] | None = None
         t2: asyncio.Task[Any] | None = None
         loop = asyncio.get_running_loop()
+
+        def _close_late_dial(fut: asyncio.Future[socket.socket]) -> None:
+            if fut.cancelled():
+                return
+            try:
+                late_sock = fut.result()
+            except BaseException:
+                return
+            if late_sock is not None:
+                try:
+                    late_sock.close()
+                except OSError:
+                    pass
+
         try:
-            backend_sock = await loop.run_in_executor(
-                None,
+            dial_fut = loop.run_in_executor(
+                self._relay_executor,
                 _dial_via_net_socket,
                 self.net_socket,
                 entry.sandbox_port,
                 entry.sandbox_addr,
             )
+            try:
+                backend_sock = await asyncio.shield(dial_fut)
+            except asyncio.CancelledError:
+                dial_fut.add_done_callback(_close_late_dial)
+                raise
             backend_sock.setblocking(False)
             backend_reader, backend_writer = await asyncio.open_connection(sock=backend_sock)
             backend_sock = None  # Ownership transferred to asyncio transport
@@ -428,9 +480,12 @@ class HostPortForwarderServer:
         except (OSError, asyncio.CancelledError):
             pass
         finally:
+            pending_halves = []
             for half in (t1, t2):
-                if half is not None and not half.done():
-                    half.cancel()
+                if half is not None:
+                    if not half.done():
+                        half.cancel()
+                    pending_halves.append(half)
             if backend_sock is not None:
                 try:
                     backend_sock.close()
@@ -442,6 +497,11 @@ class HostPortForwarderServer:
                         w.close()
                     except OSError:
                         pass
+            if pending_halves:
+                try:
+                    await asyncio.gather(*pending_halves, return_exceptions=True)
+                except asyncio.CancelledError:
+                    pass
 
     def _total_active_connections(self) -> int:
         return sum(len(e.active_tasks) for e in self._forwards.values())
@@ -570,14 +630,46 @@ class HostPortForwarderServer:
         if not to_remove:
             return {"ok": False, "error": "No matching active port forward found"}
 
-        removed = []
-        for key in to_remove:
-            entry = self._forwards.pop(key)
-            await self._close_entry_server_and_relays(entry)
-            removed.append(entry.to_dict())
+        # Track removal BEFORE popping entries so concurrent status queries never see
+        # incomplete=False while removed relays are still draining (#231).
+        self._active_removals += 1
+        try:
+            stopped: list[tuple[_ForwardEntry, asyncio.AbstractServer | None]] = []
+            for key in to_remove:
+                entry = self._forwards.pop(key)
+                for task in list(entry.active_tasks):
+                    if not task.done():
+                        self._draining_tasks.add(task)
+                        task.add_done_callback(self._draining_tasks.discard)
+                srv = entry.server
+                if srv is not None:
+                    entry.server = None
+                    srv.close()
+                stopped.append((entry, srv))
+
+            drain_results = await asyncio.gather(
+                *(
+                    self._close_entry_server_and_relays(e, srv=s, track_undone_globally=True)
+                    for e, s in stopped
+                ),
+                return_exceptions=True,
+            )
+            removed = [entry.to_dict() for entry, _ in stopped]
+        finally:
+            self._active_removals -= 1
+
+        incomplete = any(r is not True for r in drain_results) or self._has_incomplete_transitions()
+        if incomplete:
+            for item in removed:
+                item["incomplete"] = True
 
         should_exit = self.exit_when_empty and not self._forwards
-        resp = {"ok": True, "removed": removed, "forwards": self.list_forwards()}
+        resp = {
+            "ok": True,
+            "removed": removed,
+            "incomplete": incomplete,
+            "forwards": self.list_forwards(),
+        }
         if should_exit:
             self._stop_event.set()
         return resp
@@ -608,27 +700,31 @@ class HostPortForwarderServer:
                         "forwards": self.list_forwards(),
                     }
                 elif cmd == "expose":
-                    resp = await self._add_forward(req)
+                    async with self._state_lock:
+                        resp = await self._add_forward(req)
                 elif cmd == "unexpose":
-                    resp = await self._remove_forward(req)
+                    async with self._state_lock:
+                        resp = await self._remove_forward(req)
                 elif cmd == "pause":
-                    self._manual_paused = True
-                    await self._sync_suspension()
-                    resp = {
-                        "ok": True,
-                        "suspended": self.is_suspended,
-                        "incomplete": self._has_incomplete_transitions(),
-                        "forwards": self.list_forwards(),
-                    }
+                    async with self._state_lock:
+                        self._manual_paused = True
+                        await self._sync_suspension()
+                        resp = {
+                            "ok": True,
+                            "suspended": self.is_suspended,
+                            "incomplete": self._has_incomplete_transitions(),
+                            "forwards": self.list_forwards(),
+                        }
                 elif cmd == "resume":
-                    self._manual_paused = False
-                    await self._sync_suspension()
-                    resp = {
-                        "ok": True,
-                        "suspended": self.is_suspended,
-                        "incomplete": self._has_incomplete_transitions(),
-                        "forwards": self.list_forwards(),
-                    }
+                    async with self._state_lock:
+                        self._manual_paused = False
+                        await self._sync_suspension()
+                        resp = {
+                            "ok": True,
+                            "suspended": self.is_suspended,
+                            "incomplete": self._has_incomplete_transitions(),
+                            "forwards": self.list_forwards(),
+                        }
                 elif cmd == "shutdown":
                     resp = {"ok": True, "forwards": []}
                     self._stop_event.set()
@@ -657,10 +753,14 @@ class HostPortForwarderServer:
             if not self.net_socket.exists():
                 self._stop_event.set()
                 break
-            cut_state = await loop.run_in_executor(None, _query_net_cut_active, self.net_socket)
+            cut_state = await loop.run_in_executor(
+                self._watch_executor, _query_net_cut_active, self.net_socket
+            )
             if cut_state is not None and cut_state != self._net_cut:
-                self._net_cut = cut_state
-                await self._sync_suspension()
+                async with self._state_lock:
+                    if cut_state != self._net_cut:
+                        self._net_cut = cut_state
+                        await self._sync_suspension()
             await asyncio.sleep(0.25)
 
     async def serve(self) -> None:
@@ -694,20 +794,23 @@ class HostPortForwarderServer:
                 await ctl_server.wait_closed()
             except (OSError, asyncio.CancelledError):
                 pass
-            entries = list(self._forwards.values())
-            stopped: list[tuple[_ForwardEntry, asyncio.AbstractServer | None]] = []
-            for entry in entries:
-                srv = entry.server
-                if srv is not None:
-                    entry.server = None
-                    srv.close()
-                stopped.append((entry, srv))
-            if stopped:
-                await asyncio.gather(
-                    *(self._close_entry_server_and_relays(e, srv=s) for e, s in stopped),
-                    return_exceptions=True,
-                )
-            self._forwards.clear()
+            async with self._state_lock:
+                entries = list(self._forwards.values())
+                stopped: list[tuple[_ForwardEntry, asyncio.AbstractServer | None]] = []
+                for entry in entries:
+                    srv = entry.server
+                    if srv is not None:
+                        entry.server = None
+                        srv.close()
+                    stopped.append((entry, srv))
+                if stopped:
+                    await asyncio.gather(
+                        *(self._close_entry_server_and_relays(e, srv=s) for e, s in stopped),
+                        return_exceptions=True,
+                    )
+                self._forwards.clear()
+            self._relay_executor.shutdown(wait=False, cancel_futures=True)
+            self._watch_executor.shutdown(wait=False, cancel_futures=True)
             self.control_socket.unlink(missing_ok=True)
 
 
@@ -732,6 +835,8 @@ class PortForwardClient:
     def __init__(self, socket_path: Path | str, *, timeout: float = 3.0) -> None:
         self.socket_path = Path(socket_path)
         self.timeout = timeout
+        self.last_response: dict[str, Any] | None = None
+        self.last_incomplete: bool = False
 
     def request(self, payload: dict[str, Any]) -> dict[str, Any]:
         if not self.socket_path.exists():
@@ -763,6 +868,8 @@ class PortForwardClient:
 
         if not resp.get("ok"):
             raise PortForwardError(resp.get("error") or "Port forward command failed")
+        self.last_response = resp
+        self.last_incomplete = bool(resp.get("incomplete", False))
         return resp
 
     def list_forwards(self) -> list[dict[str, Any]]:
@@ -808,11 +915,11 @@ class PortForwardClient:
             raise
         return list(resp.get("removed", []))
 
-    def pause_forwards(self) -> None:
-        self.request({"cmd": "pause"})
+    def pause_forwards(self) -> dict[str, Any]:
+        return self.request({"cmd": "pause"})
 
-    def resume_forwards(self) -> None:
-        self.request({"cmd": "resume"})
+    def resume_forwards(self) -> dict[str, Any]:
+        return self.request({"cmd": "resume"})
 
     def shutdown(self) -> None:
         self.request({"cmd": "shutdown"})
@@ -946,19 +1053,21 @@ def suspend_instance_forwarder(
     *,
     paused: bool,
     running_dir: Path | None = None,
-) -> None:
-    """Best-effort pause or resume of an instance's live port forwarder daemon (#192)."""
+) -> dict[str, Any] | None:
+    """Pause or resume an instance's live port forwarder daemon (#192, #231).
+
+    Returns ``None`` only when no forwarder control socket exists for the
+    instance. Raises ``PortForwardError`` when a socket exists but cannot be
+    reached or rejects the request so callers can distinguish a failed request
+    from an absent forwarder.
+    """
     fwd_sock = get_port_forward_socket_path(instance_id, running_dir=running_dir)
     if not fwd_sock.exists():
-        return
-    try:
-        client = PortForwardClient(fwd_sock, timeout=0.5)
-        if paused:
-            client.pause_forwards()
-        else:
-            client.resume_forwards()
-    except PortForwardError:
-        pass
+        return None
+    client = PortForwardClient(fwd_sock, timeout=3.0)
+    if paused:
+        return client.pause_forwards()
+    return client.resume_forwards()
 
 
 def stop_instance_forwarder(

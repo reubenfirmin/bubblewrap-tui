@@ -7,16 +7,21 @@ captured by pasta to extract unique hosts and IPs contacted by the sandbox.
 from __future__ import annotations
 
 import ipaddress
+import os
 import socket
+import stat
 import struct
 from collections import Counter
-from collections.abc import Collection
+from collections.abc import Collection, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import BinaryIO
 
 DEFAULT_MAX_PCAP_BYTES = 100 * 1024 * 1024  # 100 MiB
 DEFAULT_MAX_PACKETS = 250_000
 DEFAULT_MAX_ENTRIES = 10_000
+MAX_PCAP_PACKET_BYTES = 65535
+MAX_PENDING_QNAMES_PER_KEY = 16
 
 
 @dataclass
@@ -194,6 +199,89 @@ def parse_pcap(
         )
 
 
+def _open_regular_pcap(pcap_path: Path) -> BinaryIO:
+    """Open ``pcap_path`` without following symlinks or blocking on FIFOs, verifying ``S_ISREG`` (#254)."""
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = os.open(str(pcap_path), flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Refusing to parse non-regular PCAP path: {pcap_path}")
+    except BaseException:
+        os.close(fd)
+        raise
+    return os.fdopen(fd, "rb")
+
+
+def _iter_pcap_frames(
+    f: BinaryIO,
+    *,
+    max_packets: int,
+    max_pcap_bytes: int,
+    result: AuditResult,
+) -> Iterator[bytes]:
+    """Read libpcap packet frames enforcing per-packet ``caplen`` and total byte/packet caps before allocation (#254)."""
+    try:
+        if os.fstat(f.fileno()).st_size >= max_pcap_bytes:
+            _mark_truncated(
+                result,
+                f"capture reached recording/read byte limit ({_format_bytes(max_pcap_bytes)}); partial capture",
+            )
+    except OSError:
+        pass
+
+    global_header = f.read(24)
+    if len(global_header) < 24:
+        return
+
+    magic = struct.unpack("<I", global_header[:4])[0]
+    if magic in (0xA1B2C3D4, 0xA1B23C4D):
+        endian = "<"
+    elif magic in (0xD4C3B2A1, 0x4D3CB2A1):
+        endian = ">"
+    else:
+        return
+
+    bytes_seen = 24
+    while True:
+        if result.packets_processed >= max_packets:
+            _mark_truncated(result, f"exceeded max packet limit ({max_packets:,})")
+            break
+        packet_header = f.read(16)
+        if not packet_header:
+            break
+        if len(packet_header) < 16:
+            _mark_truncated(result, "partial capture (truncated trailing packet record)")
+            break
+
+        _, _, incl_len, _ = struct.unpack(endian + "IIII", packet_header)
+        if incl_len > MAX_PCAP_PACKET_BYTES:
+            _mark_truncated(
+                result,
+                f"rejected oversized packet capture length ({incl_len:,} > {MAX_PCAP_PACKET_BYTES:,})",
+            )
+            break
+        next_bytes = bytes_seen + 16 + incl_len
+        if next_bytes > max_pcap_bytes:
+            _mark_truncated(
+                result,
+                f"exceeded max capture read limit ({_format_bytes(max_pcap_bytes)})",
+            )
+            break
+        buf = f.read(incl_len)
+        if len(buf) < incl_len:
+            _mark_truncated(result, "partial capture (truncated trailing packet record)")
+            break
+        bytes_seen = next_bytes
+        result.packets_processed += 1
+        yield buf
+
+
 def _parse_with_dpkt(
     pcap_path: Path,
     *,
@@ -202,50 +290,20 @@ def _parse_with_dpkt(
     max_entries: int = DEFAULT_MAX_ENTRIES,
     max_pcap_bytes: int = DEFAULT_MAX_PCAP_BYTES,
 ) -> AuditResult:
-    """Parse pcap using dpkt library."""
+    """Parse pcap using dpkt library with bounded pre-allocation header validation."""
     import dpkt
 
     result = AuditResult()
     trusted_set = _normalize_trusted_dns_ips(trusted_dns_ips)
     pending_queries: dict[tuple[str, str, int, int], set[str]] = {}
-    bytes_seen = 24  # pcap global header
-    try:
-        if pcap_path.stat().st_size >= max_pcap_bytes:
-            _mark_truncated(
-                result,
-                f"capture reached recording/read byte limit ({_format_bytes(max_pcap_bytes)}); partial capture",
-            )
-    except OSError:
-        pass
 
-    with open(pcap_path, "rb") as f:
-        try:
-            pcap = dpkt.pcap.Reader(f)
-        except (ValueError, dpkt.dpkt.NeedData):
-            # Empty or invalid pcap
-            return result
-
-        pcap_iter = iter(pcap)
-        while True:
-            try:
-                _timestamp, buf = next(pcap_iter)
-            except StopIteration:
-                break
-            except (dpkt.dpkt.NeedData, struct.error, ValueError):
-                _mark_truncated(result, "partial capture (truncated trailing packet record)")
-                break
-            if result.packets_processed >= max_packets:
-                _mark_truncated(result, f"exceeded max packet limit ({max_packets:,})")
-                break
-            next_bytes = bytes_seen + 16 + len(buf)
-            if next_bytes > max_pcap_bytes:
-                _mark_truncated(
-                    result,
-                    f"exceeded max capture read limit ({_format_bytes(max_pcap_bytes)})",
-                )
-                break
-            bytes_seen = next_bytes
-            result.packets_processed += 1
+    with _open_regular_pcap(pcap_path) as f:
+        for buf in _iter_pcap_frames(
+            f,
+            max_packets=max_packets,
+            max_pcap_bytes=max_pcap_bytes,
+            result=result,
+        ):
 
             try:
                 eth = dpkt.ethernet.Ethernet(buf)
@@ -400,12 +458,16 @@ def _extract_dns_from_transport(
                 }
                 if qnames:
                     if key in pending_queries:
-                        pending_queries[key].update(qnames)
+                        existing_qnames = pending_queries[key]
+                        for qn in qnames:
+                            if len(existing_qnames) >= MAX_PENDING_QNAMES_PER_KEY:
+                                break
+                            existing_qnames.add(qn)
                     else:
                         if max_entries > 0:
                             while len(pending_queries) >= max_entries:
                                 pending_queries.pop(next(iter(pending_queries)))
-                            pending_queries[key] = qnames
+                            pending_queries[key] = set(list(qnames)[:MAX_PENDING_QNAMES_PER_KEY])
         except (dpkt_mod.dpkt.Error, OSError, ValueError, IndexError, KeyError, struct.error):  # type: ignore[attr-defined]
             pass
 
@@ -508,59 +570,14 @@ def _parse_basic(
 ) -> AuditResult:
     """Basic pcap parsing without dpkt (limited functionality)."""
     result = AuditResult()
-    try:
-        if pcap_path.stat().st_size >= max_pcap_bytes:
-            _mark_truncated(
-                result,
-                f"capture reached recording/read byte limit ({_format_bytes(max_pcap_bytes)}); partial capture",
-            )
-    except OSError:
-        pass
 
-    with open(pcap_path, "rb") as f:
-        # Read pcap global header
-        global_header = f.read(24)
-        if len(global_header) < 24:
-            return result
-
-        magic = struct.unpack("<I", global_header[:4])[0]
-        if magic == 0xa1b2c3d4:
-            endian = "<"
-        elif magic == 0xd4c3b2a1:
-            endian = ">"
-        else:
-            return result  # Not a valid pcap
-
-        # Read packets
-        max_packet_size = 65535  # Maximum ethernet frame size
-        bytes_seen = 24
-        while True:
-            if result.packets_processed >= max_packets:
-                _mark_truncated(result, f"exceeded max packet limit ({max_packets:,})")
-                break
-            packet_header = f.read(16)
-            if not packet_header:
-                break
-            if len(packet_header) < 16:
-                _mark_truncated(result, "partial capture (truncated trailing packet record)")
-                break
-
-            _, _, incl_len, _ = struct.unpack(endian + "IIII", packet_header)
-            if incl_len > max_packet_size:
-                break  # Reject oversized packets to prevent memory exhaustion
-            next_bytes = bytes_seen + 16 + incl_len
-            if next_bytes > max_pcap_bytes:
-                _mark_truncated(
-                    result,
-                    f"exceeded max capture read limit ({_format_bytes(max_pcap_bytes)})",
-                )
-                break
-            packet_data = f.read(incl_len)
-            if len(packet_data) < incl_len:
-                _mark_truncated(result, "partial capture (truncated trailing packet record)")
-                break
-            bytes_seen = next_bytes
-            result.packets_processed += 1
+    with _open_regular_pcap(pcap_path) as f:
+        for packet_data in _iter_pcap_frames(
+            f,
+            max_packets=max_packets,
+            max_pcap_bytes=max_pcap_bytes,
+            result=result,
+        ):
 
             # Basic Ethernet + IP parsing
             if len(packet_data) >= 34:  # Ethernet header (14) + IP header (20)

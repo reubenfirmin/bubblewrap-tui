@@ -593,12 +593,12 @@ class TestFailClosedSecretsAndCliScoping:
 
 
 # ---------------------------------------------------------------------------
-# #207: Release workflow isolation/attestation, live CI job, and @v2.0.0 pins
+# #207: Release workflow isolation/attestation, live CI job, and v2.0.0 pins
 # ---------------------------------------------------------------------------
 
 
 class TestReleaseHardeningAndPinnedDocs:
-    """Verify CI/release supply-chain hardening and @v2.0.0 install pins (#207)."""
+    """Verify CI/release supply-chain hardening and v2.0.0 install pins (#207)."""
 
     def test_release_workflow_splits_build_and_release_with_attestation_and_no_force_push(self):
         rel_text = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
@@ -701,10 +701,11 @@ class TestReleaseHardeningAndPinnedDocs:
         assert res.returncode != 0
         assert f"Missing required live test node ID: {nodeid}" in res.stderr
 
-    def test_readme_and_site_pin_v2_0_0_and_drop_moving_release_branch(self):
+    def test_readme_pins_pypi_install_and_upgrade_to_v2_0_0(self):
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
-        assert "bubblewrap-tui@v2.0.0" in readme
-        assert "@release" not in readme
+        assert "uv tool install bubblewrap-tui==2.0.0" in readme
+        assert "uv tool install --force bubblewrap-tui==2.0.0" in readme
+        assert "git+https://github.com/reubenfirmin/bubblewrap-tui" not in readme
         assert "--no-secrets" in readme and "--secret" in readme
 
     def test_scoped_secrets_cleaned_on_base_exception_and_unready_holder(self, tmp_path):

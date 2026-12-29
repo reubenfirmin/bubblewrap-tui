@@ -17,16 +17,15 @@ import sys
 
 RELEASE_TAG = "__BUI_RELEASE_TAG__"
 DEFAULT_PINNED_TAG = "v2.0.0"
-INSTALL_CMD_PREFIX = "uv tool install --force git+https://github.com/reubenfirmin/bubblewrap-tui@"
-UPGRADE_CMD = "uv tool install --force git+https://github.com/reubenfirmin/bubblewrap-tui@v<version>"
+INSTALL_CMD_PREFIX = "uv tool install --force bubblewrap-tui=="
 RELEASES_URL = "https://github.com/reubenfirmin/bubblewrap-tui/releases/latest#release-notes"
 
 
 def format_migration_notice(release_tag: str = RELEASE_TAG, *, via_install: bool = True) -> str:
     """Return the human-readable v0.6.x -> 2.0 migration notice."""
     resolved_tag = release_tag if release_tag and not release_tag.startswith("__") else DEFAULT_PINNED_TAG
-    label = resolved_tag
-    install_cmd = f"{INSTALL_CMD_PREFIX}{resolved_tag}"
+    version = resolved_tag.removeprefix("v")
+    install_cmd = f"{INSTALL_CMD_PREFIX}{version}"
     bar = "=" * 74
     install_status = (
         "Your existing v0.6.x install was NOT modified by this notice."
@@ -37,7 +36,7 @@ def format_migration_notice(release_tag: str = RELEASE_TAG, *, via_install: bool
         [
             "",
             bar,
-            f"bui {label} is a major, non-backwards-compatible upgrade!",
+            f"bui {resolved_tag} is a major, non-backwards-compatible upgrade!",
             bar,
             "",
             "What changed:",
@@ -50,8 +49,7 @@ def format_migration_notice(release_tag: str = RELEASE_TAG, *, via_install: bool
             "When you are ready to upgrade, run:",
             f"  {install_cmd}",
             "",
-            "Future releases upgrade to a pinned tag with:",
-            f"  {UPGRADE_CMD}",
+            f"For future upgrades, replace {version} with the new version number.",
             "",
             "Full release notes and breaking changes:",
             f"  {RELEASES_URL}",

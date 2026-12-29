@@ -70,6 +70,7 @@ def build_dns_proxy_config(
     is_multicall: bool = False,
     blocked_cidrs: list[str] | None = None,
     allowed_cidrs: list[str] | None = None,
+    ip_mode: str = "off",
 ) -> dict[str, Any]:
     """Build a JSON-serializable configuration dict for ``dns_proxy_script.py``."""
     from bui.core.model.network_filter import FilterMode
@@ -106,6 +107,7 @@ def build_dns_proxy_config(
         "is_multicall": bool(is_multicall),
         "blocked_cidrs": list(blocked_cidrs or []),
         "allowed_cidrs": list(allowed_cidrs or []),
+        "ip_mode": str(ip_mode or "off"),
     }
 
 
@@ -180,4 +182,8 @@ def needs_dns_proxy(hostname_filter: "HostnameFilter") -> bool:
     """Return True if DNS proxy is needed for the given hostname filter."""
     from bui.core.model.network_filter import FilterMode
 
+    if hostname_filter.mode == FilterMode.WHITELIST:
+        return True
+    if hostname_filter.deny_hosts:
+        return True
     return hostname_filter.mode != FilterMode.OFF and len(hostname_filter.hosts) > 0

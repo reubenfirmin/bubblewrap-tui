@@ -14,6 +14,7 @@ values in ``bwrap`` argv, ``/proc/<pid>/cmdline``, logs, or banners.
 from __future__ import annotations
 
 import fcntl
+import json
 import os
 import re
 import shlex
@@ -43,6 +44,8 @@ SANDBOX_SECRETS_MEMFD_SENTINEL = "__BUI_SECRETS_MEMFD__"
 KEYRING_SERVICE_ATTR = "bui-secrets"
 MAX_KEYRING_SECRET_BYTES = 8192  # libsecret secret-tool store stdin buffer limit
 _SECRET_SERVICE_DEST = "org.freedesktop.secrets"
+_SECRET_SERVICE_PATH = "/org/freedesktop/secrets"
+_SECRET_SERVICE_IFACE = "org.freedesktop.Secret.Service"
 _SECRET_DEFAULT_COLLECTION_PATH = "/org/freedesktop/secrets/aliases/default"
 _SECRET_COLLECTION_IFACE = "org.freedesktop.Secret.Collection"
 
@@ -310,9 +313,239 @@ def _keyring_lookup(media_id: str, key: str, *, timeout: float = 10.0) -> str | 
     )
 
 
+def _parse_busctl_search_items(stdout: str) -> tuple[list[str], list[str]] | None:
+    """Parse ``busctl`` ``SearchItems`` output (JSON or ``ao N ... ao M ...`` text)."""
+    text = stdout.strip()
+    if not text:
+        return None
+    if text.startswith("{"):
+        try:
+            payload = json.loads(text)
+        except json.JSONDecodeError:
+            return None
+        data = payload.get("data") if isinstance(payload, dict) else None
+        if (
+            isinstance(data, list)
+            and len(data) == 2
+            and all(isinstance(arr, list) and all(isinstance(p, str) for p in arr) for arr in data)
+        ):
+            return list(data[0]), list(data[1])
+        return None
+    try:
+        tokens = shlex.split(text)
+    except ValueError:
+        return None
+    idx = 0
+    arrays: list[list[str]] = []
+    for _ in range(2):
+        if idx + 1 >= len(tokens) or tokens[idx] != "ao":
+            return None
+        try:
+            count = int(tokens[idx + 1])
+        except ValueError:
+            return None
+        if count < 0 or idx + 2 + count > len(tokens):
+            return None
+        items = tokens[idx + 2 : idx + 2 + count]
+        if any(not p.startswith("/") for p in items):
+            return None
+        arrays.append(items)
+        idx += 2 + count
+    if idx != len(tokens):
+        return None
+    return arrays[0], arrays[1]
+
+
+def _parse_gdbus_search_items(stdout: str) -> tuple[list[str], list[str]] | None:
+    """Parse ``gdbus call ... SearchItems`` GVariant tuple output."""
+    text = stdout.strip()
+    if not (text.startswith("(") and text.endswith(")")):
+        return None
+    inner = text[1:-1].strip()
+    depth = 0
+    in_quote = False
+    split_pos = -1
+    for i, ch in enumerate(inner):
+        if ch == "'" and (i == 0 or inner[i - 1] != "\\"):
+            in_quote = not in_quote
+        elif not in_quote:
+            if ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+            elif ch == "," and depth == 0:
+                if split_pos != -1:
+                    return None
+                split_pos = i
+    if split_pos == -1 or depth != 0 or in_quote:
+        return None
+    parts = [inner[:split_pos].strip(), inner[split_pos + 1 :].strip()]
+    arrays: list[list[str]] = []
+    for part in parts:
+        if part.startswith("@ao "):
+            part = part[4:].strip()
+        if not (part.startswith("[") and part.endswith("]")):
+            return None
+        body = part[1:-1].strip()
+        if not body:
+            arrays.append([])
+            continue
+        items: list[str] = []
+        for elem in body.split(","):
+            tok = elem.strip()
+            if tok.startswith("objectpath "):
+                tok = tok[len("objectpath ") :].strip()
+            if len(tok) >= 2 and tok[0] in ("'", '"') and tok[-1] == tok[0]:
+                val = tok[1:-1]
+                if not val.startswith("/"):
+                    return None
+                items.append(val)
+            else:
+                return None
+        arrays.append(items)
+    return arrays[0], arrays[1]
+
+
+def _parse_dbus_send_search_items(stdout: str) -> tuple[list[str], list[str]] | None:
+    """Parse ``dbus-send --print-reply ... SearchItems`` output into ``(unlocked, locked)``."""
+    arrays: list[list[str]] = []
+    current: list[str] | None = None
+    for raw_line in stdout.splitlines():
+        line = raw_line.strip()
+        if line == "array [":
+            if current is not None:
+                return None
+            current = []
+        elif line == "array []":
+            if current is not None:
+                return None
+            arrays.append([])
+        elif line == "]":
+            if current is None:
+                return None
+            arrays.append(current)
+            current = None
+        elif current is not None and line.startswith("object path "):
+            m = re.match(r'^object path "([^"]+)"$', line)
+            if not m or not m.group(1).startswith("/"):
+                return None
+            current.append(m.group(1))
+    if current is not None or len(arrays) != 2:
+        return None
+    return arrays[0], arrays[1]
+
+
+def _dbus_search_items(
+    media_id: str,
+    key: str | None = None,
+    *,
+    timeout: float = 5.0,
+) -> tuple[list[str], list[str]]:
+    """Query Secret Service ``SearchItems`` without unlocking/decrypting; returns ``(unlocked, locked)`` (#236).
+
+    Fails closed by raising ``CompartmentError`` if no D-Bus tool is available,
+    the service errors, or the response cannot be parsed unambiguously.
+    """
+    if not _has_session_bus():
+        raise CompartmentError("No D-Bus session bus available to inspect Secret Service records.")
+
+    attrs: list[tuple[str, str]] = [
+        ("bui.service", KEYRING_SERVICE_ATTR),
+        ("bui.media_id", media_id),
+    ]
+    if key is not None:
+        attrs.append(("bui.key", key))
+
+    busctl = shutil.which("busctl")
+    gdbus = shutil.which("gdbus")
+    dbus_send = shutil.which("dbus-send")
+
+    if busctl:
+        flat_attrs: list[str] = []
+        for ak, av in attrs:
+            flat_attrs.extend([ak, av])
+        cmd = [
+            busctl,
+            "--user",
+            "--json=short",
+            "call",
+            _SECRET_SERVICE_DEST,
+            _SECRET_SERVICE_PATH,
+            _SECRET_SERVICE_IFACE,
+            "SearchItems",
+            "a{ss}",
+            str(len(attrs)),
+            *flat_attrs,
+        ]
+        parser = _parse_busctl_search_items
+    elif gdbus:
+        gv_dict = "{" + ", ".join(f"'{ak}': '{av}'" for ak, av in attrs) + "}"
+        cmd = [
+            gdbus,
+            "call",
+            "--session",
+            "--dest",
+            _SECRET_SERVICE_DEST,
+            "--object-path",
+            _SECRET_SERVICE_PATH,
+            "--method",
+            f"{_SECRET_SERVICE_IFACE}.SearchItems",
+            gv_dict,
+        ]
+        parser = _parse_gdbus_search_items
+    elif dbus_send:
+        dict_arg = "dict:string:string:" + ",".join(f"{ak},{av}" for ak, av in attrs)
+        cmd = [
+            dbus_send,
+            "--session",
+            "--print-reply",
+            f"--dest={_SECRET_SERVICE_DEST}",
+            _SECRET_SERVICE_PATH,
+            f"{_SECRET_SERVICE_IFACE}.SearchItems",
+            dict_arg,
+        ]
+        parser = _parse_dbus_send_search_items
+    else:
+        raise CompartmentError(
+            "No D-Bus CLI probe tool (busctl/gdbus/dbus-send) found to verify keyring records."
+        )
+
+    try:
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        raise CompartmentError(f"Secret Service SearchItems probe failed: {e}") from e
+
+    if res.returncode != 0:
+        err = (res.stderr or "").strip()
+        if _is_locked_error(err):
+            raise CompartmentError("Host Secret Service keyring is locked; cannot inspect records.")
+        first_line = err.splitlines()[0][:200] if err else f"exit {res.returncode}"
+        raise CompartmentError(f"Secret Service SearchItems failed: {first_line}")
+
+    parsed = parser(res.stdout or "")
+    if parsed is None:
+        raise CompartmentError("Secret Service SearchItems returned an unexpected response.")
+    return parsed
+
+
 def _keyring_clear(media_id: str, key: str, *, timeout: float = 10.0) -> None:
     tool = _require_secret_tool()
     _ensure_keyring_unlocked(f"remove secret '{key}'")
+    # Check both unlocked and locked collections before deleting so a locked record is never ignored (#236).
+    unlocked_before, locked_before = _dbus_search_items(media_id, key=key, timeout=min(timeout, 5.0))
+    if locked_before:
+        raise CompartmentError(
+            f"Cannot remove secret '{key}': {len(locked_before)} matching record(s) are in a locked "
+            "keyring collection; unlock all collections and retry."
+        )
+    if not unlocked_before and _keyring_lookup(media_id, key, timeout=timeout) is None:
+        return
     try:
         res = subprocess.run(
             [
@@ -339,9 +572,18 @@ def _keyring_clear(media_id: str, key: str, *, timeout: float = 10.0) -> None:
         ).strip()
         if _is_locked_error(detail):
             raise CompartmentError(f"Host keyring is locked; cannot remove secret '{key}'.")
+        if not (res.returncode == 1 and not detail):
+            raise CompartmentError(
+                f"Failed to remove secret '{key}' from keyring: {detail or f'exit {res.returncode}'}"
+            )
+    # Confirm BOTH unlocked and locked collections are empty after clear (#236).
+    unlocked_after, locked_after = _dbus_search_items(media_id, key=key, timeout=min(timeout, 5.0))
+    if locked_after:
         raise CompartmentError(
-            f"Failed to remove secret '{key}' from keyring: {detail or f'exit {res.returncode}'}"
+            f"Cannot confirm removal of secret '{key}': {len(locked_after)} locked record(s) remain."
         )
+    if unlocked_after or _keyring_lookup(media_id, key, timeout=timeout) is not None:
+        raise CompartmentError(f"Secret '{key}' still present in keyring after clear.")
 
 
 def purge_compartment_keyring_secrets(
@@ -350,9 +592,26 @@ def purge_compartment_keyring_secrets(
     *,
     timeout: float = 10.0,
 ) -> None:
-    """Remove all keyring secrets belonging to immutable compartment ``media_id`` (#236)."""
+    """Remove all keyring secrets belonging to immutable compartment ``media_id`` (#236).
+
+    Verifies BOTH unlocked and locked Secret Service collections via ``SearchItems``
+    before deleting and again after clearing so a locked item in another collection
+    can never be silently abandoned.
+    """
     tool = _require_secret_tool()
     _ensure_keyring_unlocked(f"purge secrets for '{media_id}'")
+    unlocked_before, locked_before = _dbus_search_items(media_id, timeout=min(timeout, 5.0))
+    if locked_before:
+        raise CompartmentError(
+            f"Cannot purge keyring secrets for '{media_id}': {len(locked_before)} matching record(s) "
+            "are in a locked keyring collection; unlock all collections and retry."
+        )
+    if not unlocked_before:
+        for key in keys:
+            if _keyring_lookup(media_id, key, timeout=timeout) is not None:
+                break
+        else:
+            return
     try:
         res = subprocess.run(
             [
@@ -377,13 +636,29 @@ def purge_compartment_keyring_secrets(
         ).strip()
         if _is_locked_error(detail):
             raise CompartmentError(f"Host keyring is locked; cannot purge secrets for '{media_id}'.")
-        if keys:
+        if res.returncode == 1 and not detail:
+            pass
+        elif keys:
             for key in keys:
                 _keyring_clear(media_id, key, timeout=timeout)
         else:
             raise CompartmentError(
                 f"Failed to purge keyring secrets for '{media_id}': {detail or f'exit {res.returncode}'}"
             )
+    # Confirm BOTH unlocked and locked lists are completely empty before returning (#236).
+    unlocked_after, locked_after = _dbus_search_items(media_id, timeout=min(timeout, 5.0))
+    if locked_after:
+        raise CompartmentError(
+            f"Cannot complete keyring purge for '{media_id}': {len(locked_after)} locked record(s) remain; "
+            "unlock all collections and retry."
+        )
+    if unlocked_after:
+        raise CompartmentError(
+            f"Keyring purge incomplete for '{media_id}': {len(unlocked_after)} unlocked record(s) remain."
+        )
+    for key in keys:
+        if _keyring_lookup(media_id, key, timeout=timeout) is not None:
+            raise CompartmentError(f"Keyring secret '{key}' for '{media_id}' still readable after purge.")
 
 
 def validate_secret_key(key: str) -> str:
@@ -452,7 +727,12 @@ def _save_plaintext_secrets(compartment_name: str, secrets: dict[str, str], *, b
         path.unlink(missing_ok=True)
 
 
-def _load_keyring_secrets(comp: Compartment, keys: Sequence[str] | None = None) -> dict[str, str]:
+def _load_keyring_secrets(
+    comp: Compartment,
+    keys: Sequence[str] | None = None,
+    *,
+    allow_unresolved: bool = False,
+) -> dict[str, str]:
     target_keys = list(dict.fromkeys(keys)) if keys is not None else list(comp.secret_keys)
     if not target_keys:
         return {}
@@ -462,6 +742,15 @@ def _load_keyring_secrets(comp: Compartment, keys: Sequence[str] | None = None) 
         raise CompartmentValidationError(
             f"Secret(s) not found in compartment '{comp.name}': {', '.join(missing)}"
         )
+    if not allow_unresolved and comp.pending_keyring_unresolved_keys:
+        unresolved = set(comp.pending_keyring_unresolved_keys)
+        blocked = [k for k in target_keys if k in unresolved]
+        if blocked:
+            raise CompartmentError(
+                f"Secret(s) {', '.join(blocked)} in compartment '{comp.name}' have an unresolved "
+                "failed rotation in the host keyring; explicitly re-set or remove them before "
+                "loading or launching."
+            )
     secrets: dict[str, str] = {}
     for key in target_keys:
         val = _keyring_lookup(comp.media_id, key)
@@ -559,6 +848,7 @@ def update_compartment_secrets(
     *,
     base_dir: Path | None = None,
     expected_media_id: str | None = None,
+    resolve_keys: Sequence[str] = (),
 ) -> dict[str, str]:
     """Atomically load, mutate, and commit secrets under the compartment lock (#230, #236)."""
     with compartment_lock_if_unheld(compartment_name, base_dir=base_dir):
@@ -566,7 +856,7 @@ def update_compartment_secrets(
         _check_expected_media_id(comp, expected_media_id)
 
         if comp.secrets_backend == "keyring":
-            before = _load_keyring_secrets(comp)
+            before = _load_keyring_secrets(comp, allow_unresolved=True)
             secrets = dict(before)
             mutator(secrets)
             for k, v in list(secrets.items()):
@@ -574,38 +864,138 @@ def update_compartment_secrets(
                 if "\x00" in v:
                     raise CompartmentValidationError("Secret value cannot contain NUL bytes")
 
-            written: list[str] = []
-            try:
-                for k, v in secrets.items():
-                    if before.get(k) != v:
-                        _keyring_store(comp.media_id, comp.name, k, v)
-                        written.append(k)
-                        readback = _keyring_lookup(comp.media_id, k)
-                        if readback != v:
-                            raise CompartmentError(
-                                f"Keyring readback mismatch while saving secret '{k}'."
-                            )
-            except BaseException:
-                # Best-effort rollback for newly added keys
-                for k in written:
+            prior_pending = list(comp.pending_keyring_purge_keys)
+            prior_unresolved = set(comp.pending_keyring_unresolved_keys)
+            explicit_resolve = set(resolve_keys)
+
+            # Reconcile prior pending removals (not being actively set) BEFORE mutating or
+            # committing any unrelated edit (and before the no-op early return) (#236).
+            prior_stale = sorted(set(prior_pending) - set(secrets))
+            if prior_stale:
+                remaining_stale = list(prior_stale)
+                try:
+                    for k in prior_stale:
+                        _keyring_clear(comp.media_id, k)
+                        remaining_stale.remove(k)
+                finally:
+                    still_pending_pre = sorted(
+                        (set(prior_pending) - set(prior_stale)) | set(remaining_stale)
+                    )
+                    comp.pending_keyring_purge = bool(still_pending_pre)
+                    comp.pending_keyring_purge_keys = still_pending_pre
                     try:
-                        if k in before:
-                            _keyring_store(comp.media_id, comp.name, k, before[k])
-                        else:
-                            _keyring_clear(comp.media_id, k)
-                    except CompartmentError:
+                        _persist_compartment_meta(comp, base_dir=base_dir)
+                    except Exception:
                         pass
+                prior_pending = list(comp.pending_keyring_purge_keys)
+
+            # Keys being added, rotated, or explicitly re-confirmed to clear an unresolved rotation
+            changed_keys = [
+                k
+                for k in sorted(secrets)
+                if before.get(k) != secrets[k] or (k in prior_unresolved and k in explicit_resolve)
+            ]
+            new_keys = [k for k in changed_keys if k not in before]
+            removed_keys = [k for k in sorted(before) if k not in secrets]
+            if not changed_keys and not removed_keys:
+                return dict(secrets)
+
+            # Persist durable recovery metadata BEFORE writing new OR rotated keys so a
+            # read-only/unwritable metadata directory aborts before mutating the provider,
+            # and a failed rollback + failed final persist still leaves unresolved markers on disk (#236).
+            rotated_keys = [k for k in changed_keys if k in before]
+            if new_keys or rotated_keys:
+                if new_keys:
+                    comp.pending_keyring_purge = True
+                    comp.pending_keyring_purge_keys = sorted(set(prior_pending) | set(new_keys))
+                if rotated_keys:
+                    comp.pending_keyring_unresolved_keys = sorted(
+                        prior_unresolved | set(rotated_keys)
+                    )
+                try:
+                    _persist_compartment_meta(comp, base_dir=base_dir)
+                except OSError as e:
+                    raise CompartmentError(
+                        f"Cannot persist keyring recovery metadata for '{compartment_name}': {e}"
+                    ) from e
+
+            post_commit_clear = sorted(set(removed_keys) - set(secrets))
+            attempted_writes: list[str] = []
+            try:
+                for k in changed_keys:
+                    v = secrets[k]
+                    # Record BEFORE invoking provider so a save-then-timeout is rolled back (#236).
+                    attempted_writes.append(k)
+                    _keyring_store(comp.media_id, comp.name, k, v)
+                    readback = _keyring_lookup(comp.media_id, k)
+                    if readback != v:
+                        raise CompartmentError(
+                            f"Keyring readback mismatch while saving secret '{k}'."
+                        )
+
+                # Commit secret_keys + pending removals INSIDE the recovery boundary so a failed
+                # metadata write triggers rollback and removed values are never exposed on launch (#236).
+                if post_commit_clear:
+                    _ensure_keyring_unlocked("remove compartment secret(s)")
+                next_unresolved = sorted(
+                    (prior_unresolved - set(changed_keys) - set(removed_keys)) & set(secrets)
+                )
+                comp.secret_keys = sorted(secrets)
+                comp.pending_keyring_purge = bool(post_commit_clear)
+                comp.pending_keyring_purge_keys = list(post_commit_clear)
+                comp.pending_keyring_unresolved_keys = next_unresolved
+                _persist_compartment_meta(comp, base_dir=base_dir)
+            except BaseException as exc:
+                comp.secret_keys = sorted(before)
+                still_pending = set(prior_pending)
+                unresolved_after = set(prior_unresolved)
+                unconfirmed_rotations: list[str] = []
+                for k in attempted_writes:
+                    if k in before:
+                        restored = False
+                        try:
+                            _keyring_store(comp.media_id, comp.name, k, before[k])
+                            if _keyring_lookup(comp.media_id, k) == before[k]:
+                                restored = True
+                        except CompartmentError:
+                            restored = False
+                        if not restored:
+                            unresolved_after.add(k)
+                            unconfirmed_rotations.append(k)
+                    else:
+                        still_pending.add(k)
+                        try:
+                            _keyring_clear(comp.media_id, k)
+                            still_pending.discard(k)
+                        except CompartmentError:
+                            pass
+                comp.pending_keyring_purge = bool(still_pending)
+                comp.pending_keyring_purge_keys = sorted(still_pending)
+                comp.pending_keyring_unresolved_keys = sorted(unresolved_after & set(before))
+                try:
+                    _persist_compartment_meta(comp, base_dir=base_dir)
+                except Exception:
+                    pass
+                if unconfirmed_rotations and isinstance(exc, CompartmentError):
+                    raise CompartmentError(
+                        f"{exc} Rollback of rotated secret(s) {', '.join(unconfirmed_rotations)} "
+                        "could not be confirmed; flagged unresolved until explicitly re-set or removed."
+                    ) from exc
                 raise
 
-            # Commit updated secret_keys metadata BEFORE clearing removed keys from keyring
-            # so a crash between metadata commit and clear cannot permanently brick future reads (#230, #236).
-            removed_keys = [k for k in before if k not in secrets]
-            if removed_keys:
-                _ensure_keyring_unlocked("remove compartment secret(s)")
-            comp.secret_keys = sorted(secrets)
-            _persist_compartment_meta(comp, base_dir=base_dir)
-            for k in removed_keys:
-                _keyring_clear(comp.media_id, k)
+            if post_commit_clear:
+                remaining_clear = list(post_commit_clear)
+                try:
+                    for k in post_commit_clear:
+                        _keyring_clear(comp.media_id, k)
+                        remaining_clear.remove(k)
+                finally:
+                    comp.pending_keyring_purge = bool(remaining_clear)
+                    comp.pending_keyring_purge_keys = list(remaining_clear)
+                    try:
+                        _persist_compartment_meta(comp, base_dir=base_dir)
+                    except Exception:
+                        pass
             return dict(secrets)
 
         secrets = _load_plaintext_secrets(compartment_name, base_dir=base_dir)
@@ -640,6 +1030,7 @@ def set_compartment_secret(
             _mutate,
             base_dir=base_dir,
             expected_media_id=expected_media_id,
+            resolve_keys=(valid_key,),
         )
         comp = load_compartment(compartment_name, base_dir=base_dir)
         if comp.secrets_backend == "keyring":
@@ -654,7 +1045,7 @@ def remove_compartment_secret(
     base_dir: Path | None = None,
     expected_media_id: str | None = None,
 ) -> bool:
-    """Remove ``key`` from a compartment's secrets. Returns True if it existed."""
+    """Remove ``key`` from a compartment's secrets (or reconcile an outstanding keyring removal)."""
     valid_key = validate_secret_key(key)
     removed = False
 
@@ -664,13 +1055,22 @@ def remove_compartment_secret(
             del secrets[valid_key]
             removed = True
 
-    update_compartment_secrets(
-        compartment_name,
-        _mutate,
-        base_dir=base_dir,
-        expected_media_id=expected_media_id,
-    )
-    return removed
+    with compartment_lock_if_unheld(compartment_name, base_dir=base_dir):
+        comp_before = load_compartment(compartment_name, base_dir=base_dir)
+        _check_expected_media_id(comp_before, expected_media_id)
+        was_pending = (
+            comp_before.secrets_backend == "keyring"
+            and comp_before.pending_keyring_purge
+            and valid_key in comp_before.pending_keyring_purge_keys
+        )
+        update_compartment_secrets(
+            compartment_name,
+            _mutate,
+            base_dir=base_dir,
+            expected_media_id=expected_media_id,
+            resolve_keys=(valid_key,),
+        )
+        return removed or was_pending
 
 
 def migrate_compartment_secrets(
@@ -703,6 +1103,17 @@ def migrate_compartment_secrets(
                         )
                     _load_keyring_secrets(comp)
                     plain_path.unlink(missing_ok=True)
+            elif target_backend == "plaintext" and comp.pending_keyring_purge:
+                # Complete an interrupted keyring -> plaintext purge on retry (#236).
+                status = detect_keyring_status()
+                if not status.ready:
+                    raise CompartmentError(
+                        f"Cannot finish keyring purge for '{compartment_name}': {status.reason}"
+                    )
+                purge_compartment_keyring_secrets(comp.media_id, comp.pending_keyring_purge_keys)
+                comp.pending_keyring_purge = False
+                comp.pending_keyring_purge_keys = []
+                _persist_compartment_meta(comp, base_dir=base_dir)
             return list_compartment_secret_keys(compartment_name, base_dir=base_dir)
 
         if source_backend == "keyring":
@@ -717,27 +1128,91 @@ def migrate_compartment_secrets(
                 raise CompartmentError(
                     f"Cannot migrate secrets to keyring: {status.reason}"
                 )
-            stored_keys: list[str] = []
+
+            # Finish pending stale-key cleanup BEFORE removing plaintext (and NEVER bulk-clear
+            # the whole media_id after storing retained keys, which would wipe retained data, #236).
+            stale_pending = sorted(set(comp.pending_keyring_purge_keys) - set(secrets))
+            if comp.pending_keyring_purge and not comp.pending_keyring_purge_keys:
+                # Unknown legacy pending keys: bulk purge while plaintext is still authoritative.
+                purge_compartment_keyring_secrets(comp.media_id, ())
+            elif stale_pending:
+                remaining_stale = list(stale_pending)
+                for stale_key in stale_pending:
+                    try:
+                        _keyring_clear(comp.media_id, stale_key)
+                    except CompartmentError:
+                        comp.pending_keyring_purge = True
+                        comp.pending_keyring_purge_keys = sorted(
+                            set(remaining_stale) | set(secrets)
+                        )
+                        _persist_compartment_meta(comp, base_dir=base_dir)
+                        raise
+                    remaining_stale.remove(stale_key)
+
+            # Persist durable recovery metadata BEFORE writing any secret to the keyring
+            # while plaintext remains authoritative, so a failed final commit or crash
+            # always leaves destroy/retry aware of provider records (#236).
+            pre_existing_pending = sorted(set(comp.pending_keyring_purge_keys) - set(stale_pending))
+            if secrets:
+                comp.pending_keyring_purge = True
+                comp.pending_keyring_purge_keys = sorted(set(pre_existing_pending) | set(secrets))
+                _persist_compartment_meta(comp, base_dir=base_dir)
+
+            attempted_keys: list[str] = []
             try:
                 for k in sorted(secrets):
+                    # Record key BEFORE invoking the provider so a timeout or exception after
+                    # the backend already saved the secret is never dropped during rollback (#236).
+                    attempted_keys.append(k)
                     _keyring_store(comp.media_id, comp.name, k, secrets[k])
-                    stored_keys.append(k)
                     if _keyring_lookup(comp.media_id, k) != secrets[k]:
                         raise CompartmentError(
                             f"Keyring readback verification failed for secret '{k}'; migration aborted."
                         )
+                # Final provider verification before committing metadata or removing plaintext (#236).
+                for k in sorted(secrets):
+                    if _keyring_lookup(comp.media_id, k) != secrets[k]:
+                        raise CompartmentError(
+                            f"Final keyring verification failed for secret '{k}'; migration aborted."
+                        )
+                for stale_key in stale_pending:
+                    if _keyring_lookup(comp.media_id, stale_key) is not None:
+                        raise CompartmentError(
+                            f"Stale keyring secret '{stale_key}' could not be verified removed; migration aborted."
+                        )
+
+                # Commit backend switch INSIDE the recovery boundary so a failed metadata
+                # write rolls back or preserves pending_keyring_purge for destroy/retry (#236).
+                comp.secrets_backend = "keyring"
+                comp.secret_keys = sorted(secrets)
+                comp.pending_keyring_purge = False
+                comp.pending_keyring_purge_keys = []
+                _persist_compartment_meta(comp, base_dir=base_dir)
             except BaseException:
-                for k in stored_keys:
+                # Plaintext remains authoritative; roll back every attempted write and only
+                # clear a key from pending_keyring_purge_keys once absence is verified (#236).
+                comp.secrets_backend = "plaintext"
+                comp.secret_keys = []
+                still_in_keyring = set(pre_existing_pending) | set(attempted_keys)
+                for k in attempted_keys:
                     try:
                         _keyring_clear(comp.media_id, k)
+                        if _keyring_lookup(comp.media_id, k) is None:
+                            still_in_keyring.discard(k)
                     except CompartmentError:
                         pass
+                comp.pending_keyring_purge = bool(still_in_keyring)
+                comp.pending_keyring_purge_keys = sorted(still_in_keyring)
+                try:
+                    _persist_compartment_meta(comp, base_dir=base_dir)
+                except Exception:
+                    # Durable pre-write metadata on disk already records pending_keyring_purge=True
+                    # and all attempted keys so destroy and retry still reconcile cleanly (#236).
+                    pass
                 raise
 
-            comp.secrets_backend = "keyring"
-            comp.secret_keys = sorted(secrets)
-            _persist_compartment_meta(comp, base_dir=base_dir)
-            # Only remove plaintext store after keyring readback AND metadata commit succeed.
+            # Only remove plaintext store after stale cleanup, final keyring verification,
+            # AND metadata commit all succeed (#236).
             get_secrets_path(compartment_name, base_dir=base_dir).unlink(missing_ok=True)
             return list(comp.secret_keys)
 
@@ -759,13 +1234,19 @@ def migrate_compartment_secrets(
                 plain_path.unlink(missing_ok=True)
             raise
 
-        old_keys = list(comp.secret_keys)
+        old_keys = sorted(set(comp.secret_keys) | set(comp.pending_keyring_purge_keys))
         old_media_id = comp.media_id
         comp.secrets_backend = "plaintext"
         comp.secret_keys = []
+        # Record pending purge BEFORE attempting keyring clear so interrupted migrations
+        # always resume and complete cleanup on retry or destroy (#236).
+        comp.pending_keyring_purge = True
+        comp.pending_keyring_purge_keys = list(old_keys)
         _persist_compartment_meta(comp, base_dir=base_dir)
-        if old_keys:
-            purge_compartment_keyring_secrets(old_media_id, old_keys)
+        purge_compartment_keyring_secrets(old_media_id, old_keys)
+        comp.pending_keyring_purge = False
+        comp.pending_keyring_purge_keys = []
+        _persist_compartment_meta(comp, base_dir=base_dir)
         return sorted(secrets)
 
 

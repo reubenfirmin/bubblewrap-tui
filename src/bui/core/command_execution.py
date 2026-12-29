@@ -69,8 +69,6 @@ class _DesktopSessions:
                 start = getattr(self.pipewire_session, "pid_starttime", None)
                 if isinstance(start, int):
                     pids.append(format_terminate_target(int(pw_pid), start))
-                else:
-                    pids.append(pw_pid)
         return tuple(pids)
 
     def stop_all(self) -> None:
@@ -778,11 +776,6 @@ def execute_sandbox(
                     continue
                 if expected_start is not None:
                     terminate_verified_pid(term_pid, expected_start)
-                else:
-                    try:
-                        os.kill(term_pid, signal.SIGTERM)
-                    except OSError:
-                        pass
             git_snap = extra_kwargs.get("git_snapshot_path")
             if isinstance(git_snap, str):
                 try:

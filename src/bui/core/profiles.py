@@ -202,6 +202,14 @@ def validate_config(config: SandboxConfig, profile_name: str | None = None) -> l
                 f"{prefix}Overlay {i}: invalid dest {dest_raw!r} "
                 "(must be an absolute path without '.' or '..' components)"
             )
+        canon_dest = os.path.normpath(dest_raw)
+        if canon_dest.startswith("//"):
+            canon_dest = "/" + canon_dest.lstrip("/")
+        if dest_raw != canon_dest:
+            raise ProfileValidationError(
+                f"{prefix}Overlay {i}: non-canonical dest {dest_raw!r} "
+                f"(use normalized path {canon_dest!r} without repeated or trailing slashes)"
+            )
         # Validate write_dir doesn't conflict with source/dest (would cause issues)
         # Note: persistent overlays without write_dir are valid - compartments bind
         # their persistent home/overlay dir there at runtime, while ad-hoc profile
@@ -231,6 +239,34 @@ def validate_config(config: SandboxConfig, profile_name: str | None = None) -> l
             bd.validate()
         except ValueError as e:
             raise ProfileValidationError(f"{prefix}bound_dirs[{i}]: {e}") from e
+        # Reject non-canonical bind destinations (e.g. //home/sandbox/ro, /a//b, /a/..)
+        # so mount-order comparisons and bwrap targets always agree (#248).
+        if bd.dest is not None:
+            raw_bd_dest = str(bd.dest)
+            if (
+                not raw_bd_dest.startswith("/")
+                or any(part in (".", "..") for part in raw_bd_dest.split("/"))
+            ):
+                raise ProfileValidationError(
+                    f"{prefix}bound_dirs[{i}]: invalid dest {raw_bd_dest!r} "
+                    "(must be an absolute path without '.' or '..' components)"
+                )
+            canon_bd_dest = os.path.normpath(raw_bd_dest)
+            if canon_bd_dest.startswith("//"):
+                canon_bd_dest = "/" + canon_bd_dest.lstrip("/")
+            if raw_bd_dest != canon_bd_dest:
+                raise ProfileValidationError(
+                    f"{prefix}bound_dirs[{i}]: non-canonical dest {raw_bd_dest!r} "
+                    f"(use normalized path {canon_bd_dest!r} without repeated or trailing slashes)"
+                )
+        else:
+            raw_bd_path = str(bd.path)
+            if raw_bd_path.startswith("//"):
+                canon_bd_path = "/" + os.path.normpath(raw_bd_path).lstrip("/")
+                raise ProfileValidationError(
+                    f"{prefix}bound_dirs[{i}]: non-canonical path {raw_bd_path!r} "
+                    f"(use normalized path {canon_bd_path!r} without leading double slashes)"
+                )
 
     # Reject user binds targeting $XDG_RUNTIME_DIR / /run/user/<uid> / /run when mediated
     # desktop services are active, since mounting the host runtime dir exposes raw sockets (#248).
@@ -262,13 +298,17 @@ def validate_config(config: SandboxConfig, profile_name: str | None = None) -> l
         except RuntimeDirError:
             pass
         for i, bd in enumerate(config.bound_dirs):
-            if bd.empty_tmpfs or bd.layer_after_overlays:
+            if bd.empty_tmpfs or bd.internal_system:
                 continue
             src_resolved = bd.path.resolve(strict=False)
-            dest_resolved = Path(os.path.normpath(str(bd.dest if bd.dest is not None else bd.path)))
+            dest_raw = str(bd.dest if bd.dest is not None else bd.path)
+            dest_norm = os.path.normpath(dest_raw)
+            if dest_norm.startswith("//"):
+                dest_norm = "/" + dest_norm.lstrip("/")
+            dest_resolved = Path(dest_norm)
             if src_resolved in protected_runtime_ancestors or dest_resolved in protected_runtime_ancestors:
                 raise ProfileValidationError(
-                    f"{prefix}bound_dirs[{i}]: refusing bind on {bd.path} while mediated "
+                    f"{prefix}bound_dirs[{i}]: refusing bind on {bd.path} (dest {dest_resolved}) while mediated "
                     "desktop services (D-Bus/Wayland/PipeWire) are active; this would expose "
                     "raw host runtime sockets"
                 )

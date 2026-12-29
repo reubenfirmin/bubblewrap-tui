@@ -108,21 +108,72 @@ def _overlaps_loopback(cidr: str, ipv6: bool) -> bool:
         return False
 
 
+def _normalize_domain_pattern(raw: str) -> str:
+    """Normalize a hostname or ``*.domain`` pattern to lowercase IDNA ASCII (punycode)."""
+    cleaned = str(raw).strip().lower().rstrip(".")
+    if not cleaned:
+        return ""
+    wildcard = cleaned.startswith("*.")
+    body = cleaned[2:] if wildcard else cleaned
+    if not body:
+        return ""
+    if any(ord(ch) > 0x7F for ch in body):
+        try:
+            body = body.encode("idna").decode("ascii").lower().rstrip(".")
+        except UnicodeError:
+            return ""
+    return f"*.{body}" if wildcard else body
+
+
 def _validate_host(host: str) -> str:
-    cleaned = host.strip().lower().rstrip(".")
-    if not cleaned or any(c.isspace() for c in cleaned) or "/" in cleaned:
+    raw = host.strip()
+    if not raw or any(c.isspace() for c in raw) or "/" in raw:
+        raise ValueError(f"Invalid hostname: {host!r}")
+    cleaned = _normalize_domain_pattern(raw)
+    if (
+        not cleaned
+        or any(c.isspace() for c in cleaned)
+        or "/" in cleaned
+        or any(ord(c) <= 0x20 or ord(c) >= 0x7F for c in cleaned)
+    ):
         raise ValueError(f"Invalid hostname: {host!r}")
     return cleaned
 
 
 def _host_matches_pattern(hostname: str, pattern: str) -> bool:
-    pattern = pattern.lower().rstrip(".")
-    if not pattern:
+    norm_host = _normalize_domain_pattern(hostname)
+    norm_pat = _normalize_domain_pattern(pattern)
+    if not norm_host or not norm_pat:
         return False
-    if pattern.startswith("*."):
-        suffix = pattern[1:]
-        return hostname.endswith(suffix) and hostname != suffix[1:]
-    return hostname == pattern or hostname.endswith("." + pattern)
+    if norm_pat.startswith("*."):
+        suffix = norm_pat[1:]
+        return norm_host.endswith(suffix) and norm_host != suffix[1:]
+    return norm_host == norm_pat or norm_host.endswith("." + norm_pat)
+
+
+def _pattern_covered_by(candidate: str, blocker: str) -> bool:
+    """Return True iff every hostname matched by ``candidate`` is also matched by ``blocker``."""
+    cand = _normalize_domain_pattern(candidate)
+    blk = _normalize_domain_pattern(blocker)
+    if not cand or not blk:
+        return False
+    if cand == blk:
+        return True
+    if blk.startswith("*."):
+        b_base = blk[2:]
+        if cand.startswith("*."):
+            c_base = cand[2:]
+            return c_base == b_base or c_base.endswith("." + b_base)
+        return cand.endswith("." + b_base)
+    if cand.startswith("*."):
+        c_base = cand[2:]
+        return c_base == blk or c_base.endswith("." + blk)
+    return cand == blk or cand.endswith("." + blk)
+
+
+def _patterns_overlap(p1: str, p2: str) -> bool:
+    """Return True iff there exists any hostname matched by both ``p1`` and ``p2``."""
+    return _pattern_covered_by(p1, p2) or _pattern_covered_by(p2, p1)
 
 
 def _is_local_netns_address(addr: str) -> bool:
@@ -193,8 +244,12 @@ class LiveNetController:
             str(c) for c in state.get("dynamic_host_lan_cidrs", [])
         ]
         self.dns_mode: str = str(state.get("dns_mode", "off"))
-        self.dns_hosts: list[str] = [str(h) for h in state.get("dns_hosts", [])]
-        self.dns_deny_hosts: list[str] = [str(h) for h in state.get("dns_deny_hosts", [])]
+        self.dns_hosts: list[str] = [
+            h for h in (_normalize_domain_pattern(str(x)) for x in state.get("dns_hosts", [])) if h
+        ]
+        self.dns_deny_hosts: list[str] = [
+            h for h in (_normalize_domain_pattern(str(x)) for x in state.get("dns_deny_hosts", [])) if h
+        ]
         self.host_ports: list[int] = [int(p) for p in state.get("host_ports", []) if 1 <= int(p) <= 65535]
         self.static_expose_ports: list[int | str] = list(state.get("expose_ports", []))
         raw_lo = state.get("allow_loopback")
@@ -383,6 +438,13 @@ class LiveNetController:
         self.dns_rules_file.parent.mkdir(parents=True, exist_ok=True)
         effective_cidrs = self._effective_ip_cidrs()
         blocked_cidrs = list(effective_cidrs) if self.ip_mode == "blacklist" else []
+        if self.dns_mode == "whitelist" and self.dynamic_host_lan_cidrs:
+            existing_blocked = set(blocked_cidrs)
+            for dyn in self.dynamic_host_lan_cidrs:
+                dyn_s = str(dyn).strip()
+                if dyn_s and dyn_s not in existing_blocked:
+                    blocked_cidrs.append(dyn_s)
+                    existing_blocked.add(dyn_s)
         allowed_cidrs = list(self.ip_cidrs) if self.ip_mode == "whitelist" else []
         fd, tmp = tempfile.mkstemp(dir=str(self.dns_rules_file.parent), prefix=".dns-rules-")
         try:
@@ -390,6 +452,7 @@ class LiveNetController:
             payload = json.dumps({
                 "generation": gen,
                 "mode": self.dns_mode,
+                "ip_mode": self.ip_mode,
                 "hosts": self.dns_hosts,
                 "deny_hosts": self.dns_deny_hosts,
                 "blocked_cidrs": blocked_cidrs,
@@ -496,14 +559,16 @@ class LiveNetController:
             rules.append(["-A", "OUTPUT", "-p", "icmpv6", "--icmpv6-type", "neighbor-advertisement", "-j", "ACCEPT"])
 
         dns_proxy_active = self.dns_rules_file is not None
+        allow_upstream_dns = not (self.ip_mode == "whitelist" and self.dns_mode == "off")
         mark_args = ["-m", "mark", "--mark", "0x53"] if dns_proxy_active else []
         for addr in self.dns_aliases:
             if _is_ipv6(addr) != ipv6:
                 continue
-            for proto in ("udp", "tcp"):
-                rules.append(
-                    ["-A", "OUTPUT", "-d", addr, "-p", proto, "--dport", "53", *mark_args, "-j", "ACCEPT"]
-                )
+            if allow_upstream_dns:
+                for proto in ("udp", "tcp"):
+                    rules.append(
+                        ["-A", "OUTPUT", "-d", addr, "-p", proto, "--dport", "53", *mark_args, "-j", "ACCEPT"]
+                    )
             rules.append(["-A", "OUTPUT", "-d", addr, "-j", "DROP"])
 
         rules.append(["-A", "OUTPUT", "-m", "mark", "--mark", "0x54", "-j", "ACCEPT"])
@@ -515,8 +580,9 @@ class LiveNetController:
                     "-A", "OUTPUT", "-o", "lo", "-p", proto, "--sport", "53",
                     "-m", "conntrack", "--ctstate", "ESTABLISHED", "-j", "ACCEPT",
                 ])
-            for proto in ("udp", "tcp"):
-                rules.append(["-A", "OUTPUT", "-p", proto, "--dport", "53", "-m", "mark", "--mark", "0x53", "-j", "ACCEPT"])
+            if allow_upstream_dns:
+                for proto in ("udp", "tcp"):
+                    rules.append(["-A", "OUTPUT", "-p", proto, "--dport", "53", "-m", "mark", "--mark", "0x53", "-j", "ACCEPT"])
 
         # Block direct external DNS (:53 without SO_MARK 0x53) and DoT/DoQ (:853)
         # whenever a local DNS proxy, pasta DNS alias, or hostname filter is active.
@@ -1013,7 +1079,12 @@ class LiveNetController:
                 self.dns_mode = mode
                 self.dns_hosts = [_validate_host(str(h)) for h in raw_hosts]
                 self.dns_deny_hosts = [_validate_host(str(h)) for h in raw_deny]
-                if (prev_state["dns_mode"] == "whitelist") != (self.dns_mode == "whitelist"):
+                prev_dns_suppressed = (self.ip_mode == "whitelist" and prev_state["dns_mode"] == "off")
+                new_dns_suppressed = (self.ip_mode == "whitelist" and self.dns_mode == "off")
+                if (
+                    (prev_state["dns_mode"] == "whitelist") != (self.dns_mode == "whitelist")
+                    or prev_dns_suppressed != new_dns_suppressed
+                ):
                     try:
                         self._apply_firewall(prev_state=prev_state)
                     except Exception:
@@ -1045,12 +1116,12 @@ class LiveNetController:
                 prev_mode = self.dns_mode
                 prev_hosts = list(self.dns_hosts)
                 prev_deny = list(self.dns_deny_hosts)
-                self.dns_deny_hosts = [h for h in self.dns_deny_hosts if h != host]
+                self.dns_deny_hosts = [h for h in self.dns_deny_hosts if not _pattern_covered_by(h, host)]
                 if self.dns_mode == "whitelist":
                     if host not in self.dns_hosts:
                         self.dns_hosts.append(host)
                 elif self.dns_mode == "blacklist":
-                    self.dns_hosts = [h for h in self.dns_hosts if h != host]
+                    self.dns_hosts = [h for h in self.dns_hosts if not _pattern_covered_by(h, host)]
                 try:
                     self._write_dns_rules_and_reload()
                 except Exception as apply_err:
@@ -1075,16 +1146,23 @@ class LiveNetController:
                 prev_hosts = list(self.dns_hosts)
                 prev_deny = list(self.dns_deny_hosts)
                 if self.dns_mode == "off":
-                    self.dns_mode = "blacklist"
-                    self.dns_hosts = [host]
+                    if self.ip_mode == "whitelist":
+                        # In IP-whitelist-only mode all recursive DNS is already blocked;
+                        # never switch to blacklist mode (which would open other domains).
+                        if host not in self.dns_deny_hosts:
+                            self.dns_deny_hosts.append(host)
+                    else:
+                        self.dns_mode = "blacklist"
+                        self.dns_hosts = [host]
                 elif self.dns_mode == "blacklist":
                     if host not in self.dns_hosts:
                         self.dns_hosts.append(host)
                 elif self.dns_mode == "whitelist":
-                    self.dns_hosts = [h for h in self.dns_hosts if h != host]
-                    # If a parent domain or wildcard in dns_hosts still matches `host`,
-                    # add an explicit deny override so blocking a subdomain actually takes effect.
-                    if any(_host_matches_pattern(host, p) for p in self.dns_hosts):
+                    # Remove any whitelisted entries completely covered by the blocked host/pattern (#257)
+                    self.dns_hosts = [h for h in self.dns_hosts if not _pattern_covered_by(h, host)]
+                    # If any remaining broader/overlapping pattern still matches `host` or its subdomains,
+                    # add an explicit deny override so blocking takes effect immediately.
+                    if any(_patterns_overlap(host, p) for p in self.dns_hosts):
                         if host not in self.dns_deny_hosts:
                             self.dns_deny_hosts.append(host)
                 try:

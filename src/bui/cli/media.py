@@ -85,6 +85,9 @@ def handle_media_command(
             except MediaReadError as e:
                 media_state = None
                 read_error = str(e)
+                status.policy_active = False
+                status.read_error = read_error
+                status.state = None
 
         id_to_name = {
             c.media_id: c.name for c in list_compartments(base_dir=base_dir)

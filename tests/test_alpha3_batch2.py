@@ -36,10 +36,25 @@ class TestOpenSslPathDiscovery:
         cp_link.symlink_to("/usr/share/crypto-policies/DEFAULT/opensslcnf.txt")
 
         (tmp_path / "etc/pki/tls/openssl.d/pkcs11-provider.conf").write_text("# drop-in\n", encoding="utf-8")
+        # Private key & private subdir inside openssl.d must NOT be exposed (#238)
+        (tmp_path / "etc/pki/tls/openssl.d/leaked.key").write_text("SECRET_KEY", encoding="utf-8")
+        (tmp_path / "etc/pki/tls/openssl.d/private").mkdir()
+        (tmp_path / "etc/pki/tls/openssl.d/private/hidden.cnf").write_text("SECRET", encoding="utf-8")
+        # Approved symlinked drop-in & malicious symlinked drop-in inside openssl.d (#238)
+        (tmp_path / "usr/share/crypto-policies/DEFAULT/extra.cnf").write_text("# extra\n", encoding="utf-8")
+        (tmp_path / "etc/pki/tls/openssl.d/approved-link.cnf").symlink_to(
+            "/usr/share/crypto-policies/DEFAULT/extra.cnf"
+        )
+        (tmp_path / "etc/pki/tls/openssl.d/evil-link.cnf").symlink_to("/etc/shadow")
+        # /usr/lib/ssl/private must NOT be exposed even if present
+        (tmp_path / "usr/lib/ssl/private").mkdir(parents=True)
+        (tmp_path / "usr/lib/ssl/private/secret.key").write_text("SECRET", encoding="utf-8")
+
         (tmp_path / "etc/pki/tls/ct_log_list.cnf").write_text("# ct\n", encoding="utf-8")
         (tmp_path / "etc/pki/tls/openssl.cnf").write_text(
-            ".include /etc/pki/tls/openssl.d\n"
-            ".include = /etc/crypto-policies/back-ends/opensslcnf.config\n"
+            ".include /etc/pki/tls/openssl.d # inline comment per config(5)\n"
+            ".include = /etc/crypto-policies/back-ends/opensslcnf.config # distro policy\n"
+            ".include /etc/crypto-policies/back-ends/openssl_fips.config\n"
             ".include /etc/shadow\n"
             ".include /etc/pki/tls/private/server.key\n",
             encoding="utf-8",
@@ -54,17 +69,39 @@ class TestOpenSslPathDiscovery:
 
         assert "/etc/pki/tls/openssl.cnf" in paths
         assert "/etc/ssl/openssl.cnf" in paths
-        assert "/etc/pki/tls/openssl.d" in paths
+        # Individual approved drop-in files bound (including approved symlink target);
+        # wholesale /etc/pki/tls/openssl.d directory is NOT bound (#238).
+        assert "/etc/pki/tls/openssl.d" not in paths
+        assert "/etc/pki/tls/openssl.d/pkcs11-provider.conf" in paths
+        assert "/etc/pki/tls/openssl.d/approved-link.cnf" in paths
+        assert "/usr/share/crypto-policies/DEFAULT/extra.cnf" in paths
         assert "/etc/pki/tls/ct_log_list.cnf" in paths
         assert "/etc/crypto-policies/back-ends/opensslcnf.config" in paths
         assert "/usr/share/crypto-policies/DEFAULT/opensslcnf.txt" in paths
         assert "/etc/pki/ca-trust/extracted" in paths
         assert "/etc/ssl/cert.pem" in paths
-        # Strictly exclude private dirs, keys, /etc, and unapproved include targets
-        for forbidden in ("/etc", "/etc/ssl", "/etc/pki/tls", "/etc/pki/tls/private", "/etc/shadow"):
+        # Parent directory bind must precede child file bind (#238)
+        assert paths.index("/etc/pki/ca-trust/extracted") < paths.index(
+            "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem"
+        )
+        # Strictly exclude private dirs, keys, /etc, wholesale /usr/lib/ssl, and unapproved include targets
+        for forbidden in (
+            "/etc",
+            "/etc/ssl",
+            "/etc/pki/tls",
+            "/etc/pki/tls/private",
+            "/etc/pki/tls/openssl.d",
+            "/etc/pki/tls/openssl.d/leaked.key",
+            "/etc/pki/tls/openssl.d/private",
+            "/etc/pki/tls/openssl.d/evil-link.cnf",
+            "/usr/lib/ssl",
+            "/usr/lib/ssl/private",
+            "/etc/shadow",
+        ):
             assert forbidden not in paths
         assert not any("private" in p or p.endswith(".key") or "shadow" in p for p in paths)
         assert any("unapproved" in d.lower() or "private" in d.lower() for d in diags)
+        assert any("crypto-policy" in d.lower() and "unavailable" in d.lower() for d in diags)
 
     def test_debian_layout_and_missing_optional_fedora_paths(self, tmp_path):
         (tmp_path / "etc/ssl/certs").mkdir(parents=True)
@@ -137,9 +174,13 @@ class TestOpenSslPathDiscovery:
 
 
 def _build_minimal_bwrap_config(tmp_path: Path, script: str, *, bind_ssl_certs: bool) -> SandboxConfig:
+    from bui.core.compartments import Compartment
+
     profiles_dir = tmp_path / "profiles"
     ensure_profiles_initialized(profiles_dir)
-    cfg, _ = Profile(profiles_dir / "ai-cli.json").load(["/usr/bin/python3", "-c", script])
+    # Build via a disposable Compartment(policy="ai-cli") rather than raw profile JSON (#238)
+    comp = Compartment(name="disp-openssl-test", policy="ai-cli", disposable=True)
+    cfg, _ = Profile(profiles_dir / f"{comp.policy}.json").load(["/usr/bin/python3", "-c", script])
     cfg.network.share_net = False
     cfg.network.bind_resolv_conf = False
     cfg.network.bind_ssl_certs = bind_ssl_certs
@@ -162,8 +203,29 @@ def _build_minimal_bwrap_config(tmp_path: Path, script: str, *, bind_ssl_certs: 
 class TestOpenSslLiveSandbox:
     """Live disposable-compartment verification for OpenSSL cert generation and TLS trust (#238)."""
 
-    def test_live_disposable_ai_cli_generates_and_verifies_openssl_cert_and_https_trust(self, tmp_path):
-        script = r"""
+    def test_live_disposable_ai_cli_generates_and_verifies_openssl_cert_and_https_trust(self, tmp_path, monkeypatch):
+        from bui.core.compartments import NetworkOverrides, create_compartment
+        from bui.core.launch import run_compartment_command
+
+        base_dir = tmp_path / "compartments"
+        profiles_dir = tmp_path / "profiles"
+        state_dir = tmp_path / "state"
+        rt_dir = tmp_path / "rt"
+        rt_dir.mkdir(mode=0o700)
+        ensure_profiles_initialized(profiles_dir)
+        monkeypatch.setattr("bui.core.launch.BUI_PROFILES_DIR", profiles_dir)
+        monkeypatch.setenv("XDG_STATE_HOME", str(state_dir))
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(rt_dir))
+        create_compartment(
+            "disp-openssl",
+            policy="ai-cli",
+            disposable=True,
+            network=NetworkOverrides(share_net=False),
+            base_dir=base_dir,
+        )
+
+        host_has_cp = Path("/etc/crypto-policies/back-ends/opensslcnf.config").exists()
+        script = f"HOST_HAS_CRYPTO_POLICY = {host_has_cp!r}\n" + r"""
 import os, socket, ssl, subprocess, threading
 from pathlib import Path
 
@@ -188,8 +250,7 @@ try:
     vr = subprocess.run(["openssl", "verify", "-CAfile", str(crt), str(crt)], capture_output=True, text=True)
     assert vr.returncode == 0, vr.stdout + vr.stderr
 
-    # System trust store must be accessible via default verify paths (and cafile loads >0 CAs;
-    # note OpenSSL on Fedora uses hashed capath lazy-loading so bare get_ca_certs() starts at 0).
+    # System trust store must be accessible via default verify paths (and cafile loads >0 CAs)
     vp = ssl.get_default_verify_paths()
     assert (vp.cafile and os.path.isfile(vp.cafile)) or (vp.capath and os.path.isdir(vp.capath)), vp
     cafile = vp.cafile or ("/etc/ssl/cert.pem" if os.path.isfile("/etc/ssl/cert.pem") else None)
@@ -218,13 +279,13 @@ try:
 
     # Untrusted client context must reject self-signed cert
     srv_raw2, cli_raw2 = socket.socketpair()
-    t2 = threading.Thread(target=lambda: _serve_ignore(srv_ctx, srv_raw2))
     def _serve_ignore(ctx, sock):
         try:
             with ctx.wrap_socket(sock, server_side=True):
                 pass
         except Exception:
             pass
+    t2 = threading.Thread(target=lambda: _serve_ignore(srv_ctx, srv_raw2))
     t2.start()
     try:
         default_ctx.wrap_socket(cli_raw2, server_hostname="localhost")
@@ -234,6 +295,11 @@ try:
         raise AssertionError("Expected SSLCertVerificationError for untrusted cert")
     t2.join(timeout=5)
 
+    # Verify host distro crypto-policy file is present inside the sandbox when present on host (#238)
+    if HOST_HAS_CRYPTO_POLICY:
+        assert os.path.isfile("/etc/crypto-policies/back-ends/opensslcnf.config")
+        assert len(Path("/etc/crypto-policies/back-ends/opensslcnf.config").read_text()) > 0
+
     # Private dirs and /etc/shadow must remain inaccessible
     for forbidden in ("/etc/shadow", "/etc/pki/tls/private", "/etc/ssl/private"):
         assert not os.path.exists(forbidden), f"unexpectedly exposed: {forbidden}"
@@ -241,10 +307,18 @@ finally:
     key.unlink(missing_ok=True)
     crt.unlink(missing_ok=True)
 """
-        cfg = _build_minimal_bwrap_config(tmp_path, script, bind_ssl_certs=True)
-        cmd = cfg.build_command()
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-        assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+        with pytest.raises(SystemExit) as exc_info:
+            run_compartment_command(
+                "disp-openssl",
+                ["/usr/bin/python3", "-c", script],
+                bind_cwd=False,
+                base_dir=base_dir,
+                use_pty=False,
+                quiet=True,
+            )
+        assert exc_info.value.code == 0
+        # Disposable compartment must not retain a persistent home dir on disk after exit
+        assert not (base_dir / "disp-openssl" / "home").exists()
 
     def test_live_bind_ssl_certs_opt_out_hides_openssl_config(self, tmp_path):
         script = (

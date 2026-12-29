@@ -207,6 +207,14 @@ def _add_base_and_dns_rules(
     v6_rules.append("ip6tables -A OUTPUT -p icmpv6 --icmpv6-type neighbor-solicitation -j ACCEPT")
     v6_rules.append("ip6tables -A OUTPUT -p icmpv6 --icmpv6-type neighbor-advertisement -j ACCEPT")
 
+    # Suppress unrestricted recursive DNS in IP-whitelist-only mode (#244):
+    # keep pasta DNS aliases dropped and omit SO_MARK 0x53 upstream ACCEPT rules
+    # until an explicit hostname policy is active.
+    allow_upstream_dns = not (
+        nf.ip_filter.mode == FilterMode.WHITELIST
+        and nf.hostname_filter.mode == FilterMode.OFF
+    )
+
     # Pasta translates just these DNS destinations to host resolvers. Permit
     # UDP and TCP DNS before the blacklist, and reserve every other port on
     # the alias so it cannot accidentally expose a host or LAN service.
@@ -217,8 +225,9 @@ def _add_base_and_dns_rules(
         mark_clause = " -m mark --mark 0x53" if dns_proxy_active else ""
         for address, _ in dns_forwarding.servers:
             rules, tool = (v6_rules, "ip6tables") if is_ipv6(address) else (v4_rules, "iptables")
-            for protocol in ("udp", "tcp"):
-                rules.append(f"{tool} -A OUTPUT -d {address} -p {protocol} --dport 53{mark_clause} -j ACCEPT")
+            if allow_upstream_dns:
+                for protocol in ("udp", "tcp"):
+                    rules.append(f"{tool} -A OUTPUT -d {address} -p {protocol} --dport 53{mark_clause} -j ACCEPT")
             rules.append(f"{tool} -A OUTPUT -d {address} -j DROP")
 
     # 2. Allow trusted live port-forwarder connections dialed by control_server.py
@@ -240,11 +249,12 @@ def _add_base_and_dns_rules(
                     f"{tool} -A OUTPUT -o lo -p {protocol} --sport 53 "
                     "-m conntrack --ctstate ESTABLISHED -j ACCEPT"
                 )
-        for rules, tool in ((v4_rules, "iptables"), (v6_rules, "ip6tables")):
-            for protocol in ("udp", "tcp"):
-                rules.append(
-                    f"{tool} -A OUTPUT -p {protocol} --dport 53 -m mark --mark 0x53 -j ACCEPT"
-                )
+        if allow_upstream_dns:
+            for rules, tool in ((v4_rules, "iptables"), (v6_rules, "ip6tables")):
+                for protocol in ("udp", "tcp"):
+                    rules.append(
+                        f"{tool} -A OUTPUT -p {protocol} --dport 53 -m mark --mark 0x53 -j ACCEPT"
+                    )
 
     # 2b-ii. Block direct external DNS (:53 without SO_MARK 0x53) and DNS-over-TLS/QUIC (:853)
     # whenever a local DNS proxy, pasta DNS forwarding alias, or hostname filter is active.

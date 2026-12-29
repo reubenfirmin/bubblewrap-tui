@@ -45,10 +45,10 @@ Organize CLI tools, AI coding agents, browsers, and untrusted apps into color-co
 
 ## Installation
 
-Install a pinned, CI-tested release tag from GitHub (always pin an explicit release tag rather than a moving branch):
+Install bui v2.0.0 from [PyPI](https://pypi.org/project/bubblewrap-tui/2.0.0/) or [verify the wheel before installing](#verify-the-pypi-wheel).
 
 ```bash
-uv tool install git+https://github.com/reubenfirmin/bubblewrap-tui@v2.0.0
+uv tool install bubblewrap-tui==2.0.0
 ```
 
 This installs two commands into `~/.local/bin`:
@@ -56,17 +56,34 @@ This installs two commands into `~/.local/bin`:
 - `bui` — Unified CLI and Qubes-style Compartment Manager TUI (default when invoked with no arguments; automatically registers `bui.desktop` on first launch when `~/Desktop` exists)
 - `bui-launch` — Fast headless launcher used by `.desktop` entries and CLI shims (zero Textual import overhead)
 
-Upgrade to a newer pinned release tag:
+Use `--force` to upgrade to v2.0.0, including from the standalone v0.6.x releases.
 
 ```bash
-uv tool install --force git+https://github.com/reubenfirmin/bubblewrap-tui@v<version>
+uv tool install --force bubblewrap-tui==2.0.0
 ```
 
 `bui` checks GitHub Releases at most once every 24 hours (cached in `$XDG_CACHE_HOME/bui/update_check.json`) and prints an upgrade banner on `stderr` when a newer release is available. Set `BUI_NO_UPDATE_CHECK=1` to disable update checks (headless `bui-launch`, `--json`, and `--quiet` skip it automatically).
 
-You can also download prebuilt wheels from [GitHub Releases](https://github.com/reubenfirmin/bubblewrap-tui/releases) and verify their integrity via `SHA256SUMS` or GitHub SLSA build provenance (`gh attestation verify <wheel> -R reubenfirmin/bubblewrap-tui`).
-
 Starter policies are seeded automatically on first run into `~/.config/bui/policies/` (existing `~/.config/bui/profiles/` directories are migrated automatically). On upgrades, `bui` silently 3-way merges updated defaults into untouched fields of starter policies while preserving all user edits and respecting deleted starter policies.
+
+### Verify the PyPI wheel
+
+The release workflow publishes the same wheel to PyPI and GitHub Releases. Compare the wheel’s SHA-256 on [PyPI](https://pypi.org/project/bubblewrap-tui/2.0.0/#files) with its entry in [GitHub’s SHA256SUMS](https://github.com/reubenfirmin/bubblewrap-tui/releases/download/v2.0.0/SHA256SUMS).
+
+For a byte-for-byte comparison, download `bubblewrap_tui-2.0.0-py3-none-any.whl` from PyPI into an empty directory. Sign in to the [GitHub CLI](https://cli.github.com/) and run these commands there.
+
+`cmp` compares the two downloads. [`gh attestation verify`](https://cli.github.com/manual/gh_attestation_verify) checks the signed build record for the PyPI wheel against bui’s release workflow and the `v2.0.0` tag. If both checks pass, `uv` installs the local wheel. Dependencies are outside the scope of these checks.
+
+```bash
+repo=reubenfirmin/bubblewrap-tui
+wheel=bubblewrap_tui-2.0.0-py3-none-any.whl
+gh release download v2.0.0 -R "$repo" -p "$wheel" -D github &&
+  cmp "$wheel" "github/$wheel" &&
+  gh attestation verify "$wheel" -R "$repo" \
+    --signer-workflow "$repo/.github/workflows/release.yml" \
+    --source-ref refs/tags/v2.0.0 &&
+  uv tool install "./$wheel"
+```
 
 ## Quick Start
 

@@ -143,23 +143,25 @@ def spawn_secrets_handoff_server(
     timeout: float = 15.0,
     ready_timeout: float = 5.0,
 ) -> subprocess.Popen[bytes]:
-    """Spawn an isolated ``python3 -I`` server and wait until ``socket_path`` is listening."""
+    """Spawn an isolated ``python3 -I`` server and wait until ``socket_path`` is listening (#232)."""
     os.set_inheritable(memfd, True)
-    ready_r, ready_w = os.pipe()
-    os.set_inheritable(ready_w, True)
-    cmd = [
-        sys.executable,
-        "-I",
-        str(SECRETS_HANDOFF_SCRIPT),
-        "--serve",
-        str(socket_path),
-        str(memfd),
-        str(timeout),
-        "--ready-fd",
-        str(ready_w),
-    ]
+    ready_r: int | None = None
+    ready_w: int | None = None
     proc: subprocess.Popen[bytes] | None = None
     try:
+        ready_r, ready_w = os.pipe()
+        os.set_inheritable(ready_w, True)
+        cmd = [
+            sys.executable,
+            "-I",
+            str(SECRETS_HANDOFF_SCRIPT),
+            "--serve",
+            str(socket_path),
+            str(memfd),
+            str(timeout),
+            "--ready-fd",
+            str(ready_w),
+        ]
         proc = subprocess.Popen(
             cmd,
             stdin=subprocess.DEVNULL,
@@ -169,14 +171,9 @@ def spawn_secrets_handoff_server(
             close_fds=True,
             pass_fds=(memfd, ready_w),
         )
-    finally:
-        try:
-            os.close(ready_w)
-        except OSError:
-            pass
+        os.close(ready_w)
+        ready_w = None
 
-    ready_ok = False
-    try:
         deadline = time.monotonic() + max(0.5, ready_timeout)
         buf = b""
         while b"\n" not in buf:
@@ -190,17 +187,14 @@ def spawn_secrets_handoff_server(
             if not chunk:
                 break
             buf += chunk
-        ready_ok = b"ready" in buf
-    finally:
-        try:
-            os.close(ready_r)
-        except OSError:
-            pass
-
-    if not ready_ok:
+        if b"ready" not in buf:
+            raise RuntimeError(f"Secrets handoff server failed to bind {socket_path} in time")
+        return proc
+    except BaseException:
         if proc is not None:
             try:
-                proc.terminate()
+                if proc.poll() is None:
+                    proc.terminate()
                 proc.wait(timeout=1.0)
             except (OSError, subprocess.SubprocessError):
                 try:
@@ -212,9 +206,14 @@ def spawn_secrets_handoff_server(
             socket_path.unlink(missing_ok=True)
         except OSError:
             pass
-        raise RuntimeError(f"Secrets handoff server failed to bind {socket_path} in time")
-
-    return proc
+        raise
+    finally:
+        for fd in (ready_w, ready_r):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
 
 
 def _recv_secrets_fd(socket_path: str, *, timeout: float = 10.0, connect_retries: float = 2.0) -> int:

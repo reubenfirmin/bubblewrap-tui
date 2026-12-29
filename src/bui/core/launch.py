@@ -635,11 +635,14 @@ def run_compartment_command(
         for idx, overlay in enumerate(config.overlays):
             if overlay.mode == "persistent" and not overlay.write_dir:
                 norm_dest = os.path.normpath(overlay.dest)
+                if norm_dest.startswith("//"):
+                    norm_dest = "/" + norm_dest.lstrip("/")
+                overlay.dest = norm_dest
                 digest = hashlib.sha256(norm_dest.encode("utf-8")).hexdigest()[:12]
                 safe_prefix = re.sub(r"[^a-zA-Z0-9._-]+", "-", norm_dest.strip("/")) or "root"
                 unique_slug = f"{safe_prefix[:40]}-{digest}"
 
-                legacy_slug = overlay.dest.strip("/").replace("/", "-") or "root"
+                legacy_slug = norm_dest.strip("/").replace("/", "-") or "root"
                 overlays_base_resolved = overlays_base.resolve(strict=False)
                 legacy_dir = overlays_base / legacy_slug
                 legacy_safe = (

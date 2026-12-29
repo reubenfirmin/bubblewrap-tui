@@ -11,6 +11,7 @@ import shlex
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -188,6 +189,7 @@ def execute_with_pasta(
     effective_nf = nf
     dynamic_host_lan_cidrs: list[str] = []
 
+    from bui.core.model.network_filter import FilterMode
     from bui.core.net.utils import (
         discover_host_and_lan_cidrs_with_status,
         merge_dynamic_host_lan_cidrs,
@@ -209,6 +211,17 @@ def execute_with_pasta(
                 ip_filter=replace(nf.ip_filter, cidrs=merged_cidrs),
             )
             dynamic_host_lan_cidrs = added_dyn
+    elif nf.is_filter_mode() and (
+        nf.hostname_filter.mode == FilterMode.WHITELIST
+        or net_control_socket is not None
+    ):
+        # Discover host IPs & global IPv6/VPN LAN subnets to block DNS rebinding
+        # into BUI_DNS_ALLOW in hostname-whitelist mode (#250).
+        discovered, disc_warnings = discover_host_and_lan_cidrs_with_status()
+        for warn in disc_warnings:
+            print(f"Warning: {warn}", file=sys.stderr)
+            discovery_warning_lines.append(f"[bui] Warning: {warn}")
+        dynamic_host_lan_cidrs = list(discovered)
 
     iptables_path, ip6tables_path, is_multicall = validate_filtering_requirements(effective_nf)
 
@@ -555,6 +568,71 @@ def _build_audit_baseline_filter(
     )
 
 
+def _validate_custom_pcap_path(pcap_path: Path) -> None:
+    """Validate and enforce owner-only mode 0600 on custom audit capture paths before recording (#254)."""
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        fd = os.open(str(pcap_path), flags)
+    except FileNotFoundError:
+        return
+    except OSError as e:
+        if e.errno == errno.ELOOP:
+            raise ValueError(f"Refusing symlink audit capture path: {pcap_path}") from e
+        raise ValueError(f"Cannot safely open audit capture path {pcap_path}: {e}") from e
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Refusing non-regular audit capture path: {pcap_path}")
+        if stat.S_IMODE(st.st_mode) & 0o077:
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError as e:
+                raise ValueError(
+                    f"Cannot restrict existing audit capture path {pcap_path} to mode 0600: {e}"
+                ) from e
+            after = os.fstat(fd)
+            if stat.S_IMODE(after.st_mode) & 0o077:
+                raise ValueError(
+                    f"Refusing audit capture path {pcap_path} with group/other permissions "
+                    f"({oct(stat.S_IMODE(after.st_mode))})"
+                )
+    finally:
+        os.close(fd)
+
+
+def _harden_pcap_permissions(pcap_path: Path) -> bool:
+    """Enforce and verify mode 0600 on a regular non-symlink capture file (#254)."""
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        fd = os.open(str(pcap_path), flags)
+    except OSError:
+        return False
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        if stat.S_IMODE(st.st_mode) & 0o077:
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                return False
+            if stat.S_IMODE(os.fstat(fd).st_mode) & 0o077:
+                return False
+        return True
+    finally:
+        os.close(fd)
+
+
 def execute_with_audit(
     config: "SandboxConfig",
     file_map: dict[str, str] | None,
@@ -592,6 +670,8 @@ def execute_with_audit(
     from bui.core.net.iptables import generate_init_script
 
     nf = config.network_filter
+    if nf.audit.pcap_path is not None:
+        _validate_custom_pcap_path(nf.audit.pcap_path)
     custom_dns = (nf.dns_server or "").strip()
     audit_warnings: list[str] = []
     audit_fw = _build_audit_baseline_filter(
@@ -633,6 +713,7 @@ def execute_with_audit(
         "audit-wrapper.sh",
         "resolv.conf",
         "dns_config.json",
+        "dns_config.json.ready",
         "dns_rules.json",
         "dns_proxy.pid",
         "dns_log.jsonl",
@@ -770,13 +851,13 @@ def execute_with_audit(
             pcap_in_tmp = pcap_path.resolve().is_relative_to(tmp_path.resolve())
         except OSError:
             pcap_in_tmp = True
+        helper_cleanups = tuple(str(tmp_path / name) for name in _audit_helper_names)
         if pcap_in_tmp:
-            helper_cleanups = tuple(str(tmp_path / name) for name in _audit_helper_names)
             detached_tmp_dir: str | None = None
             detached_cleanup = (*cleanup_paths, *helper_cleanups)
         else:
             detached_tmp_dir = tmp_dir
-            detached_cleanup = cleanup_paths
+            detached_cleanup = (*cleanup_paths, *helper_cleanups)
         from bui.core.runtime.detach_holder import format_terminate_target
         from bui.core.runtime.registry import read_pid_starttime
 
@@ -858,11 +939,7 @@ def execute_with_audit(
                 pass
 
     if pcap_path.exists():
-        try:
-            if pcap_path.resolve().is_relative_to(tmp_path.resolve()):
-                os.chmod(pcap_path, 0o600)
-        except OSError:
-            pass
+        is_safe_pcap = _harden_pcap_permissions(pcap_path)
         trusted_dns_ips: set[str] = set()
         if enable_dns_proxy:
             trusted_dns_ips.update(("127.0.0.1", "::1"))
@@ -871,15 +948,21 @@ def execute_with_audit(
         if dns_forwarding is not None:
             for addr, _upstream in dns_forwarding.servers:
                 trusted_dns_ips.add(addr)
-        try:
-            audit_result = parse_pcap(
-                pcap_path,
-                trusted_dns_ips=frozenset(trusted_dns_ips),
-                max_pcap_bytes=effective_max_pcap_bytes,
+        if is_safe_pcap:
+            try:
+                audit_result = parse_pcap(
+                    pcap_path,
+                    trusted_dns_ips=frozenset(trusted_dns_ips),
+                    max_pcap_bytes=effective_max_pcap_bytes,
+                )
+                print_audit_summary(audit_result, pcap_path)
+            except Exception as e:
+                print(f"\nWarning: Failed to parse pcap: {e}", file=sys.stderr)
+        else:
+            print(
+                f"\nWarning: Refusing to parse unsafe/non-regular capture path: {pcap_path}",
+                file=sys.stderr,
             )
-            print_audit_summary(audit_result, pcap_path)
-        except Exception as e:
-            print(f"\nWarning: Failed to parse pcap: {e}", file=sys.stderr)
         # If pcap was written outside tmp_dir, remove the now-empty temp dir too
         try:
             if not pcap_path.resolve().is_relative_to(tmp_path.resolve()):

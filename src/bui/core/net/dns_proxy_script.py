@@ -44,20 +44,39 @@ DNS_PROXY_MARK = 0x53  # Kernel-enforced mark distinguishing proxy from sandboxe
 
 
 def _is_non_public_ip(ip_obj: Any) -> bool:
-    """Return True if ``ip_obj`` is private, loopback, link-local, multicast, unspecified, or reserved."""
+    """Return True if ``ip_obj`` is non-global, private, loopback, link-local, site-local, multicast, unspecified, or reserved."""
+    mapped = getattr(ip_obj, "ipv4_mapped", None)
+    if mapped is not None:
+        return _is_non_public_ip(mapped)
     if (
-        ip_obj.is_private
+        not ip_obj.is_global
+        or ip_obj.is_private
         or ip_obj.is_loopback
         or ip_obj.is_link_local
+        or getattr(ip_obj, "is_site_local", False)
         or ip_obj.is_multicast
         or ip_obj.is_unspecified
         or ip_obj.is_reserved
     ):
         return True
-    mapped = getattr(ip_obj, "ipv4_mapped", None)
-    if mapped is not None:
-        return _is_non_public_ip(mapped)
     return False
+
+
+def _normalize_domain_pattern(raw: str) -> str:
+    """Normalize a hostname or ``*.domain`` pattern to lowercase IDNA ASCII (punycode)."""
+    cleaned = str(raw).strip().lower().rstrip(".")
+    if not cleaned:
+        return ""
+    wildcard = cleaned.startswith("*.")
+    body = cleaned[2:] if wildcard else cleaned
+    if not body:
+        return ""
+    if any(ord(ch) > 0x7F for ch in body):
+        try:
+            body = body.encode("idna").decode("ascii").lower().rstrip(".")
+        except UnicodeError:
+            return ""
+    return f"*.{body}" if wildcard else body
 
 
 def _compile_blocked_networks(cidrs: list[str]) -> tuple[list[Any], list[Any]]:
@@ -191,13 +210,19 @@ def _parse_response_answers(
     *,
     expected_qname: str | None = None,
     deny_hosts: list[str] | None = None,
+    allowed_hosts: list[str] | None = None,
+    block_lan_recon: bool = True,
 ) -> tuple[list[str], list[str], bool, dict[str, int], dict[str, int]]:
     """Parse answer RRs following only the queried name's CNAME chain.
 
     Returns ``(ipv4s, ipv6s, hit_denied_cname, v4_ttls, v6_ttls)``.
     Unrelated answer records not owned by the queried name or its CNAME chain
-    are ignored. If any CNAME target matches ``deny_hosts``, returns
-    ``([], [], True, {}, {})``.
+    are ignored. Fails closed (``hit_denied_cname=True``) if:
+    - ``ancount > 64`` or any answer RR / CNAME target is truncated or malformed
+    - the CNAME chain exceeds ``max_chain_nodes`` (16)
+    - any CNAME target matches ``deny_hosts``
+    - any CNAME target is a LAN-recon name (``.local``, ``.in-addr.arpa``,
+      ``.ip6.arpa``, ``.home.arpa``) unless explicitly matched by ``allowed_hosts``
     """
     ipv4s: list[str] = []
     ipv6s: list[str] = []
@@ -207,8 +232,9 @@ def _parse_response_answers(
         return ipv4s, ipv6s, False, v4_ttls, v6_ttls
 
     flags, qdcount, ancount = struct.unpack("!HHH", response[2:8])
-    if (flags & 0x8000) == 0 or (flags & 0x000F) != 0 or qdcount != 1:
+    if (flags & 0x8000) == 0 or qdcount != 1:
         return ipv4s, ipv6s, False, v4_ttls, v6_ttls
+    rcode = flags & 0x000F
 
     qname_raw, offset, ok = parse_qname(response, 12)
     if not ok or offset + 4 > len(response):
@@ -216,30 +242,33 @@ def _parse_response_answers(
     offset += 4
 
     qname = qname_raw.lower().rstrip(".")
-    if expected_qname is not None and qname != expected_qname.lower().rstrip("."):
+    if expected_qname is not None and qname != _normalize_domain_pattern(expected_qname):
         return ipv4s, ipv6s, False, v4_ttls, v6_ttls
+
+    if ancount > 64:
+        return [], [], True, {}, {}
 
     cnames: dict[str, list[str]] = {}
     a_records: list[tuple[str, str, int]] = []
     aaaa_records: list[tuple[str, str, int]] = []
 
-    for _ in range(min(ancount, 64)):
+    for _ in range(ancount):
         if offset >= len(response):
-            break
+            return [], [], True, {}, {}
         if response[offset] == 0:
             owner = ""
             offset += 1
         else:
             rr_name, offset, ok = parse_qname(response, offset)
             if not ok:
-                break
+                return [], [], True, {}, {}
             owner = rr_name.lower().rstrip(".")
         if offset + 10 > len(response):
-            break
+            return [], [], True, {}, {}
         rtype, rclass, ttl, rdlength = struct.unpack("!HHIH", response[offset : offset + 10])
         offset += 10
         if offset + rdlength > len(response):
-            break
+            return [], [], True, {}, {}
         rdata_offset = offset
         rdata = response[offset : offset + rdlength]
         offset += rdlength
@@ -247,29 +276,39 @@ def _parse_response_answers(
             continue
         if rtype == 5:
             cname_target, cname_end, cname_ok = parse_qname(response, rdata_offset)
-            if cname_ok and cname_end == rdata_offset + rdlength:
-                cnames.setdefault(owner, []).append(cname_target.lower().rstrip("."))
+            if not cname_ok or cname_end != rdata_offset + rdlength:
+                return [], [], True, {}, {}
+            cnames.setdefault(owner, []).append(cname_target.lower().rstrip("."))
         elif rtype == 1 and rdlength == 4:
             a_records.append((owner, socket.inet_ntop(socket.AF_INET, rdata), int(ttl)))
         elif rtype == 28 and rdlength == 16:
             aaaa_records.append((owner, socket.inet_ntop(socket.AF_INET6, rdata), int(ttl)))
 
-    # Walk CNAME chain starting strictly from qname (bounded to prevent cycles/amplification)
+    # Walk CNAME chain starting strictly from qname (fail-closed if chain exceeds cap,
+    # even on non-zero RCODE negative responses carrying CNAMEs, #258).
     authorized_names: set[str] = {qname}
     frontier: list[str] = [qname]
     max_chain_nodes = 16
     deny_patterns = deny_hosts or []
+    allow_patterns = allowed_hosts or []
 
-    while frontier and len(authorized_names) < max_chain_nodes:
+    while frontier:
         cur = frontier.pop(0)
         for target in cnames.get(cur, ()):
             if any(matches_pattern(target, pat) for pat in deny_patterns):
                 return [], [], True, {}, {}
+            if block_lan_recon and DnsProxy._is_lan_recon_hostname(target):
+                if not any(matches_pattern(target, pat) for pat in allow_patterns):
+                    return [], [], True, {}, {}
             if target not in authorized_names:
+                if len(authorized_names) >= max_chain_nodes:
+                    return [], [], True, {}, {}
                 authorized_names.add(target)
                 frontier.append(target)
-                if len(authorized_names) >= max_chain_nodes:
-                    break
+
+    # Never grant firewall IPs from non-NOERROR (failed/negative) responses (#258).
+    if rcode != 0:
+        return [], [], False, {}, {}
 
     for owner, ip, ttl in a_records:
         if owner in authorized_names:
@@ -328,13 +367,14 @@ def make_nxdomain(query: bytes) -> bytes:
 
 def matches_pattern(hostname: str, pattern: str) -> bool:
     """Return True if normalized ``hostname`` matches exact/subdomain or wildcard ``pattern``."""
-    pattern = pattern.lower().rstrip(".")
-    if not pattern:
+    norm_host = _normalize_domain_pattern(hostname)
+    norm_pat = _normalize_domain_pattern(pattern)
+    if not norm_host or not norm_pat:
         return False
-    if pattern.startswith("*."):
-        suffix = pattern[1:]  # ".example.com"
-        return hostname.endswith(suffix) and hostname != suffix[1:]
-    return hostname == pattern or hostname.endswith("." + pattern)
+    if norm_pat.startswith("*."):
+        suffix = norm_pat[1:]  # ".example.com"
+        return norm_host.endswith(suffix) and norm_host != suffix[1:]
+    return norm_host == norm_pat or norm_host.endswith("." + norm_pat)
 
 
 class DnsProxy:
@@ -355,10 +395,11 @@ class DnsProxy:
         is_multicall: bool = False,
         blocked_cidrs: list[str] | None = None,
         allowed_cidrs: list[str] | None = None,
+        ip_mode: str = "off",
         max_log_bytes: int = MAX_LOG_BYTES,
         expiry_interval: float = 2.0,
         ready_file: str = "",
-        ready_fd: int | None = 3,
+        ready_fd: int | None = None,
         upstream_timeout: float = 5.0,
         bind_host: str = "127.0.0.1",
         bind_port: int = 53,
@@ -366,8 +407,9 @@ class DnsProxy:
         self.upstream_dns = str(upstream_dns)
         self.upstream_port = int(upstream_port)
         self.mode = str(mode)
-        self.hosts: list[str] = [str(h) for h in (hosts or [])]
-        self.deny_hosts: list[str] = [str(h) for h in (deny_hosts or [])]
+        self.ip_mode = str(ip_mode or "off")
+        self.hosts: list[str] = [h for h in (_normalize_domain_pattern(x) for x in (hosts or [])) if h]
+        self.deny_hosts: list[str] = [h for h in (_normalize_domain_pattern(x) for x in (deny_hosts or [])) if h]
         self.rules_file = str(rules_file or "")
         self.log_file = str(log_file or "")
         self.iptables_path = str(iptables_path or "")
@@ -422,8 +464,9 @@ class DnsProxy:
             is_multicall=bool(cfg.get("is_multicall", False)),
             blocked_cidrs=list(cfg.get("blocked_cidrs") or []),
             allowed_cidrs=list(cfg.get("allowed_cidrs") or []),
+            ip_mode=str(cfg.get("ip_mode", "off")),
             ready_file=str(cfg.get("ready_file") or ""),
-            ready_fd=cfg.get("ready_fd", 3),
+            ready_fd=cfg.get("ready_fd"),
             upstream_timeout=float(cfg.get("upstream_timeout", 5.0)),
             bind_host=str(cfg.get("bind_host", "127.0.0.1")),
             bind_port=int(cfg.get("bind_port", 53)),
@@ -506,16 +549,7 @@ class DnsProxy:
 
     def _is_ip_blacklisted(self, ip_obj: Any) -> bool:
         with self._state_lock:
-            blocked_nets = self._blocked_nets_v6 if ip_obj.version == 6 else self._blocked_nets_v4
-            allowed_nets = self._allowed_nets_v6 if ip_obj.version == 6 else self._allowed_nets_v4
-        if any(ip_obj in net for net in blocked_nets):
-            return True
-        # Reject private/loopback/link-local/metadata/multicast/reserved IPs even when
-        # ip_mode != "blacklist" (prevents DNS rebinding in whitelist-only mode, #193),
-        # unless explicitly whitelisted by allowed_cidrs.
-        if _is_non_public_ip(ip_obj) and not any(ip_obj in net for net in allowed_nets):
-            return True
-        return False
+            return self._is_ip_blacklisted_locked(ip_obj)
 
     def _rule_exists(self, is_v6: bool, ip_cidr: str, *, timeout: float | None = None) -> bool | None:
         base = self._ipt_base_cmd(is_v6)
@@ -779,9 +813,12 @@ class DnsProxy:
     def _is_ip_blacklisted_locked(self, ip_obj: Any) -> bool:
         blocked_nets = self._blocked_nets_v6 if ip_obj.version == 6 else self._blocked_nets_v4
         allowed_nets = self._allowed_nets_v6 if ip_obj.version == 6 else self._allowed_nets_v4
+        # Explicit IP-whitelist entries override non-public and auto-discovered host/LAN blocks (#250).
+        if any(ip_obj in net for net in allowed_nets):
+            return False
         if any(ip_obj in net for net in blocked_nets):
             return True
-        if _is_non_public_ip(ip_obj) and not any(ip_obj in net for net in allowed_nets):
+        if _is_non_public_ip(ip_obj):
             return True
         return False
 
@@ -885,7 +922,7 @@ class DnsProxy:
 
     def _should_block_locked(self, hostname: str) -> bool:
         """Evaluate hostname policy while ``self._state_lock`` is already held."""
-        hostname = hostname.lower().rstrip(".")
+        hostname = _normalize_domain_pattern(hostname)
         if not hostname:
             return True
 
@@ -897,6 +934,10 @@ class DnsProxy:
             for pattern in self.hosts:
                 if matches_pattern(hostname, pattern):
                     return False
+            return True
+
+        # Block unrestricted recursive DNS in IP-whitelist-only mode (#244)
+        if self.mode == "off" and self.ip_mode == "whitelist":
             return True
 
         if self._is_lan_recon_hostname(hostname):
@@ -936,13 +977,16 @@ class DnsProxy:
             new_deny = data.get("deny_hosts")
             new_blocked_cidrs = data.get("blocked_cidrs")
             new_allowed_cidrs = data.get("allowed_cidrs")
+            new_ip_mode = data.get("ip_mode")
             generation = data.get("generation")
             if new_mode in ("off", "whitelist", "blacklist") and isinstance(new_hosts, list):
                 with self._state_lock:
                     self.mode = new_mode
-                    self.hosts = [str(h) for h in new_hosts]
+                    if new_ip_mode in ("off", "whitelist", "blacklist"):
+                        self.ip_mode = new_ip_mode
+                    self.hosts = [h for h in (_normalize_domain_pattern(x) for x in new_hosts) if h]
                     if isinstance(new_deny, list):
-                        self.deny_hosts = [str(h) for h in new_deny]
+                        self.deny_hosts = [h for h in (_normalize_domain_pattern(x) for x in new_deny) if h]
                     if isinstance(new_blocked_cidrs, list):
                         self.blocked_cidrs = [str(c) for c in new_blocked_cidrs]
                         self._blocked_nets_v4, self._blocked_nets_v6 = _compile_blocked_networks(
@@ -1084,6 +1128,7 @@ class DnsProxy:
         try:
             current_mode = self.mode
             deny_patterns = list(self.deny_hosts)
+            allow_patterns = list(self.hosts) if self.mode == "whitelist" else []
             if self.mode == "blacklist":
                 deny_patterns.extend(self.hosts)
         finally:
@@ -1092,6 +1137,7 @@ class DnsProxy:
             response,
             expected_qname=qname,
             deny_hosts=deny_patterns,
+            allowed_hosts=allow_patterns,
         )
         if hit_denied:
             self.log_query(qname, True, deadline=deadline, mode=current_mode)

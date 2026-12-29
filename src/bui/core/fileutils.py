@@ -295,6 +295,45 @@ def _safe_rmtree_fd(parent_fd: int, name: str) -> None:
     # Frame: [entry_name, fd_or_None, entries_list, next_idx]
     stack: list[list[Any]] = [[name, root_fd, os.listdir(root_fd), 0]]
     open_fds = 1
+    max_open = min(_MAX_OPEN_TREE_FDS, 24)
+    window_size = max(4, max_open // 2)
+
+    def _close_frame_fd(idx: int) -> None:
+        nonlocal open_fds
+        fd = stack[idx][1]
+        if fd is not None:
+            stack[idx][1] = None
+            open_fds -= 1
+            os.close(fd)
+
+    def _evict_for_budget(target_max: int, *, protect_from: int, exclude: int = -1) -> None:
+        """Close non-root cached dir_fds until ``open_fds <= target_max`` (#251).
+
+        Evicts the cached checkpoint that creates the smallest gap between its
+        surrounding open ancestors so checkpoints stay evenly distributed across
+        arbitrarily deep trees without collapsing back to the root on unwind.
+        """
+        while open_fds > target_max:
+            open_idxs = [j for j in range(len(stack)) if stack[j][1] is not None]
+            evictable = [
+                pos
+                for pos, j in enumerate(open_idxs)
+                if 0 < j < protect_from and j != exclude
+            ]
+            if not evictable:
+                evictable = [
+                    pos for pos, j in enumerate(open_idxs) if j > 0 and j != exclude
+                ]
+            if not evictable:
+                return
+            best_pos = min(
+                evictable,
+                key=lambda pos: (
+                    (open_idxs[pos + 1] if pos + 1 < len(open_idxs) else len(stack))
+                    - open_idxs[pos - 1]
+                ),
+            )
+            _close_frame_fd(open_idxs[best_pos])
 
     def _ensure_frame_fd(idx: int) -> int:
         nonlocal open_fds
@@ -305,22 +344,41 @@ def _safe_rmtree_fd(parent_fd: int, name: str) -> None:
             anchor -= 1
         cur_fd = stack[anchor][1]
         assert cur_fd is not None
-        # Populate the entire window (anchor+1 .. idx) in a single O(window) walk so
-        # subsequent pops back down to anchor reuse open FDs with O(N) total syscalls.
-        for i in range(anchor + 1, idx + 1):
-            nxt_fd = os.open(stack[i][0], os.O_RDONLY | o_directory | o_nofollow, dir_fd=cur_fd)
-            stack[i][1] = nxt_fd
-            open_fds += 1
-            cur_fd = nxt_fd
-        return cur_fd
-
-    def _close_frame_fd(idx: int) -> None:
-        nonlocal open_fds
-        fd = stack[idx][1]
-        if fd is not None:
-            stack[idx][1] = None
-            open_fds -= 1
-            os.close(fd)
+        retain_start = max(anchor + 1, idx - window_size + 1)
+        checkpoint_stride = max(1, (idx - anchor) // max(1, max_open - window_size - 1))
+        cur_owned = False
+        try:
+            for i in range(anchor + 1, idx + 1):
+                nxt_fd = os.open(stack[i][0], os.O_RDONLY | o_directory | o_nofollow, dir_fd=cur_fd)
+                if cur_owned:
+                    os.close(cur_fd)
+                    cur_owned = False
+                should_cache = (
+                    i >= retain_start
+                    or (i > anchor and ((i - anchor) % checkpoint_stride == 0))
+                )
+                if should_cache:
+                    _evict_for_budget(max_open - 1, protect_from=retain_start, exclude=anchor)
+                    if open_fds < max_open:
+                        stack[i][1] = nxt_fd
+                        open_fds += 1
+                        cur_fd = nxt_fd
+                    else:
+                        cur_fd = nxt_fd
+                        cur_owned = True
+                else:
+                    cur_fd = nxt_fd
+                    cur_owned = True
+            if cur_owned:
+                _evict_for_budget(max_open - 1, protect_from=retain_start)
+                stack[idx][1] = cur_fd
+                open_fds += 1
+                cur_owned = False
+            return cur_fd
+        except BaseException:
+            if cur_owned:
+                os.close(cur_fd)
+            raise
 
     try:
         while stack:
@@ -365,13 +423,9 @@ def _safe_rmtree_fd(parent_fd: int, name: str) -> None:
                 os.close(child_fd)
                 raise
 
-            # Keep open FDs bounded: close intermediate non-checkpoint parent FD once
-            # we have opened the child FD, keeping depth 0 and spaced checkpoints open.
-            if open_fds >= _MAX_OPEN_TREE_FDS and top_idx > 0:
-                if top_idx % _MAX_OPEN_TREE_FDS != 0 or open_fds >= (_MAX_OPEN_TREE_FDS * 2):
-                    _close_frame_fd(top_idx)
-
             stack.append([entry, child_fd, child_entries, 0])
+            # Strictly enforce FD budget during descent, keeping root + trailing window (#251).
+            _evict_for_budget(max_open, protect_from=max(1, len(stack) - window_size))
     finally:
         for i in range(len(stack) - 1, -1, -1):
             if stack[i][1] is not None:

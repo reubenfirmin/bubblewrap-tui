@@ -320,9 +320,12 @@ class TestPipeWireSessionAndSandboxWiring:
         )
         helper_pid = sess2.detach_handover()
         assert helper_pid is not None
+        assert sess2.pid_starttime is not None
+        from bui.core.runtime.detach_holder import format_terminate_target
+
         rc = _run_detached(
             [sys.executable, "-c", "import time; time.sleep(0.15)"],
-            terminate_pids=(helper_pid,),
+            terminate_pids=(format_terminate_target(helper_pid, sess2.pid_starttime),),
             cleanup_paths=(str(sess2.socket_path),),
             log_path=tmp_path / "launch.log",
             crash_check_seconds=0.05,
@@ -378,6 +381,7 @@ class TestPipeWireSessionAndSandboxWiring:
         fake_sess.socket_path = tmp_path / "pw-sec.sock"
         fake_sess.sandbox_socket_path = "/run/user/1000/pipewire-0"
         fake_sess.detach_handover.return_value = 99999
+        fake_sess.pid_starttime = 123456
         bindings2 = RuntimeBindings()
         with (
             patch("bui.core.desktop.pipewire_media.check_media_policy_status", return_value=_ready_status()),
@@ -401,7 +405,7 @@ class TestPipeWireSessionAndSandboxWiring:
             scope_unit=None,
             log_path=tmp_path / "launch.log",
         )
-        assert meta["terminate_pids"] == (99999,)
+        assert meta["terminate_pids"] == ("99999:123456",)
         assert any("media=pipewire-sec" in line for line in meta["log_details"])
 
         # Headless profile (allow_display=False, allow_audio=False) NEVER starts PipeWire session even when ready
@@ -428,12 +432,16 @@ class TestPipeWireSessionAndSandboxWiring:
         mock_eph_start.assert_called_once_with(app_id="ephemeral:inst-xyz", instance_id="inst-xyz")
 
     def test_run_detached_terminates_helpers_if_detach_holder_fails(self, tmp_path):
+        from bui.core.runtime.registry import read_pid_starttime
+
         sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
         try:
+            st = read_pid_starttime(sleeper.pid)
+            assert st is not None
             with patch("bui.core.runtime.detach_holder.spawn_detach_holder", return_value=None):
                 rc = _run_detached(
                     [sys.executable, "-c", "pass"],
-                    terminate_pids=(sleeper.pid,),
+                    terminate_pids=(f"{sleeper.pid}:{st}",),
                     log_path=tmp_path / "launch.log",
                 )
             assert rc == 0

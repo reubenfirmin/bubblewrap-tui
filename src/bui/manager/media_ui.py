@@ -32,8 +32,18 @@ def read_media_snapshot() -> MediaSnapshot:
     """Derive readiness and permissions from one validated metadata snapshot (#234)."""
     status = check_media_policy_status()
     if not status.ready:
-        # A missing policy also means its metadata may not exist yet.
-        return MediaSnapshot(status, None, status.read_error if status.policy_files_installed else None)
+        # Distinguish an unconfigured host (policy files not installed or missing
+        # PipeWire/WirePlumber prerequisites) from installed policy whose live
+        # metadata is missing, version-mismatched, or unreadable (#234).
+        err: str | None = None
+        if status.policy_files_installed and (
+            status.pipewire_available
+            and status.pw_container_available
+            and status.pw_metadata_available
+            and status.wireplumber_supported
+        ):
+            err = status.read_error or status.reason
+        return MediaSnapshot(status, None, err)
     try:
         state = status.state if status.state is not None else read_media_state(raise_on_error=True)
         return MediaSnapshot(status, validate_media_state_for_status(status, state))

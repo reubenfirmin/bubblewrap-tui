@@ -33,6 +33,9 @@ LIVE_TEST_TARGETS: tuple[str, ...] = (
     "tests/test_alpha3_batch3.py",
     "tests/test_alpha3_batch4.py",
     "tests/test_alpha3_batch5.py",
+    "tests/test_alpha3_batch6.py",
+    "tests/test_alpha3_batch7.py",
+    "tests/test_alpha3_review_fixes.py",
     "tests/test_compartments.py::TestConcurrentCompartmentUsage::test_concurrent_live_bwrap_in_same_compartment",
     "tests/test_proxy_lifecycle.py",
 )
@@ -83,6 +86,25 @@ REQUIRED_LIVE_NODEIDS: tuple[str, ...] = (
     "tests/test_alpha3_batch4.py::TestLiveMountPrecedenceAndSeccompAllowlist::test_live_bwrap_seccomp_allowlist_blocks_unlisted_socket_and_netlink_families",
     # Alpha3 batch5 live git worktree/symlink/external-include protection test (#247)
     "tests/test_alpha3_batch5.py::TestLiveGitProtectionBypasses::test_live_bwrap_blocks_tampering_in_worktree_hook_symlink_and_subdir",
+    # Alpha3 batch6 live DNS tunneling block tests (#244)
+    *(
+        f"tests/test_alpha3_batch6.py::TestLiveWhitelistDnsTunnelingBlocked::test_live_pasta_blocks_dns_tunneling_in_empty_and_ip_only_whitelists[{ctrl}-{case}]"
+        for ctrl in ("False", "True")
+        for case in ("ip_whitelist_empty", "hostname_whitelist_empty")
+    ),
+    # Alpha3 batch7 live pasta PID-namespace pause & port-53 hiding test (#246)
+    "tests/test_alpha3_batch7.py::TestPastaPidnsClassificationAndPause::test_live_pasta_pause_keeps_control_server_alive_and_hides_port53",
+    # Alpha3 review-fixes live tests (#247, #248, #238, #257)
+    "tests/test_alpha3_review_fixes.py::TestGitProtectionSymlinkedAncestor::test_live_bwrap_blocks_hook_tampering_through_symlinked_ancestor",
+    "tests/test_alpha3_review_fixes.py::TestTrustDirPerEntryFiltering::test_live_bwrap_dirty_trust_dir_hides_key_and_private_while_preserving_hash_link",
+    "tests/test_alpha3_review_fixes.py::TestLiveControlServerBlockHostWhitelist::test_live_pasta_block_host_removes_wildcard_and_subdomains_with_proxy_ack",
+    "tests/test_alpha3_review_fixes.py::TestCanonicalBindDestMountOrder::test_live_bwrap_double_slash_ro_and_empty_tmpfs_survive_overlay",
+    "tests/test_alpha3_review_fixes.py::TestNestedRepoOuterHookProtection::test_live_bwrap_nested_submodule_preserves_outer_repo_hook_guard",
+    "tests/test_alpha3_review_fixes.py::TestStrictTrustMaterialAndPemKeyScanning::test_live_bwrap_excludes_pem_private_key_and_unrelated_files[False]",
+    "tests/test_alpha3_review_fixes.py::TestStrictTrustMaterialAndPemKeyScanning::test_live_bwrap_excludes_pem_private_key_and_unrelated_files[True]",
+    "tests/test_alpha3_review_fixes.py::TestOpensslIncludeAndBinaryDerKeyRejection::test_live_bwrap_blocks_include_bypass_and_der_private_key",
+    "tests/test_alpha3_review_fixes.py::TestBinaryCacertsStoreOmission::test_live_bwrap_omits_binary_cacerts_private_key_store[cacerts]",
+    "tests/test_alpha3_review_fixes.py::TestBinaryCacertsStoreOmission::test_live_bwrap_omits_binary_cacerts_private_key_store[cacerts.bin]",
     # Live bwrap security tests from the other live target files
     "tests/test_security_invariants.py::test_live_bwrap_overlapping_ro_binds_preserve_readonly",
     "tests/test_security_invariants.py::test_live_nested_ro_mount_preserved_with_protect_git_enabled",

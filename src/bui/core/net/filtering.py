@@ -90,6 +90,7 @@ def _setup_dns_proxy_files(
     is_multicall: bool,
     dns_forwarding: "DNSForwarding | None",
     control_socket_path: Path | None,
+    dynamic_host_lan_cidrs: list[str] | None = None,
 ) -> _DnsProxyFiles:
     """Write DNS proxy config/rules/resolv.conf files and return shell init commands."""
     dns_rules_path: Path | None = None
@@ -104,6 +105,13 @@ def _setup_dns_proxy_files(
         custom_dns = nf.dns_server.strip() if nf.dns_server else ""
         upstream = custom_dns or (dns_forwarding.servers[0][0] if dns_forwarding else None)
         blocked_cidrs = list(nf.ip_filter.cidrs) if nf.ip_filter.mode == FilterMode.BLACKLIST else []
+        if nf.hostname_filter.mode == FilterMode.WHITELIST and dynamic_host_lan_cidrs:
+            existing_blocked = set(blocked_cidrs)
+            for dyn in dynamic_host_lan_cidrs:
+                dyn_s = str(dyn).strip()
+                if dyn_s and dyn_s not in existing_blocked:
+                    blocked_cidrs.append(dyn_s)
+                    existing_blocked.add(dyn_s)
         allowed_cidrs = list(nf.ip_filter.cidrs) if nf.ip_filter.mode == FilterMode.WHITELIST else []
         deny_hosts = list(nf.hostname_filter.deny_hosts)
         if control_socket_path is not None:
@@ -114,6 +122,7 @@ def _setup_dns_proxy_files(
                 dns_rules_path,
                 json.dumps({
                     "mode": nf.hostname_filter.mode.value,
+                    "ip_mode": nf.ip_filter.mode.value,
                     "hosts": list(nf.hostname_filter.hosts),
                     "deny_hosts": deny_hosts,
                     "blocked_cidrs": blocked_cidrs,
@@ -134,6 +143,7 @@ def _setup_dns_proxy_files(
             is_multicall=is_multicall,
             blocked_cidrs=blocked_cidrs,
             allowed_cidrs=allowed_cidrs,
+            ip_mode=nf.ip_filter.mode.value,
         )
         write_file_atomic(dns_config_path, json.dumps(dns_proxy_cfg), 0o600)
         dns_proxy_setup = get_dns_proxy_init_commands(
@@ -360,6 +370,7 @@ def create_wrapper_script(
         is_multicall=is_multicall,
         dns_forwarding=dns_forwarding,
         control_socket_path=control_socket_path,
+        dynamic_host_lan_cidrs=dynamic_host_lan_cidrs,
     )
     control_setup = _build_control_server_setup(
         nf,

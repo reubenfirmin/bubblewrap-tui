@@ -461,18 +461,27 @@ def _cmd_unexpose(
     removed_total = 0
     last_err: str | None = None
     active_static: list[tuple[RunningInstance, ExposePortSpec]] = []
+    incomplete_drains: list[tuple[RunningInstance, str]] = []
     unverified_controllers: list[tuple[RunningInstance, str]] = []
     unverified_forwarders: list[tuple[RunningInstance, str]] = []
+
+    def _record_incomplete_removals(inst: RunningInstance, removed_list: list[dict]) -> None:
+        for entry in removed_list:
+            if entry.get("incomplete") or entry.get("drain_error"):
+                detail = str(entry.get("drain_error") or "active connections still draining")
+                incomplete_drains.append((inst, detail))
 
     for inst in matches:
         try:
             removed = unexpose_instance_port(inst, sandbox_port=args.port, running_dir=running_dir)
             removed_total += len(removed)
+            _record_incomplete_removals(inst, removed)
         except PortForwardNotFoundError as e:
             last_err = str(e)
             try:
                 removed = unexpose_instance_port(inst, host_port=args.port, running_dir=running_dir)
                 removed_total += len(removed)
+                _record_incomplete_removals(inst, removed)
             except PortForwardNotFoundError as e2:
                 last_err = str(e2)
             except PortForwardError as e2:
@@ -530,6 +539,17 @@ def _cmd_unexpose(
             f"Warning: Port {args.port} is still open as a launch-time static pasta forward on: "
             f"{targets}. Static pasta -t forwards cannot be closed dynamically; stop/restart the "
             f"compartment to close the host listener{persist_hint}.",
+            file=sys.stderr,
+        )
+
+    if incomplete_drains:
+        had_partial = True
+        details = ", ".join(
+            f"{inst.instance_id} ({err})" for inst, err in incomplete_drains
+        )
+        print(
+            f"Warning: Live port forward listener stopped, but active connections did not "
+            f"finish draining cleanly for: {details}",
             file=sys.stderr,
         )
 

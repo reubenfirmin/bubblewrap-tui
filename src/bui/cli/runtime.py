@@ -507,12 +507,16 @@ def follow_log_stream(
         recent_emitted = (recent_emitted + raw_text)[-max_recent:]
 
     dir_fd = open_verified_log_dir_fd(log_path, create=False)
-    f = os.fdopen(
-        open_safe_log_fd(log_path, os.O_RDONLY, create_dir=False),
-        "r",
-        encoding="utf-8",
-        errors="replace",
-    )
+    try:
+        f = os.fdopen(
+            open_safe_log_fd(log_path, os.O_RDONLY, create_dir=False, dir_fd=dir_fd),
+            "r",
+            encoding="utf-8",
+            errors="replace",
+        )
+    except BaseException:
+        os.close(dir_fd)
+        raise
     try:
         st = os.fstat(f.fileno())
         cur_dev, cur_ino = st.st_dev, st.st_ino
@@ -546,7 +550,7 @@ def follow_log_stream(
                         _emit(rem)
                 f.close()
                 f = os.fdopen(
-                    open_safe_log_fd(log_path, os.O_RDONLY, create_dir=False),
+                    open_safe_log_fd(log_path, os.O_RDONLY, create_dir=False, dir_fd=dir_fd),
                     "r",
                     encoding="utf-8",
                     errors="replace",

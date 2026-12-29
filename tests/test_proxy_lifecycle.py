@@ -1243,9 +1243,25 @@ class TestPortForwarderAndControlServerLifecycle:
                             assert probe.connect_ex(("127.0.0.1", hport1)) != 0
                         assert (await req({"cmd": "expose", "sandbox_port": echo1.port, "host_port": _free_port()}))["ok"] is False
 
-                        # Network restore rebinds listener even while pre-cut w_new remains open
+                        # Network restore rebinds listener even while pre-cut w_new remains open.
+                        # Wait until _sync_suspension() finishes rebinding the target listener (#231).
                         await asyncio.get_running_loop().run_in_executor(None, net_client.restore_network)
-                        assert await _await_for(lambda: srv._net_cut is False, timeout=2.0)
+                        restored = await _await_for(
+                            lambda: (
+                                srv._net_cut is False
+                                and not srv.is_suspended
+                                and any(
+                                    e.host_port == hport1 and e.server is not None and not e.rebind_error
+                                    for e in srv._forwards.values()
+                                )
+                            ),
+                            timeout=2.0,
+                        )
+                        assert restored, (
+                            f"Forwarder listener on {hport1} did not finish rebinding after Restore: "
+                            f"net_cut={srv._net_cut}, suspended={srv.is_suspended}, "
+                            f"incomplete={srv._has_incomplete_transitions()}, forwards={srv.list_forwards()}"
+                        )
                         r_res, w_res = await asyncio.open_connection("127.0.0.1", hport1)
                         w_res.write(b"ok")
                         await w_res.drain()
@@ -2074,11 +2090,15 @@ class TestProcessRunnerAndDetachHolder:
         e_clean.write_text("x")
         e_log = tmp_path / "e.log"
         try:
+            from bui.core.runtime.registry import read_pid_starttime
+
+            e_helper_start = read_pid_starttime(e_helper.pid)
+            assert e_helper_start is not None
             holder = spawn_detach_holder(
                 e_child.pid,
                 hold_fds=(e_w,),
                 cleanup_paths=(str(e_clean),),
-                terminate_pids=(e_helper.pid,),
+                terminate_pids=(format_terminate_target(e_helper.pid, e_helper_start),),
                 log_path=e_log,
             )
             os.close(e_w)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -28,6 +29,8 @@ class ProcessInfo:
     cmdline: str
     ns_pid: int | None = None
     in_inner_pidns: bool = False
+    pidns_depth: int = 1
+    userns: str | None = None
     rss_bytes: int = 0
     cpu_ticks: int = 0
     children: list[ProcessInfo] = field(default_factory=list)
@@ -115,13 +118,112 @@ def parse_proc_net_dev(path: Path) -> tuple[int, int] | None:
     return (total_rx, total_tx) if found_iface else None
 
 
-def _is_inner_sandbox_proc(proc: ProcessInfo) -> bool:
-    """Return True if kernel ``NSpid`` proves ``proc`` runs inside an inner PID namespace (#200).
+def _is_inner_sandbox_proc(
+    proc: ProcessInfo,
+    *,
+    inner_pids: set[int] | None = None,
+) -> bool:
+    """Return True if kernel namespaces prove ``proc`` runs inside the inner sandbox (#200, #246).
 
     Unlike ``comm`` or ``cmdline``, PID namespace depth in ``/proc/<pid>/status``
-    is kernel-enforced and cannot be spoofed by sandboxed processes.
+    and ``/proc/<pid>/ns/user`` inodes are kernel-enforced and cannot be spoofed
+    by sandboxed processes.
     """
-    return proc.in_inner_pidns or (proc.ns_pid is not None and proc.ns_pid != proc.pid)
+    if inner_pids is not None:
+        return proc.pid in inner_pids
+    return proc.in_inner_pidns or proc.pidns_depth >= 2 or (proc.ns_pid is not None and proc.ns_pid != proc.pid)
+
+
+def read_userns_link(proc_dir: Path) -> str | None:
+    """Read the ``ns/user`` symlink target for ``proc_dir`` (e.g. ``user:[4026532200]``)."""
+    try:
+        return os.readlink(proc_dir / "ns" / "user")
+    except OSError:
+        return None
+
+
+def classify_inner_sandbox_pids(
+    processes: Sequence[ProcessInfo],
+    *,
+    proc_root: Path | None = None,
+    host_netns: str | None = None,
+) -> set[int]:
+    """Return host PIDs proven by kernel PID/user namespaces to be inner sandbox payloads (#246).
+
+    Under ``pasta`` (which creates its own PID+user namespace), host-side ``pasta``
+    runs at ``pidns_depth == 1``, ``pasta``-layer infrastructure helpers
+    (``wrapper.sh``, ``control_server.py``, ``dns_proxy_script.py``, outer ``bwrap``)
+    run at ``pidns_depth == 2`` in ``pasta``'s userns, and inner ``bwrap`` payload
+    processes run at ``pidns_depth >= 3`` (or in a nested ``userns`` distinct from
+    ``pasta``'s userns when ``--unshare-pid`` is off).
+    """
+    if not processes:
+        return set()
+
+    pasta_procs = [
+        p for p in processes
+        if p.pidns_depth <= 1
+        and not p.in_inner_pidns
+        and is_pasta_proc(p, proc_root=proc_root, host_netns=host_netns)
+    ]
+    pasta_pids = {p.pid for p in pasta_procs}
+
+    host_userns: str | None = None
+    if proc_root is not None:
+        host_userns = read_userns_link(proc_root / "self")
+    if host_userns is None:
+        for p in pasta_procs:
+            if p.userns is not None:
+                host_userns = p.userns
+                break
+
+    has_depth3 = any(p.pidns_depth >= 3 for p in processes)
+    pasta_leaders = [
+        p for p in processes
+        if p.ppid in pasta_pids and p.pidns_depth == 2
+    ]
+
+    pasta_userns: str | None = None
+    for leader in pasta_leaders:
+        if leader.userns is not None and (host_userns is None or leader.userns != host_userns):
+            pasta_userns = leader.userns
+            break
+    if pasta_userns is None and (pasta_procs or has_depth3):
+        for p in processes:
+            if (
+                p.pidns_depth == 2
+                and p.userns is not None
+                and (host_userns is None or p.userns != host_userns)
+                and (
+                    p.name == "bwrap"
+                    or "control_server.py" in p.cmdline
+                    or "dns_proxy_script.py" in p.cmdline
+                    or "dns_proxy.py" in p.cmdline
+                )
+            ):
+                pasta_userns = p.userns
+                break
+
+    has_pasta_pidns = has_depth3 or bool(pasta_leaders)
+
+    inner: set[int] = set()
+    if has_pasta_pidns:
+        for p in processes:
+            if p.pidns_depth >= 3:
+                inner.add(p.pid)
+            elif (
+                p.pidns_depth == 2
+                and pasta_userns is not None
+                and p.userns is not None
+                and p.userns != pasta_userns
+                and (host_userns is None or p.userns != host_userns)
+            ):
+                inner.add(p.pid)
+    else:
+        for p in processes:
+            if p.in_inner_pidns or p.pidns_depth >= 2 or (p.ns_pid is not None and p.ns_pid != p.pid):
+                inner.add(p.pid)
+    return inner
 
 
 def is_pasta_proc(
@@ -129,9 +231,10 @@ def is_pasta_proc(
     *,
     proc_root: Path | None = None,
     host_netns: str | None = None,
+    inner_pids: set[int] | None = None,
 ) -> bool:
-    """Return True if ``proc`` is the host-side pasta networking helper (#200)."""
-    if _is_inner_sandbox_proc(proc):
+    """Return True if ``proc`` is the host-side pasta networking helper (#200, #246)."""
+    if proc.pidns_depth >= 2 or _is_inner_sandbox_proc(proc, inner_pids=inner_pids):
         return False
     if proc_root is not None and host_netns is not None:
         ns = read_netns_link(proc_root / str(proc.pid))
@@ -143,9 +246,13 @@ def is_pasta_proc(
     return Path(first).name == "pasta" if first else False
 
 
-def is_dns_proxy_proc(proc: ProcessInfo) -> bool:
-    """Return True if ``proc`` is bui's host-PID-ns internal DNS proxy helper (#200)."""
-    if _is_inner_sandbox_proc(proc):
+def is_dns_proxy_proc(
+    proc: ProcessInfo,
+    *,
+    inner_pids: set[int] | None = None,
+) -> bool:
+    """Return True if ``proc`` is bui's pasta/host-layer internal DNS proxy helper (#200, #246)."""
+    if _is_inner_sandbox_proc(proc, inner_pids=inner_pids):
         return False
     return ("dns_proxy.py" in proc.cmdline or "dns_proxy_script.py" in proc.cmdline) and (
         "bui-net-" in proc.cmdline or "--config" in proc.cmdline
@@ -157,13 +264,14 @@ def is_infra_proc(
     *,
     proc_root: Path | None = None,
     host_netns: str | None = None,
+    inner_pids: set[int] | None = None,
 ) -> bool:
-    """Return True if ``proc`` is a host-PID-ns bui/sandbox infrastructure helper (#200)."""
-    if _is_inner_sandbox_proc(proc):
+    """Return True if ``proc`` is a host/pasta-layer bui/sandbox infrastructure helper (#200, #246)."""
+    if _is_inner_sandbox_proc(proc, inner_pids=inner_pids):
         return False
     if (
-        is_pasta_proc(proc, proc_root=proc_root, host_netns=host_netns)
-        or is_dns_proxy_proc(proc)
+        is_pasta_proc(proc, proc_root=proc_root, host_netns=host_netns, inner_pids=inner_pids)
+        or is_dns_proxy_proc(proc, inner_pids=inner_pids)
         or proc.name == "bwrap"
     ):
         return True
@@ -196,14 +304,19 @@ def read_instance_net_bytes(
     if host_netns is None:
         host_netns = read_netns_link(proc_root / "self")
 
+    inner_pids = classify_inner_sandbox_pids(processes, proc_root=proc_root, host_netns=host_netns)
+
     # Skip host-side pasta; prefer inner app processes, falling back to infra
     # helpers (control_server.py / dns_proxy_script.py) in the same isolated
     # netns in case an app process sets PR_SET_DUMPABLE=0.
     candidates = sorted(
-        (p for p in processes if not is_pasta_proc(p, proc_root=proc_root, host_netns=host_netns)),
+        (
+            p for p in processes
+            if not is_pasta_proc(p, proc_root=proc_root, host_netns=host_netns, inner_pids=inner_pids)
+        ),
         key=lambda p: (
-            0 if not is_infra_proc(p, proc_root=proc_root, host_netns=host_netns) else 1,
-            0 if _is_inner_sandbox_proc(p) else 1,
+            0 if not is_infra_proc(p, proc_root=proc_root, host_netns=host_netns, inner_pids=inner_pids) else 1,
+            0 if _is_inner_sandbox_proc(p, inner_pids=inner_pids) else 1,
             p.pid,
         ),
     )
@@ -258,6 +371,7 @@ def read_process_info(pid: int, *, proc_root: Path = Path("/proc")) -> ProcessIn
     ppid = 0
     ns_pid: int | None = None
     in_inner_pidns = False
+    pidns_depth = 1
     rss_bytes = 0
 
     for line in status_text.splitlines():
@@ -276,13 +390,17 @@ def read_process_info(pid: int, *, proc_root: Path = Path("/proc")) -> ProcessIn
             if len(vals) >= 2:
                 ns_pid = int(vals[-1])
                 in_inner_pidns = True
+                pidns_depth = len(vals)
             elif len(vals) == 1:
                 ns_pid = int(vals[0])
                 in_inner_pidns = False
+                pidns_depth = 1
         elif line.startswith("VmRSS:"):
             parts = line.split(":", 1)[1].strip().split()
             if parts and parts[0].isdigit():
                 rss_bytes = int(parts[0]) * 1024
+
+    userns = read_userns_link(proc_dir)
 
     cmdline = ""
     try:
@@ -315,6 +433,8 @@ def read_process_info(pid: int, *, proc_root: Path = Path("/proc")) -> ProcessIn
         cmdline=cmdline,
         ns_pid=ns_pid,
         in_inner_pidns=in_inner_pidns,
+        pidns_depth=pidns_depth,
+        userns=userns,
         rss_bytes=rss_bytes,
         cpu_ticks=cpu_ticks,
     )

@@ -190,8 +190,14 @@ class BubblewrapSerializer:
         # post-overlay RW Git ancestor anchor OR any overlay destination into the
         # post-overlay phase so neither RW anchors nor overlays can silently shadow
         # explicit restrictions (#186, #188, #248).
+        def _canonical_posix_path(raw: Any) -> Path:
+            norm = os.path.normpath(str(raw))
+            if norm.startswith("//"):
+                norm = "/" + norm.lstrip("/")
+            return Path(norm)
+
         def _bind_dest_path(bd: Any) -> Path:
-            return Path(os.path.normpath(str(bd.dest if bd.dest is not None else bd.path)))
+            return _canonical_posix_path(bd.dest if bd.dest is not None else bd.path)
 
         def _bind_sort_key(bd: Any) -> tuple[int, int]:
             return (len(_bind_dest_path(bd).parts), 1 if (bd.readonly or bd.empty_tmpfs) else 0)
@@ -204,7 +210,7 @@ class BubblewrapSerializer:
             if not bd.readonly and not bd.empty_tmpfs
         ]
         overlay_dests = [
-            Path(os.path.normpath(str(ov.dest)))
+            _canonical_posix_path(ov.dest)
             for ov in self.config.overlays
             if getattr(ov, "dest", None)
         ]

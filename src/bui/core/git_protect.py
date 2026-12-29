@@ -1205,15 +1205,39 @@ def _collect_git_protected_binds(
     if rw_mounts is None:
         rw_mounts = [(repo_root, repo_root, repo_root.resolve())]
 
-    # Walk upward from repo_root to inspect any enclosing parent repo's .git config/hooks
-    # so mounting a subdirectory (e.g. repo/frontend or repo/.husky) still protects targets inside it (#247).
-    for ancestor in _normalize_lexical(repo_root).parents:
-        if ancestor == Path("/"):
-            break
+    # Walk upward across canonical AND lexical ancestors of repo_root to inspect any
+    # enclosing parent repo's .git config/hooks so mounting a subdirectory (even via a
+    # symlinked ancestor directory) still protects targets inside it (#247).
+    try:
+        canonical_root = repo_root.resolve(strict=True)
+    except OSError as e:
+        raise GitProtectionError(f"Cannot resolve writable mount root {repo_root}: {e}") from e
+
+    candidate_ancestors: list[Path] = []
+    seen_ancestors: set[Path] = set()
+    for base in (canonical_root, _normalize_lexical(repo_root)):
+        for anc in base.parents:
+            if anc == Path("/"):
+                break
+            if anc not in seen_ancestors:
+                seen_ancestors.add(anc)
+                candidate_ancestors.append(anc)
+
+    for ancestor in candidate_ancestors:
         parent_git = ancestor / ".git"
         try:
-            if not parent_git.exists():
-                continue
+            exists_lstat = os.path.lexists(parent_git)
+        except OSError as e:
+            raise GitProtectionError(
+                f"Cannot inspect enclosing ancestor git metadata {parent_git}: {e}"
+            ) from e
+        if not exists_lstat:
+            continue
+        try:
+            if parent_git.is_symlink():
+                raise GitProtectionError(
+                    f"Refusing symlinked enclosing .git entry at {parent_git}."
+                )
             if parent_git.is_dir():
                 _protect_git_dir(
                     parent_git,
@@ -1227,7 +1251,9 @@ def _collect_git_protected_binds(
                     protected_non_rw_dests=protected_non_rw_dests,
                     empty_tmpfs_dests=empty_tmpfs_dests,
                 )
-                break
+                # Keep walking outer ancestors so a parent repository's core.hooksPath
+                # or includes mapping into a nested repo/submodule mount are also guarded (#247).
+                continue
             if parent_git.is_file():
                 _protect_git_pointer_file(
                     parent_git,
@@ -1240,9 +1266,13 @@ def _collect_git_protected_binds(
                     protected_non_rw_dests=protected_non_rw_dests,
                     empty_tmpfs_dests=empty_tmpfs_dests,
                 )
-                break
-        except OSError:
-            break
+                continue
+        except GitProtectionError:
+            raise
+        except OSError as e:
+            raise GitProtectionError(
+                f"Failed to inspect enclosing git metadata {parent_git}: {e}"
+            ) from e
 
     entries = _find_git_entries(repo_root, max_dirs=max_dirs)
     # Process directories first so nested pointer targets under an already-RO .git are recognized.
@@ -1320,20 +1350,24 @@ def apply_git_protection(
                     raise GitProtectionError(
                         f"Symlinked RW bind root {bd.path} resolves to non-directory {resolved}."
                     )
-                host_root = resolved
-                sandbox_root = bd.dest or bd.path
-                rw_mounts.append((host_root, sandbox_root, resolved))
+                rw_mounts.append((resolved, bd.dest or bd.path, resolved))
             else:
                 if not bd.path.is_dir():
                     continue
-                resolved = bd.path.resolve()
-                rw_mounts.append((bd.path, bd.dest or bd.path, resolved))
+                resolved = bd.path.resolve(strict=True)
+                # Always use canonical host path for discovery/ancestor inspection while
+                # preserving the exact guest destination (bd.dest or bd.path) (#247).
+                rw_mounts.append((resolved, bd.dest or bd.path, resolved))
         except GitProtectionError:
             raise
         except OSError as e:
             if bd.path.is_symlink():
                 raise GitProtectionError(
                     f"Cannot resolve symlinked RW bind root {bd.path}: {e}"
+                ) from e
+            if os.path.lexists(bd.path):
+                raise GitProtectionError(
+                    f"Cannot resolve RW bind root {bd.path}: {e}"
                 ) from e
             continue
 

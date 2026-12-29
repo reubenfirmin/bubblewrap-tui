@@ -520,7 +520,8 @@ def _safe_copy_tree_fd(src_dir: Path, dst_dir: Path) -> None:
     """
     o_dir = getattr(os, "O_DIRECTORY", 0)
     o_nofollow = getattr(os, "O_NOFOLLOW", 0)
-    max_open_pairs = 48
+    max_open_pairs = 16
+    window_pairs = 8
 
     dst_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     root_src_fd = os.open(str(src_dir), os.O_RDONLY | o_dir | o_nofollow)
@@ -536,28 +537,6 @@ def _safe_copy_tree_fd(src_dir: Path, dst_dir: Path) -> None:
     ]
     open_pairs = 1
 
-    def _ensure_pair(idx: int) -> tuple[int, int]:
-        nonlocal open_pairs
-        s_fd = stack[idx][1]
-        d_fd = stack[idx][2]
-        if s_fd is not None and d_fd is not None:
-            return s_fd, d_fd
-        anchor = idx - 1
-        while anchor > 0 and (stack[anchor][1] is None or stack[anchor][2] is None):
-            anchor -= 1
-        cur_s = stack[anchor][1]
-        cur_d = stack[anchor][2]
-        for i in range(anchor + 1, idx + 1):
-            part = stack[i][0]
-            if stack[i][1] is None:
-                stack[i][1] = os.open(part, os.O_RDONLY | o_dir | o_nofollow, dir_fd=cur_s)
-            if stack[i][2] is None:
-                stack[i][2] = os.open(part, os.O_RDONLY | o_dir | o_nofollow, dir_fd=cur_d)
-                open_pairs += 1
-            cur_s = stack[i][1]
-            cur_d = stack[i][2]
-        return stack[idx][1], stack[idx][2]
-
     def _close_pair(idx: int) -> None:
         nonlocal open_pairs
         closed = False
@@ -571,6 +550,103 @@ def _safe_copy_tree_fd(src_dir: Path, dst_dir: Path) -> None:
             closed = True
         if closed:
             open_pairs -= 1
+
+    def _evict_pairs_for_budget(target_max: int, *, protect_from: int, exclude: int = -1) -> None:
+        """Close non-root cached (src_fd, dst_fd) pairs until ``open_pairs <= target_max`` (#251).
+
+        Evicts the cached checkpoint creating the smallest gap between surrounding
+        open ancestors so checkpoints stay evenly distributed across deep trees.
+        """
+        while open_pairs > target_max:
+            open_idxs = [
+                j
+                for j in range(len(stack))
+                if stack[j][1] is not None or stack[j][2] is not None
+            ]
+            evictable = [
+                pos
+                for pos, j in enumerate(open_idxs)
+                if 0 < j < protect_from and j != exclude
+            ]
+            if not evictable:
+                evictable = [
+                    pos for pos, j in enumerate(open_idxs) if j > 0 and j != exclude
+                ]
+            if not evictable:
+                return
+            best_pos = min(
+                evictable,
+                key=lambda pos: (
+                    (open_idxs[pos + 1] if pos + 1 < len(open_idxs) else len(stack))
+                    - open_idxs[pos - 1]
+                ),
+            )
+            _close_pair(open_idxs[best_pos])
+
+    def _ensure_pair(idx: int) -> tuple[int, int]:
+        nonlocal open_pairs
+        s_fd = stack[idx][1]
+        d_fd = stack[idx][2]
+        if s_fd is not None and d_fd is not None:
+            return s_fd, d_fd
+        anchor = idx - 1
+        while anchor > 0 and (stack[anchor][1] is None or stack[anchor][2] is None):
+            anchor -= 1
+        cur_s: int = stack[anchor][1]
+        cur_d: int = stack[anchor][2]
+        retain_start = max(anchor + 1, idx - window_pairs + 1)
+        checkpoint_stride = max(1, (idx - anchor) // max(1, max_open_pairs - window_pairs - 1))
+        cur_owned = False
+        try:
+            for i in range(anchor + 1, idx + 1):
+                part = stack[i][0]
+                nxt_s = os.open(part, os.O_RDONLY | o_dir | o_nofollow, dir_fd=cur_s)
+                try:
+                    nxt_d = os.open(part, os.O_RDONLY | o_dir | o_nofollow, dir_fd=cur_d)
+                except BaseException:
+                    os.close(nxt_s)
+                    raise
+                if cur_owned:
+                    os.close(cur_s)
+                    os.close(cur_d)
+                    cur_owned = False
+                should_cache = (
+                    i >= retain_start
+                    or (i > anchor and ((i - anchor) % checkpoint_stride == 0))
+                )
+                if should_cache:
+                    _evict_pairs_for_budget(max_open_pairs - 1, protect_from=retain_start, exclude=anchor)
+                    if open_pairs < max_open_pairs:
+                        if stack[i][1] is not None:
+                            os.close(stack[i][1])
+                        if stack[i][2] is not None:
+                            os.close(stack[i][2])
+                        stack[i][1] = nxt_s
+                        stack[i][2] = nxt_d
+                        open_pairs += 1
+                        cur_s, cur_d = nxt_s, nxt_d
+                    else:
+                        cur_s, cur_d = nxt_s, nxt_d
+                        cur_owned = True
+                else:
+                    cur_s, cur_d = nxt_s, nxt_d
+                    cur_owned = True
+            if cur_owned:
+                _evict_pairs_for_budget(max_open_pairs - 1, protect_from=retain_start)
+                if stack[idx][1] is not None:
+                    os.close(stack[idx][1])
+                if stack[idx][2] is not None:
+                    os.close(stack[idx][2])
+                stack[idx][1] = cur_s
+                stack[idx][2] = cur_d
+                open_pairs += 1
+                cur_owned = False
+            return stack[idx][1], stack[idx][2]
+        except BaseException:
+            if cur_owned:
+                os.close(cur_s)
+                os.close(cur_d)
+            raise
 
     try:
         while stack:
@@ -615,10 +691,8 @@ def _safe_copy_tree_fd(src_dir: Path, dst_dir: Path) -> None:
                     os.close(child_src_fd)
                     raise
                 open_pairs += 1
-                if open_pairs >= max_open_pairs and top_idx > 0:
-                    if top_idx % max_open_pairs != 0 or open_pairs >= (max_open_pairs * 2):
-                        _close_pair(top_idx)
                 stack.append([name, child_src_fd, child_dst_fd, child_names, 0, None])
+                _evict_pairs_for_budget(max_open_pairs, protect_from=max(1, len(stack) - window_pairs))
             elif stat.S_ISREG(mode):
                 in_fd = os.open(name, os.O_RDONLY | o_nofollow, dir_fd=src_fd)
                 try:
@@ -865,23 +939,31 @@ def destroy_compartment(
                 icon_path.unlink()
                 removed_icons.append(str(icon_path))
 
-        # Purge keyring secrets BEFORE deleting comp_dir (so media_id is preserved on
-        # locked-keyring failures, and orphaned keyring entries with empty secret_keys
-        # are still purged on keyring compartments, #236).
-        if compartment.secrets_backend == "keyring" or compartment.secret_keys:
+        # Purge keyring secrets BEFORE deleting comp_dir (so media_id & pending purge
+        # state are preserved if the keyring is locked or unavailable during an outage, #236).
+        if (
+            compartment.secrets_backend == "keyring"
+            or compartment.secret_keys
+            or compartment.pending_keyring_purge
+            or compartment.pending_keyring_unresolved_keys
+        ):
             from bui.core.compartments.secrets import (
                 detect_keyring_status,
                 purge_compartment_keyring_secrets,
             )
 
             kr = detect_keyring_status()
-            if kr.locked:
+            if not kr.ready:
                 raise CompartmentError(
-                    f"Host Secret Service keyring is locked; unlock it before destroying "
-                    f"compartment '{name}' so stored secrets can be purged."
+                    f"Cannot purge keyring secrets for compartment '{name}': {kr.reason}. "
+                    "Restore/unlock the keyring before destroying this compartment."
                 )
-            if kr.ready:
-                purge_compartment_keyring_secrets(compartment.media_id, compartment.secret_keys)
+            keys_to_purge = sorted(
+                set(compartment.secret_keys)
+                | set(compartment.pending_keyring_purge_keys)
+                | set(compartment.pending_keyring_unresolved_keys)
+            )
+            purge_compartment_keyring_secrets(compartment.media_id, keys_to_purge)
 
         comp_dir = compartment.get_dir(base_dir)
         safe_rmtree(comp_dir)
