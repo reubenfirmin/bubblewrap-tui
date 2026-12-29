@@ -1,4 +1,4 @@
-"""CLI handler for ``bui secret`` subcommands."""
+"""CLI handler for ``bui secret`` subcommands (#236)."""
 
 from __future__ import annotations
 
@@ -11,7 +11,11 @@ from pathlib import Path
 
 from bui.core.compartments import (
     CompartmentError,
+    detect_keyring_status,
+    has_leftover_plaintext_secrets,
     list_compartment_secret_keys,
+    load_compartment,
+    migrate_compartment_secrets,
     remove_compartment_secret,
     set_compartment_secret,
     validate_secret_key,
@@ -19,10 +23,13 @@ from bui.core.compartments import (
 
 
 def handle_secret_command(argv: list[str], *, base_dir: Path | None = None) -> None:
-    """Handle ``bui secret <set|list|remove> ...`` subcommands."""
+    """Handle ``bui secret <set|list|remove|status|migrate> ...`` subcommands."""
     parser = argparse.ArgumentParser(
         prog="bui secret",
-        description="Manage per-compartment secrets (stored 0600, never passed in bwrap argv).",
+        description=(
+            "Manage per-compartment secrets (Secret Service keyring or 0600 secrets.env; "
+            "delivered via anonymous memfd descriptor, never passed in bwrap argv)."
+        ),
     )
     sub = parser.add_subparsers(dest="action", required=True)
 
@@ -52,11 +59,25 @@ def handle_secret_command(argv: list[str], *, base_dir: Path | None = None) -> N
     p_rm.add_argument("compartment", help="Compartment name")
     p_rm.add_argument("key", help="Secret key name to remove")
 
+    p_status = sub.add_parser("status", help="Show secret storage backend and host keyring status")
+    p_status.add_argument("compartment", help="Compartment name")
+    p_status.add_argument("--json", action="store_true", dest="as_json", help="Output JSON status")
+
+    p_mig = sub.add_parser(
+        "migrate",
+        help="Migrate compartment secrets between plaintext (0600) and encrypted keyring",
+    )
+    p_mig.add_argument("compartment", help="Compartment name")
+    p_mig.add_argument("backend", choices=("keyring", "plaintext"), help="Target secret storage backend")
+
     args = parser.parse_args(argv)
 
     try:
         if args.action == "set":
             key = validate_secret_key(args.key)
+            # Capture compartment identity BEFORE interactive prompt / stdin read so
+            # a destroy+recreate during input is rejected (#230).
+            comp = load_compartment(args.compartment, base_dir=base_dir)
             if args.from_env is not None:
                 host_var = args.from_env or key
                 value = os.environ.get(host_var)
@@ -76,13 +97,19 @@ def handle_secret_command(argv: list[str], *, base_dir: Path | None = None) -> N
             if not value:
                 print("Error: Secret value cannot be empty.", file=sys.stderr)
                 sys.exit(1)
-            path = set_compartment_secret(args.compartment, key, value, base_dir=base_dir)
-            print(f"Saved secret '{key}' for compartment '{args.compartment}' ({path}, mode 0600)")
+            location = set_compartment_secret(
+                args.compartment,
+                key,
+                value,
+                base_dir=base_dir,
+                expected_media_id=comp.media_id,
+            )
+            if str(location).startswith("keyring:"):
+                print(f"Saved secret '{key}' for compartment '{args.compartment}' (encrypted keyring)")
+            else:
+                print(f"Saved secret '{key}' for compartment '{args.compartment}' ({location}, mode 0600)")
 
         elif args.action == "list":
-            # Verify compartment exists via list/load
-            from bui.core.compartments import load_compartment
-
             load_compartment(args.compartment, base_dir=base_dir)
             keys = list_compartment_secret_keys(args.compartment, base_dir=base_dir)
             if args.as_json:
@@ -96,7 +123,13 @@ def handle_secret_command(argv: list[str], *, base_dir: Path | None = None) -> N
                 print(f"  {k}")
 
         elif args.action in ("remove", "rm", "unset"):
-            removed = remove_compartment_secret(args.compartment, args.key, base_dir=base_dir)
+            comp = load_compartment(args.compartment, base_dir=base_dir)
+            removed = remove_compartment_secret(
+                args.compartment,
+                args.key,
+                base_dir=base_dir,
+                expected_media_id=comp.media_id,
+            )
             if not removed:
                 print(
                     f"Secret '{args.key}' not found in compartment '{args.compartment}'",
@@ -104,6 +137,55 @@ def handle_secret_command(argv: list[str], *, base_dir: Path | None = None) -> N
                 )
                 sys.exit(1)
             print(f"Removed secret '{args.key}' from compartment '{args.compartment}'")
+
+        elif args.action == "status":
+            comp = load_compartment(args.compartment, base_dir=base_dir)
+            keys = list_compartment_secret_keys(args.compartment, base_dir=base_dir)
+            kr = detect_keyring_status()
+            leftover_plain = has_leftover_plaintext_secrets(args.compartment, base_dir=base_dir)
+            if args.as_json:
+                print(
+                    json.dumps(
+                        {
+                            "compartment": comp.name,
+                            "media_id": comp.media_id,
+                            "backend": comp.secrets_backend,
+                            "keys": keys,
+                            "leftover_plaintext_file": leftover_plain,
+                            "keyring": kr.to_dict(),
+                        },
+                        indent=2,
+                    )
+                )
+                return
+            backend_label = "Encrypted keyring (Secret Service)" if comp.secrets_backend == "keyring" else "Plaintext secrets.env (0600)"
+            print(f"Compartment '{comp.name}' secrets backend: {backend_label}")
+            print(f"  Stored keys: {len(keys)}" + (f" ({', '.join(keys)})" if keys else ""))
+            kr_state = "ready" if kr.ready else ("locked" if kr.locked else "unavailable")
+            print(f"  Host keyring: {kr_state} — {kr.reason}")
+            if leftover_plain:
+                print(
+                    "  Warning: leftover plaintext secrets.env detected from an interrupted migration; "
+                    f"re-run 'bui secret migrate {comp.name} keyring' to verify and remove it."
+                )
+
+        elif args.action == "migrate":
+            comp = load_compartment(args.compartment, base_dir=base_dir)
+            keys = migrate_compartment_secrets(
+                args.compartment,
+                args.backend,
+                base_dir=base_dir,
+                expected_media_id=comp.media_id,
+            )
+            print(
+                f"Migrated {len(keys)} secret(s) for '{args.compartment}' to '{args.backend}' backend "
+                "(readback verified)."
+            )
+            if args.backend == "keyring":
+                print(
+                    "Note: Any prior backups or filesystem snapshots created before migration may still "
+                    "contain plaintext secrets.env copies. Rotate high-value credentials if exposed."
+                )
 
     except CompartmentError as e:
         print(f"Error: {e}", file=sys.stderr)

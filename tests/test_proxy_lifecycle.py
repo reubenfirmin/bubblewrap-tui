@@ -1124,6 +1124,14 @@ class TestPortForwarderAndControlServerLifecycle:
                 return bool(pred())
 
             async def _exercise() -> None:
+                async def _await_for(pred, timeout: float = 2.0) -> bool:
+                    deadline = time.monotonic() + timeout
+                    while time.monotonic() < deadline:
+                        if pred():
+                            return True
+                        await asyncio.sleep(0.02)
+                    return bool(pred())
+
                 srv = HostPortForwarderServer(
                     control_socket=fwd_sock,
                     net_socket=net_sock,
@@ -1271,6 +1279,171 @@ class TestPortForwarderAndControlServerLifecycle:
                     await asyncio.wait_for(task, timeout=2.0)
                     assert not fwd_sock.exists()
                 finally:
+                    srv._stop_event.set()
+                    if not task.done():
+                        await asyncio.wait_for(task, timeout=2.0)
+
+            asyncio.run(_exercise())
+        finally:
+            stopper.terminate()
+            stopper.wait(timeout=2.0)
+            ctl_thread.join(timeout=2.0)
+            echo1.stop()
+            echo2.stop()
+
+    def test_two_port_cut_restore_pause_rebind_and_bounded_drain(self, tmp_path: Path) -> None:
+        """Regression (#231): two open clients across Cut, pause/resume-while-cut, Restore, unexpose, and drain timeout."""
+        rdir = tmp_path / "running"
+        rdir.mkdir()
+        net_sock = rdir / "inst231.net.sock"
+        fwd_sock = rdir / "inst231.fwd.sock"
+        echo1 = _PrefixEchoServer(b"p1:")
+        echo2 = _PrefixEchoServer(b"p2:")
+        ctrl = LiveNetController(initial_state={}, dry_run=True)
+        stopper = subprocess.Popen(["/bin/sleep", "30"])
+        ctl_thread = threading.Thread(
+            target=serve_control_socket,
+            args=(net_sock, ctrl),
+            kwargs={"watch_pid": stopper.pid},
+            daemon=True,
+        )
+        ctl_thread.start()
+        try:
+            assert _wait_for(lambda: net_sock.exists(), timeout=2.0)
+            net_client = NetControlClient(net_sock, timeout=2.0)
+
+            async def _exercise() -> None:
+                async def _await_for(pred, timeout: float = 2.0) -> bool:
+                    deadline = time.monotonic() + timeout
+                    while time.monotonic() < deadline:
+                        if pred():
+                            return True
+                        await asyncio.sleep(0.02)
+                    return bool(pred())
+
+                srv = HostPortForwarderServer(
+                    control_socket=fwd_sock,
+                    net_socket=net_sock,
+                    watch_pid=stopper.pid,
+                    exit_when_empty=False,
+                    shutdown_timeout=0.05,
+                )
+                task = asyncio.create_task(srv.serve())
+
+                async def req(payload: dict) -> dict:
+                    r, w = await asyncio.open_unix_connection(str(fwd_sock))
+                    try:
+                        w.write((json.dumps(payload) + "\n").encode("utf-8"))
+                        await w.drain()
+                        line = await asyncio.wait_for(r.readline(), timeout=2.0)
+                        return json.loads(line.decode("utf-8"))
+                    finally:
+                        w.close()
+
+                w1 = None
+                w2 = None
+                try:
+                    assert await _await_for(lambda: fwd_sock.exists(), timeout=2.0)
+                    hport1 = _free_port()
+                    hport2 = _free_port()
+                    assert (await req({"cmd": "expose", "sandbox_port": echo1.port, "host_port": hport1}))["ok"] is True
+                    assert (await req({"cmd": "expose", "sandbox_port": echo2.port, "host_port": hport2}))["ok"] is True
+
+                    r1, w1 = await asyncio.open_connection("127.0.0.1", hport1)
+                    r2, w2 = await asyncio.open_connection("127.0.0.1", hport2)
+                    w1.write(b"a")
+                    w2.write(b"b")
+                    await asyncio.gather(w1.drain(), w2.drain())
+                    assert await asyncio.wait_for(r1.readexactly(4), timeout=2.0) == b"p1:a"
+                    assert await asyncio.wait_for(r2.readexactly(4), timeout=2.0) == b"p2:b"
+
+                    # Cut suspends both listeners & closes both active relays while w1/w2 remain unclosed.
+                    await asyncio.get_running_loop().run_in_executor(None, net_client.cut_network)
+                    assert await _await_for(lambda: srv._net_cut is True, timeout=2.0)
+                    assert await asyncio.wait_for(r1.read(16), timeout=2.0) == b""
+                    assert await asyncio.wait_for(r2.read(16), timeout=2.0) == b""
+                    st_cut = await req({"cmd": "status"})
+                    assert st_cut["suspended"] is True and st_cut["incomplete"] is False
+                    for hp in (hport1, hport2):
+                        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                            probe.settimeout(0.3)
+                            assert probe.connect_ex(("127.0.0.1", hp)) != 0
+
+                    # Pause + resume while still cut MUST keep both listeners suspended.
+                    p_resp = await req({"cmd": "pause"})
+                    assert p_resp["suspended"] is True and p_resp["incomplete"] is False
+                    r_resp = await req({"cmd": "resume"})
+                    assert r_resp["suspended"] is True and r_resp["incomplete"] is False
+
+                    # Restore rebinds BOTH ports without closing w1 or w2.
+                    await asyncio.get_running_loop().run_in_executor(None, net_client.restore_network)
+                    assert await _await_for(lambda: srv._net_cut is False, timeout=2.0)
+                    st_res = await req({"cmd": "status"})
+                    assert st_res["suspended"] is False and st_res["incomplete"] is False
+                    for hp, msg, expected in ((hport1, b"x", b"p1:x"), (hport2, b"y", b"p2:y")):
+                        rn, wn = await asyncio.open_connection("127.0.0.1", hp)
+                        wn.write(msg)
+                        await wn.drain()
+                        assert await asyncio.wait_for(rn.readexactly(4), timeout=2.0) == expected
+                        wn.close()
+
+                    # Explicit unexpose on hport1 while client is open closes it; hport2 keeps working.
+                    ru, wu = await asyncio.open_connection("127.0.0.1", hport1)
+                    wu.write(b"z")
+                    await wu.drain()
+                    assert await asyncio.wait_for(ru.readexactly(4), timeout=2.0) == b"p1:z"
+                    assert (await req({"cmd": "unexpose", "host_port": hport1}))["ok"] is True
+                    assert await asyncio.wait_for(ru.read(16), timeout=2.0) == b""
+                    wu.close()
+
+                    # Rebind failure surfaces rebind_error & incomplete=True; releasing recovers cleanly.
+                    assert (await req({"cmd": "pause"}))["suspended"] is True
+                    thief = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                    thief.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    thief.bind(("127.0.0.1", hport2))
+                    thief.listen(1)
+                    try:
+                        res_fail = await req({"cmd": "resume"})
+                        assert res_fail["incomplete"] is True
+                        assert any("rebind_error" in f for f in res_fail["forwards"])
+                    finally:
+                        thief.close()
+                    await req({"cmd": "pause"})
+                    res_ok = await req({"cmd": "resume"})
+                    assert res_ok["incomplete"] is False
+
+                    # Bounded drain timeout reports drain_error & incomplete=True without hanging control.
+                    entry2 = next(iter(srv._forwards.values()))
+                    stuck_release = asyncio.Event()
+
+                    async def _stuck_task() -> None:
+                        while not stuck_release.is_set():
+                            try:
+                                await asyncio.sleep(1.0)
+                            except asyncio.CancelledError:
+                                await stuck_release.wait()
+
+                    stuck = asyncio.create_task(_stuck_task())
+                    entry2.active_tasks.add(stuck)
+                    try:
+                        t0 = time.monotonic()
+                        p_to = await req({"cmd": "pause"})
+                        assert time.monotonic() - t0 < 1.0
+                        assert p_to["incomplete"] is True
+                        assert any("drain_error" in f for f in p_to["forwards"])
+                        # Status remains responsive immediately even with a timed-out drain.
+                        assert (await req({"cmd": "status"}))["incomplete"] is True
+                    finally:
+                        stuck_release.set()
+                        entry2.active_tasks.discard(stuck)
+                        await asyncio.gather(stuck, return_exceptions=True)
+
+                    await req({"cmd": "shutdown"})
+                    await asyncio.wait_for(task, timeout=2.0)
+                finally:
+                    for w in (w1, w2):
+                        if w is not None:
+                            w.close()
                     srv._stop_event.set()
                     if not task.done():
                         await asyncio.wait_for(task, timeout=2.0)

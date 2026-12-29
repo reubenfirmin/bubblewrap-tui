@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import logging
 import os
+import posixpath
+import re
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -91,28 +93,242 @@ class AudioServerInfo:
     env_vars: dict[str, str] = field(default_factory=dict)
 
 
-def find_ssl_cert_paths() -> list[str]:
-    """Dynamically find SSL certificate paths on this system."""
-    candidates = [
-        "/etc/ssl/certs",
-        "/etc/ssl/cert.pem",
-        "/etc/pki/tls/certs",
-        "/etc/pki/ca-trust/extracted",
-        "/etc/ca-certificates",
-        "/usr/share/ca-certificates",
-        "/usr/local/share/ca-certificates",
-    ]
-    paths = []
-    for candidate in candidates:
-        p = Path(candidate)
-        if p.exists():
-            # Resolve symlinks to get the real path
-            resolved = p.resolve()
-            if str(resolved) not in paths:
-                paths.append(str(resolved))
-            # Also include the original if it's a symlink (for apps that expect it)
-            if p.is_symlink() and str(p) not in paths:
-                paths.append(str(p))
+_SSL_TRUST_CANDIDATES: tuple[str, ...] = (
+    "/etc/ssl/certs",
+    "/etc/ssl/cert.pem",
+    "/etc/pki/tls/certs",
+    "/etc/pki/ca-trust/extracted",
+    "/etc/ca-certificates",
+    "/usr/share/ca-certificates",
+    "/usr/local/share/ca-certificates",
+)
+
+_SSL_CONFIG_CANDIDATES: tuple[str, ...] = (
+    "/etc/ssl/openssl.cnf",
+    "/etc/ssl/ct_log_list.cnf",
+    "/etc/pki/tls/openssl.cnf",
+    "/etc/pki/tls/ct_log_list.cnf",
+    "/etc/pki/tls/fips_local.cnf",
+    "/etc/pki/tls/openssl.d",
+    "/etc/crypto-policies/back-ends/openssl.config",
+    "/etc/crypto-policies/back-ends/opensslcnf.config",
+    "/etc/crypto-policies/back-ends/openssl_fips.config",
+)
+
+# Strict public-only allowlist for SSL trust stores, OpenSSL config, and crypto policies (#238).
+# Never includes /etc, /etc/ssl, /etc/pki/tls, or any private/ directory.
+_APPROVED_SSL_PUBLIC_PREFIXES: tuple[str, ...] = (
+    *_SSL_TRUST_CANDIDATES,
+    *_SSL_CONFIG_CANDIDATES,
+    "/etc/crypto-policies/local.d",
+    "/usr/share/crypto-policies",
+    "/usr/lib/ssl",
+)
+
+_PRIVATE_KEY_SUFFIXES = (".key", ".p12", ".pfx", ".jks")
+_OPENSSL_INCLUDE_RE = re.compile(r"^\s*\.include(?:\s*=\s*|\s+)(.+?)\s*$")
+_MAX_OPENSSL_INCLUDE_DEPTH = 2
+_MAX_OPENSSL_INCLUDES = 16
+
+
+def _is_approved_ssl_guest_path(guest_path: str) -> bool:
+    """Return True iff ``guest_path`` is a normalized, approved public SSL/OpenSSL path."""
+    if not guest_path or "\x00" in guest_path or not guest_path.startswith("/"):
+        return False
+    norm = posixpath.normpath(guest_path)
+    if norm != guest_path or ".." in norm.split("/"):
+        return False
+    lower_parts = [part.lower() for part in norm.split("/") if part]
+    if "private" in lower_parts:
+        return False
+    if norm.lower().endswith(_PRIVATE_KEY_SUFFIXES):
+        return False
+    return any(
+        norm == prefix or norm.startswith(prefix + "/")
+        for prefix in _APPROVED_SSL_PUBLIC_PREFIXES
+    )
+
+
+def _guest_to_host_path(guest_path: str, root: Path | None) -> Path:
+    if root is None:
+        return Path(guest_path)
+    return root / guest_path.lstrip("/")
+
+
+def _resolve_guest_path(guest_path: str, root: Path | None) -> str | None:
+    """Resolve symlinks for ``guest_path`` safely inside ``root`` (returning guest absolute path)."""
+    host_p = _guest_to_host_path(guest_path, root)
+    if root is None:
+        try:
+            return str(host_p.resolve())
+        except OSError:
+            return None
+
+    root_resolved = root.resolve()
+    cur_guest = posixpath.normpath(guest_path)
+    for _ in range(16):
+        if not cur_guest.startswith("/"):
+            return None
+        cur_host = _guest_to_host_path(cur_guest, root)
+        try:
+            if not cur_host.is_symlink():
+                # Ensure no symlinked ancestor escapes root_resolved
+                resolved_host = cur_host.resolve()
+                if resolved_host == root_resolved:
+                    return "/"
+                if not resolved_host.is_relative_to(root_resolved):
+                    return None
+                return "/" + resolved_host.relative_to(root_resolved).as_posix()
+            target = os.readlink(cur_host)
+        except OSError:
+            return None
+        if target.startswith("/"):
+            cur_guest = posixpath.normpath(target)
+        else:
+            cur_guest = posixpath.normpath(posixpath.join(posixpath.dirname(cur_guest), target))
+    return None
+
+
+def _parse_openssl_includes(host_file: Path, parent_guest_dir: str) -> list[str]:
+    """Extract normalized guest paths referenced by ``.include`` directives in ``host_file``."""
+    try:
+        text = host_file.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    targets: list[str] = []
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        match = _OPENSSL_INCLUDE_RE.match(raw_line)
+        if not match:
+            continue
+        val = match.group(1).strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+            val = val[1:-1].strip()
+        if not val or "\x00" in val:
+            continue
+        if val.startswith("/"):
+            guest_target = posixpath.normpath(val)
+        else:
+            guest_target = posixpath.normpath(posixpath.join(parent_guest_dir, val))
+        targets.append(guest_target)
+    return targets
+
+
+def inspect_ssl_cert_paths(*, root: Path | None = None) -> tuple[list[str], list[str]]:
+    """Return ``(ro_paths, diagnostics)`` for public SSL trust stores and OpenSSL config (#238).
+
+    Preserves intended guest paths (including symlinks such as
+    ``/etc/ssl/openssl.cnf`` -> ``/etc/pki/tls/openssl.cnf`` and
+    ``/etc/crypto-policies/back-ends/opensslcnf.config``) while strictly
+    excluding ``private/`` directories, private keys, and unapproved targets.
+    """
+    paths: list[str] = []
+    seen: set[str] = set()
+    diagnostics: list[str] = []
+    include_count = 0
+    saw_rejected_include = False
+    saw_missing_approved_include = False
+
+    def _record(guest_path: str) -> bool:
+        nonlocal saw_rejected_include
+        if not _is_approved_ssl_guest_path(guest_path):
+            return False
+        host_p = _guest_to_host_path(guest_path, root)
+        if not host_p.exists():
+            return False
+        resolved_guest = _resolve_guest_path(guest_path, root)
+        if resolved_guest is None or not _is_approved_ssl_guest_path(resolved_guest):
+            saw_rejected_include = True
+            return False
+        if resolved_guest not in seen:
+            seen.add(resolved_guest)
+            paths.append(resolved_guest)
+        if host_p.is_symlink() and guest_path not in seen:
+            seen.add(guest_path)
+            paths.append(guest_path)
+        return True
+
+    config_queue: list[tuple[str, int]] = []
+    queued_configs: set[str] = set()
+
+    def _enqueue_config(guest_path: str, depth: int) -> None:
+        if depth > _MAX_OPENSSL_INCLUDE_DEPTH or guest_path in queued_configs:
+            return
+        queued_configs.add(guest_path)
+        config_queue.append((guest_path, depth))
+
+    for candidate in (*_SSL_TRUST_CANDIDATES, *_SSL_CONFIG_CANDIDATES):
+        if _record(candidate) and candidate in _SSL_CONFIG_CANDIDATES:
+            _enqueue_config(candidate, 0)
+
+    while config_queue and include_count < _MAX_OPENSSL_INCLUDES:
+        cfg_guest, depth = config_queue.pop(0)
+        resolved_guest = _resolve_guest_path(cfg_guest, root)
+        if resolved_guest is None or not _is_approved_ssl_guest_path(resolved_guest):
+            continue
+        cfg_host = _guest_to_host_path(resolved_guest, root)
+        files_to_scan: list[tuple[str, Path]] = []
+        if cfg_host.is_file():
+            files_to_scan.append((resolved_guest, cfg_host))
+        elif cfg_host.is_dir():
+            try:
+                for entry in sorted(cfg_host.iterdir()):
+                    entry_guest = posixpath.join(resolved_guest, entry.name)
+                    if not _is_approved_ssl_guest_path(entry_guest):
+                        continue
+                    entry_resolved = _resolve_guest_path(entry_guest, root)
+                    if entry_resolved is None or not _is_approved_ssl_guest_path(entry_resolved):
+                        continue
+                    if entry.is_file() and entry.name.endswith((".cnf", ".conf", ".config")):
+                        files_to_scan.append((entry_guest, _guest_to_host_path(entry_resolved, root)))
+            except OSError:
+                continue
+
+        for file_guest, file_host in files_to_scan:
+            parent_dir = posixpath.dirname(file_guest)
+            for inc_guest in _parse_openssl_includes(file_host, parent_dir):
+                if include_count >= _MAX_OPENSSL_INCLUDES:
+                    break
+                if not _is_approved_ssl_guest_path(inc_guest):
+                    saw_rejected_include = True
+                    continue
+                inc_host = _guest_to_host_path(inc_guest, root)
+                if not inc_host.exists():
+                    if "/crypto-policies/" in inc_guest:
+                        saw_missing_approved_include = True
+                    continue
+                if _record(inc_guest):
+                    include_count += 1
+                    _enqueue_config(inc_guest, depth + 1)
+
+    if not paths:
+        diagnostics.append(
+            "No host SSL trust store or OpenSSL config paths detected "
+            "(HTTPS verification and OpenSSL cert generation may fail)"
+        )
+    elif not any(p in paths for p in ("/etc/ssl/openssl.cnf", "/etc/pki/tls/openssl.cnf")):
+        diagnostics.append(
+            "No approved host openssl.cnf detected "
+            "(checked /etc/ssl/openssl.cnf and /etc/pki/tls/openssl.cnf); "
+            "OpenSSL certificate generation may fail"
+        )
+    if saw_missing_approved_include:
+        diagnostics.append(
+            "One or more referenced crypto-policy include files were unavailable on the host"
+        )
+    if saw_rejected_include:
+        diagnostics.append(
+            "Skipped one or more unapproved or private OpenSSL symlink/include targets"
+        )
+
+    return paths, diagnostics
+
+
+def find_ssl_cert_paths(*, root: Path | None = None) -> list[str]:
+    """Dynamically find public SSL trust store and OpenSSL config paths on this system (#238)."""
+    paths, _ = inspect_ssl_cert_paths(root=root)
     return paths
 
 
@@ -175,8 +391,11 @@ def detect_display_server() -> DisplayServerInfo:
             x11_detected = True
             result.env_vars.append("DISPLAY")
 
-            # Bind the X11 socket directory
-            if x11_dir.exists():
+            # Bind only the specific X11 display socket when known (#256); avoid
+            # exposing sibling X displays in /tmp/.X11-unix.
+            if x11_socket and x11_socket.exists():
+                result.paths.append(str(x11_socket))
+            elif x11_dir.exists():
                 result.paths.append(str(x11_dir))
 
             # Xauthority for authentication (required for most X11 connections)

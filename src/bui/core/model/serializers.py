@@ -113,34 +113,49 @@ def network_to_args(section: NetworkConfig, network_filter: NetworkFilter | None
 
 
 def network_to_summary(section: NetworkConfig, network_filter: NetworkFilter | None = None) -> str | None:
-    """Summarize network configuration."""
+    """Summarize network configuration, including effective read-only SSL/OpenSSL paths (#238)."""
+    from bui.core.detection import inspect_ssl_cert_paths
+
+    ssl_lines: list[str] = []
+    if section.bind_ssl_certs:
+        ssl_paths, ssl_diags = inspect_ssl_cert_paths()
+        if ssl_paths:
+            ssl_lines.append(f"  SSL/OpenSSL (read-only): {', '.join(ssl_paths)}")
+        for diag in ssl_diags:
+            ssl_lines.append(f"  SSL/OpenSSL note: {diag}")
+
+    def _with_ssl(base: str) -> str:
+        return "\n".join([base, *ssl_lines]) if ssl_lines else base
+
     if not section.share_net:
-        return "Network: Completely offline — no network access at all"
+        return _with_ssl("Network: Completely offline — no network access at all")
     if network_filter and network_filter.requires_pasta():
         if network_filter.is_audit_mode():
-            return (
+            return _with_ssl(
                 "Network: Audited access via pasta — traffic captured to PCAP "
                 "(host/LAN/metadata IPs auto-blocked at launch)"
             )
         from bui.core.net.utils import should_auto_block_host_lan
 
         if should_auto_block_host_lan(network_filter):
-            return (
+            return _with_ssl(
                 "Network: Filtered access via pasta — rules below "
                 "(+ host interface IPs & on-link IPv4/IPv6 LAN subnets auto-blocked at launch)"
             )
-        return "Network: Filtered access via pasta — isolated network namespace (see filtering rules below)"
+        return _with_ssl(
+            "Network: Filtered access via pasta — isolated network namespace (see filtering rules below)"
+        )
     extras = []
     if section.bind_resolv_conf:
         extras.append("DNS config")
     if section.bind_ssl_certs:
         extras.append("SSL certs")
     if extras:
-        return (
+        return _with_ssl(
             f"Network: Full access — WARNING: shares host network namespace and abstract Unix sockets "
             f"({', '.join(extras)} bound)"
         )
-    return (
+    return _with_ssl(
         "Network: Full access — WARNING: shares host network namespace and abstract Unix sockets; "
         "missing DNS/SSL, connections may fail"
     )
@@ -160,6 +175,7 @@ def desktop_to_args(
     wayland_display_name: str | None = None,
     pipewire_security_socket: str | None = None,
     pipewire_sandbox_path: str | None = None,
+    emit_mediated_sockets: bool = True,
 ) -> list[str]:
     """Serialize desktop integration mounts and env vars (D-Bus, Wayland/X11, GPU, audio, fonts)."""
     from bui.core.detection import (
@@ -192,10 +208,9 @@ def desktop_to_args(
                 if not sandbox_bus:
                     dbus_paths = detect_dbus_session()
                     sandbox_bus = dbus_paths[0] if dbus_paths else "/run/user/1000/bus"
-                args.extend([
-                    "--bind", dbus_proxy_socket, sandbox_bus,
-                    "--setenv", "DBUS_SESSION_BUS_ADDRESS", f"unix:path={sandbox_bus}",
-                ])
+                if emit_mediated_sockets:
+                    args.extend(["--bind", dbus_proxy_socket, sandbox_bus])
+                args.extend(["--setenv", "DBUS_SESSION_BUS_ADDRESS", f"unix:path={sandbox_bus}"])
                 bound_paths.add(sandbox_bus)
                 set_env_vars.add("DBUS_SESSION_BUS_ADDRESS")
             else:
@@ -206,10 +221,9 @@ def desktop_to_args(
                         "Check that $XDG_RUNTIME_DIR/bus exists or $DBUS_SESSION_BUS_ADDRESS is valid."
                     )
                 sandbox_bus = dbus_paths[0]
-                args.extend([
-                    "--bind", "<xdg-dbus-proxy>", sandbox_bus,
-                    "--setenv", "DBUS_SESSION_BUS_ADDRESS", f"unix:path={sandbox_bus}",
-                ])
+                if emit_mediated_sockets:
+                    args.extend(["--bind", "<xdg-dbus-proxy>", sandbox_bus])
+                args.extend(["--setenv", "DBUS_SESSION_BUS_ADDRESS", f"unix:path={sandbox_bus}"])
                 bound_paths.add(sandbox_bus)
                 set_env_vars.add("DBUS_SESSION_BUS_ADDRESS")
 
@@ -225,7 +239,8 @@ def desktop_to_args(
             display_info = filter_display_for_wayland(display_info)
         host_wayland = os.environ.get("WAYLAND_DISPLAY")
         if wayland_security_socket and wayland_sandbox_path:
-            args.extend(["--bind", wayland_security_socket, wayland_sandbox_path])
+            if emit_mediated_sockets:
+                args.extend(["--bind", wayland_security_socket, wayland_sandbox_path])
             bound_paths.add(wayland_sandbox_path)
             if wayland_display_name:
                 args.extend(["--setenv", "WAYLAND_DISPLAY", wayland_display_name])
@@ -327,7 +342,8 @@ def desktop_to_args(
         from bui.core.desktop.pipewire_media import find_alsa_paths
 
         if pipewire_sandbox_path not in bound_paths:
-            args.extend(["--bind", pipewire_security_socket, pipewire_sandbox_path])
+            if emit_mediated_sockets:
+                args.extend(["--bind", pipewire_security_socket, pipewire_sandbox_path])
             bound_paths.add(pipewire_sandbox_path)
         pw_dest = Path(pipewire_sandbox_path)
         if "XDG_RUNTIME_DIR" not in set_env_vars:
@@ -635,5 +651,8 @@ def environment_to_summary(section: EnvironmentConfig) -> str | None:
 
     if section.custom_env_vars:
         lines.append(f"Custom vars set: {', '.join(section.custom_env_vars.keys())}")
+
+    if getattr(section, "secrets_delivery", "all") == "explicit":
+        lines.append("Compartment secrets: Explicit only — pass --secret KEY at launch to inject")
 
     return "\n".join(lines) if lines else None

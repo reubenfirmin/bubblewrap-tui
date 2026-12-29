@@ -35,6 +35,7 @@ _MEDIA_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
 
 _VALID_NETWORK_MODES = {"off", "filter", "audit"}
 _VALID_FILTER_MODES = {"off", "whitelist", "blacklist"}
+VALID_SECRETS_BACKENDS = frozenset({"plaintext", "keyring"})
 
 
 class CompartmentError(Exception):
@@ -329,6 +330,8 @@ class Compartment:
     created_at: str = field(default_factory=utc_now_iso)
     media_id: str = field(default_factory=new_media_id)
     compact_header: bool = False
+    secrets_backend: str = "plaintext"
+    secret_keys: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         validate_compartment_name(self.name)
@@ -340,6 +343,12 @@ class Compartment:
             raise CompartmentValidationError("Compartment disposable flag must be a boolean")
         if not isinstance(self.compact_header, bool):
             raise CompartmentValidationError("Compartment compact_header flag must be a boolean")
+        if self.secrets_backend not in VALID_SECRETS_BACKENDS:
+            raise CompartmentValidationError(
+                f"Invalid secrets_backend {self.secrets_backend!r}: must be 'plaintext' or 'keyring'"
+            )
+        if not isinstance(self.secret_keys, list) or not all(isinstance(k, str) for k in self.secret_keys):
+            raise CompartmentValidationError("Compartment secret_keys must be a list of strings")
 
     def get_dir(self, base_dir: Path | None = None) -> Path:
         """Return this compartment's root state directory."""
@@ -369,6 +378,8 @@ class Compartment:
             "description": self.description,
             "created_at": self.created_at,
             "media_id": self.media_id,
+            **({"secrets_backend": self.secrets_backend} if self.secrets_backend != "plaintext" else {}),
+            **({"secret_keys": sorted(set(self.secret_keys))} if self.secret_keys else {}),
             "bound_dirs": [
                 {
                     "path": str(bd.path),
@@ -440,6 +451,13 @@ class Compartment:
         if not isinstance(compact_header, bool):
             raise CompartmentValidationError("Compartment compact_header flag must be a boolean")
 
+        secrets_backend = data.get("secrets_backend", "plaintext")
+        if not isinstance(secrets_backend, str) or secrets_backend not in VALID_SECRETS_BACKENDS:
+            raise CompartmentValidationError(
+                f"Invalid secrets_backend {secrets_backend!r}: must be 'plaintext' or 'keyring'"
+            )
+        secret_keys = _require_str_list(data.get("secret_keys", []), "secret_keys")
+
         return cls(
             name=data["name"],
             policy=data.get("policy", "untrusted"),
@@ -456,4 +474,6 @@ class Compartment:
             created_at=created_at,
             media_id=media_id,
             compact_header=compact_header,
+            secrets_backend=secrets_backend,
+            secret_keys=secret_keys,
         )

@@ -220,6 +220,8 @@ def spawn_compartment_launcher(
     *,
     detach: bool,
     bind_cwd: bool = False,
+    no_secrets: bool = False,
+    secret_names: list[str] | None = None,
     suspend_ctx: AbstractContextManager | None = None,
 ) -> tuple[bool, str]:
     """Invoke ``bui-launch`` (detached in background or suspended in foreground).
@@ -232,6 +234,10 @@ def spawn_compartment_launcher(
     if detach:
         full_cmd.append("--detach")
     full_cmd.append("--bind-cwd" if bind_cwd else "--no-bind-cwd")
+    if no_secrets:
+        full_cmd.append("--no-secrets")
+    for key in secret_names or []:
+        full_cmd.extend(["--secret", key])
     full_cmd.extend(["--", *command])
 
     if detach:
@@ -246,7 +252,15 @@ def spawn_compartment_launcher(
                 lines = [*lines[-3:-1], lines[-1]]
             joined = "\n".join(lines)
             return False, f"Launch failed: {joined}"
-        return True, f"Launched in '{compartment}': {' '.join(command)}"
+        stderr_text = getattr(res, "stderr", "") or ""
+        note = next(
+            (line.strip() for line in stderr_text.splitlines() if "withheld" in line.lower()),
+            "",
+        )
+        msg = f"Launched in '{compartment}': {' '.join(command)}"
+        if note:
+            msg = f"{msg} ({note})"
+        return True, msg
 
     ctx = suspend_ctx if suspend_ctx is not None else nullcontext()
     with ctx:

@@ -19,7 +19,7 @@ bind_resolv_conf = UIField(
 
 bind_ssl_certs = UIField(
     bool, False, "opt-ssl-certs",
-    "SSL certificates", "/etc/ssl/certs for HTTPS",
+    "SSL certificates", "Trust store & OpenSSL config (RO) for HTTPS & cert generation",
     name="bind_ssl_certs",
     # bwrap_args handled by group's custom to_args
 )

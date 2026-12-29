@@ -214,13 +214,22 @@ bui --compartment work-ai --no-secrets -- npm install
 # Expose only a single stored secret for a targeted command (works with bui, bui-launch, and bui shell)
 bui --compartment work-ai --secret GH_TOKEN -- gh pr status
 bui shell work-ai --no-secrets
+
+# Check active backend / keyring status and migrate between plaintext and encrypted keyring
+bui secret status work-ai [--json]
+bui secret migrate work-ai keyring
 ```
+
+**Storage backends & delivery:**
+- **Encrypted keyring (Secret Service / `libsecret`):** Stores secrets outside compartment directories via host `secret-tool`, indexed by immutable compartment `media_id` (so delete/recreate cannot collide). Keyring lookup fails explicitly if locked or unavailable (never silently falls back to plaintext or empty values). For headless/unattended runs, unlock the Secret Service provider beforehand or use `--no-secrets`. Note that a login-unlocked keyring protects against copying the compartment directory/backups, not against software running unsandboxed as the same logged-in host user.
+- **Plaintext fallback (`secrets.env`, `0600`):** Existing compartments default to `secrets.env` until migrated via `bui secret migrate` (readback-verified before removing the old store). Rotate high-value credentials if older backups or snapshots may contain plaintext copies.
+- **Zero-disk launch delivery:** Selected secrets are delivered to the sandbox through an anonymous in-memory descriptor (`memfd`, or one-shot `SCM_RIGHTS` handoff across `pasta`) into `/run/bui-secrets.env` and unlinked before `exec`. New `untrusted` policies default to explicit-only delivery (`secrets_delivery: "explicit"` — pass `--secret KEY` to inject); `--no-secrets` never touches or unlocks the keyring.
 
 **Storage & retention boundaries:**
 
 | Data | Where stored | Permissions | Retention / redaction |
 | --- | --- | --- | --- |
-| Compartment secrets (`bui secret`) | `<compartment>/secrets.env` | `0600` (`0700` dir) | Excluded from clone/logs; one-shot file unlinked before `exec`; retained on `reset`; removed on `destroy` |
+| Compartment secrets (`bui secret`) | Encrypted host keyring (by `media_id`) or `<compartment>/secrets.env` | Keyring / `0600` (`0700` dir) | Excluded from clone/logs; delivered via `memfd` and unlinked before `exec`; retained on `reset`; purged/removed on `destroy` |
 | Policy `env_vars` | `~/.config/bui/policies/<name>.json` | `0600` (`0700` dir) | Shared by reference across clones; values redacted in logged `--setenv` args; retained when compartments referencing the policy are destroyed |
 | Compartment `env_vars` | `<compartment>/compartment.json` | `0600` (`0700` dir) | Copied on clone; values redacted in logged `--setenv` args; retained on `reset`; removed on `destroy` |
 | Command arguments | Detached launch header & `running/*.json` | `0600` | Recorded verbatim (except redacted `--setenv`/`--bind-env`) — never pass secrets as CLI args |
@@ -328,6 +337,32 @@ bui net unexpose <target> 3000 [--persist]
 ### Audit Mode
 
 Audit mode captures compartment network traffic to a private (`0600`) pcap file inside a `0700` directory with a kernel-enforced recording byte cap (default `100 MiB`, reported as partial if hit; configurable per policy via `_network_group._values.max_pcap_bytes` or flat `network.max_pcap_bytes` as a positive integer byte count) while keeping baseline host, LAN, and cloud-metadata IP blocking active (plus `.local`/`.arpa` LAN DNS blocking and any configured `network.dns_server` via the local DNS proxy). Retained default captures are skipped by `bui --clean` until deleted manually. Foreground and interrupted exits run bounded pcap analysis with resolver-verified DNS attribution and print a summary; detached runs retain the capture and record its path without an automatic exit summary.
+
+### SSL Trust & OpenSSL Configuration
+
+When **SSL certificates** (`bind_ssl_certs=true`) is enabled, `bui` mounts only approved public CA trust stores, OpenSSL configuration files, and distribution crypto-policy includes read-only (never all of `/etc`, `/etc/ssl`, or `/etc/pki/tls`):
+
+- **Fedora / RHEL-style:** `/etc/pki/tls/{certs,openssl.cnf,ct_log_list.cnf,fips_local.cnf,openssl.d}`, `/etc/pki/ca-trust/extracted`, and `/etc/crypto-policies/back-ends/openssl*.config` (plus resolved targets under `/usr/share/crypto-policies`).
+- **Debian / Ubuntu-style:** `/etc/ssl/{certs,cert.pem,openssl.cnf}`, `/etc/ca-certificates`, and `/usr/share/ca-certificates`.
+
+Private directories (`/etc/ssl/private`, `/etc/pki/tls/private`), private keys, unrelated `/etc` files, and unapproved `.include` or symlink targets are strictly excluded. Effective read-only paths and diagnostics (for example, when no approved host `openssl.cnf` is detected) are shown in the policy preview. Disable **SSL certificates** (`bind_ssl_certs=false`) to opt out completely.
+
+### Running Containers / Tests from a Sandbox (Host API Pattern)
+
+`bui`'s default Bubblewrap policies block nested user namespaces, map a single UID/GID, filter mount syscalls, and do not delegate cgroups—so rootless Podman or Docker cannot run directly inside a compartment without relaxing the outer sandbox or adding VM overhead.
+
+If a workflow (such as an AI coding agent) needs to run containerized tests or builds from inside a compartment, run a small, single-purpose HTTP/RPC service on the host and forward only that port into the compartment using **`host_ports`** (under **Network → Port Forwarding**):
+
+1. Start a narrow host service bound to `127.0.0.1:<port>` that owns Podman (pinned image, fixed mounts, resource limits, and cleanup).
+2. Add `<port>` to the compartment's **`host_ports`** so the sandbox can reach `127.0.0.1:<port>` (and nothing else on the host).
+3. Have the in-compartment tool call narrow task endpoints (for example, `POST /tests/run` with an allowlisted test selector, then poll `GET /tests/<id>`).
+
+Security guardrails—do not skip these:
+
+- **Never forward the raw Podman/Docker API:** Proxying `podman system service`, `/var/run/docker.sock`, or a container TCP endpoint is equivalent to full host takeover (a caller can mount `/` and escape immediately). Expose only narrow, task-specific endpoints with allowlisted parameters.
+- **Never execute repository scripts on the host:** Do not run a `Makefile`, wrapper, or test script from an agent-writable checkout directly on the host. Mount the worktree read-only into the container and run tests inside the container with `--network=none`, `--cap-drop=ALL`, `--security-opt=no-new-privileges`, memory/PID limits, and a timeout.
+- **Bind loopback-only + require a bearer token:** Bind the host service strictly to `127.0.0.1` (never `0.0.0.0`) and authenticate requests with a per-compartment bearer token (stored via `bui secret`).
+- **Validate all parameters and output paths:** Reject shell metacharacters, `..` traversal, arbitrary container flags, environment overrides, or arbitrary host paths in request payloads.
 
 ## Shell Completion
 

@@ -319,8 +319,14 @@ class LaunchCommandModal(ModalScreen[dict[str, Any] | None]):
             )
             yield OptionList(id="launch-suggestions")
             yield Static("Loading applications...", id="launch-suggest-hint")
-            yield Checkbox("Detach (background GUI app, no PTY)", value=True, id="launch-detach")
-            yield Checkbox("Bind current directory read-write (--bind-cwd)", value=False, id="launch-bind-cwd")
+            with Horizontal(classes="launch-checks-row"):
+                yield Checkbox("Detach", value=True, id="launch-detach")
+                yield Checkbox("Bind CWD", value=False, id="launch-bind-cwd")
+                yield Checkbox("No secrets", value=False, id="launch-no-secrets")
+            yield Input(
+                placeholder="Optional secrets (--secret KEY, comma/space-separated)...",
+                id="launch-secrets-input",
+            )
             yield Static("", classes="modal-error", id="launch-error")
             with Horizontal(classes="modal-buttons"):
                 yield Button("Cancel", id="launch-cancel-btn", variant="default")
@@ -486,10 +492,24 @@ class LaunchCommandModal(ModalScreen[dict[str, Any] | None]):
             return
 
         bind_cwd = bool(self.query_one("#launch-bind-cwd", Checkbox).value)
+        no_secrets = bool(self.query_one("#launch-no-secrets", Checkbox).value)
+        raw_secrets = self.query_one("#launch-secrets-input", Input).value.strip()
+        secret_names = [
+            tok.strip()
+            for tok in raw_secrets.replace(",", " ").split()
+            if tok.strip()
+        ]
+        if no_secrets and secret_names:
+            self.query_one("#launch-error", Static).update(
+                "Cannot combine --no-secrets with specific secret keys."
+            )
+            return
         self.dismiss({
             "command": cmd_text,
             "detach": detach,
             "bind_cwd": bind_cwd,
+            "no_secrets": no_secrets,
+            "secret_names": secret_names,
         })
 
     @on(Button.Pressed, "#launch-ok-btn")

@@ -29,6 +29,10 @@ LIVE_TEST_TARGETS: tuple[str, ...] = (
     "tests/test_live_dns.py",
     "tests/test_executable_binding.py",
     "tests/test_alpha2_batch2.py",
+    "tests/test_alpha3_batch2.py",
+    "tests/test_alpha3_batch3.py",
+    "tests/test_alpha3_batch4.py",
+    "tests/test_alpha3_batch5.py",
     "tests/test_compartments.py::TestConcurrentCompartmentUsage::test_concurrent_live_bwrap_in_same_compartment",
     "tests/test_proxy_lifecycle.py",
 )
@@ -68,6 +72,17 @@ REQUIRED_LIVE_NODEIDS: tuple[str, ...] = (
     "tests/test_alpha2_batch2.py::TestScopedGpuMounts::test_live_bwrap_gpu_sysfs_symlinks_resolve",
     "tests/test_alpha2_batch2.py::TestStaticPastaUnexpose::test_live_pasta_static_forward_stays_open_until_restart",
     "tests/test_alpha2_batch2.py::TestAlpha2ReopenRegressionsBatch2::test_live_audit_with_no_allow_loopback_still_records_and_summarizes",
+    # Alpha3 batch2 live OpenSSL config & trust store tests (#238)
+    "tests/test_alpha3_batch2.py::TestOpenSslLiveSandbox::test_live_disposable_ai_cli_generates_and_verifies_openssl_cert_and_https_trust",
+    "tests/test_alpha3_batch2.py::TestOpenSslLiveSandbox::test_live_bind_ssl_certs_opt_out_hides_openssl_config",
+    # Alpha3 batch3 live zero-disk memfd & SCM_RIGHTS secret delivery tests (#236)
+    "tests/test_alpha3_batch3.py::TestZeroDiskMemfdLiveSandbox::test_live_bwrap_direct_memfd_delivery_and_unlink",
+    "tests/test_alpha3_batch3.py::TestZeroDiskMemfdLiveSandbox::test_live_bwrap_scm_rights_handoff_delivery_and_unlink",
+    # Alpha3 batch4 live mount-precedence & seccomp allowlist tests (#245, #248)
+    "tests/test_alpha3_batch4.py::TestLiveMountPrecedenceAndSeccompAllowlist::test_live_bwrap_ro_and_empty_tmpfs_survive_overlay_and_mediated_sockets_win",
+    "tests/test_alpha3_batch4.py::TestLiveMountPrecedenceAndSeccompAllowlist::test_live_bwrap_seccomp_allowlist_blocks_unlisted_socket_and_netlink_families",
+    # Alpha3 batch5 live git worktree/symlink/external-include protection test (#247)
+    "tests/test_alpha3_batch5.py::TestLiveGitProtectionBypasses::test_live_bwrap_blocks_tampering_in_worktree_hook_symlink_and_subdir",
     # Live bwrap security tests from the other live target files
     "tests/test_security_invariants.py::test_live_bwrap_overlapping_ro_binds_preserve_readonly",
     "tests/test_security_invariants.py::test_live_nested_ro_mount_preserved_with_protect_git_enabled",

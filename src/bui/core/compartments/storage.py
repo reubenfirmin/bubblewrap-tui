@@ -25,7 +25,7 @@ from bui.core.compartments.model import (
     resolve_base_dir,
     validate_compartment_name,
 )
-from bui.core.fileutils import atomic_write_json, safe_rmtree
+from bui.core.fileutils import _reopen_dir_chain, atomic_write_json, safe_rmtree
 from bui.core.model.bound_directory import BoundDirectory
 from bui.core.paths import get_applications_dir, get_bin_dir, get_icons_dir
 
@@ -91,6 +91,29 @@ def compartment_lock(
         else:
             held[lock_path] = prev
         os.close(fd)
+
+
+@contextlib.contextmanager
+def compartment_lock_if_unheld(
+    name: str,
+    *,
+    base_dir: Path | None = None,
+    shared: bool = False,
+) -> Iterator[None]:
+    """Acquire ``compartment_lock`` unless the current thread already holds an adequate lock (#230).
+
+    Prevents self-deadlock when a locked operation (such as migration, import,
+    or compound update) invokes a helper that also serializes on the lock.
+    """
+    validate_compartment_name(name)
+    root = resolve_base_dir(base_dir)
+    lock_path = (root / ".locks" / f"{name}.lock").resolve(strict=False)
+    held = _thread_held_locks().get(lock_path)
+    if held is True or (shared and held is False):
+        yield
+        return
+    with compartment_lock(name, base_dir=base_dir, shared=shared):
+        yield
 
 
 def load_and_lock_compartment_for_launch(
@@ -318,6 +341,7 @@ def create_compartment(
     dbus_own: list[str] | None = None,
     dbus_see: list[str] | None = None,
     description: str = "",
+    secrets_backend: str = "plaintext",
     base_dir: Path | None = None,
 ) -> Compartment:
     """Create and persist a new compartment."""
@@ -334,6 +358,7 @@ def create_compartment(
         dbus_own=list(dbus_own) if dbus_own else [],
         dbus_see=list(dbus_see) if dbus_see else [],
         description=description,
+        secrets_backend=secrets_backend,
     )
 
     with compartment_lock(name, base_dir=base_dir, shared=False):
@@ -393,12 +418,17 @@ def load_compartment(name: str, base_dir: Path | None = None) -> Compartment:
     comp, needs_migration = _load_compartment_unlocked(name, base_dir=base_dir)
     if needs_migration:
         lock_path = (resolve_base_dir(base_dir) / ".locks" / f"{name}.lock").resolve(strict=False)
-        if _thread_held_locks().get(lock_path) is True:
+        held = _thread_held_locks().get(lock_path)
+        if held is True:
             comp, _ = _load_compartment_unlocked(
                 name,
                 base_dir=base_dir,
                 migrate_media_id=True,
             )
+        elif held is False:
+            # Current thread holds a shared lock (e.g. launch read path); avoid
+            # LOCK_SH -> LOCK_EX self-deadlock on a second FD (#230, #236).
+            return comp
         else:
             with compartment_lock(name, base_dir=base_dir, shared=False):
                 comp, _ = _load_compartment_unlocked(
@@ -482,19 +512,82 @@ def list_compartments(base_dir: Path | None = None) -> list[Compartment]:
 
 
 def _safe_copy_tree_fd(src_dir: Path, dst_dir: Path) -> None:
-    """Copy a directory tree using ``dir_fd`` + ``O_NOFOLLOW`` so symlinks are never dereferenced (#191).
+    """Iteratively copy a directory tree using ``dir_fd`` + ``O_NOFOLLOW`` (#191, #251).
 
     Preserves symlinks verbatim, skips special files (FIFOs, sockets, devices),
-    and guards against TOCTOU symlink-swap races.
+    guards against TOCTOU symlink-swap races, and bounds open ``dir_fd`` count
+    so deeply nested directories cannot trigger ``RecursionError`` or ``EMFILE``.
     """
     o_dir = getattr(os, "O_DIRECTORY", 0)
     o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    max_open_pairs = 48
 
-    def _copy_dir(src_fd: int, dst_fd: int) -> None:
-        with os.scandir(src_fd) as it:
-            entries = sorted(it, key=lambda e: e.name)
-        for entry in entries:
-            name = entry.name
+    dst_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    root_src_fd = os.open(str(src_dir), os.O_RDONLY | o_dir | o_nofollow)
+    try:
+        root_dst_fd = os.open(str(dst_dir), os.O_RDONLY | o_dir | o_nofollow)
+    except BaseException:
+        os.close(root_src_fd)
+        raise
+
+    # Frame: [name, src_fd_or_None, dst_fd_or_None, entry_names, next_idx, dir_mode_or_None]
+    stack: list[list] = [
+        ["", root_src_fd, root_dst_fd, sorted(os.listdir(root_src_fd)), 0, None]
+    ]
+    open_pairs = 1
+
+    def _ensure_pair(idx: int) -> tuple[int, int]:
+        nonlocal open_pairs
+        s_fd = stack[idx][1]
+        d_fd = stack[idx][2]
+        if s_fd is not None and d_fd is not None:
+            return s_fd, d_fd
+        anchor = idx - 1
+        while anchor > 0 and (stack[anchor][1] is None or stack[anchor][2] is None):
+            anchor -= 1
+        cur_s = stack[anchor][1]
+        cur_d = stack[anchor][2]
+        for i in range(anchor + 1, idx + 1):
+            part = stack[i][0]
+            if stack[i][1] is None:
+                stack[i][1] = os.open(part, os.O_RDONLY | o_dir | o_nofollow, dir_fd=cur_s)
+            if stack[i][2] is None:
+                stack[i][2] = os.open(part, os.O_RDONLY | o_dir | o_nofollow, dir_fd=cur_d)
+                open_pairs += 1
+            cur_s = stack[i][1]
+            cur_d = stack[i][2]
+        return stack[idx][1], stack[idx][2]
+
+    def _close_pair(idx: int) -> None:
+        nonlocal open_pairs
+        closed = False
+        if stack[idx][1] is not None:
+            os.close(stack[idx][1])
+            stack[idx][1] = None
+            closed = True
+        if stack[idx][2] is not None:
+            os.close(stack[idx][2])
+            stack[idx][2] = None
+            closed = True
+        if closed:
+            open_pairs -= 1
+
+    try:
+        while stack:
+            top_idx = len(stack) - 1
+            frame = stack[top_idx]
+            names: list[str] = frame[3]
+            next_idx: int = frame[4]
+
+            if next_idx >= len(names):
+                _close_pair(top_idx)
+                stack.pop()
+                continue
+
+            name = names[next_idx]
+            frame[4] = next_idx + 1
+            src_fd, dst_fd = _ensure_pair(top_idx)
+
             try:
                 st = os.lstat(name, dir_fd=src_fd)
             except FileNotFoundError:
@@ -508,16 +601,24 @@ def _safe_copy_tree_fd(src_dir: Path, dst_dir: Path) -> None:
                 try:
                     os.mkdir(name, 0o700, dir_fd=dst_fd)
                     child_dst_fd = os.open(name, os.O_RDONLY | o_dir | o_nofollow, dir_fd=dst_fd)
-                    try:
-                        _copy_dir(child_src_fd, child_dst_fd)
-                        try:
-                            os.fchmod(child_dst_fd, stat.S_IMODE(mode) | 0o700)
-                        except OSError:
-                            pass
-                    finally:
-                        os.close(child_dst_fd)
-                finally:
+                except BaseException:
                     os.close(child_src_fd)
+                    raise
+                try:
+                    try:
+                        os.fchmod(child_dst_fd, stat.S_IMODE(mode) | 0o700)
+                    except OSError:
+                        pass
+                    child_names = sorted(os.listdir(child_src_fd))
+                except BaseException:
+                    os.close(child_dst_fd)
+                    os.close(child_src_fd)
+                    raise
+                open_pairs += 1
+                if open_pairs >= max_open_pairs and top_idx > 0:
+                    if top_idx % max_open_pairs != 0 or open_pairs >= (max_open_pairs * 2):
+                        _close_pair(top_idx)
+                stack.append([name, child_src_fd, child_dst_fd, child_names, 0, None])
             elif stat.S_ISREG(mode):
                 in_fd = os.open(name, os.O_RDONLY | o_nofollow, dir_fd=src_fd)
                 try:
@@ -545,17 +646,15 @@ def _safe_copy_tree_fd(src_dir: Path, dst_dir: Path) -> None:
                 finally:
                     os.close(in_fd)
             # FIFOs, sockets, and device nodes are skipped safely.
-
-    dst_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    src_fd = os.open(str(src_dir), os.O_RDONLY | o_dir | o_nofollow)
-    try:
-        dst_fd = os.open(str(dst_dir), os.O_RDONLY | o_dir | o_nofollow)
-        try:
-            _copy_dir(src_fd, dst_fd)
-        finally:
-            os.close(dst_fd)
     finally:
-        os.close(src_fd)
+        for i in range(len(stack) - 1, -1, -1):
+            for slot in (1, 2):
+                if stack[i][slot] is not None:
+                    try:
+                        os.close(stack[i][slot])
+                    except OSError:
+                        pass
+                    stack[i][slot] = None
 
 
 def _stop_running_compartment_instances(
@@ -659,6 +758,8 @@ def clone_compartment(
             dbus_own=list(src.dbus_own),
             dbus_see=list(src.dbus_see),
             description=src.description,
+            secrets_backend=src.secrets_backend,
+            secret_keys=[],
         )
 
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -763,6 +864,24 @@ def destroy_compartment(
             if icon_path.is_file() and not icon_path.is_symlink():
                 icon_path.unlink()
                 removed_icons.append(str(icon_path))
+
+        # Purge keyring secrets BEFORE deleting comp_dir (so media_id is preserved on
+        # locked-keyring failures, and orphaned keyring entries with empty secret_keys
+        # are still purged on keyring compartments, #236).
+        if compartment.secrets_backend == "keyring" or compartment.secret_keys:
+            from bui.core.compartments.secrets import (
+                detect_keyring_status,
+                purge_compartment_keyring_secrets,
+            )
+
+            kr = detect_keyring_status()
+            if kr.locked:
+                raise CompartmentError(
+                    f"Host Secret Service keyring is locked; unlock it before destroying "
+                    f"compartment '{name}' so stored secrets can be purged."
+                )
+            if kr.ready:
+                purge_compartment_keyring_secrets(compartment.media_id, compartment.secret_keys)
 
         comp_dir = compartment.get_dir(base_dir)
         safe_rmtree(comp_dir)

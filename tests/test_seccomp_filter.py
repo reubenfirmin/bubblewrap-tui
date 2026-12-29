@@ -208,12 +208,13 @@ class TestBlockedSyscalls:
         assert "$a1.hi32 & 0x00000000 == 0" in pfc
         assert "$a1.lo32 & 0xffffffff == 21522" in pfc
         assert "$a1.hi32 == 0" not in pfc
-        # AF_PACKET (17) / AF_VSOCK (40) blocked on BOTH socket and socketpair with 32-bit mask
+        # Strict allowlist on BOTH socket and socketpair (only AF_UNIX/INET/INET6/NETLINK)
+        # blocks all families > 16 (including AF_PACKET=17, AF_VSOCK=40) AND upper-32-bit values
         assert "socket" in pfc
         assert "socketpair" in pfc
-        assert "$a0.hi32 & 0x00000000 == 0" in pfc
-        assert "$a0.lo32 & 0xffffffff == 17" in pfc
-        assert "$a0.lo32 & 0xffffffff == 40" in pfc
+        assert "$a0.hi32 > 0" in pfc
+        assert "$a0.lo32 > 16" in pfc
+        assert "$a0.lo32 == 15" in pfc  # AF_KEY blocked
         # Newly covered syscalls & personality restriction
         for name in ("mount_setattr", "quotactl", "quotactl_fd", "pidfd_getfd", "process_madvise", "personality"):
             assert name in pfc

@@ -245,8 +245,35 @@ def chmod_nofollow(
         os.close(fd)
 
 
+_MAX_OPEN_TREE_FDS = 64
+
+
+def _reopen_dir_chain(root_fd: int, names: list[str]) -> int:
+    """Walk ``names`` from ``root_fd`` using ``O_DIRECTORY | O_NOFOLLOW`` with O(1) open FDs."""
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    cur_fd = root_fd
+    owned = False
+    try:
+        for part in names:
+            nxt_fd = os.open(part, os.O_RDONLY | o_dir | o_nofollow, dir_fd=cur_fd)
+            if owned:
+                os.close(cur_fd)
+            cur_fd = nxt_fd
+            owned = True
+        return cur_fd
+    except BaseException:
+        if owned:
+            os.close(cur_fd)
+        raise
+
+
 def _safe_rmtree_fd(parent_fd: int, name: str) -> None:
-    """Recursively unlink ``name`` under ``parent_fd`` without following symlinks."""
+    """Iteratively unlink ``name`` under ``parent_fd`` without following symlinks (#251).
+
+    Uses an explicit stack with bounded open ``dir_fd`` depth so deeply nested
+    directories (>1000 levels) cannot trigger ``RecursionError`` or ``EMFILE``.
+    """
     o_nofollow = getattr(os, "O_NOFOLLOW", 0)
     o_directory = getattr(os, "O_DIRECTORY", 0)
 
@@ -261,17 +288,98 @@ def _safe_rmtree_fd(parent_fd: int, name: str) -> None:
         os.unlink(name, dir_fd=parent_fd)
         return
 
-    # Ensure directory is readable/searchable/writable before descending (without following symlinks)
+    # Ensure root directory is readable/searchable/writable before descending (without following symlinks)
     chmod_nofollow(name, lambda m: m | 0o700, dir_fd=parent_fd)
+    root_fd = os.open(name, os.O_RDONLY | o_directory | o_nofollow, dir_fd=parent_fd)
 
-    dfd = os.open(name, os.O_RDONLY | o_directory | o_nofollow, dir_fd=parent_fd)
+    # Frame: [entry_name, fd_or_None, entries_list, next_idx]
+    stack: list[list[Any]] = [[name, root_fd, os.listdir(root_fd), 0]]
+    open_fds = 1
+
+    def _ensure_frame_fd(idx: int) -> int:
+        nonlocal open_fds
+        if stack[idx][1] is not None:
+            return stack[idx][1]
+        anchor = idx - 1
+        while anchor > 0 and stack[anchor][1] is None:
+            anchor -= 1
+        cur_fd = stack[anchor][1]
+        assert cur_fd is not None
+        # Populate the entire window (anchor+1 .. idx) in a single O(window) walk so
+        # subsequent pops back down to anchor reuse open FDs with O(N) total syscalls.
+        for i in range(anchor + 1, idx + 1):
+            nxt_fd = os.open(stack[i][0], os.O_RDONLY | o_directory | o_nofollow, dir_fd=cur_fd)
+            stack[i][1] = nxt_fd
+            open_fds += 1
+            cur_fd = nxt_fd
+        return cur_fd
+
+    def _close_frame_fd(idx: int) -> None:
+        nonlocal open_fds
+        fd = stack[idx][1]
+        if fd is not None:
+            stack[idx][1] = None
+            open_fds -= 1
+            os.close(fd)
+
     try:
-        for entry in os.listdir(dfd):
-            _safe_rmtree_fd(dfd, entry)
-    finally:
-        os.close(dfd)
+        while stack:
+            top_idx = len(stack) - 1
+            frame = stack[top_idx]
+            entries: list[str] = frame[2]
+            next_idx: int = frame[3]
 
-    os.rmdir(name, dir_fd=parent_fd)
+            if next_idx >= len(entries):
+                _close_frame_fd(top_idx)
+                finished_name: str = frame[0]
+                stack.pop()
+                if stack:
+                    p_fd = _ensure_frame_fd(len(stack) - 1)
+                    os.rmdir(finished_name, dir_fd=p_fd)
+                else:
+                    os.rmdir(finished_name, dir_fd=parent_fd)
+                continue
+
+            entry = entries[next_idx]
+            frame[3] = next_idx + 1
+            cur_fd = _ensure_frame_fd(top_idx)
+
+            try:
+                est = os.lstat(entry, dir_fd=cur_fd)
+            except FileNotFoundError:
+                continue
+
+            if not stat.S_ISDIR(est.st_mode):
+                if stat.S_ISREG(est.st_mode):
+                    chmod_nofollow(entry, lambda m: m | 0o600, dir_fd=cur_fd)
+                os.unlink(entry, dir_fd=cur_fd)
+                continue
+
+            chmod_nofollow(entry, lambda m: m | 0o700, dir_fd=cur_fd)
+            child_fd = os.open(entry, os.O_RDONLY | o_directory | o_nofollow, dir_fd=cur_fd)
+            open_fds += 1
+            try:
+                child_entries = os.listdir(child_fd)
+            except BaseException:
+                open_fds -= 1
+                os.close(child_fd)
+                raise
+
+            # Keep open FDs bounded: close intermediate non-checkpoint parent FD once
+            # we have opened the child FD, keeping depth 0 and spaced checkpoints open.
+            if open_fds >= _MAX_OPEN_TREE_FDS and top_idx > 0:
+                if top_idx % _MAX_OPEN_TREE_FDS != 0 or open_fds >= (_MAX_OPEN_TREE_FDS * 2):
+                    _close_frame_fd(top_idx)
+
+            stack.append([entry, child_fd, child_entries, 0])
+    finally:
+        for i in range(len(stack) - 1, -1, -1):
+            if stack[i][1] is not None:
+                try:
+                    os.close(stack[i][1])
+                except OSError:
+                    pass
+                stack[i][1] = None
 
 
 def safe_rmtree(path: Path) -> None:

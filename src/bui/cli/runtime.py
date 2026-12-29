@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import signal
 import sys
 import time
@@ -399,24 +400,45 @@ def handle_logs_command(
         return
 
     if args.clear:
-        if log_path.exists():
-            log_path.write_text("", encoding="utf-8")
+        from bui.core.runtime.detach_holder import clear_safe_log
+
+        try:
+            clear_safe_log(log_path)
+        except OSError as e:
+            print(f"Error: Cannot clear launch log '{log_path}': {e}", file=sys.stderr)
+            sys.exit(1)
         print(f"Cleared launch log for '{comp.name}'")
         return
 
-    if not log_path.exists() or log_path.stat().st_size == 0:
+    from bui.core.runtime.detach_holder import open_safe_log_fd
+
+    try:
+        rfd = open_safe_log_fd(log_path, os.O_RDONLY, create_dir=False)
+    except FileNotFoundError:
         if not args.follow:
             print(f"No detached launch logs yet for '{comp.name}' ({log_path})")
             return
-        log_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        log_path.touch(mode=0o600, exist_ok=True)
+        try:
+            cfd = open_safe_log_fd(log_path, os.O_RDWR | os.O_CREAT, create_dir=True, mode=0o600)
+            os.close(cfd)
+            rfd = open_safe_log_fd(log_path, os.O_RDONLY, create_dir=False)
+        except OSError as e:
+            print(f"Error: Cannot open launch log '{log_path}': {e}", file=sys.stderr)
+            sys.exit(1)
+    except OSError as e:
+        print(f"Error: Cannot open launch log '{log_path}': {e}", file=sys.stderr)
+        sys.exit(1)
 
-    if args.lines > 0:
-        # Read backwards in bounded chunks so large logs are never loaded whole into RAM (#204)
-        max_scan = 4 * 1024 * 1024
-        chunk_size = 65536
-        buf = bytearray()
-        with log_path.open("rb") as f:
+    with os.fdopen(rfd, "rb") as f:
+        st = os.fstat(f.fileno())
+        if st.st_size == 0 and not args.follow:
+            print(f"No detached launch logs yet for '{comp.name}' ({log_path})")
+            return
+        if args.lines > 0:
+            # Read backwards in bounded chunks so large logs are never loaded whole into RAM (#204)
+            max_scan = 4 * 1024 * 1024
+            chunk_size = 65536
+            buf = bytearray()
             f.seek(0, 2)
             pos = f.tell()
             scanned = 0
@@ -427,22 +449,26 @@ def handle_logs_command(
                 data = f.read(step)
                 buf[0:0] = data
                 scanned += len(data)
-        text = sanitize_terminal_text(
-            buf.decode("utf-8", errors="replace"),
-            preserve_newlines=True,
-        )
-        shown = text.splitlines()[-args.lines :]
-        if shown:
-            print("\n".join(shown))
-    else:
-        # Stream line-by-line when showing all lines (--lines 0)
-        with log_path.open("r", encoding="utf-8", errors="replace") as f:
-            for raw_line in f:
+            text = sanitize_terminal_text(
+                buf.decode("utf-8", errors="replace"),
+                preserve_newlines=True,
+            )
+            shown = text.splitlines()[-args.lines :]
+            if shown:
+                print("\n".join(shown))
+        else:
+            # Stream line-by-line when showing all lines (--lines 0)
+            for raw_bytes in f:
+                raw_line = raw_bytes.decode("utf-8", errors="replace")
                 sys.stdout.write(sanitize_terminal_text(raw_line, preserve_newlines=True))
             sys.stdout.flush()
 
     if args.follow:
-        follow_log_stream(log_path, sys.stdout)
+        try:
+            follow_log_stream(log_path, sys.stdout)
+        except OSError as e:
+            print(f"Error: Cannot follow launch log '{log_path}': {e}", file=sys.stderr)
+            sys.exit(1)
 
 
 def _unseen_suffix_after_overlap(recent_emitted: str, content: str) -> str:
@@ -463,8 +489,10 @@ def follow_log_stream(
     poll_interval: float = 0.2,
     max_idle_polls: int | None = None,
 ) -> None:
-    """Follow ``log_path`` across atomic rotations/truncations without dropping new output (#204)."""
-    import os
+    """Follow ``log_path`` across atomic rotations/truncations without dropping new output (#204, #233)."""
+    import stat
+
+    from bui.core.runtime.detach_holder import open_safe_log_fd, open_verified_log_dir_fd
 
     max_recent = 65536
     recent_emitted = ""
@@ -478,7 +506,13 @@ def follow_log_stream(
         out.flush()
         recent_emitted = (recent_emitted + raw_text)[-max_recent:]
 
-    f = log_path.open("r", encoding="utf-8", errors="replace")
+    dir_fd = open_verified_log_dir_fd(log_path, create=False)
+    f = os.fdopen(
+        open_safe_log_fd(log_path, os.O_RDONLY, create_dir=False),
+        "r",
+        encoding="utf-8",
+        errors="replace",
+    )
     try:
         st = os.fstat(f.fileno())
         cur_dev, cur_ino = st.st_dev, st.st_ino
@@ -492,11 +526,14 @@ def follow_log_stream(
                 continue
 
             try:
-                path_st = os.stat(log_path)
+                path_st = os.stat(log_path.name, dir_fd=dir_fd, follow_symlinks=False)
             except FileNotFoundError:
                 path_st = None
             except OSError:
                 path_st = None
+
+            if path_st is not None and not stat.S_ISREG(path_st.st_mode):
+                raise OSError(f"Refusing non-regular or symlinked log file: {log_path}")
 
             if path_st is not None and (
                 (path_st.st_dev, path_st.st_ino) != (cur_dev, cur_ino)
@@ -508,7 +545,12 @@ def follow_log_stream(
                     if rem:
                         _emit(rem)
                 f.close()
-                f = log_path.open("r", encoding="utf-8", errors="replace")
+                f = os.fdopen(
+                    open_safe_log_fd(log_path, os.O_RDONLY, create_dir=False),
+                    "r",
+                    encoding="utf-8",
+                    errors="replace",
+                )
                 new_st = os.fstat(f.fileno())
                 cur_dev, cur_ino = new_st.st_dev, new_st.st_ino
                 content = f.read()
@@ -526,5 +568,9 @@ def follow_log_stream(
     finally:
         try:
             f.close()
+        except OSError:
+            pass
+        try:
+            os.close(dir_fd)
         except OSError:
             pass

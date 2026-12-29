@@ -167,6 +167,7 @@ class BubblewrapSerializer:
         """
         bindings = runtime_bindings if runtime_bindings is not None else getattr(self.config, "runtime_bindings", None)
         args = ["bwrap"]
+        desktop_args: list[str] = []
 
         # Get args from all groups
         for group in self.config.get_all_groups():
@@ -176,16 +177,19 @@ class BubblewrapSerializer:
             # Special handling for network group (needs network_filter)
             elif group.name == "network":
                 args.extend(self._get_network_args())
-            # Special handling for desktop group (needs optional D-Bus / Wayland sockets)
+            # Special handling for desktop group (mediated proxy sockets are layered
+            # after user binds & overlays below so they cannot be shadowed, #248)
             elif group.name == "desktop":
-                args.extend(self._get_desktop_args(bindings))
+                desktop_args = self._get_desktop_args(bindings)
+                args.extend(desktop_args)
             else:
                 args.extend(group.to_args())
 
         # Partition bound dirs into pre-overlay and post-overlay phases.
         # Promote any pre-overlay RO/empty_tmpfs bind that lies at or beneath a
-        # post-overlay RW Git ancestor anchor into the post-overlay phase so an
-        # RW anchor can never shadow an explicit restriction (#186, #188).
+        # post-overlay RW Git ancestor anchor OR any overlay destination into the
+        # post-overlay phase so neither RW anchors nor overlays can silently shadow
+        # explicit restrictions (#186, #188, #248).
         def _bind_dest_path(bd: Any) -> Path:
             return Path(os.path.normpath(str(bd.dest if bd.dest is not None else bd.path)))
 
@@ -199,12 +203,18 @@ class BubblewrapSerializer:
             for bd in post_binds
             if not bd.readonly and not bd.empty_tmpfs
         ]
-        if post_rw_dests:
+        overlay_dests = [
+            Path(os.path.normpath(str(ov.dest)))
+            for ov in self.config.overlays
+            if getattr(ov, "dest", None)
+        ]
+        shadowing_ancestors = [*post_rw_dests, *overlay_dests]
+        if shadowing_ancestors:
             kept_pre: list[Any] = []
             for bd in pre_binds:
                 if bd.readonly or bd.empty_tmpfs:
                     d = _bind_dest_path(bd)
-                    if any(d == p or p in d.parents for p in post_rw_dests):
+                    if any(d == p or p in d.parents for p in shadowing_ancestors):
                         post_binds.append(bd)
                         continue
                 kept_pre.append(bd)
@@ -223,17 +233,33 @@ class BubblewrapSerializer:
         for bound_dir in sorted(post_binds, key=_bind_sort_key):
             args.extend(bound_dir.to_args())
 
+        # Mediated desktop proxy / security-context sockets (D-Bus, Wayland, PipeWire)
+        # MUST layer after user binds and overlays so mounting /run or $XDG_RUNTIME_DIR
+        # cannot shadow the proxy sockets and expose raw host sockets (#248).
+        args.extend(
+            self._get_desktop_mediated_socket_args(
+                bindings,
+                desktop_emitted=bool(desktop_args),
+            )
+        )
+
         # Virtual user setup (must come AFTER overlays so bindings layer on top)
         if file_map:
             args.extend(self._serialize_virtual_user_args(file_map))
 
-        # Optional per-compartment secrets file (mounted RO; sourced before exec
-        # so secret values never appear in bwrap argv or /proc/<pid>/cmdline)
+        # Optional per-compartment secrets (mounted RO or via memfd sentinel;
+        # sourced & unlinked before exec so values never appear in argv/cmdline)
         secrets_file = bindings.secrets_file if bindings else None
-        if secrets_file:
-            from bui.core.compartments.secrets import SANDBOX_SECRETS_PATH
+        secrets_payload = bindings.secrets_payload if bindings else None
+        has_secrets = bool(secrets_file or secrets_payload)
+        if has_secrets:
+            from bui.core.compartments.secrets import (
+                SANDBOX_SECRETS_MEMFD_SENTINEL,
+                SANDBOX_SECRETS_PATH,
+            )
 
-            args.extend(["--ro-bind", secrets_file, SANDBOX_SECRETS_PATH])
+            source_token = secrets_file if secrets_file else SANDBOX_SECRETS_MEMFD_SENTINEL
+            args.extend(["--ro-bind", source_token, SANDBOX_SECRETS_PATH])
 
         # Always drop all capabilities by default so sandboxed processes never
         # retain user-namespace capabilities (including CAP_NET_ADMIN / CAP_SYS_ADMIN).
@@ -245,7 +271,7 @@ class BubblewrapSerializer:
         # Command separator and command
         args.append("--")
         target_cmd = list(self.config.command)
-        if secrets_file:
+        if has_secrets:
             from bui.core.compartments.secrets import SANDBOX_SECRETS_PATH
 
             target_cmd = [
@@ -275,7 +301,7 @@ class BubblewrapSerializer:
         return network_to_args(self.config.network, self.config.network_filter)
 
     def _get_desktop_args(self, bindings: RuntimeBindings | None = None) -> list[str]:
-        """Get desktop args (injecting filtered xdg-dbus-proxy & Wayland security sockets if started)."""
+        """Get desktop args (mediated proxy socket binds are emitted post-overlay, #248)."""
         from bui.core.model.serializers import desktop_to_args
         return desktop_to_args(
             self.config.desktop,
@@ -286,7 +312,62 @@ class BubblewrapSerializer:
             wayland_display_name=bindings.wayland_display_name if bindings else None,
             pipewire_security_socket=bindings.pipewire_security_socket if bindings else None,
             pipewire_sandbox_path=bindings.pipewire_sandbox_path if bindings else None,
+            emit_mediated_sockets=False,
         )
+
+    def _get_desktop_mediated_socket_args(
+        self,
+        bindings: RuntimeBindings | None = None,
+        *,
+        desktop_emitted: bool = True,
+    ) -> list[str]:
+        """Emit post-overlay mediated desktop socket binds so user binds cannot shadow them (#248)."""
+        from bui.core.detection import RuntimeDirError, detect_dbus_session
+
+        if not desktop_emitted:
+            return []
+
+        section = self.config.desktop
+        args: list[str] = []
+        bound_dests: set[str] = set()
+
+        if section.allow_dbus and not section.dbus_raw:
+            dbus_proxy_socket = bindings.dbus_proxy_socket if bindings else None
+            dbus_sandbox_path = bindings.dbus_sandbox_path if bindings else None
+            if dbus_proxy_socket:
+                sandbox_bus = dbus_sandbox_path
+                if not sandbox_bus:
+                    try:
+                        dbus_paths = detect_dbus_session()
+                    except RuntimeDirError:
+                        dbus_paths = []
+                    sandbox_bus = dbus_paths[0] if dbus_paths else "/run/user/1000/bus"
+                args.extend(["--bind", dbus_proxy_socket, sandbox_bus])
+                bound_dests.add(sandbox_bus)
+            else:
+                try:
+                    dbus_paths = detect_dbus_session()
+                except RuntimeDirError:
+                    dbus_paths = []
+                if dbus_paths:
+                    sandbox_bus = dbus_paths[0]
+                    args.extend(["--bind", "<xdg-dbus-proxy>", sandbox_bus])
+                    bound_dests.add(sandbox_bus)
+
+        if section.allow_display:
+            wl_sock = bindings.wayland_security_socket if bindings else None
+            wl_dest = bindings.wayland_sandbox_path if bindings else None
+            if wl_sock and wl_dest and wl_dest not in bound_dests:
+                args.extend(["--bind", wl_sock, wl_dest])
+                bound_dests.add(wl_dest)
+
+        pw_sock = bindings.pipewire_security_socket if bindings else None
+        pw_dest = bindings.pipewire_sandbox_path if bindings else None
+        if pw_sock and pw_dest and not section.allow_pipewire_raw and pw_dest not in bound_dests:
+            args.extend(["--bind", pw_sock, pw_dest])
+            bound_dests.add(pw_dest)
+
+        return args
 
     def serialize_colored(self) -> str:
         """Build the command with Rich color markup, rotating colors by group."""
@@ -429,6 +510,9 @@ class BubblewrapSummarizer:
             # Special handling for isolation group
             elif group.name == "isolation":
                 summary = self._get_isolation_summary()
+            # Special handling for network group (includes SSL/OpenSSL RO paths, #238)
+            elif group.name == "network":
+                summary = self._get_network_summary()
             else:
                 summary = group.to_summary()
 

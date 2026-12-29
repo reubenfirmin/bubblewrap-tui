@@ -242,24 +242,36 @@ def _validate_bwrap_isolation(bwrap_cmd: list[str]) -> None:
 def _wrap_bwrap_fds(
     bwrap_cmd: list[str],
     seccomp_filter_path: str | None,
-) -> tuple[list[str], str, str]:
+    *,
+    secrets_handoff_socket: Path | None = None,
+) -> tuple[list[str], str, str, bool]:
     """Attach FD 8 (seccomp BPF) and FD 9 (one-shot secrets) to ``bwrap_cmd``.
 
     Uses single-digit FDs (0-9) for POSIX ``/bin/sh`` (``dash``) compatibility.
+    Returns ``(bwrap_cmd, seccomp_setup, secrets_setup, use_memfd_handoff)``.
     """
     seccomp_setup = ""
     if seccomp_filter_path:
         seccomp_setup = f"exec 8<{shlex.quote(seccomp_filter_path)}"
         bwrap_cmd = [bwrap_cmd[0], "--seccomp", "8"] + bwrap_cmd[1:]
 
-    from bui.core.compartments.secrets import SANDBOX_SECRETS_PATH
+    from bui.core.compartments.secrets import (
+        SANDBOX_SECRETS_MEMFD_SENTINEL,
+        SANDBOX_SECRETS_PATH,
+    )
 
     secrets_setup = ""
+    use_memfd_handoff = False
     sep = bwrap_cmd.index("--") if "--" in bwrap_cmd else len(bwrap_cmd)
     for i in range(sep - 2):
         if bwrap_cmd[i] == "--ro-bind" and bwrap_cmd[i + 2] == SANDBOX_SECRETS_PATH:
             host_secrets_path = bwrap_cmd[i + 1]
-            secrets_setup = f"exec 9<{shlex.quote(host_secrets_path)}\n"
+            if host_secrets_path == SANDBOX_SECRETS_MEMFD_SENTINEL:
+                if secrets_handoff_socket is None:
+                    raise ValueError("Missing secrets handoff socket for memfd secrets sentinel")
+                use_memfd_handoff = True
+            else:
+                secrets_setup = f"exec 9<{shlex.quote(host_secrets_path)}\n"
             bwrap_cmd = [
                 *bwrap_cmd[:i],
                 "--perms",
@@ -271,7 +283,7 @@ def _wrap_bwrap_fds(
             ]
             break
 
-    return bwrap_cmd, seccomp_setup, secrets_setup
+    return bwrap_cmd, seccomp_setup, secrets_setup, use_memfd_handoff
 
 
 def create_wrapper_script(
@@ -286,6 +298,7 @@ def create_wrapper_script(
     control_socket_path: Path | None = None,
     dynamic_host_lan_cidrs: list[str] | None = None,
     active_expose_ports: list[int | str] | None = None,
+    secrets_handoff_socket: Path | None = None,
 ) -> Path:
     """Create the wrapper script that runs iptables/DNS setup then execs bwrap.
 
@@ -364,9 +377,28 @@ def create_wrapper_script(
     # The resolver file must exist before prepare_bwrap_command checks for it.
     bwrap_cmd = prepare_bwrap_command(bwrap_cmd, str(tmp_path))
     _validate_bwrap_isolation(bwrap_cmd)
-    bwrap_cmd, seccomp_setup, secrets_setup = _wrap_bwrap_fds(bwrap_cmd, seccomp_filter_path)
+    bwrap_cmd, seccomp_setup, secrets_setup, use_memfd_handoff = _wrap_bwrap_fds(
+        bwrap_cmd,
+        seccomp_filter_path,
+        secrets_handoff_socket=secrets_handoff_socket,
+    )
 
-    bwrap_cmd_str = " ".join(shlex.quote(arg) for arg in bwrap_cmd)
+    if use_memfd_handoff and secrets_handoff_socket is not None:
+        from bui.core.net.secrets_handoff import SECRETS_HANDOFF_SCRIPT
+
+        exec_cmd = [
+            sys.executable,
+            "-I",
+            str(SECRETS_HANDOFF_SCRIPT),
+            "--recv-exec",
+            str(secrets_handoff_socket),
+            "9",
+            "--",
+            *bwrap_cmd,
+        ]
+        bwrap_cmd_str = " ".join(shlex.quote(arg) for arg in exec_cmd)
+    else:
+        bwrap_cmd_str = " ".join(shlex.quote(arg) for arg in bwrap_cmd)
     wrapper_script = f'''#!/bin/sh
 set -e
 _bui_stage="iptables"
@@ -398,7 +430,7 @@ _bui_stage="bwrap"
 exec {bwrap_cmd_str}
 '''
 
-    write_file_atomic(wrapper_script_path, wrapper_script, 0o755)
+    write_file_atomic(wrapper_script_path, wrapper_script, 0o700)
     return wrapper_script_path
 
 

@@ -1051,6 +1051,8 @@ class CompartmentManagerApp(App):
         *,
         detach: bool,
         bind_cwd: bool = False,
+        no_secrets: bool = False,
+        secret_names: list[str] | None = None,
     ) -> None:
         """Invoke ``bui-launch`` (detached in background or suspended in foreground)."""
         _ok, msg = spawn_compartment_launcher(
@@ -1058,6 +1060,8 @@ class CompartmentManagerApp(App):
             command,
             detach=detach,
             bind_cwd=bind_cwd,
+            no_secrets=no_secrets,
+            secret_names=secret_names,
             suspend_ctx=None if detach else self.suspend(),
         )
         self.refresh_compartments()
@@ -1080,11 +1084,17 @@ class CompartmentManagerApp(App):
                 return
             if not cmd:
                 return
+            extra_launch: dict[str, Any] = {}
+            if result.get("no_secrets"):
+                extra_launch["no_secrets"] = True
+            if result.get("secret_names"):
+                extra_launch["secret_names"] = result["secret_names"]
             self._spawn_launcher(
                 name,
                 cmd,
                 detach=result["detach"],
                 bind_cwd=result["bind_cwd"],
+                **extra_launch,
             )
 
         self.push_screen(

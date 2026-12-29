@@ -117,26 +117,57 @@ BLOCKED_IOCTL_REQUESTS: tuple[tuple[str, int], ...] = (
     ("TIOCLINUX", 0x541C),
 )
 
-# Exotic / high-attack-surface socket() address families blocked on arg 0 of socket()
+# Allowlisted socket() / socketpair() address families (#245).
+# Enforced via allowlist-equivalent seccomp range rules covering the entire 64-bit
+# argument space (blocking AF_UNSPEC, 3..9, 11..15, and all >= 17 including upper-32-bit
+# CVE-2019-10063 register values).
+AF_UNIX = 1
+AF_INET = 2
+AF_INET6 = 10
+AF_NETLINK = 16
+ALLOWED_SOCKET_FAMILIES: tuple[tuple[str, int], ...] = (
+    ("AF_UNIX", AF_UNIX),
+    ("AF_INET", AF_INET),
+    ("AF_INET6", AF_INET6),
+    ("AF_NETLINK", AF_NETLINK),
+)
+
+# Allowlisted AF_NETLINK protocols (#198, #215, #245); all others (1..14 and >= 16,
+# including upper-32-bit register values) return EPERM even when nested userns is allowed.
+ALLOWED_NETLINK_PROTOCOLS: tuple[tuple[str, int], ...] = (
+    ("NETLINK_ROUTE", 0),
+    ("NETLINK_KOBJECT_UEVENT", 15),
+)
+
+# Representative blocked socket() address families (retained for summary/test inspection;
+# enforcement uses the complete allowlist above).
 BLOCKED_SOCKET_FAMILIES: tuple[tuple[str, int], ...] = (
+    ("AF_KEY", 15),
     ("AF_PACKET", 17),
     ("AF_RDS", 21),
     ("AF_CAN", 29),
     ("AF_TIPC", 30),
+    ("AF_BLUETOOTH", 31),
     ("AF_ALG", 38),
+    ("AF_NFC", 39),
     ("AF_VSOCK", 40),
+    ("AF_KCM", 41),
+    ("AF_QIPCRTR", 42),
+    ("AF_SMC", 43),
     ("AF_XDP", 44),
+    ("AF_MCTP", 45),
 )
 
-# Non-essential / privileged AF_NETLINK protocols blocked on (arg 0 = AF_NETLINK, arg 2 = protocol)
-# to close nf_tables (CVE-2024-1086 class), XFRM, sock_diag, audit, generic netlink, and related
-# kernel LPE / info-leak surfaces even when nested user namespaces are allowed for Chromium/Electron
-# renderer sandboxes (#198, #215). NETLINK_ROUTE (0) and NETLINK_KOBJECT_UEVENT (15) remain allowed
-# for browser/desktop compatibility.
-AF_NETLINK = 16
+# Representative blocked AF_NETLINK protocols (retained for summary/test inspection;
+# enforcement blocks all protocols except ALLOWED_NETLINK_PROTOCOLS).
 BLOCKED_NETLINK_PROTOCOLS: tuple[tuple[str, int], ...] = (
+    ("NETLINK_USERSOCK", 2),
+    ("NETLINK_FIREWALL", 3),
     ("NETLINK_SOCK_DIAG", 4),
+    ("NETLINK_NFLOG", 5),
     ("NETLINK_XFRM", 6),
+    ("NETLINK_SELINUX", 7),
+    ("NETLINK_ISCSI", 8),
     ("NETLINK_AUDIT", 9),
     ("NETLINK_FIB_LOOKUP", 10),
     ("NETLINK_CONNECTOR", 11),
@@ -282,9 +313,12 @@ def build_seccomp_filter(
         if not (
             hasattr(seccomp, "Arg")
             and hasattr(seccomp, "MASKED_EQ")
+            and hasattr(seccomp, "EQ")
+            and hasattr(seccomp, "LT")
+            and hasattr(seccomp, "GT")
             and hasattr(seccomp, "NE")
         ):
-            raise SeccompError("libseccomp binding lacks Arg/MASKED_EQ/NE support.")
+            raise SeccompError("libseccomp binding lacks Arg/MASKED_EQ/EQ/LT/GT/NE support.")
 
         for name, req_code in BLOCKED_IOCTL_REQUESTS:
             try:
@@ -296,31 +330,39 @@ def build_seccomp_filter(
             except (OSError, ValueError, RuntimeError) as e:
                 raise SeccompError(f"Failed to install seccomp ioctl({name}) rule: {e}") from e
 
+        # Enforce strict allowlist on socket()/socketpair(): only AF_UNIX (1),
+        # AF_INET (2), AF_INET6 (10), and AF_NETLINK (16) with protocol in
+        # {NETLINK_ROUTE (0), NETLINK_KOBJECT_UEVENT (15)} are permitted (#245).
+        # GT checks cover all values > max including upper-32-bit register values.
         for syscall_name in ("socket", "socketpair"):
-            for name, family in BLOCKED_SOCKET_FAMILIES:
-                try:
-                    f.add_rule(
-                        seccomp.ERRNO(1),
-                        syscall_name,
-                        seccomp.Arg(0, seccomp.MASKED_EQ, _MASK_32BIT, family),
-                    )
-                except (OSError, ValueError, RuntimeError) as e:
-                    raise SeccompError(
-                        f"Failed to install seccomp {syscall_name}({name}) rule: {e}"
-                    ) from e
+            try:
+                f.add_rule(seccomp.ERRNO(1), syscall_name, seccomp.Arg(0, seccomp.LT, 1))
+                for fam in (*range(3, 10), *range(11, 16)):
+                    f.add_rule(seccomp.ERRNO(1), syscall_name, seccomp.Arg(0, seccomp.EQ, fam))
+                f.add_rule(seccomp.ERRNO(1), syscall_name, seccomp.Arg(0, seccomp.GT, 16))
+            except (OSError, ValueError, RuntimeError) as e:
+                raise SeccompError(
+                    f"Failed to install seccomp {syscall_name} family allowlist rules: {e}"
+                ) from e
 
-            for proto_name, proto_num in BLOCKED_NETLINK_PROTOCOLS:
-                try:
+            try:
+                for proto_num in range(1, 15):
                     f.add_rule(
                         seccomp.ERRNO(1),
                         syscall_name,
-                        seccomp.Arg(0, seccomp.MASKED_EQ, _MASK_32BIT, AF_NETLINK),
-                        seccomp.Arg(2, seccomp.MASKED_EQ, _MASK_32BIT, proto_num),
+                        seccomp.Arg(0, seccomp.EQ, AF_NETLINK),
+                        seccomp.Arg(2, seccomp.EQ, proto_num),
                     )
-                except (OSError, ValueError, RuntimeError) as e:
-                    raise SeccompError(
-                        f"Failed to install seccomp {syscall_name}(AF_NETLINK, {proto_name}) rule: {e}"
-                    ) from e
+                f.add_rule(
+                    seccomp.ERRNO(1),
+                    syscall_name,
+                    seccomp.Arg(0, seccomp.EQ, AF_NETLINK),
+                    seccomp.Arg(2, seccomp.GT, 15),
+                )
+            except (OSError, ValueError, RuntimeError) as e:
+                raise SeccompError(
+                    f"Failed to install seccomp {syscall_name}(AF_NETLINK) protocol allowlist rules: {e}"
+                ) from e
 
         # Block execution-domain changes (e.g. ADDR_NO_RANDOMIZE, READ_IMPLIES_EXEC,
         # PER_LINUX32) and upper-32-bit values while still allowing personality(0xffffffff) queries.

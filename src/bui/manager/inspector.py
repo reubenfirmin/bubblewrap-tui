@@ -410,7 +410,9 @@ class CompartmentInspectorScreen(Screen):
             self._compartment,
             recalc_usage=recalc_usage,
         )
-        self.query_one("#secrets-tab-widget", SecretsTab).render_secrets()
+        self.query_one("#secrets-tab-widget", SecretsTab).render_secrets(
+            expected_media_id=self._compartment.media_id if self._compartment is not None else None,
+        )
         if reload_form:
             self.query_one("#policy-tab-widget", PolicyTab).populate(self._compartment)
         self._update_restart_banner()

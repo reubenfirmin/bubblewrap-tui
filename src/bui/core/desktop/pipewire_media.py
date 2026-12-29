@@ -143,6 +143,7 @@ class MediaPolicyStatus:
     policy_active: bool = False
     policy_version: str | None = None
     read_error: str | None = None
+    state: MediaState | None = field(default=None, repr=False, compare=False)
 
     @property
     def wireplumber_supported(self) -> bool:
@@ -971,11 +972,14 @@ def check_media_policy_status(
     policy_version: str | None = None
     policy_active = False
     read_error: str | None = None
+    validated_state: MediaState | None = None
     if pw_sock is not None and pw_meta is not None:
         try:
             state = read_media_state(raise_on_error=True)
             policy_version = state.policy_version
             policy_active = policy_version == BUI_MEDIA_POLICY_VERSION
+            if policy_active:
+                validated_state = state
         except MediaReadError as e:
             read_error = str(e)
             policy_active = False
@@ -990,7 +994,23 @@ def check_media_policy_status(
         policy_active=policy_active,
         policy_version=policy_version,
         read_error=read_error,
+        state=validated_state,
     )
+
+
+def validate_media_state_for_status(status: MediaPolicyStatus, state: MediaState) -> MediaState:
+    """Reject empty or version-mismatched metadata snapshots instead of showing fake Off (#234)."""
+    if state.policy_version is None:
+        raise MediaReadError("bui-media metadata missing policy version")
+    if state.policy_version != BUI_MEDIA_POLICY_VERSION:
+        raise MediaReadError(
+            f"bui-media policy version mismatch (got {state.policy_version!r}, expected {BUI_MEDIA_POLICY_VERSION!r})"
+        )
+    if status.policy_version is not None and state.policy_version != status.policy_version:
+        raise MediaReadError(
+            f"bui-media policy version changed during read ({status.policy_version!r} -> {state.policy_version!r})"
+        )
+    return state
 
 
 def _write_and_verify_media_key(
@@ -1505,6 +1525,7 @@ __all__ = [
     "install_wireplumber_policy",
     "parse_media_metadata_output",
     "read_media_state",
+    "validate_media_state_for_status",
     "render_wireplumber_conf",
     "render_wireplumber_lua_script",
     "seed_compartment_media_defaults",

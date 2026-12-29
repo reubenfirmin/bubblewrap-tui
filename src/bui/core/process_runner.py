@@ -9,6 +9,7 @@ import pty
 import select
 import shlex
 import signal
+import stat
 import subprocess
 import sys
 import termios
@@ -41,22 +42,34 @@ def prepare_seccomp_fd(cmd: list[str], file_map: dict[str, str] | None) -> tuple
     return new_cmd, fd
 
 
-def prepare_secrets_fd(cmd: list[str]) -> tuple[list[str], int | None]:
-    """Upgrade ``--ro-bind <host> /run/bui-secrets.env`` to one-shot ``--perms 0600 --file FD``.
+def prepare_secrets_fd(
+    cmd: list[str],
+    *,
+    secrets_payload: str | None = None,
+) -> tuple[list[str], int | None]:
+    """Upgrade ``--ro-bind <host|sentinel> /run/bui-secrets.env`` to ``--perms 0600 --file FD``.
 
-    Copying secrets via ``--file`` places them in a private regular file inside
-    the sandbox's tmpfs so the launcher wrapper can ``rm -f`` it immediately
-    after sourcing, leaving zero secrets file on disk for the lifetime of the
-    sandbox.
+    When ``secrets_payload`` is provided (or the memfd sentinel is used), writes
+    into an anonymous in-memory descriptor (``memfd``) so decrypted secrets never
+    touch persistent disk (#236).
     """
-    from bui.core.compartments.secrets import SANDBOX_SECRETS_PATH
+    from bui.core.compartments.secrets import (
+        SANDBOX_SECRETS_MEMFD_SENTINEL,
+        SANDBOX_SECRETS_PATH,
+        create_secrets_memfd,
+    )
 
     sep = cmd.index("--") if "--" in cmd else len(cmd)
     for i in range(sep - 2):
         if cmd[i] == "--ro-bind" and cmd[i + 2] == SANDBOX_SECRETS_PATH:
             host_path = cmd[i + 1]
-            fd = os.open(host_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-            os.set_inheritable(fd, True)
+            if host_path == SANDBOX_SECRETS_MEMFD_SENTINEL or secrets_payload is not None:
+                if secrets_payload is None:
+                    raise ValueError("Missing in-memory secrets payload for memfd sentinel")
+                fd = create_secrets_memfd(secrets_payload)
+            else:
+                fd = os.open(host_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                os.set_inheritable(fd, True)
             new_cmd = [
                 *cmd[:i],
                 "--perms",
@@ -572,6 +585,51 @@ def format_file_link(path: Path, *, osc8: bool = False) -> str:
     return uri
 
 
+_TRANSIENT_HELPER_FILENAMES = frozenset({
+    "audit-wrapper.sh",
+    "wrapper.sh",
+    "resolv.conf",
+    "dns_config.json",
+    "dns_rules.json",
+    "dns_proxy.pid",
+    "dns_log.jsonl",
+    "net_state.json",
+    "secrets.sock",
+})
+
+
+def _cleanup_transient_launch_path(raw_path: str | Path) -> None:
+    """Safely remove a transient bui launch helper/dir while never touching PCAPs or unrelated files (#232)."""
+    from bui.core.compartments.secrets import cleanup_scoped_secrets_file, is_scoped_secrets_path
+    from bui.core.fileutils import safe_rmtree
+
+    p = Path(raw_path)
+    if is_scoped_secrets_path(p):
+        cleanup_scoped_secrets_file(p)
+        return
+    name = p.name
+    if name.endswith(".pcap"):
+        return
+    try:
+        st = os.lstat(p)
+    except OSError:
+        return
+    if stat.S_ISLNK(st.st_mode):
+        return
+    if stat.S_ISDIR(st.st_mode):
+        if name.startswith(("bui-net-", "bui-audit-")):
+            try:
+                safe_rmtree(p)
+            except OSError:
+                pass
+        return
+    if name in _TRANSIENT_HELPER_FILENAMES or name.startswith("bui-seccomp-"):
+        try:
+            p.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def _run_detached(
     cmd: list[str],
     seccomp_fd: int | None = None,
@@ -599,7 +657,7 @@ def _run_detached(
 
     def _cleanup_failed_handoff() -> None:
         for p in cleanup_paths:
-            cleanup_scoped_secrets_file(p)
+            _cleanup_transient_launch_path(p)
 
     def _terminate_helpers() -> None:
         for raw_target in terminate_pids:
@@ -773,6 +831,16 @@ def _run_detached(
         _append_log_line(log_path, f"[bui] {msg}")
         print(msg, file=sys.stderr)
         return 1
+    except BaseException:
+        if on_spawn_error is None:
+            _cleanup_failed_handoff()
+            _terminate_helpers()
+            if git_snapshot_path:
+                try:
+                    Path(git_snapshot_path).unlink(missing_ok=True)
+                except OSError:
+                    pass
+        raise
     finally:
         for fd in (log_pipe_r, log_pipe_w):
             if fd is not None:

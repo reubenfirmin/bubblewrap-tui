@@ -19,19 +19,121 @@ Why this exists:
 from __future__ import annotations
 
 import argparse
+import contextlib
+import errno
 import fcntl
 import os
 import select
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 
 DEFAULT_MAX_LOG_BYTES = 1024 * 1024  # 1 MiB continuous cap for detached launch.log (#204)
+
+
+def open_verified_log_dir_fd(log_path: Path, *, create: bool = False) -> int:
+    """Open ``log_path.parent`` with ``O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`` (#233)."""
+    parent = log_path.parent
+    if create:
+        parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    return os.open(str(parent), flags)
+
+
+def open_safe_log_fd(
+    log_path: Path,
+    flags: int,
+    *,
+    create_dir: bool = False,
+    mode: int = 0o600,
+) -> int:
+    """Open ``log_path`` anchored at a verified dir_fd, refusing symlinks & non-regular files (#233)."""
+    if not log_path.name or log_path.name in (".", ".."):
+        raise OSError(errno.EINVAL, f"Invalid log filename: {log_path}")
+    dir_fd = open_verified_log_dir_fd(log_path, create=create_dir)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_cloexec = getattr(os, "O_CLOEXEC", 0)
+    o_nonblock = getattr(os, "O_NONBLOCK", 0)
+    try:
+        # Open non-blocking so opening a FIFO to reject it via S_ISREG never stalls.
+        fd = os.open(log_path.name, flags | o_nofollow | o_cloexec | o_nonblock, mode, dir_fd=dir_fd)
+    finally:
+        os.close(dir_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, f"Refusing non-regular log file: {log_path}")
+        if o_nonblock and not (flags & o_nonblock):
+            cur = fcntl.fcntl(fd, fcntl.F_GETFL)
+            fcntl.fcntl(fd, fcntl.F_SETFL, cur & ~o_nonblock)
+        if flags & os.O_CREAT:
+            try:
+                os.fchmod(fd, mode)
+            except OSError:
+                pass
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+@contextlib.contextmanager
+def acquire_log_lock(log_path: Path, *, create_dir: bool = False) -> Iterator[int]:
+    """Acquire ``LOCK_EX`` on the companion ``.<name>.lock`` file safely (#233)."""
+    lock_path = log_path.parent / f".{log_path.name}.lock"
+    fd = open_safe_log_fd(lock_path, os.O_CREAT | os.O_RDWR, create_dir=create_dir, mode=0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield fd
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+    finally:
+        os.close(fd)
+
+
+def clear_safe_log(log_path: Path) -> bool:
+    """Truncate ``log_path`` to 0 bytes safely under the writer rotation lock (#233).
+
+    Returns ``False`` if the log file does not exist, ``True`` if cleared.
+    Raises ``OSError`` if ``log_path`` (or its parent/lock) is a symlink or
+    non-regular file.
+    """
+    try:
+        dir_fd = open_verified_log_dir_fd(log_path, create=False)
+    except FileNotFoundError:
+        return False
+    os.close(dir_fd)
+
+    with acquire_log_lock(log_path, create_dir=False):
+        try:
+            fd = open_safe_log_fd(log_path, os.O_WRONLY, create_dir=False, mode=0o600)
+        except FileNotFoundError:
+            return False
+        try:
+            os.ftruncate(fd, 0)
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+        finally:
+            os.close(fd)
+    return True
 
 
 class _BoundedLogRelay:
@@ -51,18 +153,14 @@ class _BoundedLogRelay:
         self._open_append()
 
     def _acquire_lock(self) -> int | None:
-        o_nofollow = getattr(os, "O_NOFOLLOW", 0)
         try:
-            self.log_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             if self._lock_fd is None:
-                if self._lock_path.is_symlink():
-                    return None
-                fd = os.open(str(self._lock_path), os.O_CREAT | os.O_RDWR | o_nofollow, 0o600)
-                try:
-                    os.fchmod(fd, 0o600)
-                except OSError:
-                    pass
-                self._lock_fd = fd
+                self._lock_fd = open_safe_log_fd(
+                    self._lock_path,
+                    os.O_CREAT | os.O_RDWR,
+                    create_dir=True,
+                    mode=0o600,
+                )
             fcntl.flock(self._lock_fd, fcntl.LOCK_EX)
             return self._lock_fd
         except OSError:
@@ -84,17 +182,13 @@ class _BoundedLogRelay:
             self._fd = None
 
     def _open_append(self) -> None:
-        o_nofollow = getattr(os, "O_NOFOLLOW", 0)
         try:
-            self.log_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            if self.log_path.is_symlink():
-                return
-            fd = os.open(str(self.log_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND | o_nofollow, 0o600)
-            try:
-                os.fchmod(fd, 0o600)
-            except OSError:
-                pass
-            self._fd = fd
+            self._fd = open_safe_log_fd(
+                self.log_path,
+                os.O_WRONLY | os.O_CREAT | os.O_APPEND,
+                create_dir=True,
+                mode=0o600,
+            )
         except OSError:
             self._fd = None
 
@@ -125,9 +219,8 @@ class _BoundedLogRelay:
         """Read up to ``budget`` bytes from the end of ``self.log_path`` without full read."""
         if budget <= 0:
             return b"", False
-        o_nofollow = getattr(os, "O_NOFOLLOW", 0)
         try:
-            rfd = os.open(str(self.log_path), os.O_RDONLY | o_nofollow)
+            rfd = open_safe_log_fd(self.log_path, os.O_RDONLY, create_dir=False)
             try:
                 fsize = os.fstat(rfd).st_size
                 start = max(0, fsize - budget)

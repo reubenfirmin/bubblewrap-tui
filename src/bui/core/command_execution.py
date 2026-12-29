@@ -521,6 +521,7 @@ def execute_sandbox(
     use_pty: bool = True,
     quiet: bool = False,
     secrets_file: str | None = None,
+    secrets_payload: str | None = None,
     secret_keys: list[str] | None = None,
     log_path: Path | None = None,
     compartment_base_dir: Path | None = None,
@@ -598,6 +599,9 @@ def execute_sandbox(
 
         if secrets_file:
             bindings.secrets_file = secrets_file
+            bindings.secrets_keys = list(secret_keys or [])
+        if secrets_payload is not None:
+            bindings.secrets_payload = secrets_payload
             bindings.secrets_keys = list(secret_keys or [])
 
         effective_net_mode = _resolve_effective_net_mode(config)
@@ -869,7 +873,9 @@ def _execute_direct(
 
     try:
         cmd, seccomp_fd = prepare_seccomp_fd(cmd, file_map)
-        cmd, secrets_fd = prepare_secrets_fd(cmd)
+        bindings = getattr(config, "runtime_bindings", None)
+        secrets_payload = getattr(bindings, "secrets_payload", None) if bindings else None
+        cmd, secrets_fd = prepare_secrets_fd(cmd, secrets_payload=secrets_payload)
 
         if secrets_fd is not None:
             if detach:

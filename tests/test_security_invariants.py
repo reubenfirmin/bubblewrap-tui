@@ -330,18 +330,31 @@ def test_clone_scope(tmp_path, copy_home):
 
 def test_profile_override_retains_compartment_state(tmp_path, monkeypatch, untrusted_config):
     comp = create_compartment("demo", base_dir=tmp_path, policy="ai-cli")
-    secret = set_compartment_secret("demo", "TEST_KEY", "fixture", base_dir=tmp_path)
+    set_compartment_secret("demo", "TEST_KEY", "fixture", base_dir=tmp_path)
     captured = Mock()
     monkeypatch.setattr(launch, "load_profile", Mock(return_value=untrusted_config))
     monkeypatch.setattr(launch, "execute_sandbox", captured)
     monkeypatch.setattr(launch, "validate_network_filter", lambda *_: True)
     monkeypatch.setattr(launch, "setup_virtual_files", lambda _: Mock(get_file_map=lambda: {}))
+    # untrusted defaults to explicit-only secret delivery (#236) while retaining compartment home
     launch.run_compartment_command(
         "demo", ["true"], base_dir=tmp_path, bind_cwd=False, profile_override="untrusted",
     )
     launch.load_profile.assert_called_once_with("untrusted", ["true"])
     assert captured.call_args.args[0].overlays[0].write_dir == str(comp.get_home_dir(tmp_path))
-    assert captured.call_args.kwargs["secrets_file"] == str(secret)
+    assert captured.call_args.kwargs["secrets_payload"] is None
+    assert captured.call_args.kwargs["secret_keys"] is None
+
+    # Explicit --secret still injects compartment secret in-memory via secrets_payload
+    launch.run_compartment_command(
+        "demo",
+        ["true"],
+        base_dir=tmp_path,
+        bind_cwd=False,
+        profile_override="untrusted",
+        secret_names=["TEST_KEY"],
+    )
+    assert "TEST_KEY=fixture" in captured.call_args.kwargs["secrets_payload"]
     assert captured.call_args.kwargs["secret_keys"] == ["TEST_KEY"]
 
 

@@ -573,6 +573,7 @@ class EnvironmentConfig(SectionBase):
     keep_env_vars: set[str] = field(default_factory=set)
     unset_env_vars: set[str] = field(default_factory=set)
     custom_env_vars: dict[str, str] = field(default_factory=dict)
+    secrets_delivery: str = "all"  # "all" or "explicit" (--secret KEY required) (#236)
 
     def to_args(self) -> list[str]:
         from bui.core.model.serializers import environment_to_args

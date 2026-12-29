@@ -45,6 +45,19 @@ def filter_compartments(compartments: list[Compartment], query: str) -> list[Com
     return [comp for _, comp in scored]
 
 
+def _truncate_middle(text: str, max_len: int) -> str:
+    """Truncate ``text`` in the middle so distinguishing suffixes stay visible (#235)."""
+    if len(text) <= max_len:
+        return text
+    if max_len <= 3:
+        return text[:max_len]
+    tail = max(4, (max_len - 1) // 2)
+    head = max(1, max_len - 1 - tail)
+    if head + 1 + tail > max_len:
+        tail = max_len - 1 - head
+    return f"{text[:head]}…{text[-tail:]}"
+
+
 class CompartmentPickerApp(App[str | None]):
     """Lightweight searchable compartment picker with overflow scrolling and autosuggest."""
 
@@ -78,7 +91,7 @@ class CompartmentPickerApp(App[str | None]):
     #picker-desc {
         height: auto;
         min-height: 1;
-        max-height: 3;
+        max-height: 4;
         margin-top: 1;
         padding: 0 1;
         background: $boost;
@@ -125,12 +138,10 @@ class CompartmentPickerApp(App[str | None]):
 
     def _format_option(self, comp: Compartment) -> Text:
         hex_col = COLOR_HEX.get(comp.color, "#3B82F6")
-        name = comp.name
-        if len(name) > self._name_width:
-            name = f"{name[: self._name_width - 1]}…"
+        name = _truncate_middle(comp.name, self._name_width)
         policy_label = f"[{comp.policy}]"
         if len(policy_label) > self._policy_width:
-            policy_label = f"[{comp.policy[: self._policy_width - 3]}…]"
+            policy_label = f"[{_truncate_middle(comp.policy, max(3, self._policy_width - 2))}]"
         t = Text(no_wrap=True, overflow="ellipsis")
         t.append("● ", style=f"bold {hex_col}")
         t.append(f"{name:<{self._name_width}}", style="bold")
@@ -152,14 +163,20 @@ class CompartmentPickerApp(App[str | None]):
         if index is None or not 0 <= index < len(self._filtered):
             index = 0
         comp = self._filtered[index]
-        if comp.description:
-            txt = Text()
-            txt.append(comp.name, style="bold")
-            txt.append(": ")
-            txt.append(comp.description)
-            desc_widget.update(txt)
+        # Always show full untruncated identity & policy even without a description (#235).
+        txt = Text()
+        txt.append(comp.name, style="bold")
+        txt.append(f" [{comp.policy}]", style="cyan")
+        if comp.name in self._running_names:
+            txt.append(" • running", style="bold #22C55E")
         else:
-            desc_widget.update(Text("No description", style="dim"))
+            txt.append(" • stopped", style="dim")
+        if comp.description:
+            txt.append("\n")
+            txt.append(comp.description)
+        else:
+            txt.append(" • No description", style="dim")
+        desc_widget.update(txt)
 
     def _rebuild_options(self, query: str) -> None:
         self._filtered = filter_compartments(self._all, query)

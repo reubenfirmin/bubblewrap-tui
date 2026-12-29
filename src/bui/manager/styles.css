@@ -124,6 +124,15 @@ MediaTab {
     color: $text-muted;
 }
 
+.launch-checks-row {
+    height: auto;
+}
+
+.launch-checks-row Checkbox {
+    width: auto;
+    margin-right: 2;
+}
+
 #status-bar {
     height: auto;
     min-height: 1;

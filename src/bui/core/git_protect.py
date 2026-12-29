@@ -27,6 +27,7 @@ Security invariants enforced here:
 
 from __future__ import annotations
 
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 import json
 import os
@@ -137,7 +138,7 @@ def _find_rw_mounts_for(
         if norm_target == norm_root or norm_root in norm_target.parents:
             rel = norm_target.relative_to(norm_root)
         else:
-            # Also check resolved parent when host_root/target traverses a host symlink
+            # Also check resolved parent AND resolved target itself when traversing a host symlink (#247)
             try:
                 resolved_parent = norm_target.parent.resolve()
                 resolved_candidate = resolved_parent / norm_target.name
@@ -145,6 +146,13 @@ def _find_rw_mounts_for(
                     rel = resolved_candidate.relative_to(resolved_root)
             except OSError:
                 pass
+            if rel is None:
+                try:
+                    resolved_target = norm_target.resolve(strict=False)
+                    if resolved_target == resolved_root or resolved_root in resolved_target.parents:
+                        rel = resolved_target.relative_to(resolved_root)
+                except OSError:
+                    pass
         if rel is None:
             continue
 
@@ -419,13 +427,13 @@ def _validate_git_dir_symlinks(git_dir: Path) -> None:
                         stack.append(child)
 
 
-def _collect_config_files_in_git_dir(git_dir: Path) -> list[Path]:
-    """Return existing git config files inside ``git_dir`` (including worktrees and submodules)."""
-    configs: list[Path] = []
+def _collect_config_files_in_git_dir(git_dir: Path) -> list[tuple[Path, Path | None]]:
+    """Return ``(config_file, specific_repo_root_or_None)`` inside ``git_dir`` (including worktrees and submodules)."""
+    configs: list[tuple[Path, Path | None]] = []
     for fname in ("config", "config.worktree"):
         candidate = git_dir / fname
         if candidate.is_file():
-            configs.append(candidate)
+            configs.append((candidate, None))
 
     worktrees_dir = git_dir / "worktrees"
     if worktrees_dir.is_dir():
@@ -434,7 +442,21 @@ def _collect_config_files_in_git_dir(git_dir: Path) -> list[Path]:
                 if wt.is_dir():
                     wt_cfg = wt / "config.worktree"
                     if wt_cfg.is_file():
-                        configs.append(wt_cfg)
+                        wt_root: Path | None = None
+                        wt_gitdir = wt / "gitdir"
+                        if wt_gitdir.is_file() and not wt_gitdir.is_symlink():
+                            try:
+                                raw_wt = wt_gitdir.read_text(encoding="utf-8", errors="replace").strip()
+                                if raw_wt:
+                                    wt_p = Path(raw_wt)
+                                    wt_resolved = _normalize_lexical(
+                                        wt_p if wt_p.is_absolute() else (wt / wt_p)
+                                    )
+                                    wt_root = wt_resolved.parent
+                            except OSError:
+                                pass
+                        if wt_root is not None:
+                            configs.append((wt_cfg, wt_root))
         except OSError as e:
             raise GitProtectionError(f"Unable to inspect {worktrees_dir}: {e}") from e
 
@@ -449,10 +471,21 @@ def _collect_config_files_in_git_dir(git_dir: Path) -> list[Path]:
                 raise GitProtectionError(
                     f"Git submodule config scan of {modules_dir} exceeded {_MAX_SUBMODULE_DIRS} directories."
                 )
-            for fname in ("config", "config.worktree"):
-                candidate = current / fname
-                if candidate.is_file():
-                    configs.append(candidate)
+            mod_root: Path | None = None
+            mod_cfg = current / "config"
+            if mod_cfg.is_file():
+                try:
+                    for sec, key, val in _iter_git_config_items(mod_cfg):
+                        if sec == "core" and key == "worktree" and val:
+                            mod_root = _resolve_git_config_path(val, current, mod_cfg)
+                            break
+                except GitProtectionError:
+                    pass
+            if mod_root is not None:
+                for fname in ("config", "config.worktree"):
+                    candidate = current / fname
+                    if candidate.is_file():
+                        configs.append((candidate, mod_root))
             try:
                 with os.scandir(current) as it:
                     entries = sorted(it, key=lambda e: e.name)
@@ -465,6 +498,41 @@ def _collect_config_files_in_git_dir(git_dir: Path) -> list[Path]:
                     stack.append(current / entry.name)
 
     return configs
+
+
+def _collect_hooks_dirs_in_git_dir(git_dir: Path) -> list[Path]:
+    """Return ``hooks`` directories inside ``git_dir`` and its ``modules/**`` (#247)."""
+    hooks_dirs: list[Path] = []
+    root_hooks = git_dir / "hooks"
+    if root_hooks.exists() or root_hooks.is_symlink():
+        hooks_dirs.append(root_hooks)
+
+    modules_dir = git_dir / "modules"
+    if modules_dir.is_dir() and not modules_dir.is_symlink():
+        stack: list[Path] = [modules_dir]
+        visited_mods = 0
+        while stack:
+            current = stack.pop()
+            visited_mods += 1
+            if visited_mods > _MAX_SUBMODULE_DIRS:
+                raise GitProtectionError(
+                    f"Git submodule hooks scan of {modules_dir} exceeded {_MAX_SUBMODULE_DIRS} directories."
+                )
+            mod_hooks = current / "hooks"
+            if mod_hooks.exists() or mod_hooks.is_symlink():
+                hooks_dirs.append(mod_hooks)
+            try:
+                with os.scandir(current) as it:
+                    entries = sorted(it, key=lambda e: e.name)
+            except OSError as e:
+                raise GitProtectionError(f"Unable to inspect {current}: {e}") from e
+            for entry in entries:
+                if entry.name in ("hooks", "objects", "refs", "logs", "info", "worktrees"):
+                    continue
+                if not entry.is_symlink() and entry.is_dir(follow_symlinks=False):
+                    stack.append(current / entry.name)
+
+    return hooks_dirs
 
 
 def _collect_commondir_files_in_git_dir(git_dir: Path) -> list[Path]:
@@ -514,7 +582,7 @@ def _collect_commondir_files_in_git_dir(git_dir: Path) -> list[Path]:
     return commondirs
 
 
-def _extract_command_path_candidates(raw_cmd: str) -> list[tuple[str, bool]]:
+def _extract_command_path_candidates(raw_cmd: str, *, _depth: int = 0) -> list[tuple[str, bool]]:
     """Extract ``(token, is_primary_local)`` candidates from ``core.fsmonitor`` / ``core.sshCommand``."""
     try:
         tokens = shlex.split(raw_cmd)
@@ -533,15 +601,30 @@ def _extract_command_path_candidates(raw_cmd: str) -> list[tuple[str, bool]]:
     first_base = Path(first).name
     is_first_pathlike = "/" in first or first.startswith((".", "~"))
     if first_base in _EXEC_WRAPPERS:
-        # Inspect script/path arguments passed to wrapper interpreters
-        for tok in tokens[idx + 1 :]:
+        # Inspect script/path arguments passed to wrapper interpreters (including `sh -c "..."`
+        # and flags with arguments like `bash -o errexit ./script.sh`, #247).
+        pos = idx + 1
+        found_primary = False
+        while pos < len(tokens):
+            tok = tokens[pos]
+            if tok == "-c" and pos + 1 < len(tokens) and _depth < 2:
+                candidates.extend(
+                    _extract_command_path_candidates(tokens[pos + 1], _depth=_depth + 1)
+                )
+                pos += 2
+                continue
+            if tok in ("-o", "+o", "-C", "-u", "-S") and pos + 1 < len(tokens):
+                pos += 2
+                continue
             if tok.startswith("-") or ("=" in tok and not tok.startswith(("/", ".", "~"))):
+                pos += 1
                 continue
             if "/" in tok or tok.startswith((".", "~")):
-                candidates.append((tok, True))
-                break
-            candidates.append((tok, False))
-            break
+                candidates.append((tok, not found_primary))
+                found_primary = True
+            elif not found_primary:
+                candidates.append((tok, False))
+            pos += 1
     else:
         if is_first_pathlike:
             candidates.append((first, True))
@@ -551,6 +634,69 @@ def _extract_command_path_candidates(raw_cmd: str) -> list[tuple[str, bool]]:
             if "/" in tok or tok.startswith((".", "~")):
                 candidates.append((tok, False))
     return candidates
+
+
+def _protect_hooks_dir_symlinks(
+    hooks_dir: Path,
+    *,
+    label: str,
+    rw_mounts: list[tuple[Path, Path, Path]],
+    protected_ro_sandbox_dirs: set[Path],
+    protected_non_rw_dests: set[Path] | frozenset[Path],
+    empty_tmpfs_dests: set[Path] | frozenset[Path],
+    binds: list[BoundDirectory],
+    added_targets: list[Path],
+) -> None:
+    """Protect in-workspace targets of symlinked hook scripts inside ``hooks_dir`` (#247)."""
+    if hooks_dir.is_symlink():
+        try:
+            target = hooks_dir.resolve(strict=False)
+        except OSError:
+            return
+        _protect_single_target_ro(
+            target,
+            config_file=hooks_dir,
+            label=f"{label} symlink",
+            require_exists=True,
+            rw_mounts=rw_mounts,
+            protected_ro_sandbox_dirs=protected_ro_sandbox_dirs,
+            protected_non_rw_dests=protected_non_rw_dests,
+            empty_tmpfs_dests=empty_tmpfs_dests,
+            binds=binds,
+            added_targets=added_targets,
+        )
+        if target.is_dir():
+            hooks_dir = target
+        else:
+            return
+
+    if not hooks_dir.is_dir():
+        return
+
+    try:
+        entries = sorted(hooks_dir.iterdir())
+    except OSError:
+        return
+
+    for entry in entries:
+        try:
+            if not entry.is_symlink():
+                continue
+            target = entry.resolve(strict=False)
+        except OSError:
+            continue
+        _protect_single_target_ro(
+            target,
+            config_file=entry,
+            label=f"{label} hook symlink ({entry.name})",
+            require_exists=True,
+            rw_mounts=rw_mounts,
+            protected_ro_sandbox_dirs=protected_ro_sandbox_dirs,
+            protected_non_rw_dests=protected_non_rw_dests,
+            empty_tmpfs_dests=empty_tmpfs_dests,
+            binds=binds,
+            added_targets=added_targets,
+        )
 
 
 def _protect_single_target_ro(
@@ -633,6 +779,16 @@ def _protect_config_exec_targets(
                 binds=binds,
                 added_targets=added_targets,
             )
+            _protect_hooks_dir_symlinks(
+                target,
+                label="core.hooksPath",
+                rw_mounts=rw_mounts,
+                protected_ro_sandbox_dirs=protected_ro_sandbox_dirs,
+                protected_non_rw_dests=protected_non_rw_dests,
+                empty_tmpfs_dests=empty_tmpfs_dests,
+                binds=binds,
+                added_targets=added_targets,
+            )
         elif key in ("fsmonitor", "sshcommand"):
             if key == "fsmonitor" and val.lower() in _GIT_BOOL_LITERALS:
                 continue
@@ -658,7 +814,7 @@ def _protect_config_includes(
     protected_ro_sandbox_dirs: set[Path],
     binds: list[BoundDirectory],
     added_targets: list[Path],
-    visited_configs: set[Path],
+    visited_configs: set[tuple[Path, Path]],
     *,
     repo_root: Path | None = None,
     protected_non_rw_dests: set[Path] | frozenset[Path] = frozenset(),
@@ -667,11 +823,12 @@ def _protect_config_includes(
 ) -> None:
     """Protect ``[include]`` / ``[includeIf]`` targets and exec targets that fall inside any RW mount."""
     norm_cfg = _normalize_lexical(config_file)
-    if norm_cfg in visited_configs or depth > _MAX_INCLUDE_DEPTH:
+    effective_root = _normalize_lexical(repo_root if repo_root is not None else config_file.parent)
+    visit_key = (norm_cfg, effective_root)
+    if visit_key in visited_configs or depth > _MAX_INCLUDE_DEPTH:
         return
-    visited_configs.add(norm_cfg)
+    visited_configs.add(visit_key)
 
-    effective_root = repo_root if repo_root is not None else config_file.parent
     _protect_config_exec_targets(
         config_file,
         effective_root,
@@ -686,7 +843,25 @@ def _protect_config_includes(
     for inc_path in _parse_git_config_includes(config_file):
         matches = _find_rw_mounts_for(inc_path, rw_mounts)
         if not matches:
-            # Included file is outside all RW mounts (not writable inside sandbox)
+            # Included file is outside RW mounts; still inspect it read-only in case it sets
+            # hooks/fsmonitor/includes pointing back into an RW mount (#247).
+            try:
+                can_read = inc_path.is_file() and os.access(inc_path, os.R_OK)
+            except OSError:
+                can_read = False
+            if can_read:
+                _protect_config_includes(
+                    inc_path,
+                    rw_mounts,
+                    protected_ro_sandbox_dirs,
+                    binds,
+                    added_targets,
+                    visited_configs,
+                    repo_root=effective_root,
+                    protected_non_rw_dests=protected_non_rw_dests,
+                    empty_tmpfs_dests=empty_tmpfs_dests,
+                    depth=depth + 1,
+                )
             continue
 
         for host_root, sandbox_root, _resolved_root, canonical_inc in matches:
@@ -741,28 +916,30 @@ def _protect_git_dir(
     git_dir: Path,
     rw_mounts: list[tuple[Path, Path, Path]],
     protected_ro_sandbox_dirs: set[Path],
-    inspected_git_dirs: set[Path],
+    inspected_git_dirs: set[tuple[Path, Path]],
     binds: list[BoundDirectory],
     added_targets: list[Path],
-    visited_configs: set[Path],
+    visited_configs: set[tuple[Path, Path]],
     *,
     repo_root: Path | None = None,
     protected_non_rw_dests: set[Path] | frozenset[Path] = frozenset(),
     empty_tmpfs_dests: set[Path] | frozenset[Path] = frozenset(),
 ) -> None:
     """Mount ``git_dir`` read-only on every matching RW view, anchor ancestors, validate symlinks, and guard includes/commondir."""
-    if git_dir.is_symlink():
+    norm_git_dir = _normalize_lexical(git_dir)
+    gitdir_rw_matches = _find_rw_mounts_for(norm_git_dir, rw_mounts)
+    if gitdir_rw_matches and git_dir.is_symlink():
         raise GitProtectionError(f"Refusing to mount symlinked .git directory: {git_dir}")
     if not git_dir.is_dir():
         return
 
-    norm_git_dir = _normalize_lexical(git_dir)
-    if norm_git_dir in inspected_git_dirs:
+    effective_root = _normalize_lexical(repo_root if repo_root is not None else norm_git_dir.parent)
+    inspect_key = (norm_git_dir, effective_root)
+    if inspect_key in inspected_git_dirs:
         return
-    inspected_git_dirs.add(norm_git_dir)
-    effective_root = repo_root if repo_root is not None else norm_git_dir.parent
+    inspected_git_dirs.add(inspect_key)
 
-    for host_root, sandbox_root, _resolved_root, canonical_git in _find_rw_mounts_for(norm_git_dir, rw_mounts):
+    for host_root, sandbox_root, _resolved_root, canonical_git in gitdir_rw_matches:
         _ensure_no_symlink_components(host_root, canonical_git)
         sandbox_target = _dest_for(canonical_git, host_root, sandbox_root) or canonical_git
         if empty_tmpfs_dests and _is_under_any(_normalize_lexical(sandbox_target), set(empty_tmpfs_dests)):
@@ -786,9 +963,23 @@ def _protect_git_dir(
             added_targets.append(canonical_git)
         protected_ro_sandbox_dirs.add(_normalize_lexical(sandbox_target))
 
-    _validate_git_dir_symlinks(norm_git_dir)
+    if gitdir_rw_matches:
+        _validate_git_dir_symlinks(norm_git_dir)
 
-    # Follow commondir in git_dir, worktrees/*, and modules/** if it targets an RW mount
+    # Protect targets of symlinked hook scripts inside .git/hooks and .git/modules/*/hooks (#247)
+    for hooks_dir in _collect_hooks_dirs_in_git_dir(norm_git_dir):
+        _protect_hooks_dir_symlinks(
+            hooks_dir,
+            label=str(hooks_dir),
+            rw_mounts=rw_mounts,
+            protected_ro_sandbox_dirs=protected_ro_sandbox_dirs,
+            protected_non_rw_dests=protected_non_rw_dests,
+            empty_tmpfs_dests=empty_tmpfs_dests,
+            binds=binds,
+            added_targets=added_targets,
+        )
+
+    # Follow commondir in git_dir, worktrees/*, and modules/** (both inside and outside RW mounts, #247)
     for commondir_file in _collect_commondir_files_in_git_dir(norm_git_dir):
         try:
             raw_common = commondir_file.read_text(encoding="utf-8", errors="replace").strip()
@@ -815,12 +1006,38 @@ def _protect_git_dir(
                 binds,
                 added_targets,
                 visited_configs,
-                repo_root=canonical_common.parent,
+                repo_root=effective_root,
+                protected_non_rw_dests=protected_non_rw_dests,
+                empty_tmpfs_dests=empty_tmpfs_dests,
+            )
+            if canonical_common.parent != effective_root:
+                _protect_git_dir(
+                    canonical_common,
+                    rw_mounts,
+                    protected_ro_sandbox_dirs,
+                    inspected_git_dirs,
+                    binds,
+                    added_targets,
+                    visited_configs,
+                    repo_root=canonical_common.parent,
+                    protected_non_rw_dests=protected_non_rw_dests,
+                    empty_tmpfs_dests=empty_tmpfs_dests,
+                )
+        elif common_target.is_dir():
+            _protect_git_dir(
+                common_target,
+                rw_mounts,
+                protected_ro_sandbox_dirs,
+                inspected_git_dirs,
+                binds,
+                added_targets,
+                visited_configs,
+                repo_root=effective_root,
                 protected_non_rw_dests=protected_non_rw_dests,
                 empty_tmpfs_dests=empty_tmpfs_dests,
             )
 
-    for cfg_file in _collect_config_files_in_git_dir(norm_git_dir):
+    for cfg_file, cfg_repo_root in _collect_config_files_in_git_dir(norm_git_dir):
         _protect_config_includes(
             cfg_file,
             rw_mounts,
@@ -828,7 +1045,7 @@ def _protect_git_dir(
             binds,
             added_targets,
             visited_configs,
-            repo_root=effective_root,
+            repo_root=cfg_repo_root if cfg_repo_root is not None else effective_root,
             protected_non_rw_dests=protected_non_rw_dests,
             empty_tmpfs_dests=empty_tmpfs_dests,
         )
@@ -838,10 +1055,10 @@ def _protect_git_pointer_file(
     git_file: Path,
     rw_mounts: list[tuple[Path, Path, Path]],
     protected_ro_sandbox_dirs: set[Path],
-    inspected_git_dirs: set[Path],
+    inspected_git_dirs: set[tuple[Path, Path]],
     binds: list[BoundDirectory],
     added_targets: list[Path],
-    visited_configs: set[Path],
+    visited_configs: set[tuple[Path, Path]],
     *,
     protected_non_rw_dests: set[Path] | frozenset[Path] = frozenset(),
     empty_tmpfs_dests: set[Path] | frozenset[Path] = frozenset(),
@@ -911,6 +1128,21 @@ def _protect_git_pointer_file(
             protected_non_rw_dests=protected_non_rw_dests,
             empty_tmpfs_dests=empty_tmpfs_dests,
         )
+    elif resolved_gitdir.is_dir():
+        # Linked worktree / submodule gitdir lives outside RW mounts; inspect read-only
+        # so in-worktree hooksPath/fsmonitor/sshCommand/includes/hook symlinks are still locked RO (#247).
+        _protect_git_dir(
+            resolved_gitdir,
+            rw_mounts,
+            protected_ro_sandbox_dirs,
+            inspected_git_dirs,
+            binds,
+            added_targets,
+            visited_configs,
+            repo_root=norm_file.parent,
+            protected_non_rw_dests=protected_non_rw_dests,
+            empty_tmpfs_dests=empty_tmpfs_dests,
+        )
 
 
 def _find_git_entries(root_dir: Path, *, max_dirs: int = _MAX_SCAN_DIRS) -> list[Path]:
@@ -967,11 +1199,50 @@ def _collect_git_protected_binds(
     binds: list[BoundDirectory] = []
     protected_targets: list[Path] = []
     protected_ro_sandbox_dirs: set[Path] = set()
-    inspected_git_dirs: set[Path] = set()
-    visited_configs: set[Path] = set()
+    inspected_git_dirs: set[tuple[Path, Path]] = set()
+    visited_configs: set[tuple[Path, Path]] = set()
 
     if rw_mounts is None:
         rw_mounts = [(repo_root, repo_root, repo_root.resolve())]
+
+    # Walk upward from repo_root to inspect any enclosing parent repo's .git config/hooks
+    # so mounting a subdirectory (e.g. repo/frontend or repo/.husky) still protects targets inside it (#247).
+    for ancestor in _normalize_lexical(repo_root).parents:
+        if ancestor == Path("/"):
+            break
+        parent_git = ancestor / ".git"
+        try:
+            if not parent_git.exists():
+                continue
+            if parent_git.is_dir():
+                _protect_git_dir(
+                    parent_git,
+                    rw_mounts,
+                    protected_ro_sandbox_dirs,
+                    inspected_git_dirs,
+                    binds,
+                    protected_targets,
+                    visited_configs,
+                    repo_root=ancestor,
+                    protected_non_rw_dests=protected_non_rw_dests,
+                    empty_tmpfs_dests=empty_tmpfs_dests,
+                )
+                break
+            if parent_git.is_file():
+                _protect_git_pointer_file(
+                    parent_git,
+                    rw_mounts,
+                    protected_ro_sandbox_dirs,
+                    inspected_git_dirs,
+                    binds,
+                    protected_targets,
+                    visited_configs,
+                    protected_non_rw_dests=protected_non_rw_dests,
+                    empty_tmpfs_dests=empty_tmpfs_dests,
+                )
+                break
+        except OSError:
+            break
 
     entries = _find_git_entries(repo_root, max_dirs=max_dirs)
     # Process directories first so nested pointer targets under an already-RO .git are recognized.
@@ -1243,10 +1514,92 @@ def quarantine_new_git_entries(
         dirs_scanned = 0
         limit_warned = False
 
-        def _scan_dir(dir_fd: int, current_path: Path, orig_mode: int | None) -> None:
-            nonlocal dirs_scanned, limit_warned
-            restore_mode = orig_mode
+        opened_root = _open_dir_fd_for_scan(None, str(root), my_uid)
+        if opened_root is None:
+            _record_diag(
+                f"post-exit .git quarantine scan could not open mount root {root}"
+            )
+            continue
+
+        root_fd, root_orig_mode = opened_root
+        # Iterative BFS with a bounded LRU cache of pinned dir_fds (<= 32 open FDs)
+        # so deep directory chains (>1000 levels) cannot trigger RecursionError/EMFILE
+        # or starve shallow sibling .git quarantine (#251).
+        max_cached_fds = 32
+        fd_cache: OrderedDict[tuple[str, ...], int] = OrderedDict()
+        modes_to_restore: list[tuple[tuple[str, ...], int]] = []
+        if root_orig_mode is not None:
+            modes_to_restore.append(((), root_orig_mode))
+
+        def _get_or_open_rel(rel_parts: tuple[str, ...]) -> int | None:
+            if not rel_parts:
+                return root_fd
+            cached = fd_cache.get(rel_parts)
+            if cached is not None:
+                fd_cache.move_to_end(rel_parts)
+                return cached
+
+            # Find longest already-open prefix (always at least () -> root_fd)
+            prefix_len = len(rel_parts) - 1
+            cur_fd = root_fd
+            while prefix_len > 0:
+                pref = rel_parts[:prefix_len]
+                hit = fd_cache.get(pref)
+                if hit is not None:
+                    fd_cache.move_to_end(pref)
+                    cur_fd = hit
+                    break
+                prefix_len -= 1
+
+            temp_fd: int | None = None
             try:
+                for step_idx in range(prefix_len, len(rel_parts)):
+                    step_name = rel_parts[step_idx]
+                    step_rel = rel_parts[: step_idx + 1]
+                    opened = _open_dir_fd_for_scan(cur_fd, step_name, my_uid)
+                    if opened is None:
+                        try:
+                            cst = os.lstat(step_name, dir_fd=cur_fd)
+                            if not stat.S_ISLNK(cst.st_mode):
+                                _record_diag(
+                                    f"post-exit .git quarantine scan could not enter directory {root.joinpath(*step_rel)}"
+                                )
+                        except FileNotFoundError:
+                            pass
+                        except OSError as e:
+                            _record_diag(
+                                f"post-exit .git quarantine scan could not inspect {root.joinpath(*step_rel)}: {e}"
+                            )
+                        return None
+                    nxt_fd, nxt_orig_mode = opened
+                    if nxt_orig_mode is not None:
+                        modes_to_restore.append((step_rel, nxt_orig_mode))
+                    if temp_fd is not None:
+                        os.close(temp_fd)
+                    temp_fd = nxt_fd
+                    cur_fd = nxt_fd
+            except BaseException:
+                if temp_fd is not None:
+                    try:
+                        os.close(temp_fd)
+                    except OSError:
+                        pass
+                raise
+
+            assert temp_fd is not None
+            while len(fd_cache) >= max_cached_fds:
+                _old_key, old_fd = fd_cache.popitem(last=False)
+                try:
+                    os.close(old_fd)
+                except OSError:
+                    pass
+            fd_cache[rel_parts] = temp_fd
+            return temp_fd
+
+        queue: deque[tuple[str, ...]] = deque([()])
+        try:
+            while queue:
+                rel_parts = queue.popleft()
                 dirs_scanned += 1
                 if dirs_scanned > max_dirs:
                     if not limit_warned:
@@ -1255,8 +1608,13 @@ def quarantine_new_git_entries(
                             f"post-exit .git quarantine scan of {root} exceeded {max_dirs} directories; "
                             "inspect newly created subdirectories manually before running git."
                         )
-                    return
+                    break
 
+                dir_fd = _get_or_open_rel(rel_parts)
+                if dir_fd is None:
+                    continue
+
+                current_path = root.joinpath(*rel_parts) if rel_parts else root
                 has_git = False
                 subdir_names: list[str] = []
                 try:
@@ -1270,7 +1628,7 @@ def quarantine_new_git_entries(
                     _record_diag(
                         f"post-exit .git quarantine scan could not list {current_path}: {e}"
                     )
-                    return
+                    continue
 
                 if has_git:
                     git_path = current_path / ".git"
@@ -1281,8 +1639,7 @@ def quarantine_new_git_entries(
                             pst = os.fstat(dir_fd)
                             if pst.st_uid == my_uid and (pst.st_mode & 0o200) == 0:
                                 cur_mode = stat.S_IMODE(pst.st_mode)
-                                if restore_mode is None:
-                                    restore_mode = cur_mode
+                                modes_to_restore.append((rel_parts, cur_mode))
                                 os.fchmod(dir_fd, cur_mode | 0o700)
                             dst_name = ".git.bui-quarantined"
                             suffix = 1
@@ -1302,42 +1659,51 @@ def quarantine_new_git_entries(
                                 f"could not quarantine new .git created in sandbox ({git_path}): {e}"
                             )
 
-                for child_name in subdir_names:
-                    if limit_warned:
-                        break
-                    opened = _open_dir_fd_for_scan(dir_fd, child_name, my_uid)
-                    if opened is None:
-                        try:
-                            cst = os.lstat(child_name, dir_fd=dir_fd)
-                            if not stat.S_ISLNK(cst.st_mode):
-                                _record_diag(
-                                    f"post-exit .git quarantine scan could not enter directory {current_path / child_name}"
-                                )
-                        except FileNotFoundError:
-                            pass
-                        except OSError as e:
-                            _record_diag(
-                                f"post-exit .git quarantine scan could not inspect {current_path / child_name}: {e}"
-                            )
-                        continue
-                    child_fd, child_orig_mode = opened
-                    _scan_dir(child_fd, current_path / child_name, child_orig_mode)
-            finally:
-                if restore_mode is not None:
+                for child_name in sorted(subdir_names):
+                    queue.append((*rel_parts, child_name))
+        finally:
+            for cached_fd in fd_cache.values():
+                try:
+                    os.close(cached_fd)
+                except OSError:
+                    pass
+            fd_cache.clear()
+            # Restore any relaxed directory modes deepest-first using O_DIRECTORY|O_NOFOLLOW
+            restored_seen: set[tuple[str, ...]] = set()
+            o_dir = getattr(os, "O_DIRECTORY", 0)
+            o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+            for rel_parts, orig_mode in reversed(modes_to_restore):
+                if rel_parts in restored_seen:
+                    continue
+                restored_seen.add(rel_parts)
+                if not rel_parts:
                     try:
-                        os.fchmod(dir_fd, restore_mode)
+                        os.fchmod(root_fd, orig_mode)
                     except OSError:
                         pass
-                os.close(dir_fd)
-
-        opened_root = _open_dir_fd_for_scan(None, str(root), my_uid)
-        if opened_root is not None:
-            root_fd, root_orig_mode = opened_root
-            _scan_dir(root_fd, root, root_orig_mode)
-        else:
-            _record_diag(
-                f"post-exit .git quarantine scan could not open mount root {root}"
-            )
+                    continue
+                cur = root_fd
+                owned = False
+                try:
+                    for part in rel_parts:
+                        nxt = os.open(part, os.O_RDONLY | o_dir | o_nofollow, dir_fd=cur)
+                        if owned:
+                            os.close(cur)
+                        cur = nxt
+                        owned = True
+                    os.fchmod(cur, orig_mode)
+                except OSError:
+                    pass
+                finally:
+                    if owned:
+                        try:
+                            os.close(cur)
+                        except OSError:
+                            pass
+            try:
+                os.close(root_fd)
+            except OSError:
+                pass
 
     quarantined.sort(key=lambda item: item[0])
     return quarantined

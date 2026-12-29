@@ -146,9 +146,11 @@ class BuiHelpFormatter(argparse.RawDescriptionHelpFormatter):
             "  bui compartment clone <src> <dst>     Clone a compartment (--no-copy-home)",
             "  bui compartment reset <name>          Wipe compartment home directory",
             "  bui compartment destroy <name>        Remove compartment and tracked launchers",
-            "  bui secret set <comp> <KEY>           Store a per-compartment secret (hidden prompt, 0600)",
+            "  bui secret set <comp> <KEY>           Store a per-compartment secret (keyring or 0600)",
             "  bui secret list <comp>                List secret key names (values hidden)",
             "  bui secret remove <comp> <KEY>        Remove a stored secret",
+            "  bui secret status <comp> [--json]     Show secret backend and host keyring status",
+            "  bui secret migrate <comp> <backend>   Migrate secrets between plaintext and keyring",
             "",
             "Desktop Launchers (.desktop) & CLI Shims:",
             "  bui desktop list-host [--search Q]    List installed host desktop applications",
@@ -375,7 +377,11 @@ def execute_bwrap(config: SandboxConfig) -> None:
     secrets_fd: int | None = None
     try:
         cmd, seccomp_fd = prepare_seccomp_fd(cmd, file_map if file_map else None)
-        cmd, secrets_fd = prepare_secrets_fd(cmd)
+        bindings = getattr(config, "runtime_bindings", None)
+        cmd, secrets_fd = prepare_secrets_fd(
+            cmd,
+            secrets_payload=getattr(bindings, "secrets_payload", None) if bindings else None,
+        )
         os.execvp(cmd[0], cmd)
     except OSError as e:
         for fd in (seccomp_fd, secrets_fd):
