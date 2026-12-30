@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from rich.text import Text
 from textual import events, on
@@ -16,7 +17,7 @@ from textual.reactive import reactive
 from textual.screen import Screen
 from textual.widgets import Button, Label, Static, Tabs
 
-from bui.core.detection import bind_command_executable
+from bui.core.executable_bind import bind_command_executable
 from bui.core.model import BoundDirectory, SandboxConfig
 from bui.core.model.groups import QUICK_SHORTCUTS
 from bui.core.profiles import BUI_PROFILES_DIR
@@ -24,7 +25,11 @@ from bui.tui.profile_manager import ProfileManager
 from bui.tui.ui import EditorStatus, ProfileEditorTabs
 from bui.tui.ui.ids import css
 from bui.tui.ui.modals import LoadProfileModal, SaveProfileModal
+from bui.tui.ui.responsive import COMPACT_UI_WIDTH, CompactScreenMixin
 import bui.tui.ui.ids as ids
+
+if TYPE_CHECKING:
+    from bui.core.launch import LaunchOverrides
 
 log = logging.getLogger(__name__)
 _LOGGING_CONFIGURED = False
@@ -76,10 +81,9 @@ def _configure_tui_logging() -> None:
 
 # Load CSS from package resource file (also shared with PolicyEditorModal)
 APP_CSS = (Path(__file__).parent / "ui" / "styles.css").read_text(encoding="utf-8")
-COMPACT_UI_WIDTH = 105
 
 
-class BubblewrapTUI(App):
+class BubblewrapTUI(CompactScreenMixin, App):
     """Thin orchestrator TUI composing ``ProfileEditorTabs``, header, and footer."""
 
     TITLE = "Bubblewrap TUI"
@@ -104,6 +108,7 @@ class BubblewrapTUI(App):
         edit_only: bool = False,
         profile_name: str | None = None,
         profiles_dir: Path | None = None,
+        launch_overrides: LaunchOverrides | None = None,
     ) -> None:
         super().__init__()
         _configure_tui_logging()
@@ -132,6 +137,12 @@ class BubblewrapTUI(App):
                 "PATH": "/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin",
             }
             self._loaded_from_profile = False
+
+        self._has_launch_overrides = launch_overrides is not None
+        if launch_overrides is not None:
+            from bui.core.launch import apply_ephemeral_launch_overrides
+
+            apply_ephemeral_launch_overrides(self.config, launch_overrides)
 
     def _init_quick_shortcuts_bound_dirs(self) -> None:
         """Initialize bound_dirs with default-checked quick shortcuts."""
@@ -201,15 +212,20 @@ class BubblewrapTUI(App):
     # Status, Preview, and Sync Delegation
     # =========================================================================
 
-    def _set_status(self, message: str) -> None:
+    def _set_status(self, message: str, *, is_error: bool = False) -> None:
         try:
-            self.query_one(css(ids.STATUS_BAR), Static).update(message)
+            bar = self.query_one(css(ids.STATUS_BAR), Static)
+            bar.update(message)
+            if is_error or message.startswith(("Error:", "Cannot save:", "Blocked:")):
+                bar.add_class("status-error")
+            else:
+                bar.remove_class("status-error")
         except NoMatches:
             log.debug("Status bar not found when setting: %s", message)
 
     @on(EditorStatus)
     def _on_editor_status(self, event: EditorStatus) -> None:
-        self._set_status(event.text)
+        self._set_status(event.text, is_error=event.is_error)
 
     def _sync_ui_from_config(self) -> None:
         self.editor.sync_from_config()
@@ -239,7 +255,7 @@ class BubblewrapTUI(App):
         self._sync_config_from_ui()
         error = self._validate_config_for_execute()
         if error:
-            self._set_status(f"Error: {error}")
+            self._set_status(f"Error: {error}", is_error=True)
             return
         self._execute_command = True
         self.exit()
@@ -311,9 +327,10 @@ class BubblewrapTUI(App):
         self._sync_config_from_ui()
         error = self._validate_config_for_execute(for_save=True)
         if error:
-            self._set_status(f"Cannot save: {error}")
+            self._set_status(f"Cannot save: {error}", is_error=True)
             return
-        self._get_profile_manager().save_profile(name, lambda: None)
+        if not self._get_profile_manager().save_profile(name, lambda: None):
+            return
         self._profile_name = name
         if self._edit_only:
             try:
@@ -337,15 +354,8 @@ class BubblewrapTUI(App):
     # Lifecycle & Responsive Layout (#17)
     # =========================================================================
 
-    def _sync_compact_class(self, width: int | None = None) -> None:
-        w = width if width is not None else self.size.width
-        is_compact = w < COMPACT_UI_WIDTH
-        for scr in self.screen_stack:
-            scr.set_class(is_compact, "compact")
-
     def push_screen(self, screen, callback=None, wait_for_dismiss=False):
-        if isinstance(screen, Screen):
-            screen.set_class(self.size.width < COMPACT_UI_WIDTH, "compact")
+        self._apply_compact_to_screen(screen)
         return super().push_screen(screen, callback=callback, wait_for_dismiss=wait_for_dismiss)
 
     def _apply_responsive_layout(
@@ -363,7 +373,7 @@ class BubblewrapTUI(App):
     def on_mount(self) -> None:
         self._mounted = True
         self._sync_compact_class()
-        if self._loaded_from_profile and self.config.bound_dirs:
+        if (self._loaded_from_profile or self._has_launch_overrides) and self.config.bound_dirs:
             self.editor.sync_shortcuts_from_bound_dirs()
         self.editor.sync_from_config()
         try:

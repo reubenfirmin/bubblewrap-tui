@@ -119,6 +119,26 @@ MediaTab {
     border: solid $primary-darken-2;
 }
 
+#mount-path-suggestions {
+    height: 6;
+    margin-top: 1;
+    border: solid $primary-darken-2;
+}
+
+#new-comp-mount-suggestions {
+    height: auto;
+    max-height: 6;
+    min-height: 3;
+    margin-top: 1;
+    border: solid $primary-darken-2;
+}
+
+#mount-path-hint {
+    height: 1;
+    color: $text-muted;
+    margin-bottom: 1;
+}
+
 #launch-suggest-hint {
     height: 1;
     color: $text-muted;
@@ -207,6 +227,7 @@ ModalScreen {
 
 .modal-error {
     color: $error;
+    text-style: bold;
     height: auto;
     margin-top: 1;
 }
@@ -380,6 +401,12 @@ DnsLogPanel {
     color: $accent;
 }
 
+#inspector-status.status-error,
+#policy-editor-status.status-error {
+    color: $error;
+    text-style: bold;
+}
+
 .picker-modal {
     width: 80;
     height: 24;
@@ -462,9 +489,7 @@ DnsLogPanel {
 }
 
 .narrow Checkbox,
-.compact Checkbox,
-.narrow RadioButton,
-.compact RadioButton {
+.narrow RadioButton {
     height: 1;
     min-height: 1;
     border: none;
@@ -472,9 +497,7 @@ DnsLogPanel {
 }
 
 .narrow Input,
-.compact Input,
-.narrow SelectCurrent,
-.compact SelectCurrent {
+.narrow SelectCurrent {
     height: 1;
     min-height: 1;
     border: none;
@@ -483,14 +506,11 @@ DnsLogPanel {
 }
 
 .narrow Input:focus,
-.compact Input:focus,
-.narrow Select:focus > SelectCurrent,
-.compact Select:focus > SelectCurrent {
+.narrow Select:focus > SelectCurrent {
     background: $primary-darken-2;
 }
 
-.narrow Input.input-error,
-.compact Input.input-error {
+.narrow Input.input-error {
     background: $error-darken-3;
 }
 
@@ -507,8 +527,7 @@ DnsLogPanel {
     margin-top: 0;
 }
 
-.narrow .modal-buttons Button,
-.compact .modal-buttons Button {
+.narrow .modal-buttons Button {
     height: 1;
     min-height: 1;
     border: none;

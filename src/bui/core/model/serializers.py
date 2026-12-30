@@ -80,8 +80,9 @@ def vfs_to_summary(section: VfsConfig) -> str | None:
 
 def network_to_args(section: NetworkConfig, network_filter: NetworkFilter | None = None) -> list[str]:
     """Serialize network namespace flags and DNS/SSL bind mounts."""
-    from bui.core.detection import find_dns_paths, find_ssl_cert_paths
+    from bui.core.detection import find_dns_paths
     from bui.core.net import uses_dns_proxy
+    from bui.core.ssl_certs import find_ssl_cert_paths
 
     args: list[str] = []
     filtering_active = bool(section.share_net and network_filter and network_filter.requires_pasta())
@@ -114,7 +115,7 @@ def network_to_args(section: NetworkConfig, network_filter: NetworkFilter | None
 
 def network_to_summary(section: NetworkConfig, network_filter: NetworkFilter | None = None) -> str | None:
     """Summarize network configuration, including effective read-only SSL/OpenSSL paths (#238)."""
-    from bui.core.detection import inspect_ssl_cert_paths
+    from bui.core.ssl_certs import inspect_ssl_cert_paths
 
     ssl_lines: list[str] = []
     if section.bind_ssl_certs:

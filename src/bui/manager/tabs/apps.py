@@ -22,6 +22,7 @@ from bui.core.desktop import (
     remove_shim,
 )
 from bui.manager.inspector_modals import AddShimModal, SandboxAppPickerModal
+from bui.manager.services import ManagerContext
 from bui.manager.tabs.messages import InspectorStatus, RefreshRequested
 
 if TYPE_CHECKING:
@@ -39,6 +40,10 @@ class AppsTab(Vertical):
     @property
     def manager_app(self) -> CompartmentManagerApp:
         return self.app  # type: ignore[return-value]
+
+    @property
+    def ctx(self) -> ManagerContext:
+        return ManagerContext.from_app(self.manager_app)
 
     def compose(self) -> ComposeResult:
         yield DataTable(id="launchers-table", cursor_type="row", zebra_stripes=True)
@@ -59,14 +64,14 @@ class AppsTab(Vertical):
 
         for item in list_managed_desktop_entries(
             compartment=self.compartment_name,
-            applications_dir=self.manager_app.applications_dir,
+            applications_dir=self.ctx.applications_dir,
         ):
             self.launcher_rows.append(("desktop", item.entry_id))
             table.add_row(".desktop", Text(item.entry_id), Text(item.name))
 
         for shim in list_shims(
             compartment=self.compartment_name,
-            bin_dir=self.manager_app.bin_dir,
+            bin_dir=self.ctx.bin_dir,
         ):
             self.launcher_rows.append(("shim", shim.name))
             table.add_row("CLI shim", Text(shim.name), Text(shim.target_binary))
@@ -80,7 +85,7 @@ class AppsTab(Vertical):
 
     @on(Button.Pressed, "#btn-sandbox-app")
     def _on_sandbox_app(self) -> None:
-        search_dirs = getattr(self.manager_app, "host_desktop_dirs", None)
+        search_dirs = self.ctx.host_desktop_dirs
 
         def _on_picked(entry: DesktopEntryInfo | None) -> None:
             if entry is None:
@@ -89,9 +94,9 @@ class AppsTab(Vertical):
                 created = add_desktop_entry(
                     self.compartment_name,
                     str(entry.path),
-                    base_dir=self.manager_app.base_dir,
-                    applications_dir=self.manager_app.applications_dir,
-                    icons_dir=self.manager_app.icons_dir,
+                    base_dir=self.ctx.base_dir,
+                    applications_dir=self.ctx.applications_dir,
+                    icons_dir=self.ctx.icons_dir,
                     search_dirs=search_dirs,
                 )
                 self.post_message(RefreshRequested(recalc_usage=False))
@@ -115,8 +120,8 @@ class AppsTab(Vertical):
                     res["target"],
                     shim_name=res["shim_name"],
                     bind_cwd=res["bind_cwd"],
-                    base_dir=self.manager_app.base_dir,
-                    bin_dir=self.manager_app.bin_dir,
+                    base_dir=self.ctx.base_dir,
+                    bin_dir=self.ctx.bin_dir,
                 )
                 self.post_message(RefreshRequested(recalc_usage=False))
                 self.post_message(InspectorStatus(f"Created CLI shim: {shim.name}"))
@@ -140,16 +145,16 @@ class AppsTab(Vertical):
                 remove_desktop_entry(
                     item_id,
                     expected_compartment=self.compartment_name,
-                    base_dir=self.manager_app.base_dir,
-                    applications_dir=self.manager_app.applications_dir,
-                    icons_dir=self.manager_app.icons_dir,
+                    base_dir=self.ctx.base_dir,
+                    applications_dir=self.ctx.applications_dir,
+                    icons_dir=self.ctx.icons_dir,
                 )
             else:
                 remove_shim(
                     item_id,
                     expected_compartment=self.compartment_name,
-                    base_dir=self.manager_app.base_dir,
-                    bin_dir=self.manager_app.bin_dir,
+                    base_dir=self.ctx.base_dir,
+                    bin_dir=self.ctx.bin_dir,
                 )
             self.post_message(RefreshRequested(recalc_usage=False))
             self.post_message(InspectorStatus(f"Removed {kind} launcher '{item_id}'"))

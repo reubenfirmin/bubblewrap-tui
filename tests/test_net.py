@@ -26,6 +26,18 @@ from bui.core.net import (
     validate_port,
 )
 from bui.core.net.iptables import _overlaps_loopback_v4, _overlaps_loopback_v6
+import json
+import subprocess
+from unittest.mock import patch
+from bui.core.net.utils import _parse_ip_route_json, discover_host_and_lan_cidrs_with_status
+from bui.core.compartments.apply import apply_compartment_to_config
+from bui.core.compartments.model import Compartment, CompartmentValidationError, NetworkOverrides
+from bui.core.compartments.storage import create_compartment
+from bui.core.default_profiles import build_starter_profiles
+from bui.core.model import FilterMode, SandboxConfig
+from bui.core.net.dns_proxy_script import DnsProxy
+from bui.core.net.iptables import generate_init_script
+from bui.core.profiles import Profile
 
 
 class TestCheckPasta:
@@ -908,6 +920,10 @@ class TestDiscoveryWarningsInQuietMode:
         captured_details: list[str] = []
 
         def _fake_detached(*args, **kwargs):
+            spec = kwargs.get("detach_spec")
+            if spec is not None and getattr(spec, "log_details", None):
+                captured_details.extend(spec.log_details)
+            captured_details.extend(kwargs.get("extra_log_details") or ())
             captured_details.extend(kwargs.get("log_details") or ())
             return 0
 
@@ -970,6 +986,10 @@ class TestDiscoveryWarningsInQuietMode:
         audit_warnings: list[str] = []
 
         def _fake_detached(*args, **kwargs):
+            spec = kwargs.get("detach_spec")
+            if spec is not None and getattr(spec, "log_details", None):
+                captured_details.extend(spec.log_details)
+            captured_details.extend(kwargs.get("extra_log_details") or ())
             captured_details.extend(kwargs.get("log_details") or ())
             return 0
 
@@ -1002,3 +1022,724 @@ class TestDiscoveryWarningsInQuietMode:
         assert capsys.readouterr().err == ""
         assert captured_details == []
         assert audit_warnings == []
+
+
+# ---------------------------------------------------------------------------
+# VPN and tunnel route discovery (#252)
+# ---------------------------------------------------------------------------
+
+
+class TestVpnAndTunnelRouteDiscovery:
+    """#252: Preserve on-link VPN/tunnel routes with and without iproute2 -d fields."""
+
+    def test_parse_ip_route_json_handles_wg_quick_with_and_without_d_fields(self):
+        # Output from `ip -4 -j route show` (omits default scope=global & protocol=boot)
+        raw_v4_no_d = json.dumps([
+            {"dst": "203.0.113.0/24", "dev": "wg0", "flags": []},
+            {"dst": "198.51.100.0/24", "dev": "tun0", "flags": []},
+            {"dst": "192.0.2.0/24", "gateway": "192.168.1.1", "dev": "eth0"},
+            {"dst": "default", "gateway": "192.168.1.1", "dev": "eth0"},
+        ])
+        v4_no_d, _ = _parse_ip_route_json(raw_v4_no_d, ipv6=False)
+        assert [str(n) for n in v4_no_d] == ["203.0.113.0/24", "198.51.100.0/24"]
+
+        # Output from `ip -4 -d -j route show` (explicit type/protocol/scope)
+        raw_v4_with_d = json.dumps([
+            {"type": "unicast", "dst": "203.0.113.0/24", "dev": "wg0", "protocol": "boot", "scope": "global", "flags": []},
+            {"type": "unicast", "dst": "198.51.100.0/24", "dev": "tun0", "protocol": "static", "scope": "global"},
+            {"type": "blackhole", "dst": "198.18.0.0/16", "dev": "eth0", "protocol": "boot", "scope": "global"},
+            {"type": "unreachable", "dst": "198.19.0.0/16", "dev": "eth0", "protocol": "boot", "scope": "global"},
+            {"type": "unicast", "dst": "10.99.0.0/24", "dev": "eth0", "protocol": "kernel", "scope": "host"},
+            {"type": "unicast", "dst": "10.88.0.0/24", "dev": "eth0", "nexthops": [{"gateway": "10.0.0.1"}]},
+        ])
+        v4_with_d, _ = _parse_ip_route_json(raw_v4_with_d, ipv6=False)
+        assert [str(n) for n in v4_with_d] == ["203.0.113.0/24", "198.51.100.0/24"]
+
+        # IPv6 tunnel without explicit scope/protocol
+        raw_v6 = json.dumps([
+            {"dst": "2606:2800:220::/64", "dev": "wg0", "flags": []},
+            {"type": "unicast", "dst": "fd42::/64", "dev": "tun0", "protocol": "boot", "scope": "global"},
+            {"type": "prohibit", "dst": "2606:2800:221::/64", "dev": "wg0", "protocol": "boot", "scope": "global"},
+        ])
+        _, v6 = _parse_ip_route_json(raw_v6, ipv6=True)
+        assert [str(n) for n in v6] == ["2606:2800:220::/64", "fd42::/64"]
+
+    def test_discover_passes_detail_flag_to_ip_route(self):
+        seen_cmds: list[list[str]] = []
+
+        class _FakeProc:
+            def __init__(self, cmd):
+                seen_cmds.append(list(cmd))
+                self.returncode = 0
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def communicate(self, timeout=None):
+                return ("[]", "")
+
+        with (
+            patch("bui.core.net.utils.shutil.which", return_value="/sbin/ip"),
+            patch("bui.core.net.utils.subprocess.Popen", side_effect=lambda cmd, **_kw: _FakeProc(cmd)),
+        ):
+            cidrs, warnings = discover_host_and_lan_cidrs_with_status()
+        assert cidrs == []
+        assert warnings == []
+        assert ["/sbin/ip", "-4", "-d", "-j", "route", "show"] in seen_cmds
+        assert ["/sbin/ip", "-6", "-d", "-j", "route", "show"] in seen_cmds
+
+
+# ---------------------------------------------------------------------------
+# #216: Network mode inversion protection and loopback rules
+# ---------------------------------------------------------------------------
+
+
+class TestNetworkModeInversionProtection:
+    """#216: Switching blacklist <-> whitelist never converts denials into grants."""
+
+    def test_cidr_blacklist_to_whitelist_requires_replace_cidrs(self, untrusted_config, tmp_path):
+        comp = Compartment(
+            name="inv-ip",
+            policy="untrusted",
+            network=NetworkOverrides(ip_mode="whitelist", extra_cidrs=["198.51.100.1/32"]),
+        )
+        with pytest.raises(CompartmentValidationError, match="replace_cidrs=True"):
+            apply_compartment_to_config(untrusted_config, comp, base_dir=tmp_path)
+
+        # Explicit replacement drops ALL 23 inherited private/LAN/metadata blacklist CIDRs
+        comp_ok = Compartment(
+            name="inv-ip",
+            policy="untrusted",
+            network=NetworkOverrides(
+                ip_mode="whitelist",
+                extra_cidrs=["198.51.100.1/32"],
+                replace_cidrs=True,
+            ),
+        )
+        apply_compartment_to_config(untrusted_config, comp_ok, base_dir=tmp_path)
+        assert untrusted_config.network.ip_mode == "whitelist"
+        assert untrusted_config.network.ip_cidrs == ["198.51.100.1/32"]
+        script = generate_init_script(
+            untrusted_config.network_filter,
+            "/sbin/iptables",
+            "/sbin/ip6tables",
+            False,
+        )
+        assert "-d 198.51.100.1/32 -j ACCEPT" in script
+        assert "-d 10.0.0.0/8 -j ACCEPT" not in script
+        assert "-d 169.254.0.0/16 -j ACCEPT" not in script
+        assert "-d fc00::/7 -j ACCEPT" not in script
+
+    def test_cidr_whitelist_to_blacklist_and_roundtrip_validation(self, tmp_path):
+        wl_cfg = SandboxConfig(command=["true"])
+        wl_cfg.network.share_net = True
+        wl_cfg.network.network_mode = "filter"
+        wl_cfg.network.ip_mode = "whitelist"
+        wl_cfg.network.ip_cidrs = ["198.51.100.1/32"]
+
+        comp = Compartment(
+            name="wl-to-bl",
+            policy="custom",
+            network=NetworkOverrides(ip_mode="blacklist", extra_cidrs=["10.0.0.0/8"]),
+        )
+        with pytest.raises(CompartmentValidationError, match="replace_cidrs=True"):
+            apply_compartment_to_config(wl_cfg, comp, base_dir=tmp_path)
+
+        # Round-trip replace_cidrs through JSON serialization & reject non-bool
+        ov = NetworkOverrides(ip_mode="whitelist", replace_cidrs=True, extra_cidrs=[])
+        assert NetworkOverrides.from_dict(ov.to_dict()).replace_cidrs is True
+        with pytest.raises(CompartmentValidationError, match="replace_cidrs"):
+            NetworkOverrides.from_dict({"replace_cidrs": "true"})
+
+    def test_hostname_mode_inversions_and_dns_proxy_policy(self, tmp_path):
+        bl_cfg = SandboxConfig(command=["true"])
+        bl_cfg.network.share_net = True
+        bl_cfg.network.network_mode = "filter"
+        bl_cfg.network.hostname_mode = "blacklist"
+        bl_cfg.network.hostname_hosts = ["evil.example"]
+
+        # Blacklist -> whitelist without replace_hosts raises
+        comp_bad = Compartment(
+            name="inv-dns",
+            policy="custom",
+            network=NetworkOverrides(hostname_mode="whitelist", extra_hosts=["good.example"]),
+        )
+        with pytest.raises(CompartmentValidationError, match="replace_hosts=True"):
+            apply_compartment_to_config(bl_cfg, comp_bad, base_dir=tmp_path)
+
+        # Blacklist -> whitelist WITH replace_hosts=True drops evil.example completely
+        comp_good = Compartment(
+            name="inv-dns",
+            policy="custom",
+            network=NetworkOverrides(
+                hostname_mode="whitelist",
+                extra_hosts=["good.example"],
+                replace_hosts=True,
+            ),
+        )
+        apply_compartment_to_config(bl_cfg, comp_good, base_dir=tmp_path)
+        assert bl_cfg.network.hostname_mode == "whitelist"
+        assert bl_cfg.network.hostname_hosts == ["good.example"]
+        proxy = DnsProxy(
+            upstream_dns="1.1.1.1",
+            mode=bl_cfg.network.hostname_mode,
+            hosts=bl_cfg.network.hostname_hosts,
+        )
+        assert proxy._should_block_locked("evil.example") is True
+        assert proxy._should_block_locked("good.example") is False
+
+        # Intentional empty replacement list works cleanly
+        empty_cfg = SandboxConfig(command=["true"])
+        empty_cfg.network.hostname_mode = "blacklist"
+        empty_cfg.network.hostname_hosts = ["evil.example"]
+        comp_empty = Compartment(
+            name="inv-empty",
+            policy="custom",
+            network=NetworkOverrides(hostname_mode="whitelist", extra_hosts=[], replace_hosts=True),
+        )
+        apply_compartment_to_config(empty_cfg, comp_empty, base_dir=tmp_path)
+        assert empty_cfg.network.hostname_hosts == []
+
+        # Same-mode override stays additive
+        add_cfg = SandboxConfig(command=["true"])
+        add_cfg.network.hostname_mode = "blacklist"
+        add_cfg.network.hostname_hosts = ["a.example"]
+        comp_add = Compartment(
+            name="add-same",
+            policy="custom",
+            network=NetworkOverrides(hostname_mode="blacklist", extra_hosts=["b.example"]),
+        )
+        apply_compartment_to_config(add_cfg, comp_add, base_dir=tmp_path)
+        assert add_cfg.network.hostname_hosts == ["a.example", "b.example"]
+
+    def test_profile_editor_clears_list_on_blacklist_whitelist_toggle(self):
+        from bui.tui.ui.tabs.network import NetworkConfigTab
+
+        cfg = SandboxConfig(command=["true"])
+        cfg.network.share_net = True
+        cfg.network.network_mode = "filter"
+        cfg.network.ip_mode = "blacklist"
+        cfg.network.ip_cidrs = ["10.0.0.0/8", "192.168.0.0/16"]
+        cfg.network.hostname_mode = "blacklist"
+        cfg.network.hostname_hosts = ["evil.example"]
+
+        tab = NetworkConfigTab(cfg)
+        tab.post_message = lambda _msg: True  # type: ignore[method-assign]
+        tab._on_ip_mode_change("whitelist")
+        assert cfg.network.ip_mode == "whitelist"
+        assert cfg.network.ip_cidrs == []
+
+        tab._on_hostname_mode_change("whitelist")
+        assert cfg.network.hostname_mode == "whitelist"
+        assert cfg.network.hostname_hosts == []
+
+    def test_two_step_editor_transition_off_clears_inherited_lists(self):
+        from bui.tui.ui.tabs.network import NetworkConfigTab
+
+        for start_mode, end_mode in (("blacklist", "whitelist"), ("whitelist", "blacklist")):
+            cfg = SandboxConfig(command=["true"])
+            cfg.network.share_net = True
+            cfg.network.network_mode = "filter"
+            cfg.network.ip_mode = start_mode
+            cfg.network.ip_cidrs = ["10.0.0.0/8", "fc00::/7"]
+            cfg.network.hostname_mode = start_mode
+            cfg.network.hostname_hosts = ["evil.example"]
+
+            tab = NetworkConfigTab(cfg)
+            tab.post_message = lambda _msg: True  # type: ignore[method-assign]
+            tab._on_ip_mode_change("off")
+            tab._on_ip_mode_change(end_mode)
+            assert cfg.network.ip_mode == end_mode
+            assert cfg.network.ip_cidrs == []
+
+            tab._on_hostname_mode_change("off")
+            tab._on_hostname_mode_change(end_mode)
+            assert cfg.network.hostname_mode == end_mode
+            assert cfg.network.hostname_hosts == []
+
+    def test_off_base_with_nonempty_list_fails_closed_when_override_enables_mode(self, tmp_path):
+        # Base policy in 'off' mode retaining stale CIDR/host entries
+        cfg = SandboxConfig(command=["true"])
+        cfg.network.ip_mode = "off"
+        cfg.network.ip_cidrs = ["10.0.0.0/8"]
+        cfg.network.hostname_mode = "off"
+        cfg.network.hostname_hosts = ["evil.example"]
+
+        comp_ip = Compartment(
+            name="from-off-ip",
+            policy="custom",
+            network=NetworkOverrides(ip_mode="whitelist", extra_cidrs=["1.1.1.1/32"]),
+        )
+        with pytest.raises(CompartmentValidationError, match="replace_cidrs=True"):
+            apply_compartment_to_config(cfg, comp_ip, base_dir=tmp_path)
+
+        comp_host = Compartment(
+            name="from-off-host",
+            policy="custom",
+            network=NetworkOverrides(hostname_mode="whitelist", extra_hosts=["good.example"]),
+        )
+        with pytest.raises(CompartmentValidationError, match="replace_hosts=True"):
+            apply_compartment_to_config(cfg, comp_host, base_dir=tmp_path)
+
+        # Explicit empty replacement clears stale lists cleanly
+        comp_clear = Compartment(
+            name="from-off-clear",
+            policy="custom",
+            network=NetworkOverrides(
+                ip_mode="whitelist",
+                extra_cidrs=[],
+                replace_cidrs=True,
+                hostname_mode="whitelist",
+                extra_hosts=[],
+                replace_hosts=True,
+            ),
+        )
+        apply_compartment_to_config(cfg, comp_clear, base_dir=tmp_path)
+        assert cfg.network.ip_mode == "whitelist"
+        assert cfg.network.ip_cidrs == []
+        assert cfg.network.hostname_mode == "whitelist"
+        assert cfg.network.hostname_hosts == []
+
+    def test_saved_override_policy_switch_blacklist_to_whitelist_fails_closed(self, tmp_path, monkeypatch):
+        """Regression (#216): changing only base policy from blacklist to whitelist must not convert denials into grants."""
+        from bui.core.compartments.storage import load_compartment, save_compartment
+        from bui.core.net.dns_proxy_script import DnsProxy
+        from bui.core.net.iptables import generate_init_script
+
+        profiles_dir = tmp_path / "profiles"
+        profiles_dir.mkdir(mode=0o700)
+        comp_root = tmp_path / "compartments"
+
+        bl_profile = SandboxConfig(command=["true"])
+        bl_profile.network.share_net = True
+        bl_profile.network.network_mode = "filter"
+        bl_profile.network.ip_mode = "blacklist"
+        bl_profile.network.hostname_mode = "blacklist"
+        Profile(profiles_dir / "bl-base.json").save(bl_profile)
+
+        wl_profile = SandboxConfig(command=["true"])
+        wl_profile.network.share_net = True
+        wl_profile.network.network_mode = "filter"
+        wl_profile.network.ip_mode = "whitelist"
+        wl_profile.network.hostname_mode = "whitelist"
+        Profile(profiles_dir / "wl-base.json").save(wl_profile)
+
+        monkeypatch.setattr("bui.core.profiles.BUI_PROFILES_DIR", profiles_dir)
+
+        comp = create_compartment(
+            "saved-roundtrip",
+            policy="bl-base",
+            network=NetworkOverrides(
+                extra_cidrs=["10.0.0.0/8", "fc00::/7"],
+                extra_hosts=["blocked.example"],
+            ),
+            base_dir=comp_root,
+        )
+        assert comp.network.extra_cidrs_mode == "blacklist"
+        assert comp.network.extra_hosts_mode == "blacklist"
+
+        # 1. Reload and apply against blacklist base -> DROP rules + DNS block
+        reloaded = load_compartment("saved-roundtrip", base_dir=comp_root)
+        cfg_bl, _ = Profile(profiles_dir / "bl-base.json").load(["true"])
+        apply_compartment_to_config(cfg_bl, reloaded, base_dir=comp_root)
+        script = generate_init_script(cfg_bl.network_filter, "/sbin/iptables", "/sbin/ip6tables", False)
+        assert "-d 10.0.0.0/8 -j DROP" in script
+        assert "-d fc00::/7 -j DROP" in script
+        proxy = DnsProxy(
+            upstream_dns="1.1.1.1",
+            mode=cfg_bl.network.hostname_mode,
+            hosts=cfg_bl.network.hostname_hosts,
+        )
+        assert proxy._should_block_locked("blocked.example") is True
+
+        # 2. Switch ONLY compartment.policy to whitelist base, save, reload, apply -> MUST fail closed
+        reloaded.policy = "wl-base"
+        save_compartment(reloaded, base_dir=comp_root)
+        reloaded2 = load_compartment("saved-roundtrip", base_dir=comp_root)
+        assert reloaded2.network.extra_cidrs_mode == "blacklist"
+        assert reloaded2.network.extra_hosts_mode == "blacklist"
+        cfg_wl, _ = Profile(profiles_dir / "wl-base.json").load(["true"])
+        with pytest.raises(CompartmentValidationError, match="replace_hosts=True"):
+            apply_compartment_to_config(cfg_wl, reloaded2, base_dir=comp_root)
+
+        # Also verify IPv4/IPv6 CIDR mismatch guard independently
+        reloaded2.network.extra_hosts = []
+        with pytest.raises(CompartmentValidationError, match="replace_cidrs=True"):
+            apply_compartment_to_config(cfg_wl, reloaded2, base_dir=comp_root)
+
+    def test_legacy_untagged_and_off_mode_saves_never_authorize_whitelist(self, tmp_path, monkeypatch):
+        """Regression (#216): routine saves and policy switches must not promote legacy/off untagged entries to whitelist."""
+        from bui.core.compartments.storage import load_compartment, save_compartment
+        from bui.core.net.dns_proxy_script import DnsProxy
+        from bui.core.net.iptables import generate_init_script
+
+        profiles_dir = tmp_path / "profiles"
+        profiles_dir.mkdir(mode=0o700)
+        comp_root = tmp_path / "compartments"
+
+        bl_profile = SandboxConfig(command=["true"])
+        bl_profile.network.share_net = True
+        bl_profile.network.network_mode = "filter"
+        bl_profile.network.ip_mode = "blacklist"
+        bl_profile.network.hostname_mode = "blacklist"
+        Profile(profiles_dir / "bl-base.json").save(bl_profile)
+
+        off_profile = SandboxConfig(command=["true"])
+        off_profile.network.share_net = True
+        off_profile.network.network_mode = "filter"
+        off_profile.network.ip_mode = "off"
+        off_profile.network.hostname_mode = "off"
+        Profile(profiles_dir / "off-base.json").save(off_profile)
+
+        wl_profile = SandboxConfig(command=["true"])
+        wl_profile.network.share_net = True
+        wl_profile.network.network_mode = "filter"
+        wl_profile.network.ip_mode = "whitelist"
+        wl_profile.network.hostname_mode = "whitelist"
+        Profile(profiles_dir / "wl-base.json").save(wl_profile)
+
+        monkeypatch.setattr("bui.core.profiles.BUI_PROFILES_DIR", profiles_dir)
+
+        # Case 1: Legacy alpha1 compartment JSON (no extra_*_mode fields) saved under blacklist base
+        legacy_dir = comp_root / "legacy-bl"
+        legacy_dir.mkdir(parents=True, mode=0o700)
+        (legacy_dir / "home").mkdir(mode=0o700)
+        legacy_payload = {
+            "name": "legacy-bl",
+            "policy": "bl-base",
+            "color": "blue",
+            "disposable": False,
+            "bound_dirs": [],
+            "env_vars": {},
+            "network": {
+                "share_net": None,
+                "network_mode": None,
+                "hostname_mode": None,
+                "extra_hosts": ["blocked.example"],
+                "ip_mode": None,
+                "extra_cidrs": ["10.0.0.0/8", "fc00::/7"],
+                "allow_loopback": None,
+                "expose_ports": [],
+                "host_ports": [],
+            },
+            "dbus_talk": [],
+            "dbus_own": [],
+            "dbus_see": [],
+            "description": "",
+        }
+        (legacy_dir / "compartment.json").write_text(json.dumps(legacy_payload), encoding="utf-8")
+
+        legacy = load_compartment("legacy-bl", base_dir=comp_root)
+        cfg_bl, _ = Profile(profiles_dir / "bl-base.json").load(["true"])
+        apply_compartment_to_config(cfg_bl, legacy, base_dir=comp_root)
+        script = generate_init_script(cfg_bl.network_filter, "/sbin/iptables", "/sbin/ip6tables", False)
+        assert "-d 10.0.0.0/8 -j DROP" in script
+        assert "-d fc00::/7 -j DROP" in script
+        proxy = DnsProxy(
+            upstream_dns="1.1.1.1",
+            mode=cfg_bl.network.hostname_mode,
+            hosts=cfg_bl.network.hostname_hosts,
+        )
+        assert proxy._should_block_locked("blocked.example") is True
+
+        # Switch ONLY policy to whitelist, save, reload, apply -> MUST fail closed (never become ACCEPT/allow)
+        legacy.policy = "wl-base"
+        save_compartment(legacy, base_dir=comp_root)
+        legacy_after = load_compartment("legacy-bl", base_dir=comp_root)
+        assert legacy_after.network.extra_hosts_mode == "blacklist"
+        assert legacy_after.network.extra_cidrs_mode == "blacklist"
+        cfg_wl, _ = Profile(profiles_dir / "wl-base.json").load(["true"])
+        with pytest.raises(CompartmentValidationError, match="replace_hosts=True"):
+            apply_compartment_to_config(cfg_wl, legacy_after, base_dir=comp_root)
+        legacy_after.network.extra_hosts = []
+        with pytest.raises(CompartmentValidationError, match="replace_cidrs=True"):
+            apply_compartment_to_config(cfg_wl, legacy_after, base_dir=comp_root)
+
+        # Case 2: Additions saved while filtering was off -> switching to whitelist + save fails closed
+        off_comp = create_compartment(
+            "off-mode-comp",
+            policy="off-base",
+            network=NetworkOverrides(
+                extra_hosts=["maybe-blocked.example"],
+                extra_cidrs=["10.0.0.0/8"],
+            ),
+            base_dir=comp_root,
+        )
+        assert off_comp.network.extra_hosts_mode == "off"
+        assert off_comp.network.extra_cidrs_mode == "off"
+        off_comp.policy = "wl-base"
+        save_compartment(off_comp, base_dir=comp_root)
+        off_after = load_compartment("off-mode-comp", base_dir=comp_root)
+        assert off_after.network.extra_hosts_mode == "off"
+        assert off_after.network.extra_cidrs_mode == "off"
+        cfg_wl2, _ = Profile(profiles_dir / "wl-base.json").load(["true"])
+        with pytest.raises(CompartmentValidationError, match="replace_hosts=True"):
+            apply_compartment_to_config(cfg_wl2, off_after, base_dir=comp_root)
+        off_after.network.extra_hosts = []
+        with pytest.raises(CompartmentValidationError, match="replace_cidrs=True"):
+            apply_compartment_to_config(cfg_wl2, off_after, base_dir=comp_root)
+
+        # Case 3: Routine save on a legacy untagged compartment already pointing at whitelist
+        # must NOT retroactively stamp "whitelist"
+        wl_legacy_dir = comp_root / "legacy-wl"
+        wl_legacy_dir.mkdir(parents=True, mode=0o700)
+        (wl_legacy_dir / "home").mkdir(mode=0o700)
+        wl_legacy_payload = dict(legacy_payload, name="legacy-wl", policy="wl-base")
+        (wl_legacy_dir / "compartment.json").write_text(json.dumps(wl_legacy_payload), encoding="utf-8")
+        wl_legacy = load_compartment("legacy-wl", base_dir=comp_root)
+        wl_legacy.color = "green"
+        save_compartment(wl_legacy, base_dir=comp_root)
+        wl_legacy_after = load_compartment("legacy-wl", base_dir=comp_root)
+        assert wl_legacy_after.network.extra_hosts_mode is None
+        assert wl_legacy_after.network.extra_cidrs_mode is None
+        cfg_wl3, _ = Profile(profiles_dir / "wl-base.json").load(["true"])
+        with pytest.raises(CompartmentValidationError, match="untagged saved extra_hosts"):
+            apply_compartment_to_config(cfg_wl3, wl_legacy_after, base_dir=comp_root)
+
+    def test_saved_replacement_list_policy_switch_fails_closed(self, tmp_path, monkeypatch):
+        """Regression (#216): nonempty saved replace_hosts/replace_cidrs inheriting mode must not invert on policy switch."""
+        from bui.core.compartments.storage import load_compartment, save_compartment
+        from bui.core.net.dns_proxy_script import DnsProxy
+        from bui.core.net.iptables import generate_init_script
+
+        profiles_dir = tmp_path / "profiles"
+        profiles_dir.mkdir(mode=0o700)
+        comp_root = tmp_path / "compartments"
+
+        bl_profile = SandboxConfig(command=["true"])
+        bl_profile.network.share_net = True
+        bl_profile.network.network_mode = "filter"
+        bl_profile.network.ip_mode = "blacklist"
+        bl_profile.network.hostname_mode = "blacklist"
+        Profile(profiles_dir / "bl-base.json").save(bl_profile)
+
+        wl_profile = SandboxConfig(command=["true"])
+        wl_profile.network.share_net = True
+        wl_profile.network.network_mode = "filter"
+        wl_profile.network.ip_mode = "whitelist"
+        wl_profile.network.hostname_mode = "whitelist"
+        Profile(profiles_dir / "wl-base.json").save(wl_profile)
+
+        monkeypatch.setattr("bui.core.profiles.BUI_PROFILES_DIR", profiles_dir)
+
+        comp = create_compartment(
+            "saved-replace",
+            policy="bl-base",
+            network=NetworkOverrides(
+                replace_hosts=True,
+                replace_cidrs=True,
+                extra_hosts=["blocked.example"],
+                extra_cidrs=["10.0.0.0/8", "fc00::/7"],
+            ),
+            base_dir=comp_root,
+        )
+        assert comp.network.extra_hosts_mode == "blacklist"
+        assert comp.network.extra_cidrs_mode == "blacklist"
+
+        # 1. Under original blacklist base -> DROP rules + DNS block
+        cfg_bl, _ = Profile(profiles_dir / "bl-base.json").load(["true"])
+        apply_compartment_to_config(cfg_bl, comp, base_dir=comp_root)
+        script = generate_init_script(cfg_bl.network_filter, "/sbin/iptables", "/sbin/ip6tables", False)
+        assert "-d 10.0.0.0/8 -j DROP" in script
+        assert "-d fc00::/7 -j DROP" in script
+        proxy = DnsProxy(
+            upstream_dns="1.1.1.1",
+            mode=cfg_bl.network.hostname_mode,
+            hosts=cfg_bl.network.hostname_hosts,
+        )
+        assert proxy._should_block_locked("blocked.example") is True
+
+        # 2. Switch ONLY policy to whitelist, save, reload -> MUST fail closed
+        comp.policy = "wl-base"
+        save_compartment(comp, base_dir=comp_root)
+        reloaded = load_compartment("saved-replace", base_dir=comp_root)
+        assert reloaded.network.extra_hosts_mode == "blacklist"
+        assert reloaded.network.extra_cidrs_mode == "blacklist"
+        cfg_wl, _ = Profile(profiles_dir / "wl-base.json").load(["true"])
+        with pytest.raises(CompartmentValidationError, match="hostname_mode explicitly"):
+            apply_compartment_to_config(cfg_wl, reloaded, base_dir=comp_root)
+        reloaded_ip_only = load_compartment("saved-replace", base_dir=comp_root)
+        reloaded_ip_only.network.extra_hosts = []
+        with pytest.raises(CompartmentValidationError, match="ip_mode explicitly"):
+            apply_compartment_to_config(cfg_wl, reloaded_ip_only, base_dir=comp_root)
+
+        # Also verify legacy untagged replacement JSON fails closed on policy switch + save
+        legacy_dir = comp_root / "legacy-rep"
+        legacy_dir.mkdir(parents=True, mode=0o700)
+        (legacy_dir / "home").mkdir(mode=0o700)
+        (legacy_dir / "compartment.json").write_text(
+            json.dumps({
+                "name": "legacy-rep",
+                "policy": "bl-base",
+                "color": "blue",
+                "disposable": False,
+                "bound_dirs": [],
+                "env_vars": {},
+                "network": {
+                    "share_net": None,
+                    "network_mode": None,
+                    "hostname_mode": None,
+                    "replace_hosts": True,
+                    "extra_hosts": ["blocked.example"],
+                    "ip_mode": None,
+                    "replace_cidrs": True,
+                    "extra_cidrs": ["10.0.0.0/8", "fc00::/7"],
+                    "allow_loopback": None,
+                    "expose_ports": [],
+                    "host_ports": [],
+                },
+                "dbus_talk": [],
+                "dbus_own": [],
+                "dbus_see": [],
+                "description": "",
+            }),
+            encoding="utf-8",
+        )
+        legacy = load_compartment("legacy-rep", base_dir=comp_root)
+        legacy.policy = "wl-base"
+        save_compartment(legacy, base_dir=comp_root)
+        legacy_after = load_compartment("legacy-rep", base_dir=comp_root)
+        assert legacy_after.network.extra_hosts_mode == "blacklist"
+        assert legacy_after.network.extra_cidrs_mode == "blacklist"
+        with pytest.raises(CompartmentValidationError, match="hostname_mode explicitly"):
+            apply_compartment_to_config(Profile(profiles_dir / "wl-base.json").load(["true"])[0], legacy_after, base_dir=comp_root)
+
+        # 3. Pinning modes explicitly to blacklist preserves both denials under whitelist base
+        pinned = load_compartment("saved-replace", base_dir=comp_root)
+        pinned.network.hostname_mode = "blacklist"
+        pinned.network.ip_mode = "blacklist"
+        cfg_pin, _ = Profile(profiles_dir / "wl-base.json").load(["true"])
+        apply_compartment_to_config(cfg_pin, pinned, base_dir=comp_root)
+        assert cfg_pin.network.hostname_mode == "blacklist"
+        assert cfg_pin.network.ip_mode == "blacklist"
+        script_pin = generate_init_script(cfg_pin.network_filter, "/sbin/iptables", "/sbin/ip6tables", False)
+        assert "-d 10.0.0.0/8 -j DROP" in script_pin
+        assert "-d fc00::/7 -j DROP" in script_pin
+        assert DnsProxy(upstream_dns="1.1.1.1", mode="blacklist", hosts=cfg_pin.network.hostname_hosts)._should_block_locked("blocked.example") is True
+
+        # 4. Explicit whitelist replacement AND empty replacement continue to work
+        explicit_wl = Compartment(
+            name="explicit-wl-rep",
+            policy="wl-base",
+            network=NetworkOverrides(
+                hostname_mode="whitelist",
+                ip_mode="whitelist",
+                replace_hosts=True,
+                replace_cidrs=True,
+                extra_hosts=["allowed.example"],
+                extra_cidrs=["198.51.100.1/32"],
+            ),
+        )
+        cfg_ok, _ = Profile(profiles_dir / "wl-base.json").load(["true"])
+        apply_compartment_to_config(cfg_ok, explicit_wl, base_dir=comp_root)
+        assert cfg_ok.network.hostname_hosts == ["allowed.example"]
+        assert cfg_ok.network.ip_cidrs == ["198.51.100.1/32"]
+
+        empty_rep = Compartment(
+            name="empty-rep",
+            policy="wl-base",
+            network=NetworkOverrides(
+                replace_hosts=True,
+                replace_cidrs=True,
+                extra_hosts=[],
+                extra_cidrs=[],
+            ),
+        )
+        cfg_empty, _ = Profile(profiles_dir / "wl-base.json").load(["true"])
+        cfg_empty.network.hostname_hosts = ["old.example"]
+        cfg_empty.network.ip_cidrs = ["10.0.0.0/8"]
+        apply_compartment_to_config(cfg_empty, empty_rep, base_dir=comp_root)
+        assert cfg_empty.network.hostname_hosts == []
+        assert cfg_empty.network.ip_cidrs == []
+
+
+class TestLoopbackInversionRegression:
+    """Loopback allowance stays independent of broad blacklist/whitelist rules."""
+
+    def test_allow_loopback_independent_of_broad_blacklist_and_whitelist(self, tmp_path):
+        """Regression (#216): allow_loopback=True keeps 0.0.0.0/0 & ::/0 drops; allow_loopback=False drops lo in whitelist."""
+        from bui.core.net.control_server import LiveNetController
+        from bui.core.net.iptables import generate_init_script, is_pure_loopback_cidr
+
+        assert is_pure_loopback_cidr("127.0.0.0/8") is True
+        assert is_pure_loopback_cidr("::1/128") is True
+        assert is_pure_loopback_cidr("0.0.0.0/0") is False
+        assert is_pure_loopback_cidr("::/0") is False
+        assert is_pure_loopback_cidr("126.0.0.0/7") is False
+
+        # Case A: Broad dual-stack blacklist + allow_loopback=True
+        cfg_bl = SandboxConfig(command=["true"])
+        cfg_bl.network.share_net = True
+        cfg_bl.network.network_mode = "filter"
+        cfg_bl.network.ip_mode = "blacklist"
+        cfg_bl.network.ip_cidrs = ["0.0.0.0/0", "::/0"]
+        comp_allow = Compartment(
+            name="allow-lo-broad",
+            policy="custom",
+            network=NetworkOverrides(allow_loopback=True),
+        )
+        apply_compartment_to_config(cfg_bl, comp_allow, base_dir=tmp_path)
+        assert "0.0.0.0/0" in cfg_bl.network.ip_cidrs
+        assert "::/0" in cfg_bl.network.ip_cidrs
+        assert cfg_bl.network.allow_loopback is True
+
+        script_bl = generate_init_script(cfg_bl.network_filter, "/sbin/iptables", "/sbin/ip6tables", False)
+        assert script_bl.index("iptables -A OUTPUT -o lo -j ACCEPT") < script_bl.index("iptables -A OUTPUT -d 0.0.0.0/0 -j DROP")
+        assert script_bl.index("ip6tables -A OUTPUT -o lo -j ACCEPT") < script_bl.index("ip6tables -A OUTPUT -d ::/0 -j DROP")
+
+        ctrl_bl = LiveNetController(
+            iptables_path="/sbin/iptables",
+            ip6tables_path="/sbin/ip6tables",
+            initial_state={
+                "ip_mode": "blacklist",
+                "ip_cidrs": ["0.0.0.0/0", "::/0"],
+                "allow_loopback": True,
+            },
+            dry_run=True,
+        )
+        v4_live = ctrl_bl._build_family_rules(ipv6=False)
+        v6_live = ctrl_bl._build_family_rules(ipv6=True)
+        assert v4_live.index(["-A", "OUTPUT", "-o", "lo", "-j", "ACCEPT"]) < v4_live.index(["-A", "OUTPUT", "-d", "0.0.0.0/0", "-j", "DROP"])
+        assert v6_live.index(["-A", "OUTPUT", "-o", "lo", "-j", "ACCEPT"]) < v6_live.index(["-A", "OUTPUT", "-d", "::/0", "-j", "DROP"])
+
+        # Case B: IP whitelist + allow_loopback=False
+        cfg_wl = SandboxConfig(command=["true"])
+        cfg_wl.network.share_net = True
+        cfg_wl.network.network_mode = "filter"
+        cfg_wl.network.ip_mode = "whitelist"
+        cfg_wl.network.ip_cidrs = ["198.51.100.1/32", "2001:db8::1/128"]
+        comp_deny = Compartment(
+            name="deny-lo-wl",
+            policy="custom",
+            network=NetworkOverrides(allow_loopback=False),
+        )
+        apply_compartment_to_config(cfg_wl, comp_deny, base_dir=tmp_path)
+        script_wl = generate_init_script(cfg_wl.network_filter, "/sbin/iptables", "/sbin/ip6tables", False)
+        assert "iptables -A OUTPUT -o lo -j ACCEPT" not in script_wl
+        assert "ip6tables -A OUTPUT -o lo -j ACCEPT" not in script_wl
+        assert "iptables -A OUTPUT -d 127.0.0.0/8 -j DROP" in script_wl
+        assert "ip6tables -A OUTPUT -d ::1/128 -j DROP" in script_wl
+        assert "iptables -A OUTPUT -d 198.51.100.1/32 -j ACCEPT" in script_wl
+        assert "ip6tables -A OUTPUT -d 2001:db8::1/128 -j ACCEPT" in script_wl
+
+        ctrl_wl = LiveNetController(
+            iptables_path="/sbin/iptables",
+            ip6tables_path="/sbin/ip6tables",
+            initial_state={
+                "ip_mode": "whitelist",
+                "ip_cidrs": ["198.51.100.1/32", "2001:db8::1/128"],
+                "allow_loopback": False,
+            },
+            dry_run=True,
+        )
+        v4_wl = ctrl_wl._build_family_rules(ipv6=False)
+        v6_wl = ctrl_wl._build_family_rules(ipv6=True)
+        assert ["-A", "OUTPUT", "-o", "lo", "-j", "ACCEPT"] not in v4_wl
+        assert ["-A", "OUTPUT", "-o", "lo", "-j", "ACCEPT"] not in v6_wl
+        assert ["-A", "OUTPUT", "-d", "127.0.0.0/8", "-j", "DROP"] in v4_wl
+        assert ["-A", "OUTPUT", "-d", "::1/128", "-j", "DROP"] in v6_wl
+        assert ["-A", "OUTPUT", "-d", "198.51.100.1/32", "-j", "ACCEPT"] in v4_wl
+        assert ["-A", "OUTPUT", "-d", "2001:db8::1/128", "-j", "ACCEPT"] in v6_wl

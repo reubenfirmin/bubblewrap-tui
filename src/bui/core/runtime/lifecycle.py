@@ -13,6 +13,9 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from bui.core.primitives.proc import (
+    signal_verified_pid as _primitives_signal_verified_pid,
+)
 from bui.core.runtime.inspector import (
     _resolve_freeze_cgroup,
     _resolve_instance_cgroup,
@@ -27,11 +30,11 @@ from bui.core.runtime.registry import (
 )
 
 
-class RuntimeControlError(Exception):
+from bui.core.model.errors import BuiError
+
+
+class RuntimeControlError(BuiError):
     """Raised when inspecting or controlling a running sandbox fails."""
-
-
-_REAL_OS_KILL = os.kill
 
 
 def signal_verified_pid(
@@ -42,54 +45,16 @@ def signal_verified_pid(
     proc_root: Path = Path("/proc"),
     extra_check: Callable[[], bool] | None = None,
 ) -> bool:
-    """Signal ``pid`` only after verifying ``starttime`` (using ``pidfd`` on real ``/proc``) (#259).
-
-    Returns ``True`` if the signal was delivered, ``False`` if the PID identity
-    disappeared/changed or failed ``extra_check`` (never signaling a reused PID).
-    Re-raises ``ProcessLookupError`` / ``PermissionError`` from the kernel.
-    """
-    if pid <= 0 or expected_starttime is None:
-        return False
-    actual = read_pid_starttime(pid, proc_root=proc_root)
-    if actual is None or actual != expected_starttime:
-        return False
-    if extra_check is not None and not extra_check():
-        return False
-
-    pidfd_open = getattr(os, "pidfd_open", None)
-    pidfd_send = getattr(signal, "pidfd_send_signal", None)
-    if (
-        proc_root == Path("/proc")
-        and os.kill is _REAL_OS_KILL
-        and callable(pidfd_open)
-        and callable(pidfd_send)
-    ):
-        pfd: int | None = None
-        try:
-            pfd = int(pidfd_open(pid, 0))
-            if read_pid_starttime(pid, proc_root=proc_root) != expected_starttime:
-                return False
-            if extra_check is not None and not extra_check():
-                return False
-            pidfd_send(pfd, sig)
-            return True
-        except (ProcessLookupError, PermissionError):
-            raise
-        except OSError as e:
-            if e.errno == errno.ESRCH:
-                raise ProcessLookupError(e.errno, e.strerror) from e
-            if e.errno == errno.EPERM:
-                raise PermissionError(e.errno, e.strerror) from e
-            return False
-        finally:
-            if pfd is not None:
-                try:
-                    os.close(pfd)
-                except OSError:
-                    pass
-
-    os.kill(pid, sig)
-    return True
+    """Signal ``pid`` only after verifying ``starttime`` (using ``pidfd`` on real ``/proc``) (#259)."""
+    return _primitives_signal_verified_pid(
+        pid,
+        expected_starttime,
+        sig,
+        proc_root=proc_root,
+        extra_check=extra_check,
+        read_starttime_fn=read_pid_starttime,
+        kill_fn=os.kill,
+    )
 
 
 def _is_tracked_pid_alive(

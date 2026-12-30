@@ -8,6 +8,7 @@ with zero TUI dependency overhead.
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 import hashlib
 import os
 import re
@@ -24,24 +25,29 @@ from bui.core.compartments import (
     load_compartment,
     prepare_launch_secrets_payload,
 )
-from bui.core.default_profiles import (
-    ensure_profiles_initialized,
-    get_builtin_profile_data,
-)
-from bui.core.detection import bind_command_executable
+from bui.core.default_profiles import ensure_profiles_initialized
+from bui.core.executable_bind import bind_command_executable
 from bui.core.git_protect import GitProtectionError, apply_git_protection
 from bui.core.host_path import apply_host_path_binds
-from bui.core.model import BoundDirectory
+from bui.core.model import BoundDirectory, BuiError
 from bui.core.net import check_pasta, get_install_instructions
+from bui.core.net.filtering import FilteringRequirementError
+from bui.core.primitives.path_policy import (
+    AUTO_CWD_BLOCKED_EXACT_SYSTEM_DIRS as _UNSAFE_EXACT_SYSTEM_DIRS,
+    AUTO_CWD_BLOCKED_HOME_EXACT as _UNSAFE_HOME_EXACT_PATHS,
+    SENSITIVE_HOME_SUBDIRS as _SENSITIVE_HOME_SUBDIRS,
+    SENSITIVE_SYSTEM_SUBTREES as _UNSAFE_SYSTEM_SUBTREES,
+    canonical_posix_path,
+    is_within_path as _is_same_or_descendant,
+)
 from bui.core.profiles import (
     BUI_PROFILES_DIR,
     LegacyPolicyMigrationError,
     Profile,
     ProfileError,
+    ProfileNotFoundError,
     ProfileValidationError,
-    deserialize,
-    repair_managed_profile_permissions,
-    resolve_legacy_policy_path,
+    resolve_policy,
     validate_config,
 )
 
@@ -50,93 +56,105 @@ if TYPE_CHECKING:
     from bui.core.virtual_files import VirtualFileManager
 
 
+class LaunchError(BuiError):
+    """Raised when sandbox launch configuration or setup fails (#273)."""
+
+
+class PastaRequirementError(FilteringRequirementError):
+    """Raised when a policy requires pasta networking but pasta is unavailable (#273)."""
+
+
+@dataclass(frozen=True)
+class LaunchOverrides:
+    """Shared CLI launch overrides and process options for ephemeral & editor launches (#293)."""
+
+    bind_cwd: bool | None = None
+    bind_paths: tuple[Path, ...] = ()
+    bind_rw_paths: tuple[Path, ...] = ()
+    bind_env: tuple[str, ...] = ()
+    detach: bool = False
+    use_pty: bool = True
+    quiet: bool = False
+    compact_header: bool | None = None
+
+
+def apply_ephemeral_launch_overrides(
+    config: SandboxConfig,
+    overrides: LaunchOverrides,
+    *,
+    cwd: Path | None = None,
+) -> None:
+    """Apply accepted CLI bind/env/CWD overrides to an ephemeral ``SandboxConfig`` (#293)."""
+
+    def _has_exact_bind(path: Path, *, readonly: bool) -> bool:
+        target = _resolve_best_effort(path)
+        return any(
+            bd.dest is None
+            and not bd.empty_tmpfs
+            and bd.readonly == readonly
+            and _resolve_best_effort(bd.path) == target
+            for bd in config.bound_dirs
+        )
+
+    for path in overrides.bind_paths:
+        if not _has_exact_bind(path, readonly=True):
+            config.bound_dirs.append(BoundDirectory(path=path, readonly=True))
+
+    for path in overrides.bind_rw_paths:
+        if not _has_exact_bind(path, readonly=False):
+            config.bound_dirs.append(BoundDirectory(path=path, readonly=False))
+
+    if overrides.bind_cwd is True:
+        eff_cwd = cwd if cwd is not None else Path(os.getcwd())
+        if not _has_exact_bind(eff_cwd, readonly=False):
+            config.bound_dirs.append(BoundDirectory(path=eff_cwd, readonly=False))
+        config.process.bind_cwd = True
+    elif overrides.bind_cwd is False:
+        config.process.bind_cwd = False
+
+    for env_spec in overrides.bind_env:
+        if "=" in env_spec:
+            var, value = env_spec.split("=", 1)
+            config.environment.custom_env_vars[var] = value
+            config.environment.keep_env_vars.add(var)
+            config.environment.unset_env_vars.discard(var)
+
+
 def load_profile(profile_name: str, command: list[str]) -> SandboxConfig:
     """Load a profile from the profiles directory or explicit path.
 
     On a fresh install (when ``BUI_PROFILES_DIR`` does not exist yet), starter
     profiles are seeded once before resolving bare profile names.
+
+    Raises typed :class:`ProfileError` subclasses (or :class:`ProfileError`
+    wrapping unexpected ``OSError``) instead of calling ``sys.exit()`` (#273).
     """
-    is_bare_name = "/" not in profile_name and "\\" not in profile_name
-    managed_dir_for_repair = BUI_PROFILES_DIR
-    if is_bare_name:
-        try:
-            ensure_profiles_initialized(BUI_PROFILES_DIR)
-        except LegacyPolicyMigrationError as e:
-            print_error_box("Policy directory migration failed", str(e))
-            sys.exit(1)
-        bare_stem = profile_name[:-5] if profile_name.endswith(".json") else profile_name
-        path = BUI_PROFILES_DIR / f"{bare_stem}.json"
-    else:
-        bare_stem = ""
-        path = Path(profile_name).expanduser().resolve()
-
-    if not path.exists() and is_bare_name:
-        legacy_path = resolve_legacy_policy_path(BUI_PROFILES_DIR, bare_stem)
-        if legacy_path is not None:
-            path = legacy_path
-            managed_dir_for_repair = legacy_path.parent
-
-    if not path.exists():
-        if is_bare_name and not (BUI_PROFILES_DIR / ".defaults" / f"{bare_stem}.json").exists():
-            builtin_data = get_builtin_profile_data(bare_stem)
-            if builtin_data is not None:
-                from bui.core.model import SandboxConfig
-
-                try:
-                    config = deserialize(SandboxConfig, builtin_data, command=command)
-                    warnings = validate_config(config, profile_name=bare_stem)
-                    if warnings:
-                        print_notice_box("Policy warning", *warnings)
-                    return config
-                except ProfileValidationError as e:
-                    print(f"Policy validation error: {e}", file=sys.stderr)
-                    sys.exit(1)
-        print(f"Error: Policy not found: {path}", file=sys.stderr)
-        sys.exit(1)
-
-    repair_errors: list[str] = []
-    if is_bare_name and path.parent == managed_dir_for_repair and os.path.lexists(path):
-        repaired, repair_errors = repair_managed_profile_permissions(
-            path,
-            managed_profiles_dir=managed_dir_for_repair,
-        )
-        if repaired:
-            print_notice_box("Policy permissions repaired", *repaired)
-        if repair_errors:
-            print_notice_box("Policy permission repair failed", *repair_errors)
-
     try:
-        profile = Profile(path)
-        config, warnings = profile.load(command)
-        if repair_errors:
-            warnings = [w for w in warnings if "overly permissive mode" not in w]
-        if warnings:
-            print_notice_box("Policy warning", *warnings)
-        return config
-    except ProfileValidationError as e:
-        print(f"Policy validation error: {e}", file=sys.stderr)
-        sys.exit(1)
-    except ProfileError as e:
-        print(f"Policy error: {e}", file=sys.stderr)
-        sys.exit(1)
+        resolved = resolve_policy(
+            profile_name,
+            command=command,
+            profiles_dir=BUI_PROFILES_DIR,
+            initialize=True,
+            repair_permissions=True,
+            validate=True,
+        )
     except OSError as e:
-        print(f"Error loading policy: {e}", file=sys.stderr)
-        sys.exit(1)
+        raise ProfileError(f"Error loading policy: {e}") from e
+
+    if resolved.repaired_notices:
+        print_notice_box("Policy permissions repaired", *resolved.repaired_notices)
+    if resolved.repair_errors:
+        print_notice_box("Policy permission repair failed", *resolved.repair_errors)
+    if resolved.warnings:
+        print_notice_box("Policy warning", *resolved.warnings)
+    return resolved.config
 
 
 def setup_virtual_files(config: SandboxConfig) -> VirtualFileManager:
-    """Set up virtual files for the sandbox (failing closed on seccomp error)."""
-    from bui.core.seccomp_filter import SeccompError
+    """Set up virtual files for the sandbox (failing closed via ``SeccompError``)."""
     from bui.core.virtual_files import create_virtual_files
 
-    try:
-        return create_virtual_files(config)
-    except SeccompError as e:
-        print_error_box(
-            "Seccomp syscall filtering unavailable",
-            str(e),
-        )
-        sys.exit(1)
+    return create_virtual_files(config)
 
 
 def _convert_unbacked_overlays_ephemeral(config: SandboxConfig) -> None:
@@ -155,23 +173,22 @@ def _convert_unbacked_overlays_ephemeral(config: SandboxConfig) -> None:
 
 
 def validate_network_filter(config: SandboxConfig) -> bool:
-    """Validate network filtering requirements."""
+    """Validate network filtering requirements without printing or exiting (#273)."""
     if not config.network.share_net:
         return True
     nf = config.network_filter
     if not nf.requires_pasta():
         return True
 
-    if not check_pasta():
-        print_error_box(
-            "Network filtering requires pasta",
-            f"Install with: {get_install_instructions()}",
-            "",
-            "Or disable network filtering in the policy.",
-        )
-        return False
+    return bool(check_pasta())
 
-    return True
+
+def _require_network_filter(config: SandboxConfig) -> None:
+    """Raise :class:`PastaRequirementError` if ``config`` requires missing ``pasta``."""
+    if not validate_network_filter(config):
+        raise PastaRequirementError(
+            f"Network filtering requires pasta. Install with: {get_install_instructions()}"
+        )
 
 
 def _build_bwrap_command(config: SandboxConfig, file_map: dict[str, str] | None) -> list[str]:
@@ -195,20 +212,11 @@ def _bind_command_if_host_binary(config: SandboxConfig) -> None:
     bind_command_executable(config, allow_opt_bundle=allow_opt_bundle)
 
 
-def _apply_git_protection_or_exit(config: SandboxConfig) -> None:
-    """Apply ``.git`` read-only protection, exiting cleanly on fail-closed errors."""
+def _apply_git_protection(config: SandboxConfig) -> None:
+    """Apply ``.git`` read-only protection, propagating ``GitProtectionError`` (#273)."""
     if not config.process.protect_git:
         return
-    try:
-        apply_git_protection(config)
-    except GitProtectionError as e:
-        print_error_box(
-            "Git protection failed (fail-closed)",
-            str(e),
-            "",
-            "Fix the repository layout or disable protect_git in the policy if trusted.",
-        )
-        sys.exit(1)
+    apply_git_protection(config)
 
 
 def prepare_ephemeral_config(config: SandboxConfig) -> list[Path]:
@@ -218,15 +226,11 @@ def prepare_ephemeral_config(config: SandboxConfig) -> list[Path]:
     binds, and unbacked-overlay conversion so interactive TUI launches enforce
     the exact same invariants as ``run_profile_command()``.
     """
-    try:
-        warnings = validate_config(config)
-    except ProfileValidationError as e:
-        print(f"Policy validation error: {e}", file=sys.stderr)
-        sys.exit(1)
+    warnings = validate_config(config)
     for warning in warnings:
         print(f"Warning: {warning}", file=sys.stderr)
 
-    _apply_git_protection_or_exit(config)
+    _apply_git_protection(config)
 
     if config.process.bind_host_path:
         apply_host_path_binds(config)
@@ -237,10 +241,94 @@ def prepare_ephemeral_config(config: SandboxConfig) -> list[Path]:
     ]
 
 
+def execute_ephemeral_config(
+    config: SandboxConfig,
+    *,
+    detach: bool = False,
+    use_pty: bool = True,
+    quiet: bool = False,
+    compact_header: bool | None = None,
+    bind_host_command: bool = False,
+    execute_fn: Callable | None = None,
+    validate_net_fn: Callable[[SandboxConfig], bool] | None = None,
+    setup_vfiles_fn: Callable[[SandboxConfig], VirtualFileManager] | None = None,
+    build_cmd_fn: Callable | None = None,
+    pass_positional_args: bool = False,
+) -> int:
+    """Prepare and execute an ephemeral ``SandboxConfig``, returning its exit code (#273, #293).
+
+    Shared by both ``run_profile_command()`` and the interactive ``BubblewrapTUI``
+    launch path so process options (``detach``, ``use_pty``, ``quiet``,
+    ``compact_header``) and virtual-file cleanup behave identically.
+    """
+    overlay_dirs = prepare_ephemeral_config(config)
+    if bind_host_command:
+        _bind_command_if_host_binary(config)
+
+    net_validator = validate_net_fn if validate_net_fn is not None else validate_network_filter
+    if not net_validator(config):
+        raise PastaRequirementError(
+            f"Network filtering requires pasta. Install with: {get_install_instructions()}"
+        )
+
+    vfiles_setup = setup_vfiles_fn if setup_vfiles_fn is not None else setup_virtual_files
+    vfiles = vfiles_setup(config)
+    cleaned = False
+    try:
+        file_map = vfiles.get_file_map()
+
+        exec_kwargs: dict[str, bool] = {}
+        if detach:
+            exec_kwargs["detach"] = True
+        if not use_pty:
+            exec_kwargs["use_pty"] = False
+        if quiet:
+            exec_kwargs["quiet"] = True
+        if compact_header is not None:
+            exec_kwargs["compact_header"] = bool(compact_header)
+
+        runner = execute_fn if execute_fn is not None else execute_sandbox
+        cmd_builder = build_cmd_fn if build_cmd_fn is not None else _build_bwrap_command
+        if pass_positional_args:
+            rc = runner(
+                config,
+                file_map if file_map else None,
+                cmd_builder,
+                None,
+                overlay_dirs,
+                **exec_kwargs,
+            )
+        else:
+            rc = runner(
+                config,
+                file_map if file_map else None,
+                cmd_builder,
+                sandbox_name=None,
+                overlay_dirs=overlay_dirs,
+                **exec_kwargs,
+            )
+        is_int_rc = isinstance(rc, int) and not isinstance(rc, bool)
+        exit_code = rc if is_int_rc else 0
+        if not (detach and exit_code == 0):
+            vfiles.cleanup()
+            cleaned = True
+        return rc if is_int_rc else None
+    except SystemExit as e:
+        if not cleaned and not (detach and e.code in (None, 0)):
+            vfiles.cleanup()
+            cleaned = True
+        raise
+    except BaseException:
+        if not cleaned:
+            vfiles.cleanup()
+            cleaned = True
+        raise
+
+
 def run_profile_command(
     profile_path: str,
     command: list[str],
-    bind_cwd: bool = False,
+    bind_cwd: bool | None = False,
     bind_paths: list[Path] | None = None,
     bind_rw_paths: list[Path] | None = None,
     bind_env: list[str] | None = None,
@@ -248,110 +336,37 @@ def run_profile_command(
     detach: bool = False,
     use_pty: bool = True,
     quiet: bool = False,
+    compact_header: bool | None = None,
     execute_fn: Callable | None = None,
-) -> None:
-    """Load a profile, apply CLI overrides, and execute an ephemeral sandboxed command."""
+) -> int:
+    """Load a profile, apply CLI overrides, execute an ephemeral command, and return its exit code.
+
+    Propagates typed :class:`BuiError` subclasses on setup/execution failures
+    instead of printing or calling ``sys.exit()`` (#273).
+    """
     config = load_profile(profile_path, command)
-
-    for path in bind_paths or []:
-        config.bound_dirs.append(BoundDirectory(path=path, readonly=True))
-
-    for path in bind_rw_paths or []:
-        config.bound_dirs.append(BoundDirectory(path=path, readonly=False))
-
-    if bind_cwd:
-        cwd = Path(os.getcwd())
-        config.bound_dirs.append(BoundDirectory(path=cwd, readonly=False))
-
-    _apply_git_protection_or_exit(config)
-
-    if config.process.bind_host_path:
-        apply_host_path_binds(config)
-
-    _bind_command_if_host_binary(config)
-
-    for env_spec in bind_env or []:
-        if "=" in env_spec:
-            var, value = env_spec.split("=", 1)
-            config.environment.custom_env_vars[var] = value
-
-    _convert_unbacked_overlays_ephemeral(config)
-    overlay_dirs: list[Path] = [
-        Path(ov.write_dir) for ov in config.overlays if ov.mode == "persistent" and ov.write_dir
-    ]
-
-    if not validate_network_filter(config):
-        sys.exit(1)
-
-    vfiles = setup_virtual_files(config)
-    file_map = vfiles.get_file_map()
-
-    exec_kwargs: dict[str, bool] = {}
-    if detach:
-        exec_kwargs["detach"] = True
-    if not use_pty:
-        exec_kwargs["use_pty"] = False
-    if quiet:
-        exec_kwargs["quiet"] = True
-    runner = execute_fn if execute_fn is not None else execute_sandbox
-    runner(
-        config,
-        file_map if file_map else None,
-        _build_bwrap_command,
-        None,
-        overlay_dirs,
-        **exec_kwargs,
+    overrides = LaunchOverrides(
+        bind_cwd=bind_cwd,
+        bind_paths=tuple(bind_paths or ()),
+        bind_rw_paths=tuple(bind_rw_paths or ()),
+        bind_env=tuple(bind_env or ()),
+        detach=detach,
+        use_pty=use_pty,
+        quiet=quiet,
+        compact_header=compact_header,
     )
-
-
-_UNSAFE_EXACT_SYSTEM_DIRS: tuple[Path, ...] = (
-    Path("/"),
-    Path("/tmp"),
-    Path("/var"),
-    Path("/var/tmp"),
-    Path("/usr"),
-    Path("/opt"),
-    Path("/home"),
-    Path("/mnt"),
-    Path("/media"),
-    Path("/srv"),
-)
-
-_UNSAFE_SYSTEM_SUBTREES: tuple[Path, ...] = (
-    Path("/etc"),
-    Path("/proc"),
-    Path("/dev"),
-    Path("/sys"),
-    Path("/root"),
-    Path("/boot"),
-    Path("/run"),
-)
-
-_UNSAFE_HOME_EXACT_SUBDIRS: tuple[tuple[str, ...], ...] = (
-    (),
-    (".local",),
-    (".local", "share"),
-    (".local", "state"),
-    (".cache",),
-)
-
-_UNSAFE_HOME_SUBTREES: tuple[tuple[str, ...], ...] = (
-    (".ssh",),
-    (".gnupg",),
-    (".aws",),
-    (".kube",),
-    (".docker",),
-    (".config",),
-    (".password-store",),
-    (".pki",),
-    (".local", "state", "bui"),
-    (".local", "share", "keyrings"),
-)
-
-
-def _is_same_or_descendant(path: Path, ancestor: Path) -> bool:
-    """Return True if ``path`` equals ``ancestor`` or is nested under it."""
-    return path == ancestor or ancestor in path.parents
+    apply_ephemeral_launch_overrides(config, overrides)
+    rc = execute_ephemeral_config(
+        config,
+        detach=detach,
+        use_pty=use_pty,
+        quiet=quiet,
+        compact_header=compact_header,
+        bind_host_command=True,
+        execute_fn=execute_fn,
+        pass_positional_args=True,
+    )
+    return rc if isinstance(rc, int) and not isinstance(rc, bool) else 0
 
 
 def _dynamic_unsafe_xdg_roots() -> list[Path]:
@@ -409,13 +424,12 @@ def _is_unsafe_auto_cwd(cwd: Path) -> bool:
     if home_resolved is not None:
         if resolved == home_resolved:
             return True
-        for parts in _UNSAFE_HOME_EXACT_SUBDIRS:
-            target = home_resolved.joinpath(*parts) if parts else home_resolved
+        for sub in _UNSAFE_HOME_EXACT_PATHS:
+            target = home_resolved if sub == Path(".") else (home_resolved / sub)
             if resolved == target:
                 return True
-        for parts in _UNSAFE_HOME_SUBTREES:
-            target = home_resolved.joinpath(*parts)
-            if _is_same_or_descendant(resolved, target):
+        for sub in _SENSITIVE_HOME_SUBDIRS:
+            if _is_same_or_descendant(resolved, home_resolved / sub):
                 return True
         # Block ~/bin, entire ~/.local subtree, and any top-level hidden dotdir ($HOME/.*)
         if _is_same_or_descendant(resolved, home_resolved / "bin"):
@@ -434,7 +448,7 @@ def _is_unsafe_auto_cwd(cwd: Path) -> bool:
 
 def _normalize_lexical(path: Path) -> Path:
     """Normalize a path lexically without resolving symlinks."""
-    return Path(os.path.normpath(os.path.abspath(str(path))))
+    return canonical_posix_path(path, abspath=True)
 
 
 def _resolve_best_effort(path: Path) -> Path:
@@ -538,14 +552,17 @@ def run_compartment_command(
     no_secrets: bool = False,
     secret_names: list[str] | None = None,
     compact_header: bool | None = None,
-) -> None:
-    """Load a compartment and its base policy, apply overrides, and execute.
+) -> int:
+    """Load a compartment and its base policy, apply overrides, execute, and return its exit code.
 
     ``bind_cwd`` semantics for compartments:
     - ``True`` (explicit ``--bind-cwd``): always bind CWD read-write.
     - ``False`` (explicit ``--no-bind-cwd``): never bind CWD.
     - ``None`` (default): bind CWD read-write unless the profile disables
       ``process.bind_cwd`` or CWD is ``$HOME`` or ``/`` (safety guard).
+
+    Propagates typed :class:`BuiError` subclasses on setup/execution failures
+    instead of printing or calling ``sys.exit()`` (#273).
     """
     from bui.core.compartments.storage import load_and_lock_compartment_for_launch
 
@@ -559,14 +576,10 @@ def run_compartment_command(
             fn()
 
     try:
-        try:
-            compartment, release_lock_fn = load_and_lock_compartment_for_launch(
-                compartment_name,
-                base_dir=base_dir,
-            )
-        except CompartmentError as e:
-            print(f"Error: {e}", file=sys.stderr)
-            sys.exit(1)
+        compartment, release_lock_fn = load_and_lock_compartment_for_launch(
+            compartment_name,
+            base_dir=base_dir,
+        )
 
         policy = profile_override or compartment.policy
         config = load_profile(policy, command)
@@ -613,7 +626,7 @@ def run_compartment_command(
                 config.process.chdir = str(cwd)
 
         # Apply read-only protections AFTER RW mounts so they layer strictly RO.
-        _apply_git_protection_or_exit(config)
+        _apply_git_protection(config)
 
         if config.process.bind_host_path:
             apply_host_path_binds(config)
@@ -663,19 +676,16 @@ def run_compartment_command(
                 overlay.work_dir = str(overlay_work_dir)
                 overlay_dirs.append(write_dir)
 
-        # Re-validate the final merged config after compartment and CLI overrides (#203)
-        try:
-            validate_config(config, profile_name=compartment.name)
-        except ProfileValidationError as e:
-            print(f"Policy validation error: {e}", file=sys.stderr)
-            sys.exit(1)
+        # Re-validate the final merged config after compartment and CLI overrides (#203, #321)
+        validation_warnings = validate_config(config, profile_name=compartment.name)
+        if validation_warnings and not quiet:
+            for warning in validation_warnings:
+                print(f"Warning: {warning}", file=sys.stderr)
 
-        if not validate_network_filter(config):
-            sys.exit(1)
+        _require_network_filter(config)
 
         if no_secrets and secret_names:
-            print("Error: --no-secrets and --secret cannot be combined.", file=sys.stderr)
-            sys.exit(1)
+            raise LaunchError("--no-secrets and --secret cannot be combined.")
 
         secrets_payload: str | None = None
         secret_keys: list[str] | None = None
@@ -686,15 +696,11 @@ def run_compartment_command(
             secrets_payload = None
             secret_keys = None
         elif secret_names:
-            try:
-                secrets_payload, secret_keys = prepare_launch_secrets_payload(
-                    compartment.name,
-                    keys=secret_names,
-                    base_dir=base_dir,
-                )
-            except CompartmentError as e:
-                print(f"Error: {e}", file=sys.stderr)
-                sys.exit(1)
+            secrets_payload, secret_keys = prepare_launch_secrets_payload(
+                compartment.name,
+                keys=secret_names,
+                base_dir=base_dir,
+            )
         elif delivery_mode == "explicit":
             # Policy requires explicit --secret KEY selection; do not unlock keyring.
             stored_keys = list_compartment_secret_keys(compartment.name, base_dir=base_dir)
@@ -707,43 +713,57 @@ def run_compartment_command(
             secrets_payload = None
             secret_keys = None
         else:
-            try:
-                secrets_payload, loaded_keys = prepare_launch_secrets_payload(
-                    compartment.name,
-                    keys=None,
-                    base_dir=base_dir,
-                )
-            except CompartmentError as e:
-                print(f"Error: {e}", file=sys.stderr)
-                sys.exit(1)
+            secrets_payload, loaded_keys = prepare_launch_secrets_payload(
+                compartment.name,
+                keys=None,
+                base_dir=base_dir,
+            )
             secret_keys = loaded_keys or None
 
         vfiles = setup_virtual_files(config)
-        file_map = vfiles.get_file_map()
+        cleaned = False
+        try:
+            file_map = vfiles.get_file_map()
 
-        effective_compact_header = (
-            compartment.compact_header if compact_header is None else bool(compact_header)
-        )
-        exec_extra: dict[str, Any] = {}
-        if effective_compact_header:
-            exec_extra["compact_header"] = True
-        execute_sandbox(
-            config,
-            file_map if file_map else None,
-            _build_bwrap_command,
-            compartment.name,
-            overlay_dirs,
-            detach=detach,
-            use_pty=use_pty,
-            quiet=quiet,
-            secrets_payload=secrets_payload,
-            secret_keys=secret_keys,
-            log_path=compartment.get_log_path(base_dir) if detach else None,
-            compartment_base_dir=base_dir,
-            media_app_id=compartment.media_id,
-            on_registered=_release_lock,
-            **exec_extra,
-        )
+            effective_compact_header = (
+                compartment.compact_header if compact_header is None else bool(compact_header)
+            )
+            exec_extra: dict[str, Any] = {}
+            if effective_compact_header:
+                exec_extra["compact_header"] = True
+            rc = execute_sandbox(
+                config,
+                file_map if file_map else None,
+                _build_bwrap_command,
+                compartment.name,
+                overlay_dirs,
+                detach=detach,
+                use_pty=use_pty,
+                quiet=quiet,
+                secrets_payload=secrets_payload,
+                secret_keys=secret_keys,
+                log_path=compartment.get_log_path(base_dir) if detach else None,
+                compartment_base_dir=base_dir,
+                media_app_id=compartment.media_id,
+                on_registered=_release_lock,
+                acquire_registration_lock=False,
+                **exec_extra,
+            )
+            exit_code = rc if isinstance(rc, int) and not isinstance(rc, bool) else 0
+            if not (detach and exit_code == 0):
+                vfiles.cleanup()
+                cleaned = True
+            return exit_code
+        except SystemExit as e:
+            if not cleaned and not (detach and e.code in (None, 0)):
+                vfiles.cleanup()
+                cleaned = True
+            raise
+        except BaseException:
+            if not cleaned:
+                vfiles.cleanup()
+                cleaned = True
+            raise
     finally:
         _release_lock()
 
@@ -754,190 +774,30 @@ def add_common_launch_args(
     suppress_help: bool = False,
 ) -> None:
     """Register the shared sandbox launch flags on ``bui`` and ``bui-launch`` parsers."""
-    def _h(text: str) -> str:
-        return argparse.SUPPRESS if suppress_help else text
+    from bui.cli.registry import add_common_launch_args as _add_common_launch_args
 
-    parser.add_argument(
-        "--compartment",
-        "-c",
-        metavar="NAME",
-        help=_h("Named compartment to run inside (uses its policy, home, and overrides)"),
-    )
-    parser.add_argument(
-        "--policy",
-        "--profile",
-        dest="profile",
-        metavar="NAME",
-        default=None,
-        help=_h("Policy name or path (default: compartment's policy, or 'untrusted' for ephemeral runs)"),
-    )
-    parser.add_argument(
-        "--bind",
-        "--bind-dir",
-        metavar="PATH",
-        action="append",
-        default=[],
-        help=_h("Bind host path read-only (repeatable)"),
-    )
-    parser.add_argument(
-        "--bind-rw",
-        metavar="PATH",
-        action="append",
-        default=[],
-        help=_h("Bind host path read-write (repeatable)"),
-    )
-    parser.add_argument(
-        "--bind-cwd",
-        action="store_true",
-        default=None,
-        help=_h("Bind current working directory read-write (default for compartments unless disabled by policy)"),
-    )
-    parser.add_argument(
-        "--no-bind-cwd",
-        dest="bind_cwd",
-        action="store_false",
-        help=_h("Do not automatically bind current working directory in a compartment"),
-    )
-    parser.add_argument(
-        "--bind-env",
-        metavar="VAR=VALUE",
-        action="append",
-        default=[],
-        help=_h("Set environment variable inside compartment (repeatable)"),
-    )
-    parser.add_argument(
-        "--no-secrets",
-        action="store_true",
-        help=_h("Do not inject stored compartment secrets into this launch"),
-    )
-    parser.add_argument(
-        "--secret",
-        metavar="KEY",
-        action="append",
-        default=[],
-        help=_h("Inject only the named compartment secret key (repeatable)"),
-    )
-    parser.add_argument(
-        "--compact-header",
-        dest="compact_header",
-        action="store_true",
-        default=None,
-        help=_h("Print a concise compartment reminder instead of full bwrap/pasta commands"),
-    )
-    parser.add_argument(
-        "--verbose-header",
-        dest="compact_header",
-        action="store_false",
-        help=_h("Print the full bwrap/pasta command header (overrides compartment compact_header)"),
-    )
-    parser.add_argument(
-        "--detach",
-        "-d",
-        action="store_true",
-        help=_h("Launch detached in a new session without PTY (for GUI apps and .desktop entries)"),
-    )
-    parser.add_argument(
-        "--no-pty",
-        action="store_true",
-        help=_h("Run in foreground without allocating a PTY"),
-    )
-    parser.add_argument(
-        "--quiet",
-        "-q",
-        action="store_true",
-        help=_h("Suppress execution summary header"),
-    )
+    _add_common_launch_args(parser, suppress_help=suppress_help)
 
 
 def create_parser() -> argparse.ArgumentParser:
-    """Create argument parser for bui-launch."""
-    parser = argparse.ArgumentParser(
-        prog="bui-launch",
-        usage="bui-launch [compartment] [options] -- <command> [args...]",
-        description="Fast headless launcher for bui compartments and policies.",
-        allow_abbrev=False,
-    )
-    parser.add_argument(
-        "target",
-        nargs="?",
-        metavar="COMPARTMENT",
-        help="Compartment name (positional shorthand for --compartment)",
-    )
-    add_common_launch_args(parser)
-    return parser
+    """Create argument parser for ``bui-launch`` (delegated to ``bui.cli.launch_cli``)."""
+    from bui.cli.launch_cli import create_parser as _create_parser
+
+    return _create_parser()
 
 
 def parse_launch_args(raw_argv: list[str]) -> tuple[argparse.Namespace, list[str], str | None]:
-    """Parse ``bui-launch`` arguments, supporting ``bui-launch <compartment> ... -- <cmd>``."""
-    has_sep = "--" in raw_argv
-    if has_sep:
-        sep_idx = raw_argv.index("--")
-        launch_args = raw_argv[:sep_idx]
-        command_args = raw_argv[sep_idx + 1 :]
-    else:
-        launch_args = raw_argv
-        command_args = []
+    """Parse ``bui-launch`` arguments (delegated to ``bui.cli.launch_cli``)."""
+    from bui.cli.launch_cli import parse_launch_args as _parse_launch_args
 
-    parser = create_parser()
-    if has_sep:
-        args = parser.parse_args(launch_args)
-        compartment = args.compartment or args.target
-        command = command_args
-    else:
-        # Without `--`: parse known flags; any remaining positionals form the command
-        args, extra = parser.parse_known_args(launch_args)
-        compartment = args.compartment
-        if args.target is not None:
-            command = [args.target, *extra]
-        else:
-            command = extra
-
-    return args, command, compartment
+    return _parse_launch_args(raw_argv)
 
 
 def main(argv: list[str] | None = None) -> None:
-    """Main entry point for ``bui-launch``."""
-    raw_argv = sys.argv[1:] if argv is None else list(argv)
-    args, command, compartment = parse_launch_args(raw_argv)
+    """Main entry point for ``bui-launch`` (delegated to ``bui.cli.launch_cli``)."""
+    from bui.cli.launch_cli import main as _main
 
-    if not command:
-        create_parser().print_help()
-        sys.exit(0)
-
-    bind_paths = [Path(p).expanduser().resolve() for p in args.bind]
-    bind_rw_paths = [Path(p).expanduser().resolve() for p in args.bind_rw]
-    use_pty = not args.no_pty
-
-    if compartment:
-        run_compartment_command(
-            compartment_name=compartment,
-            command=command,
-            profile_override=args.profile,
-            bind_cwd=args.bind_cwd,
-            bind_paths=bind_paths,
-            bind_rw_paths=bind_rw_paths,
-            bind_env=args.bind_env,
-            detach=args.detach,
-            use_pty=use_pty,
-            quiet=args.quiet,
-            no_secrets=args.no_secrets,
-            secret_names=args.secret,
-        )
-    else:
-        if args.secret:
-            print("Error: --secret requires a compartment.", file=sys.stderr)
-            sys.exit(1)
-        run_profile_command(
-            profile_path=args.profile or "untrusted",
-            command=command,
-            bind_cwd=bool(args.bind_cwd),
-            bind_paths=bind_paths,
-            bind_rw_paths=bind_rw_paths,
-            bind_env=args.bind_env,
-            detach=args.detach,
-            use_pty=use_pty,
-            quiet=args.quiet,
-        )
+    _main(argv)
 
 
 if __name__ == "__main__":

@@ -18,6 +18,7 @@ from bui.core.environment import (
 )
 from bui.tui.ui.ids import css
 from bui.tui.ui.messages import ConfigChanged, EditorStatus
+from bui.tui.ui.responsive import COMPACT_UI_WIDTH
 from bui.tui.ui.widgets import AddEnvDialog, EnvVarItem
 import bui.tui.ui.ids as ids
 
@@ -31,7 +32,7 @@ def env_column_count_for_width(width: int) -> int:
     """Choose responsive column count for the environment variable grid."""
     if width < 72:
         return 1
-    if width < 105:
+    if width < COMPACT_UI_WIDTH:
         return 2
     if width < 150:
         return 3
@@ -82,8 +83,14 @@ class EnvironmentTab(Vertical):
         try:
             btn = self.query_one(css(ids.TOGGLE_CLEAR_BTN), Button)
             grid_scroll = self.query_one(css(ids.ENV_GRID_SCROLL))
+            has_explicit_custom = any(
+                k != "PATH" for k in self._config.environment.custom_env_vars
+            )
             if self._config.environment.clear_env:
-                grid_scroll.add_class("hidden")
+                if has_explicit_custom:
+                    grid_scroll.remove_class("hidden")
+                else:
+                    grid_scroll.add_class("hidden")
                 btn.label = "Restore System Env"
                 btn.variant = "primary"
             else:
@@ -118,11 +125,17 @@ class EnvironmentTab(Vertical):
         all_vars = self._model_env_entries()
         col_buckets = split_env_vars_into_columns(all_vars, num_columns=self._num_columns)
         keep_set = self._config.environment.keep_env_vars
+        custom_set = set(self._config.environment.custom_env_vars.keys())
 
         col_widgets = [
             Vertical(
                 *[
-                    EnvVarItem(name, value, self._toggle_env_var, keep=(name in keep_set))
+                    EnvVarItem(
+                        name,
+                        value,
+                        self._toggle_env_var,
+                        keep=(name in keep_set or name in custom_set),
+                    )
                     for name, value in bucket
                 ],
                 classes="env-column",

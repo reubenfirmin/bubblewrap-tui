@@ -364,7 +364,10 @@ class TestLockedSecretEditsAndIdentity:
             finally:
                 remove_finished.set()
 
-        with patch("bui.core.compartments.secrets._write_secrets_atomic", side_effect=_paused_write):
+        with patch(
+            "bui.core.compartments.secrets.plaintext_backend._write_secrets_atomic",
+            side_effect=_paused_write,
+        ):
             t_add = threading.Thread(target=_writer_add_k2)
             t_rem = threading.Thread(target=_writer_remove_k1)
             t_add.start()
@@ -493,3 +496,77 @@ class TestLockedSecretEditsAndIdentity:
 
             assert "recreated or replaced" in str(app.screen.query_one("#inspector-status").render())
             assert load_compartment_secrets("web", base_dir=comp_root) == {}
+
+    def test_keyring_metadata_write_oserror_normalized_at_prepare_and_commit_phases(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        """Regression (#264): metadata OSError surfaces as CompartmentError (CLI exit 1) at both phases."""
+        import io
+        from bui.cli.secrets import handle_secret_command
+        from bui.core.compartments import secrets as secrets_mod
+        from bui.core.compartments.secrets import KeyringStatus, journal, keyring_backend
+
+        store: dict[tuple[str, str], str] = {}
+        create_compartment("metaerr", policy="ai-cli", secrets_backend="plaintext", base_dir=tmp_path)
+
+        monkeypatch.setattr(
+            journal,
+            "detect_keyring_status",
+            lambda: KeyringStatus(
+                available=True,
+                ready=True,
+                locked=False,
+                tool_path="/usr/bin/secret-tool",
+                reason="fake keyring ready",
+            ),
+        )
+        monkeypatch.setattr(
+            journal,
+            "_keyring_store",
+            lambda media_id, _name, key, value: store.__setitem__((media_id, key), value),
+        )
+        lookup_fn = lambda media_id, key: store.get((media_id, key))
+        monkeypatch.setattr(journal, "_keyring_lookup", lookup_fn)
+        monkeypatch.setattr(keyring_backend, "_keyring_lookup", lookup_fn)
+        monkeypatch.setattr(
+            journal,
+            "_keyring_clear",
+            lambda media_id, key: store.pop((media_id, key), None),
+        )
+
+        # Switch compartment to keyring backend
+        secrets_mod.migrate_compartment_secrets("metaerr", "keyring", base_dir=tmp_path)
+
+        # 1. Commit-phase OSError from _persist_compartment_meta -> clean SystemExit(1) + rollback
+        real_persist = journal._persist_compartment_meta
+        calls = {"n": 0}
+
+        def fail_on_commit(comp, *, base_dir=None):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise OSError("simulated commit write failure")
+            return real_persist(comp, base_dir=base_dir)
+
+        monkeypatch.setattr(journal, "_persist_compartment_meta", fail_on_commit)
+        monkeypatch.setattr("sys.stdin", io.StringIO("secret123\n"))
+        with pytest.raises(SystemExit) as exc_commit:
+            handle_secret_command(["set", "metaerr", "API_KEY", "--stdin"], base_dir=tmp_path)
+        assert exc_commit.value.code == 1
+        err_commit = capsys.readouterr().err
+        assert "simulated commit write failure" in err_commit
+        assert store == {}
+
+        # 2. Prepare-phase OSError from atomic_write_json inside _persist_compartment_meta -> clean SystemExit(1)
+        monkeypatch.setattr(journal, "_persist_compartment_meta", real_persist)
+        monkeypatch.setattr(
+            journal,
+            "atomic_write_json",
+            lambda *_a, **_kw: (_ for _ in ()).throw(OSError("simulated prepare write failure")),
+        )
+        monkeypatch.setattr("sys.stdin", io.StringIO("secret123\n"))
+        with pytest.raises(SystemExit) as exc_prep:
+            handle_secret_command(["set", "metaerr", "API_KEY", "--stdin"], base_dir=tmp_path)
+        assert exc_prep.value.code == 1
+        err_prep = capsys.readouterr().err
+        assert "simulated prepare write failure" in err_prep
+        assert store == {}

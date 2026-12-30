@@ -9,7 +9,6 @@ from rich.text import Text
 from textual import events, on, work
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.screen import ModalScreen
 from textual.widgets import Button, Checkbox, Input, Label, OptionList, Select, Static
 from textual.widgets.option_list import Option
 
@@ -20,18 +19,27 @@ from bui.core.compartments import (
     slugify_compartment_name,
     validate_compartment_name,
 )
+from bui.manager.base_modal import BaseFormModal
 from bui.manager.launch_suggest import (
     LaunchSuggestion,
     collect_compartment_suggestions,
     collect_host_suggestions,
     filter_launch_suggestions,
 )
+from bui.manager.path_suggest import (
+    DEFAULT_PATH_SUGGEST_DEBOUNCE,
+    PathSuggestController,
+    PathSuggestion,
+    format_path_suggestion,
+)
 
 
-class ConfirmActionModal(ModalScreen[bool]):
+class ConfirmActionModal(BaseFormModal[bool]):
     """Confirmation dialog for destructive compartment actions (Kill, Reset, Destroy)."""
 
-    BINDINGS = [("escape", "cancel", "Cancel")]
+    cancel_result = False
+    cancel_button_id = "confirm-cancel-btn"
+    submit_button_id = "confirm-ok-btn"
 
     def __init__(
         self,
@@ -59,29 +67,40 @@ class ConfirmActionModal(ModalScreen[bool]):
                     variant=self._confirm_variant,
                 )
 
-    def action_cancel(self) -> None:
-        self.dismiss(False)
-
-    @on(Button.Pressed, "#confirm-cancel-btn")
-    def on_cancel(self, _event: Button.Pressed) -> None:
-        self.dismiss(False)
-
-    @on(Button.Pressed, "#confirm-ok-btn")
-    def on_confirm(self, _event: Button.Pressed) -> None:
+    def _submit(self) -> None:
         self.dismiss(True)
 
 
-class NewCompartmentModal(ModalScreen[dict[str, Any] | None]):
-    """Interactive modal for creating a new compartment."""
+class NewCompartmentModal(BaseFormModal[dict[str, Any] | None]):
+    """Interactive modal for creating a new compartment (with host-mount path autosuggest)."""
 
-    BINDINGS = [("escape", "cancel", "Cancel")]
+    cancel_button_id = "new-comp-cancel-btn"
+    submit_button_id = "new-comp-create-btn"
+    error_widget_id = "new-comp-error"
+    initial_focus_id = "new-comp-name"
 
-    def __init__(self, available_policies: list[str] | None = None) -> None:
+    def __init__(
+        self,
+        available_policies: list[str] | None = None,
+        *,
+        home_dir: Path | None = None,
+        debounce_seconds: float = DEFAULT_PATH_SUGGEST_DEBOUNCE,
+    ) -> None:
         super().__init__()
         policies = list(available_policies or [])
         if not policies:
             policies = ["untrusted"]
         self._policies = policies
+        self._home_dir = home_dir
+        self._mount_suggestions: list[PathSuggestion] = []
+        self._path_suggester = PathSuggestController(
+            self,
+            on_results=self._apply_mount_suggestion_results,
+            on_invalidate=self._clear_stale_mount_suggestions,
+            home_dir=home_dir,
+            debounce_seconds=debounce_seconds,
+            skip_empty=True,
+        )
 
     def compose(self) -> ComposeResult:
         policy_options = [(p, p) for p in self._policies]
@@ -112,8 +131,9 @@ class NewCompartmentModal(ModalScreen[dict[str, Any] | None]):
 
                 yield Label("Initial host mount (optional):", classes="modal-label")
                 with Horizontal(classes="modal-mount-row"):
-                    yield Input(placeholder="/path/to/project (optional)", id="new-comp-mount")
+                    yield Input(placeholder="/path/to/project (optional, Tab complete)", id="new-comp-mount")
                     yield Checkbox("Read-write", value=False, id="new-comp-mount-rw")
+                yield OptionList(id="new-comp-mount-suggestions", classes="hidden")
 
                 yield Label("Description (optional):", classes="modal-label")
                 yield Input(placeholder="Short description", id="new-comp-desc")
@@ -135,17 +155,94 @@ class NewCompartmentModal(ModalScreen[dict[str, Any] | None]):
 
     def on_mount(self) -> None:
         self._fit_scroll_height()
-        self.query_one("#new-comp-name", Input).focus()
+        super().on_mount()
+
+    def on_unmount(self) -> None:
+        self._path_suggester.cancel()
+
+    def _clear_stale_mount_suggestions(self, _raw_text: str) -> None:
+        self._mount_suggestions = []
+        if not self.is_mounted:
+            return
+        opt_list = self.query_one("#new-comp-mount-suggestions", OptionList)
+        opt_list.clear_options()
+        opt_list.add_class("hidden")
 
     def on_resize(self) -> None:
         self._fit_scroll_height()
 
-    def action_cancel(self) -> None:
-        self.dismiss(None)
+    def _apply_mount_suggestion_results(
+        self,
+        raw_text: str,
+        suggestions: list[PathSuggestion],
+        _hint: str | None,
+    ) -> None:
+        opt_list = self.query_one("#new-comp-mount-suggestions", OptionList)
+        if not raw_text.strip() or not suggestions:
+            self._mount_suggestions = []
+            opt_list.clear_options()
+            opt_list.add_class("hidden")
+            return
+        self._mount_suggestions = suggestions
+        opt_list.clear_options()
+        for idx, item in enumerate(suggestions):
+            opt_list.add_option(Option(format_path_suggestion(item), id=str(idx)))
+        opt_list.highlighted = 0
+        opt_list.remove_class("hidden")
 
-    @on(Button.Pressed, "#new-comp-cancel-btn")
-    def on_cancel(self, _event: Button.Pressed) -> None:
-        self.dismiss(None)
+    def _apply_mount_suggestion(self, item: PathSuggestion) -> None:
+        mount_input = self.query_one("#new-comp-mount", Input)
+        mount_input.value = item.display_path
+        mount_input.cursor_position = len(item.display_path)
+        mount_input.remove_class("input-error")
+        self.clear_error(hide=True)
+        self._path_suggester.request(item.display_path, immediate=True)
+        mount_input.focus()
+
+    @on(Input.Changed, "#new-comp-mount")
+    def _on_mount_changed(self, event: Input.Changed) -> None:
+        event.input.remove_class("input-error")
+        self.clear_error(hide=True)
+        self._path_suggester.request(event.value)
+
+    @on(OptionList.OptionSelected, "#new-comp-mount-suggestions")
+    def _on_mount_suggestion_selected(self, event: OptionList.OptionSelected) -> None:
+        event.stop()
+        mount_input = self.query_one("#new-comp-mount", Input)
+        if not self._path_suggester.is_current(mount_input.value):
+            return
+        try:
+            idx = int(event.option.id or "")
+        except ValueError:
+            return
+        if 0 <= idx < len(self._mount_suggestions):
+            self._apply_mount_suggestion(self._mount_suggestions[idx])
+
+    def on_key(self, event: events.Key) -> None:
+        mount_input = self.query_one("#new-comp-mount", Input)
+        if (
+            not mount_input.has_focus
+            or not self._mount_suggestions
+            or not self._path_suggester.is_current(mount_input.value)
+        ):
+            return
+        opt_list = self.query_one("#new-comp-mount-suggestions", OptionList)
+        if event.key == "down":
+            event.stop()
+            event.prevent_default()
+            cur = opt_list.highlighted if opt_list.highlighted is not None else -1
+            opt_list.highlighted = min(cur + 1, len(self._mount_suggestions) - 1)
+        elif event.key == "up":
+            event.stop()
+            event.prevent_default()
+            cur = opt_list.highlighted if opt_list.highlighted is not None else 0
+            opt_list.highlighted = max(cur - 1, 0)
+        elif event.key == "tab":
+            idx = opt_list.highlighted if opt_list.highlighted is not None else 0
+            if 0 <= idx < len(self._mount_suggestions):
+                event.stop()
+                event.prevent_default()
+                self._apply_mount_suggestion(self._mount_suggestions[idx])
 
     @on(Input.Changed, "#new-comp-name")
     def on_name_changed(self, event: Input.Changed) -> None:
@@ -158,19 +255,15 @@ class NewCompartmentModal(ModalScreen[dict[str, Any] | None]):
         else:
             hint_label.update("")
             hint_label.add_class("hidden")
-        error_label = self.query_one("#new-comp-error", Static)
-        error_label.update("")
-        error_label.add_class("hidden")
+        self.clear_error(hide=True)
 
     def _submit(self) -> None:
         raw_name = self.query_one("#new-comp-name", Input).value.strip()
         name = slugify_compartment_name(raw_name) if raw_name else raw_name
-        error_label = self.query_one("#new-comp-error", Static)
         try:
             validate_compartment_name(name)
         except CompartmentValidationError as e:
-            error_label.remove_class("hidden")
-            error_label.update(str(e))
+            self.show_error(str(e))
             return
 
         policy_val = self.query_one("#new-comp-policy", Select).value
@@ -183,7 +276,19 @@ class NewCompartmentModal(ModalScreen[dict[str, Any] | None]):
 
         bound_dirs: list[tuple[Path, bool]] = []
         if mount_str:
-            bound_dirs.append((Path(mount_str).expanduser().resolve(), not mount_rw))
+            from bui.core.profiles import check_protected_bind_path
+
+            if self._home_dir is not None and (mount_str == "~" or mount_str.startswith("~/")):
+                expanded_mount = self._home_dir if mount_str == "~" else (self._home_dir / mount_str[2:])
+            else:
+                expanded_mount = Path(mount_str).expanduser()
+            resolved_mount = expanded_mount.resolve()
+            blocked = check_protected_bind_path(resolved_mount)
+            if blocked:
+                self.show_error(blocked)
+                self.query_one("#new-comp-mount", Input).add_class("input-error")
+                return
+            bound_dirs.append((resolved_mount, not mount_rw))
 
         self.dismiss({
             "name": name,
@@ -195,76 +300,8 @@ class NewCompartmentModal(ModalScreen[dict[str, Any] | None]):
             "description": description,
         })
 
-    @on(Button.Pressed, "#new-comp-create-btn")
-    def on_create(self, _event: Button.Pressed) -> None:
-        self._submit()
-
     @on(Input.Submitted, "#new-comp-name")
     def on_name_submitted(self, _event: Input.Submitted) -> None:
-        self._submit()
-
-
-class CloneCompartmentModal(ModalScreen[dict[str, Any] | None]):
-    """Modal for cloning an existing compartment."""
-
-    BINDINGS = [("escape", "cancel", "Cancel")]
-
-    def __init__(self, source_name: str) -> None:
-        super().__init__()
-        self._source_name = source_name
-
-    def compose(self) -> ComposeResult:
-        with Vertical(classes="manager-modal", id="clone-compartment-modal"):
-            yield Label(f"Clone Compartment '{self._source_name}'", classes="modal-title")
-            yield Label("New compartment name:", classes="modal-label")
-            yield Input(value=f"{self._source_name}-copy", id="clone-dst-name")
-            yield Static("", classes="modal-hint hidden", id="clone-dst-name-hint")
-            yield Checkbox("Copy persistent home directory contents", value=True, id="clone-copy-home")
-            yield Static("", classes="modal-error", id="clone-error")
-            with Horizontal(classes="modal-buttons"):
-                yield Button("Cancel", id="clone-cancel-btn", variant="default")
-                yield Button("Clone", id="clone-ok-btn", variant="success")
-
-    def on_mount(self) -> None:
-        self.query_one("#clone-dst-name", Input).focus()
-
-    def action_cancel(self) -> None:
-        self.dismiss(None)
-
-    @on(Button.Pressed, "#clone-cancel-btn")
-    def on_cancel(self, _event: Button.Pressed) -> None:
-        self.dismiss(None)
-
-    @on(Input.Changed, "#clone-dst-name")
-    def on_dst_changed(self, event: Input.Changed) -> None:
-        raw = event.value.strip()
-        slug = slugify_compartment_name(event.value)
-        hint_label = self.query_one("#clone-dst-name-hint", Static)
-        if raw and slug and slug != raw:
-            hint_label.update(Text(f"Will be saved as: {slug}"))
-            hint_label.remove_class("hidden")
-        else:
-            hint_label.update("")
-            hint_label.add_class("hidden")
-        self.query_one("#clone-error", Static).update("")
-
-    def _submit(self) -> None:
-        raw_dst = self.query_one("#clone-dst-name", Input).value.strip()
-        dst_name = slugify_compartment_name(raw_dst) if raw_dst else raw_dst
-        try:
-            validate_compartment_name(dst_name)
-        except CompartmentValidationError as e:
-            self.query_one("#clone-error", Static).update(str(e))
-            return
-        copy_home = self.query_one("#clone-copy-home", Checkbox).value
-        self.dismiss({"dst": dst_name, "copy_home": bool(copy_home)})
-
-    @on(Button.Pressed, "#clone-ok-btn")
-    def on_clone(self, _event: Button.Pressed) -> None:
-        self._submit()
-
-    @on(Input.Submitted, "#clone-dst-name")
-    def on_dst_submitted(self, _event: Input.Submitted) -> None:
         self._submit()
 
 
@@ -276,10 +313,13 @@ _SOURCE_BADGES: dict[str, tuple[str, str]] = {
 }
 
 
-class LaunchCommandModal(ModalScreen[dict[str, Any] | None]):
+class LaunchCommandModal(BaseFormModal[dict[str, Any] | None]):
     """Modal for launching a command or `.desktop` app inside a compartment with fuzzy autosuggest."""
 
-    BINDINGS = [("escape", "cancel", "Cancel")]
+    cancel_button_id = "launch-cancel-btn"
+    submit_button_id = "launch-ok-btn"
+    error_widget_id = "launch-error"
+    initial_focus_id = "launch-cmd-input"
 
     def __init__(
         self,
@@ -340,7 +380,7 @@ class LaunchCommandModal(ModalScreen[dict[str, Any] | None]):
             bin_dir=self._bin_dir,
         )
         self._rebuild_suggestions("")
-        self.query_one("#launch-cmd-input", Input).focus()
+        super().on_mount()
         self._load_host_suggestions_bg()
 
     @work(thread=True, exclusive=True, group="launch-suggest-load")
@@ -462,13 +502,6 @@ class LaunchCommandModal(ModalScreen[dict[str, Any] | None]):
                 event.prevent_default()
                 self._apply_suggestion_to_input(item)
 
-    def action_cancel(self) -> None:
-        self.dismiss(None)
-
-    @on(Button.Pressed, "#launch-cancel-btn")
-    def on_cancel(self, _event: Button.Pressed) -> None:
-        self.dismiss(None)
-
     def _submit(self) -> None:
         cmd_text = self.query_one("#launch-cmd-input", Input).value.strip()
         highlighted = self._highlighted_suggestion()
@@ -488,7 +521,7 @@ class LaunchCommandModal(ModalScreen[dict[str, Any] | None]):
                 detach = not chosen_item.terminal
 
         if not cmd_text:
-            self.query_one("#launch-error", Static).update("Enter a command to launch.")
+            self.show_error("Enter a command to launch.")
             return
 
         bind_cwd = bool(self.query_one("#launch-bind-cwd", Checkbox).value)
@@ -500,9 +533,7 @@ class LaunchCommandModal(ModalScreen[dict[str, Any] | None]):
             if tok.strip()
         ]
         if no_secrets and secret_names:
-            self.query_one("#launch-error", Static).update(
-                "Cannot combine --no-secrets with specific secret keys."
-            )
+            self.show_error("Cannot combine --no-secrets with specific secret keys.")
             return
         self.dismiss({
             "command": cmd_text,
@@ -511,10 +542,6 @@ class LaunchCommandModal(ModalScreen[dict[str, Any] | None]):
             "no_secrets": no_secrets,
             "secret_names": secret_names,
         })
-
-    @on(Button.Pressed, "#launch-ok-btn")
-    def on_launch(self, _event: Button.Pressed) -> None:
-        self._submit()
 
     @on(Input.Submitted, "#launch-cmd-input")
     def on_cmd_submitted(self, _event: Input.Submitted) -> None:

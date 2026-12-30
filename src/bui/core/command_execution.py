@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import os
 import shlex
 import shutil
@@ -27,10 +28,126 @@ if TYPE_CHECKING:
     from bui.core.runtime.registry import RunningInstance
 
 __all__ = [
+    "DetachSpec",
+    "ExecutionOptions",
     "RuntimeBindings",
+    "SandboxExecutionError",
     "_execute_direct",
     "execute_sandbox",
+    "run_sandbox",
 ]
+
+
+from bui.core.model.errors import BuiError
+
+
+class SandboxExecutionError(BuiError):
+    """Raised when sandbox execution fails before or during launch (#273)."""
+
+
+@dataclass(frozen=True)
+class DetachSpec:
+    """Typed detached lifecycle, logging, and handoff metadata (#273)."""
+
+    log_path: Path | None = None
+    log_header: str | None = None
+    log_details: tuple[str, ...] = ()
+    crash_check_seconds: float = 0.0
+    cleanup_paths: tuple[str, ...] = ()
+    terminate_pids: tuple[int | str, ...] = ()
+    git_snapshot_path: str | None = None
+    git_snapshot_error: str | None = None
+    on_cleanup_handoff: Callable[[], None] | None = None
+    on_hold_fds_closed: Callable[[], None] | None = None
+    require_detach_holder: bool = False
+
+    def to_runner_kwargs(self) -> dict[str, Any]:
+        """Serialize into ``_run_detached`` keyword arguments."""
+        kw: dict[str, Any] = {}
+        if self.log_path is not None:
+            kw["log_path"] = self.log_path
+        if self.log_header is not None:
+            kw["log_header"] = self.log_header
+        if self.log_details:
+            kw["log_details"] = list(self.log_details)
+        if self.crash_check_seconds > 0:
+            kw["crash_check_seconds"] = self.crash_check_seconds
+        if self.cleanup_paths:
+            kw["cleanup_paths"] = self.cleanup_paths
+        if self.terminate_pids:
+            kw["terminate_pids"] = self.terminate_pids
+        if self.git_snapshot_path is not None:
+            kw["git_snapshot_path"] = self.git_snapshot_path
+        if self.on_cleanup_handoff is not None:
+            kw["on_cleanup_handoff"] = self.on_cleanup_handoff
+        if self.on_hold_fds_closed is not None:
+            kw["on_hold_fds_closed"] = self.on_hold_fds_closed
+        if self.require_detach_holder:
+            kw["require_detach_holder"] = True
+        return kw
+
+    @classmethod
+    def coerce(
+        cls,
+        *,
+        detach: bool = False,
+        detach_spec: "DetachSpec | None" = None,
+        legacy_kwargs: dict[str, Any] | None = None,
+    ) -> "DetachSpec | None":
+        """Normalize an optional ``DetachSpec`` (or legacy detach kwargs) into ``DetachSpec | None``."""
+        if detach_spec is not None:
+            if legacy_kwargs:
+                unknown = ", ".join(sorted(legacy_kwargs))
+                raise TypeError(f"Unexpected keyword argument(s): {unknown}")
+            return detach_spec
+        kw = dict(legacy_kwargs or {})
+        allowed = {
+            "log_path",
+            "log_header",
+            "log_details",
+            "crash_check_seconds",
+            "cleanup_paths",
+            "terminate_pids",
+            "git_snapshot_path",
+            "on_cleanup_handoff",
+            "on_hold_fds_closed",
+            "require_detach_holder",
+        }
+        unknown = set(kw) - allowed
+        if unknown:
+            raise TypeError(f"Unexpected keyword argument(s): {', '.join(sorted(unknown))}")
+        if not detach and not kw:
+            return None
+        return cls(
+            log_path=kw.get("log_path"),
+            log_header=kw.get("log_header"),
+            log_details=tuple(kw.get("log_details") or ()),
+            crash_check_seconds=float(kw.get("crash_check_seconds", 0.0)),
+            cleanup_paths=tuple(kw.get("cleanup_paths") or ()),
+            terminate_pids=tuple(kw.get("terminate_pids") or ()),
+            git_snapshot_path=kw.get("git_snapshot_path"),
+            on_cleanup_handoff=kw.get("on_cleanup_handoff"),
+            on_hold_fds_closed=kw.get("on_hold_fds_closed"),
+            require_detach_holder=bool(kw.get("require_detach_holder", False)),
+        )
+
+
+@dataclass(frozen=True)
+class ExecutionOptions:
+    """Typed options for sandbox execution, decoupling CLI flags from core runners (#273)."""
+
+    detach: bool = False
+    use_pty: bool = True
+    quiet: bool = False
+    secrets_file: str | None = None
+    secrets_payload: str | None = None
+    secret_keys: tuple[str, ...] = ()
+    log_path: Path | None = None
+    compartment_base_dir: Path | None = None
+    media_app_id: str | None = None
+    on_registered: Callable[[], None] | None = None
+    acquire_registration_lock: bool = True
+    compact_header: bool = False
 
 
 @dataclass
@@ -60,7 +177,7 @@ class _DesktopSessions:
 
     def handover_terminate_pids(self) -> tuple[int | str, ...]:
         """Transfer ownership of helper daemon PIDs (e.g. pw-container) to detach_holder."""
-        from bui.core.runtime.detach_holder import format_terminate_target
+        from bui.core.runtime.detach_launcher import format_terminate_target
 
         pids: list[int | str] = []
         if self.pipewire_session is not None:
@@ -71,13 +188,36 @@ class _DesktopSessions:
                     pids.append(format_terminate_target(int(pw_pid), start))
         return tuple(pids)
 
-    def stop_all(self) -> None:
-        if self.dbus_session is not None:
-            self.dbus_session.stop()
-        if self.wayland_sec_session is not None:
-            self.wayland_sec_session.stop()
+    def abort_handover(self, *, fds_closed_by_runner: bool = False) -> None:
+        """Reclaim desktop helper ownership if detached launch failed before handoff (#262)."""
+        for sess in (self.dbus_session, self.wayland_sec_session):
+            if sess is not None:
+                abort_fn = getattr(sess, "abort_detach_handover", None)
+                if callable(abort_fn):
+                    abort_fn(fd_closed=fds_closed_by_runner)
         if self.pipewire_session is not None:
-            self.pipewire_session.stop()
+            abort_fn = getattr(self.pipewire_session, "abort_detach_handover", None)
+            if callable(abort_fn):
+                abort_fn()
+
+    def stop_all(self) -> None:
+        """Stop every acquired desktop helper session exactly once (#262)."""
+        dbus = self.dbus_session
+        wayland = self.wayland_sec_session
+        pipewire = self.pipewire_session
+        self.dbus_session = None
+        self.wayland_sec_session = None
+        self.pipewire_session = None
+        try:
+            if dbus is not None:
+                dbus.stop()
+        finally:
+            try:
+                if wayland is not None:
+                    wayland.stop()
+            finally:
+                if pipewire is not None:
+                    pipewire.stop()
 
 
 @dataclass
@@ -112,9 +252,15 @@ def _start_desktop_sessions(
     *,
     quiet: bool,
     media_app_id: str | None = None,
+    sessions: _DesktopSessions | None = None,
 ) -> _DesktopSessions:
-    """Start optional filtered D-Bus proxy and Wayland security-context sessions."""
-    sessions = _DesktopSessions()
+    """Start optional filtered D-Bus proxy and Wayland security-context sessions.
+
+    Registers each acquired session on ``sessions`` immediately so any failure in
+    a later setup step still tears down earlier sessions cleanly (#262).
+    """
+    if sessions is None:
+        sessions = _DesktopSessions()
 
     # 1. Start filtered xdg-dbus-proxy when D-Bus is enabled (unless raw opt-in)
     if config.desktop.allow_dbus and not config.desktop.dbus_raw:
@@ -128,8 +274,7 @@ def _start_desktop_sessions(
                 see=config.desktop.dbus_see,
             )
         except DBusProxyError as e:
-            print(f"Error: {e}", file=sys.stderr)
-            sys.exit(1)
+            raise SandboxExecutionError(str(e)) from e
 
         bindings.dbus_proxy_socket = str(sessions.dbus_session.socket_path)
         bindings.dbus_sandbox_path = sessions.dbus_session.sandbox_socket_path
@@ -166,14 +311,12 @@ def _start_desktop_sessions(
             if disp_info.type in ("wayland", "both"):
                 if config.desktop.require_wayland_security_context:
                     sessions.stop_all()
-                    print(
-                        "Error: Profile requires Wayland wp_security_context_v1, but the compositor "
+                    raise SandboxExecutionError(
+                        "Profile requires Wayland wp_security_context_v1, but the compositor "
                         "does not support it (or setup failed). Refusing to fall back to the raw "
                         "host Wayland socket (set require_wayland_security_context=false only if "
-                        "you explicitly accept raw display access).",
-                        file=sys.stderr,
+                        "you explicitly accept raw display access)."
                     )
-                    sys.exit(1)
                 sessions.wayland_raw_fallback = True
                 sessions.display_mode = "wayland-raw+x11" if x11_exposed else "wayland-raw"
                 if not quiet:
@@ -185,14 +328,12 @@ def _start_desktop_sessions(
             elif disp_info.type == "x11":
                 if config.desktop.require_wayland_security_context:
                     sessions.stop_all()
-                    print(
-                        "Error: Profile requires Wayland wp_security_context_v1, but only X11 was "
+                    raise SandboxExecutionError(
+                        "Profile requires Wayland wp_security_context_v1, but only X11 was "
                         "detected. X11 provides no display isolation (sandboxed apps can keylog and "
                         "inject input across host windows). Set require_wayland_security_context=false "
-                        "only if you explicitly accept raw X11 access.",
-                        file=sys.stderr,
+                        "only if you explicitly accept raw X11 access."
                     )
-                    sys.exit(1)
                 sessions.display_mode = "x11"
                 if not quiet:
                     print(
@@ -386,9 +527,11 @@ def _build_detach_metadata(
     log_path: Path | None,
     resource_limits: dict[str, str] | None = None,
     extra_cleanup_paths: Sequence[str] = (),
-) -> dict[str, Any]:
-    """Build cleanup paths and launch-log metadata for detached execution."""
-    meta: dict[str, Any] = {"detach": True}
+    on_cleanup_handoff: Callable[[], None] | None = None,
+    on_hold_fds_closed: Callable[[], None] | None = None,
+    require_detach_holder: bool = False,
+) -> DetachSpec:
+    """Build typed :class:`DetachSpec` cleanup paths and launch-log metadata (#273)."""
     detach_cleanup: list[str] = list(extra_cleanup_paths)
     if sessions.dbus_session is not None:
         detach_cleanup.append(str(sessions.dbus_session.proxy_dir))
@@ -397,8 +540,6 @@ def _build_detach_metadata(
     if sessions.pipewire_session is not None:
         detach_cleanup.append(str(sessions.pipewire_session.socket_path))
     terminate_pids = sessions.handover_terminate_pids()
-    if terminate_pids:
-        meta["terminate_pids"] = terminate_pids
     if file_map:
         for src in file_map.values():
             parent = Path(src).parent
@@ -406,6 +547,8 @@ def _build_detach_metadata(
                 detach_cleanup.append(str(parent))
 
     snapshot = getattr(config, "git_protection_snapshot", None)
+    git_snapshot_path: str | None = None
+    git_snapshot_error: str | None = None
     git_snapshot_warning: str | None = None
     if snapshot is not None:
         from bui.core.git_protect import GitProtectionSnapshot, write_git_snapshot_file
@@ -413,19 +556,21 @@ def _build_detach_metadata(
         if isinstance(snapshot, GitProtectionSnapshot) and snapshot.rw_roots:
             try:
                 snap_path = write_git_snapshot_file(snapshot)
-                meta["git_snapshot_path"] = str(snap_path)
-                detach_cleanup.append(str(snap_path))
+                git_snapshot_path = str(snap_path)
+                detach_cleanup.append(git_snapshot_path)
             except OSError as e:
                 git_snapshot_warning = (
                     f"Warning: could not write post-exit .git quarantine snapshot ({e}); "
                     "newly created .git entries will NOT be quarantined when this detached sandbox exits (#188)."
                 )
-                meta["git_snapshot_error"] = str(e)
+                git_snapshot_error = str(e)
                 print(git_snapshot_warning, file=sys.stderr)
 
-    if detach_cleanup:
-        meta["cleanup_paths"] = tuple(dict.fromkeys(detach_cleanup))
+    cleanup_paths = tuple(dict.fromkeys(detach_cleanup))
 
+    log_header: str | None = None
+    log_details: tuple[str, ...] = ()
+    crash_check_seconds = 0.0
     if log_path is not None:
         display_state = (
             "wayland-sec"
@@ -454,11 +599,10 @@ def _build_detach_metadata(
                 )
             )
         )
-        meta["log_path"] = log_path
-        meta["log_header"] = (
+        log_header = (
             f"[{utc_now_iso()}] launch (id={instance_id}): {shlex.join(config.command)}"
         )
-        log_details = [
+        details_list = [
             f"[bui] compartment={sandbox_name or '-'} net={effective_net_mode} "
             f"display={display_state} dbus={dbus_state} media={media_state} "
             f"opt_apps={'on' if config.process.bind_opt_apps else 'off'} "
@@ -467,15 +611,28 @@ def _build_detach_metadata(
         ]
         if resource_limits and not scope_unit:
             limits_str = ", ".join(f"{k}={v}" for k, v in resource_limits.items())
-            log_details.append(
+            details_list.append(
                 f"[bui] Warning: Resource limits ({limits_str}) are NOT enforced "
                 "(no systemd --user session)"
             )
         if git_snapshot_warning:
-            log_details.append(f"[bui] {git_snapshot_warning}")
-        meta["log_details"] = log_details
-        meta["crash_check_seconds"] = 0.5
-    return meta
+            details_list.append(f"[bui] {git_snapshot_warning}")
+        log_details = tuple(details_list)
+        crash_check_seconds = 0.5
+
+    return DetachSpec(
+        log_path=log_path,
+        log_header=log_header,
+        log_details=log_details,
+        crash_check_seconds=crash_check_seconds,
+        cleanup_paths=cleanup_paths,
+        terminate_pids=terminate_pids,
+        git_snapshot_path=git_snapshot_path,
+        git_snapshot_error=git_snapshot_error,
+        on_cleanup_handoff=on_cleanup_handoff,
+        on_hold_fds_closed=on_hold_fds_closed,
+        require_detach_holder=require_detach_holder,
+    )
 
 
 def _cleanup_after_execution(
@@ -508,26 +665,16 @@ def _cleanup_after_execution(
             shutil.rmtree(vdir, ignore_errors=True)
 
 
-def execute_sandbox(
+def run_sandbox(
     config: "SandboxConfig",
     file_map: dict[str, str] | None,
     build_command_fn: Callable[["SandboxConfig", dict[str, str] | None], list[str]],
     sandbox_name: str | None,
     overlay_dirs: list[Path],
     *,
-    detach: bool = False,
-    use_pty: bool = True,
-    quiet: bool = False,
-    secrets_file: str | None = None,
-    secrets_payload: str | None = None,
-    secret_keys: list[str] | None = None,
-    log_path: Path | None = None,
-    compartment_base_dir: Path | None = None,
-    media_app_id: str | None = None,
-    on_registered: Callable[[], None] | None = None,
-    compact_header: bool = False,
-) -> None:
-    """Execute a sandboxed command, manage helper daemons, and handle cleanup."""
+    options: ExecutionOptions | None = None,
+) -> int:
+    """Execute a sandboxed command, manage helper daemons/cleanup, and return exit code (#273)."""
     from bui.core.compartments.secrets import cleanup_scoped_secrets_file, is_scoped_secrets_path
     from bui.core.compartments.storage import compartment_lock
     from bui.core.net import execute_with_audit, execute_with_pasta
@@ -537,17 +684,36 @@ def execute_sandbox(
         make_scope_unit_name,
     )
 
+    opts = options if options is not None else ExecutionOptions()
+    detach = opts.detach
+    use_pty = opts.use_pty
+    quiet = opts.quiet
+    secrets_file = opts.secrets_file
+    secrets_payload = opts.secrets_payload
+    secret_keys = list(opts.secret_keys) if opts.secret_keys else None
+    log_path = opts.log_path
+    compartment_base_dir = opts.compartment_base_dir
+    media_app_id = opts.media_app_id
+    on_registered = opts.on_registered
+    compact_header = opts.compact_header
+    should_acquire_lock = bool(opts.acquire_registration_lock)
+
     # Claim ownership of temporary scoped secrets copy BEFORE any setup work (#208).
     temp_secrets_cleanup: tuple[str, ...] = (
         (secrets_file,) if secrets_file and is_scoped_secrets_path(secrets_file) else ()
     )
     cleanup_handed_off = False
+    hold_fds_closed = False
     instance_id = uuid.uuid4().hex[:8]
-    sessions: _DesktopSessions | None = None
+    # Allocate session bundle up front so every acquired desktop helper is registered
+    # for cleanup immediately, even if a later setup step fails (#262).
+    sessions = _DesktopSessions()
     handle: _InstanceHandle | None = None
-    extra_kwargs: dict[str, Any] = {}
-    prev_bindings = getattr(config, "runtime_bindings", None)
-    prev_new_session = config.process.new_session
+    detach_spec: DetachSpec | None = None
+    # Derive per-run config & process settings so the caller's SandboxConfig stays
+    # completely unchanged throughout and after launch (#262).
+    run_config = copy.copy(config)
+    run_config.process = copy.copy(config.process)
     exit_code = 1
     local_lock_cm: Any = None
     local_lock_held = False
@@ -569,10 +735,14 @@ def execute_sandbox(
         nonlocal cleanup_handed_off
         cleanup_handed_off = True
 
+    def _mark_hold_fds_closed() -> None:
+        nonlocal hold_fds_closed
+        hold_fds_closed = True
+
     try:
-        # If caller did not already hold a compartment lock (via on_registered),
-        # serialize launch registration with reset/destroy/clone (#191).
-        if sandbox_name and on_registered is None:
+        # Serialize launch registration with reset/destroy/clone (#191) unless caller
+        # explicitly owns the compartment lock (acquire_registration_lock=False).
+        if sandbox_name and should_acquire_lock:
             local_lock_cm = compartment_lock(
                 sandbox_name,
                 base_dir=compartment_base_dir,
@@ -582,16 +752,17 @@ def execute_sandbox(
             local_lock_held = True
 
         if detach:
-            config.process.die_with_parent = False
+            run_config.process.die_with_parent = False
 
         bindings = RuntimeBindings()
-        sessions = _start_desktop_sessions(
-            config,
+        _start_desktop_sessions(
+            run_config,
             sandbox_name,
             instance_id,
             bindings,
             quiet=quiet,
             media_app_id=media_app_id,
+            sessions=sessions,
         )
         extra_pass_fds: tuple[int, ...] = sessions.handover_fds() if detach else ()
 
@@ -602,7 +773,7 @@ def execute_sandbox(
             bindings.secrets_payload = secrets_payload
             bindings.secrets_keys = list(secret_keys or [])
 
-        effective_net_mode = _resolve_effective_net_mode(config)
+        effective_net_mode = _resolve_effective_net_mode(run_config)
         scope_unit = (
             make_scope_unit_name(sandbox_name, instance_id)
             if has_systemd_user_session()
@@ -616,7 +787,7 @@ def execute_sandbox(
             net_control_socket_path = get_net_control_socket_path(instance_id)
 
         handle, on_spawn, on_bwrap_info = _make_runtime_callbacks(
-            config,
+            run_config,
             instance_id=instance_id,
             sandbox_name=sandbox_name,
             scope_unit=scope_unit,
@@ -627,7 +798,7 @@ def execute_sandbox(
             on_registered=_handle_registered,
         )
 
-        resource_limits = _extract_resource_limits(config)
+        resource_limits = _extract_resource_limits(run_config)
         if resource_limits and not scope_unit:
             limits_str = ", ".join(f"{k}={v}" for k, v in resource_limits.items())
             if quiet:
@@ -644,113 +815,87 @@ def execute_sandbox(
                     f"Configured limits ({limits_str}) are NOT enforced because no",
                     "systemd --user session is available on this host.",
                 )
-        extra_kwargs = {"on_spawn": on_spawn}
-        if scope_unit:
-            extra_kwargs["scope_unit"] = scope_unit
-        if resource_limits:
-            extra_kwargs["resource_limits"] = resource_limits
-        if secret_keys:
-            extra_kwargs["secret_keys"] = list(secret_keys)
-        if detach:
-            extra_kwargs.update(
-                _build_detach_metadata(
-                    config,
-                    sessions,
-                    file_map,
-                    instance_id=instance_id,
-                    sandbox_name=sandbox_name,
-                    effective_net_mode=effective_net_mode,
-                    scope_unit=scope_unit,
-                    log_path=log_path,
-                    resource_limits=resource_limits,
-                    extra_cleanup_paths=temp_secrets_cleanup,
-                )
-            )
-            # Diagnostic metadata stays on the dict for inspection, while stderr
-            # and log_details carry the warning into dispatch without TypeError (#188).
-            extra_kwargs.pop("git_snapshot_error", None)
-            extra_kwargs["on_cleanup_handoff"] = _mark_cleanup_handed_off
-        if not use_pty:
-            extra_kwargs["use_pty"] = False
-        if quiet:
-            extra_kwargs["quiet"] = True
-        if extra_pass_fds:
-            extra_kwargs["extra_pass_fds"] = extra_pass_fds
 
-        config.runtime_bindings = bindings
+        if detach:
+            detach_spec = _build_detach_metadata(
+                run_config,
+                sessions,
+                file_map,
+                instance_id=instance_id,
+                sandbox_name=sandbox_name,
+                effective_net_mode=effective_net_mode,
+                scope_unit=scope_unit,
+                log_path=log_path,
+                resource_limits=resource_limits,
+                extra_cleanup_paths=temp_secrets_cleanup,
+                on_cleanup_handoff=_mark_cleanup_handed_off,
+                on_hold_fds_closed=_mark_hold_fds_closed if extra_pass_fds else None,
+                require_detach_holder=bool(extra_pass_fds or sessions.pipewire_session is not None),
+            )
+
+        run_config.runtime_bindings = bindings
 
         # Foreground PTY mode allocates an isolated PTY via pty.fork(), which already
         # prevents TIOCSTI against the host terminal; omitting --new-session keeps job
         # control working for bash/zsh/fish.
         pty_isolated = use_pty and not detach and effective_net_mode != "audit"
         if pty_isolated:
-            config.process.new_session = False
+            run_config.process.new_session = False
 
         if effective_net_mode == "audit":
-            audit_allowed = {
-                "detach",
-                "quiet",
-                "extra_pass_fds",
-                "scope_unit",
-                "resource_limits",
-                "on_spawn",
-                "log_path",
-                "log_header",
-                "log_details",
-                "crash_check_seconds",
-                "cleanup_paths",
-                "terminate_pids",
-                "git_snapshot_path",
-                "on_cleanup_handoff",
-                "compact_header",
-            }
-            if compact_header:
-                extra_kwargs["compact_header"] = True
-            audit_kwargs = {k: v for k, v in extra_kwargs.items() if k in audit_allowed}
             exit_code = execute_with_audit(
-                config,
+                run_config,
                 file_map,
                 build_command_fn,
                 sandbox_name if overlay_dirs else None,
                 overlay_dirs,
-                **audit_kwargs,
+                options=opts,
+                detach_spec=detach_spec,
+                extra_pass_fds=extra_pass_fds,
+                scope_unit=scope_unit,
+                resource_limits=resource_limits,
+                on_spawn=on_spawn,
             )
         elif effective_net_mode == "filter":
-            pasta_kwargs = dict(extra_kwargs)
-            if compact_header:
-                pasta_kwargs["compact_header"] = True
-            if net_control_socket_path is not None:
-                pasta_kwargs["net_control_socket"] = net_control_socket_path
             exit_code = execute_with_pasta(
-                config,
+                run_config,
                 file_map,
                 build_command_fn,
                 sandbox_name if overlay_dirs else None,
                 overlay_dirs,
-                **pasta_kwargs,
+                options=opts,
+                detach_spec=detach_spec,
+                extra_pass_fds=extra_pass_fds,
+                scope_unit=scope_unit,
+                resource_limits=resource_limits,
+                on_spawn=on_spawn,
+                net_control_socket=net_control_socket_path,
             )
         else:
-            direct_kwargs = dict(extra_kwargs)
-            if compact_header:
-                direct_kwargs["compact_header"] = True
-            if not scope_unit:
-                direct_kwargs["use_info_fd"] = True
-                direct_kwargs["on_info"] = on_bwrap_info
             exit_code = _execute_direct(
-                config,
+                run_config,
                 file_map,
                 build_command_fn,
                 sandbox_name,
                 overlay_dirs,
-                **direct_kwargs,
+                options=opts,
+                detach_spec=detach_spec,
+                extra_pass_fds=extra_pass_fds,
+                scope_unit=scope_unit,
+                resource_limits=resource_limits,
+                on_spawn=on_spawn,
+                use_info_fd=not scope_unit,
+                on_info=None if scope_unit else on_bwrap_info,
             )
-    except RuntimeRegistrationError as e:
-        print(f"Error: {e}", file=sys.stderr)
-        exit_code = 1
     finally:
         _release_local_lock()
-        config.process.new_session = prev_new_session
-        config.runtime_bindings = prev_bindings
+        if detach and not cleanup_handed_off:
+            sessions.abort_handover(fds_closed_by_runner=hold_fds_closed)
+        pw_pid_owned_by_session = (
+            getattr(sessions.pipewire_session, "pid", None)
+            if sessions.pipewire_session is not None
+            else None
+        )
         _cleanup_after_execution(
             instance_id=instance_id,
             handle=handle,
@@ -763,23 +908,25 @@ def execute_sandbox(
         if temp_secrets_cleanup and (not detach or not cleanup_handed_off):
             for sp in temp_secrets_cleanup:
                 cleanup_scoped_secrets_file(sp)
-        if detach and not cleanup_handed_off:
-            from bui.core.runtime.detach_holder import (
+        if detach and not cleanup_handed_off and detach_spec is not None:
+            from bui.core.runtime.detach_launcher import (
                 parse_terminate_target,
                 terminate_verified_pid,
             )
 
-            for raw_target in extra_kwargs.get("terminate_pids", ()):
+            for raw_target in detach_spec.terminate_pids:
                 try:
                     term_pid, expected_start = parse_terminate_target(raw_target)
                 except ValueError:
                     continue
+                if pw_pid_owned_by_session is not None and term_pid == pw_pid_owned_by_session:
+                    # Already stopped exactly once via sessions.stop_all() above.
+                    continue
                 if expected_start is not None:
                     terminate_verified_pid(term_pid, expected_start)
-            git_snap = extra_kwargs.get("git_snapshot_path")
-            if isinstance(git_snap, str):
+            if detach_spec.git_snapshot_path is not None:
                 try:
-                    Path(git_snap).unlink(missing_ok=True)
+                    Path(detach_spec.git_snapshot_path).unlink(missing_ok=True)
                 except OSError:
                     pass
         if not detach and getattr(config, "git_protection_snapshot", None) is not None:
@@ -823,10 +970,10 @@ def execute_sandbox(
                         *(f"  • {diag}" for diag in scan_diags),
                     )
 
-    sys.exit(exit_code)
+    return exit_code
 
 
-def _execute_direct(
+def execute_sandbox(
     config: "SandboxConfig",
     file_map: dict[str, str] | None,
     build_command_fn: Callable[["SandboxConfig", dict[str, str] | None], list[str]],
@@ -836,6 +983,52 @@ def _execute_direct(
     detach: bool = False,
     use_pty: bool = True,
     quiet: bool = False,
+    secrets_file: str | None = None,
+    secrets_payload: str | None = None,
+    secret_keys: list[str] | None = None,
+    log_path: Path | None = None,
+    compartment_base_dir: Path | None = None,
+    media_app_id: str | None = None,
+    on_registered: Callable[[], None] | None = None,
+    acquire_registration_lock: bool = True,
+    compact_header: bool = False,
+) -> int:
+    """Execute a sandbox and return its exit code (no ``sys.exit()`` in core, #273)."""
+    return run_sandbox(
+        config,
+        file_map,
+        build_command_fn,
+        sandbox_name,
+        overlay_dirs,
+        options=ExecutionOptions(
+            detach=detach,
+            use_pty=use_pty,
+            quiet=quiet,
+            secrets_file=secrets_file,
+            secrets_payload=secrets_payload,
+            secret_keys=tuple(secret_keys or ()),
+            log_path=log_path,
+            compartment_base_dir=compartment_base_dir,
+            media_app_id=media_app_id,
+            on_registered=on_registered,
+            acquire_registration_lock=acquire_registration_lock,
+            compact_header=compact_header,
+        ),
+    )
+
+
+def _execute_direct(
+    config: "SandboxConfig",
+    file_map: dict[str, str] | None,
+    build_command_fn: Callable[["SandboxConfig", dict[str, str] | None], list[str]],
+    sandbox_name: str | None,
+    overlay_dirs: list[Path],
+    *,
+    options: ExecutionOptions | None = None,
+    detach: bool = False,
+    detach_spec: DetachSpec | None = None,
+    use_pty: bool = True,
+    quiet: bool = False,
     extra_pass_fds: tuple[int, ...] = (),
     scope_unit: str | None = None,
     resource_limits: dict[str, str] | None = None,
@@ -843,19 +1036,27 @@ def _execute_direct(
     on_spawn: Callable[[int], None] | None = None,
     use_info_fd: bool = False,
     on_info: Callable[[dict[str, Any]], None] | None = None,
-    log_path: Path | None = None,
-    log_header: str | None = None,
-    log_details: list[str] | tuple[str, ...] | None = None,
-    crash_check_seconds: float = 0.0,
-    cleanup_paths: tuple[str, ...] = (),
-    terminate_pids: tuple[int | str, ...] = (),
-    git_snapshot_path: str | None = None,
-    on_cleanup_handoff: Callable[[], None] | None = None,
     compact_header: bool = False,
+    **legacy_detach_kwargs: Any,
 ) -> int:
-    """Execute directly without pasta (PTY, non-PTY, or detached)."""
+    """Execute directly without pasta (PTY, non-PTY, or detached via :class:`ExecutionOptions` / :class:`DetachSpec`)."""
     from bui.core.commandoutput import print_execution_header
     from bui.core.runtime.scope import prepare_info_fd, read_info_fd, wrap_with_systemd_scope
+
+    if options is not None:
+        detach = options.detach
+        use_pty = options.use_pty
+        quiet = options.quiet
+        if secret_keys is None and options.secret_keys:
+            secret_keys = list(options.secret_keys)
+        compact_header = options.compact_header
+
+    eff_detach = DetachSpec.coerce(
+        detach=detach,
+        detach_spec=detach_spec,
+        legacy_kwargs=legacy_detach_kwargs,
+    )
+    is_detached = eff_detach is not None
 
     cmd = build_command_fn(config, file_map)
     seccomp_fd: int | None = None
@@ -871,14 +1072,14 @@ def _execute_direct(
         cmd, secrets_fd = prepare_secrets_fd(cmd, secrets_payload=secrets_payload)
 
         if secrets_fd is not None:
-            if detach:
+            if is_detached:
                 child_pass_fds = (*child_pass_fds, secrets_fd)
             else:
                 extra_pass_fds = (*extra_pass_fds, secrets_fd)
         if use_info_fd and not scope_unit:
             cmd, info_r_fd, info_w_fd = prepare_info_fd(cmd)
             if info_w_fd is not None:
-                if detach:
+                if is_detached:
                     # Pass --info-fd directly to bwrap, NOT to detach_holder (which would hold it open)
                     child_pass_fds = (*child_pass_fds, info_w_fd)
                 else:
@@ -887,7 +1088,7 @@ def _execute_direct(
         if scope_unit:
             cmd = wrap_with_systemd_scope(cmd, scope_unit, resource_limits=resource_limits)
 
-        if not quiet and not detach:
+        if not quiet and not is_detached:
             hdr_kwargs: dict[str, Any] = {
                 "sandbox_name": sandbox_name if overlay_dirs else None,
                 "overlay_dirs": overlay_dirs,
@@ -919,25 +1120,10 @@ def _execute_direct(
         if effective_on_spawn is not None:
             run_kwargs["on_spawn"] = effective_on_spawn
 
-        if detach:
+        if eff_detach is not None:
             if child_pass_fds:
                 run_kwargs["child_pass_fds"] = child_pass_fds
-            if log_path is not None:
-                run_kwargs["log_path"] = log_path
-            if log_header is not None:
-                run_kwargs["log_header"] = log_header
-            if log_details:
-                run_kwargs["log_details"] = list(log_details)
-            if crash_check_seconds > 0:
-                run_kwargs["crash_check_seconds"] = crash_check_seconds
-            if cleanup_paths:
-                run_kwargs["cleanup_paths"] = cleanup_paths
-            if terminate_pids:
-                run_kwargs["terminate_pids"] = terminate_pids
-            if git_snapshot_path:
-                run_kwargs["git_snapshot_path"] = git_snapshot_path
-            if on_cleanup_handoff is not None:
-                run_kwargs["on_cleanup_handoff"] = on_cleanup_handoff
+            run_kwargs.update(eff_detach.to_runner_kwargs())
             return _run_detached(cmd, seccomp_fd, **run_kwargs)
         if not use_pty:
             return _run_without_pty(cmd, seccomp_fd, **run_kwargs)

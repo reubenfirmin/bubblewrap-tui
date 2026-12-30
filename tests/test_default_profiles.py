@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
 from copy import deepcopy
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -318,3 +321,145 @@ def test_resolve_legacy_policy_path_fallback_and_symlink_rejection(tmp_path):
     secret.write_text("{}")
     (legacy_dir / "link-pol.json").symlink_to(secret)
     assert resolve_legacy_policy_path(policies_dir, "link-pol") is None
+
+
+# ---------------------------------------------------------------------------
+# #218: Starter profile upgrade safety
+# ---------------------------------------------------------------------------
+
+
+class TestStarterProfileUpgradeSafety:
+    """#218: Private atomic writes, retry after malformed repair, legacy warnings."""
+
+    def test_fresh_seed_uses_private_modes(self, tmp_path):
+        profiles_dir = tmp_path / "profiles"
+        old_umask = os.umask(0o022)
+        try:
+            assert ensure_profiles_initialized(profiles_dir) is True
+        finally:
+            os.umask(old_umask)
+        assert stat.S_IMODE(profiles_dir.stat().st_mode) == 0o700
+        assert stat.S_IMODE((profiles_dir / ".defaults").stat().st_mode) == 0o700
+        assert stat.S_IMODE((profiles_dir / "untrusted.json").stat().st_mode) == 0o600
+        assert stat.S_IMODE((profiles_dir / ".defaults" / ".stamp").stat().st_mode) == 0o600
+
+    def test_malformed_profile_holds_back_stamp_and_retries_after_repair(self, tmp_path):
+        profiles_dir = tmp_path / "profiles"
+        ensure_profiles_initialized(profiles_dir)
+
+        untrusted_path = profiles_dir / "untrusted.json"
+        baseline_path = profiles_dir / ".defaults" / "untrusted.json"
+        stamp_path = profiles_dir / ".defaults" / ".stamp"
+
+        # Simulate older baseline where bind_cwd was True and current profile is temporarily malformed
+        old_defaults = build_starter_profiles()["untrusted"]
+        old_defaults["_process_group"]["_values"]["bind_cwd"] = True
+        baseline_path.write_text(json.dumps(old_defaults, indent=2), encoding="utf-8")
+        stamp_path.write_text("stale-stamp", encoding="utf-8")
+        untrusted_path.write_text("{ broken json", encoding="utf-8")
+
+        ensure_profiles_initialized(profiles_dir)
+        # Stamp must NOT have advanced because untrusted.json failed to sync
+        assert stamp_path.read_text(encoding="utf-8") == "stale-stamp"
+        assert untrusted_path.read_text(encoding="utf-8") == "{ broken json"
+
+        # Once user repairs the JSON (keeping old bind_cwd=True), next run retries and upgrades it
+        untrusted_path.write_text(json.dumps(old_defaults, indent=2), encoding="utf-8")
+        ensure_profiles_initialized(profiles_dir)
+        repaired = json.loads(untrusted_path.read_text(encoding="utf-8"))
+        assert repaired["_process_group"]["_values"]["bind_cwd"] is False
+        assert stamp_path.read_text(encoding="utf-8") != "stale-stamp"
+
+    def test_legacy_no_baseline_starters_emit_migration_warnings(self, tmp_path):
+        profiles_dir = tmp_path / "legacy-profiles"
+        profiles_dir.mkdir(mode=0o700)
+
+        starters = build_starter_profiles()
+        legacy_untrusted = starters["untrusted"]
+        legacy_untrusted["_process_group"]["_values"]["bind_cwd"] = True
+        u_path = profiles_dir / "untrusted.json"
+        u_path.write_text(json.dumps(legacy_untrusted, indent=2), encoding="utf-8")
+        os.chmod(u_path, 0o600)
+
+        legacy_browser = starters["browser"]
+        legacy_browser["_desktop_group"]["_values"]["require_wayland_security_context"] = False
+        b_path = profiles_dir / "browser.json"
+        b_path.write_text(json.dumps(legacy_browser, indent=2), encoding="utf-8")
+        os.chmod(b_path, 0o600)
+
+        # ensure_profiles_initialized preserves legacy files untouched when no .defaults/ exists
+        assert ensure_profiles_initialized(profiles_dir) is False
+        assert not (profiles_dir / ".defaults").exists()
+
+        _, u_warnings = Profile(u_path).load(["true"])
+        assert any("Legacy starter policy 'untrusted'" in w and "bind_cwd" in w for w in u_warnings)
+
+        _, b_warnings = Profile(b_path).load(["true"])
+        assert any(
+            "Legacy starter policy 'browser'" in w and "require_wayland_security_context" in w
+            for w in b_warnings
+        )
+
+    def test_sync_atomic_write_preserves_prior_file_on_interrupt(self, tmp_path):
+        profiles_dir = tmp_path / "profiles"
+        ensure_profiles_initialized(profiles_dir)
+        u_path = profiles_dir / "untrusted.json"
+        b_path = profiles_dir / ".defaults" / "untrusted.json"
+        orig_text = u_path.read_text(encoding="utf-8")
+        new_defaults = build_starter_profiles()["untrusted"]
+        new_defaults["_hostname_group"]["_values"]["custom_hostname"] = "updated"
+
+        with (
+            patch("bui.core.default_profiles.write_text_atomic_replace", side_effect=OSError("disk full")),
+        ):
+            assert _sync_single_profile(u_path, b_path, new_defaults) is False
+        assert u_path.read_text(encoding="utf-8") == orig_text
+
+    def test_faulty_unversioned_stamp_from_prior_release_is_invalidated_and_resynced(self, tmp_path):
+        """Regression (#218): prior release stamp left after skipped malformed JSON is invalidated once."""
+        from bui.core.default_profiles import _starter_digest
+
+        profiles_dir = tmp_path / "profiles"
+        defaults_dir = profiles_dir / ".defaults"
+        defaults_dir.mkdir(parents=True, mode=0o700)
+        starters = build_starter_profiles()
+
+        # Simulate old baselines + profiles for untrusted and browser
+        old_untrusted = json.loads(json.dumps(starters["untrusted"]))
+        old_untrusted["_process_group"]["_values"]["bind_cwd"] = True
+        (profiles_dir / "untrusted.json").write_text(json.dumps(old_untrusted, indent=2), encoding="utf-8")
+        (defaults_dir / "untrusted.json").write_text(json.dumps(old_untrusted, indent=2), encoding="utf-8")
+
+        old_browser = json.loads(json.dumps(starters["browser"]))
+        old_browser["_desktop_group"]["_values"]["require_wayland_security_context"] = False
+        (profiles_dir / "browser.json").write_text(json.dumps(old_browser, indent=2), encoding="utf-8")
+        (defaults_dir / "browser.json").write_text(json.dumps(old_browser, indent=2), encoding="utf-8")
+
+        # Keep a user customization on ai-cli
+        custom_ai_cli = json.loads(json.dumps(starters["ai-cli"]))
+        custom_ai_cli.setdefault("_environment_group", {}).setdefault("_values", {})["custom_env_vars"] = {
+            "USER_KEEP": "yes"
+        }
+        (profiles_dir / "ai-cli.json").write_text(json.dumps(custom_ai_cli, indent=2), encoding="utf-8")
+        (defaults_dir / "ai-cli.json").write_text(json.dumps(starters["ai-cli"], indent=2), encoding="utf-8")
+
+        # Simulate deleted starter (baseline exists, profile deleted)
+        (defaults_dir / "ai-gui-electron.json").write_text(
+            json.dumps(starters["ai-gui-electron"], indent=2),
+            encoding="utf-8",
+        )
+
+        # Write old unversioned digest stamp matching prior release behavior (564754b)
+        stamp_path = defaults_dir / ".stamp"
+        stamp_path.write_text(_starter_digest(starters), encoding="utf-8")
+
+        ensure_profiles_initialized(profiles_dir)
+
+        repaired_u = json.loads((profiles_dir / "untrusted.json").read_text(encoding="utf-8"))
+        repaired_b = json.loads((profiles_dir / "browser.json").read_text(encoding="utf-8"))
+        kept_ai = json.loads((profiles_dir / "ai-cli.json").read_text(encoding="utf-8"))
+        assert repaired_u["_process_group"]["_values"]["bind_cwd"] is False
+        assert repaired_b["_desktop_group"]["_values"]["require_wayland_security_context"] is True
+        assert kept_ai["_environment_group"]["_values"]["custom_env_vars"] == {"USER_KEEP": "yes"}
+        assert not (profiles_dir / "ai-gui-electron.json").exists()
+        assert stamp_path.read_text(encoding="utf-8").strip().startswith("v2:")

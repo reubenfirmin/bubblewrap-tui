@@ -5,10 +5,6 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-
-# Add src to path for imports
-sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
-
 from bui.core.seccomp_filter import (
     BLOCKED_SYSCALLS,
     BLOCKED_SYSCALLS_BASE,
@@ -18,6 +14,17 @@ from bui.core.seccomp_filter import (
     generate_seccomp_filter,
     create_seccomp_filter_file,
 )
+import os
+import shutil
+import subprocess
+import tempfile
+from bui.core.bwrap import BubblewrapSerializer
+from bui.core.model import SandboxConfig
+from bui.core.seccomp_filter import AF_NETLINK, BLOCKED_NETLINK_PROTOCOLS, build_seccomp_filter, check_seccomp, generate_seccomp_filter
+from helpers.procfs import can_run_live_bwrap as _can_run_real_bwrap
+
+# Add src to path for imports
+sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
 
 class TestCheckSeccomp:
@@ -255,3 +262,141 @@ class TestBlockedSyscalls:
         with patch.object(seccomp_filter, "_get_seccomp_module", return_value=bad_rule_mod):
             with pytest.raises(SeccompError, match="reboot"):
                 build_seccomp_filter(blocked=["reboot"])
+
+
+# ---------------------------------------------------------------------------
+# #215: Expanded AF_NETLINK seccomp blocklist & accurate summary
+# ---------------------------------------------------------------------------
+
+
+class TestNetlinkExpansionAndSummary:
+    def test_expanded_blocked_netlink_protocols(self):
+        names = {name for name, _num in BLOCKED_NETLINK_PROTOCOLS}
+        nums = {num for _name, num in BLOCKED_NETLINK_PROTOCOLS}
+        expected = {
+            "NETLINK_SOCK_DIAG",
+            "NETLINK_XFRM",
+            "NETLINK_AUDIT",
+            "NETLINK_FIB_LOOKUP",
+            "NETLINK_CONNECTOR",
+            "NETLINK_NETFILTER",
+            "NETLINK_IP6_FW",
+            "NETLINK_DNRTMSG",
+            "NETLINK_GENERIC",
+            "NETLINK_SCSITRANSPORT",
+            "NETLINK_ECRYPTFS",
+            "NETLINK_RDMA",
+            "NETLINK_CRYPTO",
+            "NETLINK_SMC",
+        }
+        assert expected.issubset(names)
+        assert 0 not in nums  # NETLINK_ROUTE allowed
+        assert 15 not in nums  # NETLINK_KOBJECT_UEVENT allowed
+
+    def test_pfc_blocks_all_configured_netlink_protocols_with_32bit_mask(self):
+        if not check_seccomp():
+            pytest.skip("libseccomp not available")
+
+        flt = build_seccomp_filter()
+        assert flt is not None
+        with tempfile.TemporaryFile("w+") as tf:
+            flt.export_pfc(tf)
+            tf.seek(0)
+            pfc = tf.read()
+
+        assert f"$a0.lo32 == {AF_NETLINK}" in pfc
+        assert "$a2.hi32 > 0" in pfc
+        assert "$a2.lo32 > 15" in pfc
+        for _name, proto in BLOCKED_NETLINK_PROTOCOLS:
+            if proto < 15:
+                assert f"$a2.lo32 == {proto}" in pfc
+        assert "socketpair" in pfc
+
+    @pytest.mark.parametrize("enable_seccomp", [False, True])
+    @pytest.mark.parametrize("seccomp_strict", [False, True])
+    @pytest.mark.parametrize("disable_userns", [False, True])
+    def test_isolation_summary_matches_seccomp_bpf_all_8_combinations(
+        self, enable_seccomp, seccomp_strict, disable_userns
+    ):
+        from bui.core.virtual_files import create_virtual_files
+
+        cfg = SandboxConfig(command=["true"])
+        cfg.namespace.unshare_pid = True
+        cfg.namespace.enable_seccomp = enable_seccomp
+        cfg.namespace.seccomp_strict = seccomp_strict
+        cfg.namespace.disable_userns = disable_userns
+        summary = cfg.namespace.to_summary() or ""
+
+        has_seccomp = enable_seccomp or seccomp_strict
+        if check_seccomp():
+            vfiles = create_virtual_files(cfg)
+            try:
+                assert ("/seccomp.bpf" in vfiles.get_file_map()) is has_seccomp
+            finally:
+                vfiles.cleanup()
+
+        if disable_userns:
+            assert "DISABLED" in summary
+            assert "ALLOWED" not in summary
+        else:
+            assert "ALLOWED" in summary
+            if has_seccomp:
+                assert "blocked by seccomp" in summary
+                assert "NOT filtered" not in summary
+                assert "NETLINK_NETFILTER" in summary
+            else:
+                assert "NOT filtered" in summary
+                assert "blocked by seccomp" not in summary
+
+    @pytest.mark.skipif(
+        not _can_run_real_bwrap() or not check_seccomp(),
+        reason="requires live unprivileged bwrap user namespaces and libseccomp",
+    )
+    def test_live_bwrap_blocks_expanded_netlink_protocols(self, tmp_path):
+        py_bin = "/usr/bin/python3" if Path("/usr/bin/python3").exists() else shutil.which("python3")
+        assert py_bin
+        bpf = generate_seccomp_filter()
+        assert bpf is not None
+        bpf_path = tmp_path / "seccomp.bpf"
+        bpf_path.write_bytes(bpf)
+
+        blocked_nums = [num for _name, num in BLOCKED_NETLINK_PROTOCOLS]
+        probe = (
+            "import ctypes, errno, socket\n"
+            "libc = ctypes.CDLL(None, use_errno=True)\n"
+            "AF_NETLINK = 16\n"
+            "for allowed in (0, 15):\n"
+            "    s = socket.socket(AF_NETLINK, socket.SOCK_RAW, allowed)\n"
+            "    s.close()\n"
+            f"for blocked in {blocked_nums!r}:\n"
+            "    for dom, p in ((AF_NETLINK, blocked), (AF_NETLINK | (1 << 32), blocked | (1 << 32))):\n"
+            "        fd = libc.syscall(41, ctypes.c_uint64(dom), ctypes.c_uint64(socket.SOCK_RAW), ctypes.c_uint64(p))\n"
+            "        err = ctypes.get_errno()\n"
+            "        assert fd == -1 and err == errno.EPERM, f'socket proto={blocked} dom={dom:#x} fd={fd} err={err}'\n"
+            "        sv = (ctypes.c_int * 2)()\n"
+            "        rc = libc.syscall(53, ctypes.c_uint64(dom), ctypes.c_uint64(socket.SOCK_RAW), ctypes.c_uint64(p), sv)\n"
+            "        err2 = ctypes.get_errno()\n"
+            "        assert rc == -1 and err2 == errno.EPERM, f'socketpair proto={blocked} dom={dom:#x} rc={rc} err={err2}'\n"
+            "print('OK')\n"
+        )
+
+        with bpf_path.open("rb") as bpf_fp:
+            res = subprocess.run(
+                [
+                    "bwrap",
+                    "--ro-bind", "/", "/",
+                    "--dev", "/dev",
+                    "--proc", "/proc",
+                    "--unshare-user",
+                    "--uid", "0",
+                    "--gid", "0",
+                    "--seccomp", str(bpf_fp.fileno()),
+                    "--",
+                    py_bin, "-c", probe,
+                ],
+                pass_fds=(bpf_fp.fileno(),),
+                capture_output=True,
+                text=True,
+            )
+        assert res.returncode == 0, res.stderr
+        assert res.stdout.strip() == "OK"

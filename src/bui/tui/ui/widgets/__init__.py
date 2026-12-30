@@ -21,6 +21,8 @@ from bui.tui.ui.widgets.sandbox import (
 from bui.tui.ui.widgets.network import (
     PastaStatus,
     FilterModeRadio,
+    EditableList,
+    EditableListItem,
     FilterListItem,
     FilterList,
     PortListItem,
@@ -44,6 +46,8 @@ __all__ = [
     # Network widgets
     "PastaStatus",
     "FilterModeRadio",
+    "EditableList",
+    "EditableListItem",
     "FilterListItem",
     "FilterList",
     "PortListItem",

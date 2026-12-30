@@ -16,14 +16,23 @@ from bui.core.runtime import RunningInstance, register_running_instance, unregis
 from bui.manager.app import CompartmentManagerApp
 
 
-def _write_fake_proc(proc_root: Path, *, pid: int, ppid: int, name: str, cmdline: list[str], rss_kb: int = 2048) -> None:
-    pdir = proc_root / str(pid)
-    pdir.mkdir(parents=True, exist_ok=True)
-    (pdir / "status").write_text(
-        f"Name:\t{name}\nState:\tS (sleeping)\nPPid:\t{ppid}\nNSpid:\t{pid}\t1\nVmRSS:\t{rss_kb} kB\n"
-    )
-    (pdir / "cmdline").write_bytes(b"\x00".join(c.encode() for c in cmdline) + b"\x00")
-    (pdir / "stat").write_text(f"{pid} ({name}) S {ppid} 1 1 0 -1 0 0 0 0 0 10 5 0 0 20 0 1 0 0 0 0\n")
+from helpers.procfs import write_fake_proc
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+from rich.text import Text
+from bui.core.desktop import DesktopEntryInfo
+from bui.manager.inspector_modals import SandboxAppPickerModal
+from bui.manager.tabs.apps import AppsTab
+from bui.manager.tabs.secrets import SecretsTab
+from bui.core.net import NetControlError
+from bui.core.runtime import InstanceSnapshot, RuntimeControlError
+from bui.manager.services import (
+    ManagerContext,
+    apply_dns_rule,
+    destroy_compartment_with_instances,
+    stop_compartment_instances,
+    toggle_network_cut,
+)
 
 
 def _make_running_scope(
@@ -37,7 +46,7 @@ def _make_running_scope(
     command: list[str],
     frozen: bool = False,
 ) -> Path:
-    _write_fake_proc(proc_root, pid=pid, ppid=1, name=Path(command[0]).name, cmdline=command)
+    write_fake_proc(proc_root, pid=pid, ppid=1, name=Path(command[0]).name, cmdline=command, ns_pid=1)
     cg_dir = tmp_path / f"bui-{compartment}-{instance_id}.scope"
     cg_dir.mkdir(exist_ok=True)
     (cg_dir / "cgroup.procs").write_text(f"{pid}\n")
@@ -113,6 +122,8 @@ class TestCompartmentManagerDashboard:
             )
             app.refresh_compartments()
             await pilot.pause()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
 
             assert app._rows["alpha"].status == "running"
             assert app._rows["alpha"].process_count == 1
@@ -122,6 +133,8 @@ class TestCompartmentManagerDashboard:
             (cg_dir / "cgroup.procs").write_text("")
             unregister_running_instance("ext1", running_dir=running_dir)
             app.refresh_compartments()
+            await pilot.pause()
+            await app.workers.wait_for_complete()
             await pilot.pause()
             assert app._rows["alpha"].status == "stopped"
 
@@ -156,6 +169,8 @@ class TestCompartmentManagerDashboard:
             app.screen.query_one("#new-comp-policy", Select).value = "ai-gui-electron"
             app.screen.query_one("#new-comp-color", Select).value = "purple"
             await pilot.click("#new-comp-create-btn")
+            await pilot.pause()
+            await app.workers.wait_for_complete()
             await pilot.pause()
 
             loaded = load_compartment("antigravity", base_dir=comp_root)
@@ -202,6 +217,8 @@ class TestCompartmentManagerDashboard:
         )
         async with app.run_test(size=(120, 32)) as pilot:
             await pilot.pause()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
             assert app._rows["work"].status == "running"
 
             pause_btn = app.query_one("#btn-pause", Button)
@@ -215,6 +232,8 @@ class TestCompartmentManagerDashboard:
             # Pause via 'p' -> button flips dynamically to Resume (success)
             await pilot.press("p")
             await pilot.pause()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
             assert (cg_dir / "cgroup.freeze").read_text().strip() == "1"
             assert app._rows["work"].status == "paused"
             assert str(pause_btn.label) == "Resume"
@@ -222,6 +241,8 @@ class TestCompartmentManagerDashboard:
 
             # Resume via 'p' -> button flips back to Pause (warning)
             await pilot.press("p")
+            await pilot.pause()
+            await app.workers.wait_for_complete()
             await pilot.pause()
             assert (cg_dir / "cgroup.freeze").read_text().strip() == "0"
             assert app._rows["work"].status == "running"
@@ -241,6 +262,8 @@ class TestCompartmentManagerDashboard:
                 await pilot.pause()
                 await pilot.click("#confirm-ok-btn")
                 await pilot.pause()
+                await app.workers.wait_for_complete()
+                await pilot.pause()
             assert app._rows["work"].status == "stopped"
             assert pause_btn.disabled is True
             assert stop_btn.disabled is True
@@ -249,6 +272,8 @@ class TestCompartmentManagerDashboard:
             await pilot.press("d")
             await pilot.pause()
             await pilot.click("#confirm-ok-btn")
+            await pilot.pause()
+            await app.workers.wait_for_complete()
             await pilot.pause()
             assert list_compartments(base_dir=comp_root) == []
 
@@ -419,6 +444,8 @@ async def test_dashboard_live_net_columns_and_inspector_cumulative_details(tmp_p
     with patch.object(app._net_tracker, "apply_to_snapshots", side_effect=_apply_with_clock):
         async with app.run_test(size=(140, 34)) as pilot:
             await pilot.pause()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
             table = app.query_one("#compartments-table", DataTable)
             col_labels = [str(col.label) for col in table.columns.values()]
             assert "Net ↓" in col_labels
@@ -443,6 +470,8 @@ async def test_dashboard_live_net_columns_and_inspector_cumulative_details(tmp_p
                 tx_bytes=768 * 1024,
             )
             app.refresh_compartments()
+            await pilot.pause()
+            await app.workers.wait_for_complete()
             await pilot.pause()
 
             row0 = table.get_row_at(0)
@@ -477,7 +506,7 @@ async def test_dashboard_disk_usage_column_and_async_worker(tmp_path):
     data_file.write_bytes(b"x" * 2048)
     (nested / "link.bin").symlink_to(data_file)
 
-    # Synchronous mode (refresh_interval=0)
+    # Timer-disabled mode (refresh_interval=0) still polls via background worker
     app = CompartmentManagerApp(
         base_dir=comp_root,
         running_dir=tmp_path / "running",
@@ -486,6 +515,8 @@ async def test_dashboard_disk_usage_column_and_async_worker(tmp_path):
         refresh_interval=0,
     )
     async with app.run_test(size=(140, 34)) as pilot:
+        await pilot.pause()
+        await app.workers.wait_for_complete()
         await pilot.pause()
         table = app.query_one("#compartments-table", DataTable)
         col_labels = [str(col.label) for col in table.columns.values()]
@@ -533,9 +564,7 @@ def test_install_manager_desktop_entry_validates(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_new_and_clone_modals_autoslugify_with_live_preview(tmp_path):
-    from bui.manager.modals import CloneCompartmentModal
-
+async def test_new_compartment_modal_autoslugify_with_live_preview(tmp_path):
     comp_root = tmp_path / "compartments"
     app = CompartmentManagerApp(
         base_dir=comp_root,
@@ -571,22 +600,6 @@ async def test_new_and_clone_modals_autoslugify_with_live_preview(tmp_path):
         await pilot.click("#new-comp-create-btn")
         await pilot.pause()
         assert load_compartment("ergo", base_dir=comp_root).compact_header is True
-
-        # CloneCompartmentModal auto-slugifies "new copy" -> "new-copy"
-        results: list[dict | None] = []
-        app.push_screen(CloneCompartmentModal("new-compartment"), results.append)
-        await pilot.pause()
-        dst_input = app.screen.query_one("#clone-dst-name", Input)
-        dst_hint = app.screen.query_one("#clone-dst-name-hint", Static)
-        dst_input.value = "new copy"
-        await pilot.pause()
-        assert not dst_hint.has_class("hidden")
-        assert "new-copy" in str(dst_hint.render())
-        await pilot.click("#clone-ok-btn")
-        await pilot.pause()
-
-        assert results and results[0] is not None
-        assert results[0]["dst"] == "new-copy"
 
 
 @pytest.mark.asyncio
@@ -636,10 +649,14 @@ async def test_narrow_mode_layout_summary_columns_and_media_button(tmp_path, ter
     with patch.object(app._net_tracker, "apply_to_snapshots", side_effect=_apply_with_clock):
         async with app.run_test(size=term_size) as pilot:
             await pilot.pause()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
             # Advance net counters so both RX and TX rates display
             t_now[0] = 202.0
             _write_fake_net_dev(proc_root, 7001, rx_bytes=1024 + 74, tx_bytes=1024 + 74)
             app.refresh_compartments()
+            await pilot.pause()
+            await app.workers.wait_for_complete()
             await pilot.pause()
 
             summary = app.query_one("#summary-bar", Static)
@@ -811,3 +828,626 @@ async def test_narrow_dynamic_action_buttons_resize_for_resume_and_restore_net(t
         assert pause_btn.content_size.width >= len("Resume") + 2
         assert str(net_btn.label) == "Restore Net"
         assert net_btn.content_size.width >= len("Restore Net") + 2
+
+
+@pytest.mark.asyncio
+async def test_delayed_first_poll_cannot_overwrite_manual_refresh_or_rate_trackers(tmp_path):
+    """Regression (#281): delayed first poll is rejected before mutating rows or rate trackers,
+    manual refresh stays off the UI thread with --refresh 0, and burst refreshes coalesce."""
+    import asyncio
+    import threading
+    from bui.manager import services as mgr_services
+
+    comp_root = tmp_path / "compartments"
+    running_dir = tmp_path / "running"
+    proc_root = tmp_path / "proc"
+    create_compartment("alpha", policy="ai-cli", color="green", base_dir=comp_root)
+
+    ui_thread_id = threading.get_ident()
+    poll1_entered = threading.Event()
+    release_poll1 = threading.Event()
+    poll_threads: list[int] = []
+    call_counter = [0]
+    real_inspect = mgr_services.inspect_all_running
+
+    def _controlled_inspect(*args, **kwargs):
+        poll_threads.append(threading.get_ident())
+        call_counter[0] += 1
+        call_num = call_counter[0]
+        snaps = real_inspect(*args, **kwargs)
+        if call_num == 1:
+            # First poll saw alpha stopped; pause it until manual refresh completes.
+            poll1_entered.set()
+            release_poll1.wait(timeout=5.0)
+        return snaps
+
+    app = CompartmentManagerApp(
+        base_dir=comp_root,
+        running_dir=running_dir,
+        proc_root=proc_root,
+        cgroup_root=tmp_path,
+        profiles_dir=tmp_path / "profiles",
+        refresh_interval=0,  # --refresh 0: timer disabled, manual refresh must still use worker
+    )
+    rate_calls: list[int] = []
+    orig_apply_net = app._net_tracker.apply_to_snapshots
+
+    def _spy_net_rates(snaps, **kwargs):
+        rate_calls.append(len(snaps))
+        return orig_apply_net(snaps, **kwargs)
+
+    with (
+        patch.object(mgr_services, "inspect_all_running", side_effect=_controlled_inspect),
+        patch.object(app._net_tracker, "apply_to_snapshots", side_effect=_spy_net_rates),
+    ):
+        async with app.run_test(size=(120, 32)) as pilot:
+            # Wait for initial background poll (#1) to enter and block on release_poll1
+            for _ in range(100):
+                if poll1_entered.is_set():
+                    break
+                await asyncio.sleep(0.01)
+            assert poll1_entered.is_set(), "Initial poll did not start on background worker"
+
+            # Now start alpha and trigger a manual refresh ('r') while poll #1 is still blocked
+            _make_running_scope(
+                tmp_path,
+                running_dir=running_dir,
+                proc_root=proc_root,
+                instance_id="m1",
+                compartment="alpha",
+                pid=9101,
+                command=["/bin/bash"],
+            )
+            _write_fake_net_dev(proc_root, 9101, rx_bytes=4096, tx_bytes=1024)
+
+            # Burst of manual refreshes in the same UI tick coalesces into one worker poll
+            app.action_refresh()
+            app.refresh_compartments(refresh_disk=True)
+            app.refresh_compartments(refresh_disk=False)
+            await pilot.pause()
+
+            # Wait for poll #2 to finish and update rows while poll #1 is still blocked
+            for _ in range(100):
+                if app._rows.get("alpha") and app._rows["alpha"].status == "running":
+                    break
+                await asyncio.sleep(0.01)
+                await pilot.pause()
+
+            assert app._rows["alpha"].status == "running"
+            assert call_counter[0] == 2  # Burst of 3 refreshes coalesced into 1 poll (#2)
+            assert rate_calls == [1]  # Only poll #2 updated rate trackers
+
+            # Now release delayed poll #1 (which captured stale stopped state)
+            release_poll1.set()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+
+            # Stale poll #1 must NOT overwrite UI rows or mutate rate trackers
+            assert app._rows["alpha"].status == "running"
+            assert rate_calls == [1]
+            # Every poll (including --refresh 0 manual refresh) ran off the UI thread
+            assert all(tid != ui_thread_id for tid in poll_threads)
+
+
+# ---------------------------------------------------------------------------
+# Manager table Rich Text escaping for untrusted strings
+# ---------------------------------------------------------------------------
+
+
+class TestManagerTableEscaping:
+    """Manager tables wrap untrusted strings in Rich Text to prevent markup injection."""
+
+    def test_manager_tables_wrap_untrusted_strings_in_rich_text(self, tmp_path):
+        evil = "[red]boom[/red]"
+
+        # AppsTab.render_launchers()
+        fake_table = MagicMock()
+        fake_empty = MagicMock()
+        apps_tab = AppsTab("alpha")
+        apps_tab._fake_app = SimpleNamespace(
+            applications_dir=tmp_path,
+            bin_dir=tmp_path,
+        )
+        with (
+            patch.object(AppsTab, "manager_app", property(lambda self: self._fake_app)),
+            patch.object(
+                apps_tab,
+                "query_one",
+                side_effect=lambda sel, *_a: fake_table if "table" in sel else fake_empty,
+            ),
+            patch(
+                "bui.manager.tabs.apps.list_managed_desktop_entries",
+                return_value=[SimpleNamespace(entry_id=evil, name=evil)],
+            ),
+            patch(
+                "bui.manager.tabs.apps.list_shims",
+                return_value=[SimpleNamespace(name=evil, target_binary=evil)],
+            ),
+        ):
+            apps_tab.render_launchers()
+
+        assert fake_table.add_row.call_count == 2
+        for call in fake_table.add_row.call_args_list:
+            assert isinstance(call.args[1], Text)
+            assert isinstance(call.args[2], Text)
+            assert call.args[1].plain == evil
+            assert call.args[2].plain == evil
+
+        # SandboxAppPickerModal._populate()
+        modal_table = MagicMock()
+        modal = SandboxAppPickerModal("alpha")
+        modal._all_entries = [
+            DesktopEntryInfo(
+                desktop_id=evil,
+                path=tmp_path / "x.desktop",
+                name=evil,
+                exec_line="/bin/true",
+                comment=evil,
+            )
+        ]
+        with patch.object(modal, "query_one", return_value=modal_table):
+            modal._populate("")
+        args = modal_table.add_row.call_args.args
+        assert all(isinstance(a, Text) for a in args[:3])
+        assert args[0].plain == evil
+        assert args[2].plain == evil
+
+        # SecretsTab.render_secrets()
+        sec_table = MagicMock()
+        sec_table.cursor_row = 0
+        sec_tab = SecretsTab("alpha")
+        sec_tab._fake_app = SimpleNamespace(base_dir=tmp_path)
+        sec_tab._revealed = {"API_KEY"}
+        with (
+            patch.object(SecretsTab, "manager_app", property(lambda self: self._fake_app)),
+            patch.object(sec_tab, "query_one", return_value=sec_table),
+            patch("bui.manager.tabs.secrets.list_compartment_secret_keys", return_value=["API_KEY"]),
+            patch("bui.manager.tabs.secrets.load_compartment_secrets", return_value={"API_KEY": evil}),
+        ):
+            sec_tab.render_secrets()
+        sargs = sec_table.add_row.call_args.args
+        assert isinstance(sargs[0], Text) and isinstance(sargs[1], Text)
+        assert sargs[1].plain == evil
+
+# ---------------------------------------------------------------------------
+# Headless Manager services behavior (#281)
+# ---------------------------------------------------------------------------
+
+
+def _make_snap(
+    instance_id: str,
+    compartment: str = "work",
+    *,
+    net_socket: str | None = "/tmp/sock",
+    network_mode: str = "filter",
+    status: str = "running",
+) -> InstanceSnapshot:
+    inst = RunningInstance(
+        instance_id=instance_id,
+        compartment=compartment,
+        command=["sleep", "60"],
+        root_pid=12345,
+        net_control_socket=net_socket,
+        network_mode=network_mode,
+    )
+    return InstanceSnapshot(
+        instance=inst,
+        processes=[],
+        process_tree=[],
+        memory_bytes=0,
+        status=status,
+    )
+
+
+class TestHeadlessManagerServiceBehavior:
+    """#281: headless Manager service operations and async manual refresh."""
+
+    def test_toggle_network_cut_and_dns_consensus_headless(self, tmp_path):
+        comp_root = tmp_path / "compartments"
+        comp = create_compartment("work", base_dir=comp_root)
+        ctx = ManagerContext(base_dir=comp_root, running_dir=tmp_path / "running")
+
+        s1 = _make_snap("i1", "work", net_socket="/tmp/s1")
+        s2 = _make_snap("i2", "work", net_socket="/tmp/s2")
+
+        # Full network cut across 2 instances
+        clients = {
+            "i1": MagicMock(),
+            "i2": MagicMock(),
+        }
+        res_cut = toggle_network_cut(
+            "work",
+            [s1, s2],
+            currently_cut=False,
+            connect_fn=lambda inst: clients[inst.instance_id],
+        )
+        assert res_cut.ok is True
+        assert "all 2 running instance(s)" in res_cut.status_message
+        clients["i1"].cut_network.assert_called_once()
+        clients["i2"].cut_network.assert_called_once()
+
+        # Partial failure when one socket errors
+        bad_client = MagicMock()
+        bad_client.restore_network.side_effect = NetControlError("timeout")
+        res_partial = toggle_network_cut(
+            "work",
+            [s1, s2],
+            currently_cut=True,
+            connect_fn=lambda inst: clients["i1"] if inst.instance_id == "i1" else bad_client,
+        )
+        assert "Partial:" in res_partial.status_message
+        assert "1 failed" in res_partial.status_message
+
+        # DNS consensus: disagreeing instances must NOT persist
+        c_a = MagicMock()
+        c_a.allow_host.return_value = {"dns": {"mode": "whitelist", "hosts": ["a.com"], "deny_hosts": []}}
+        c_b = MagicMock()
+        c_b.allow_host.return_value = {"dns": {"mode": "whitelist", "hosts": ["b.com"], "deny_hosts": []}}
+        res_disagree = apply_dns_rule(
+            comp,
+            [s1, s2],
+            "example.com",
+            "allow",
+            persist=True,
+            ctx=ctx,
+            connect_fn=lambda inst: c_a if inst.instance_id == "i1" else c_b,
+        )
+        assert "NOT persisted" in res_disagree.status_message
+        assert load_compartment("work", base_dir=comp_root).network.extra_hosts == []
+
+        # DNS consensus: agreeing instances persist cleanly
+        c_b.allow_host.return_value = {"dns": {"mode": "whitelist", "hosts": ["a.com"], "deny_hosts": []}}
+        res_agree = apply_dns_rule(
+            comp,
+            [s1, s2],
+            "a.com",
+            "allow",
+            persist=True,
+            ctx=ctx,
+            connect_fn=lambda inst: c_a if inst.instance_id == "i1" else c_b,
+        )
+        assert res_agree.ok is True
+        assert "(persisted)" in res_agree.status_message
+        assert load_compartment("work", base_dir=comp_root).network.extra_hosts == ["a.com"]
+
+    def test_destroy_refuses_when_kill_fails_and_stop_reports_failures(self, tmp_path):
+        comp_root = tmp_path / "compartments"
+        create_compartment("victim", base_dir=comp_root)
+        ctx = ManagerContext(base_dir=comp_root, running_dir=tmp_path / "running")
+        snap = _make_snap("i9", "victim")
+
+        res_stop = stop_compartment_instances(
+            "victim",
+            [snap],
+            ctx=ctx,
+            kill_fn=MagicMock(side_effect=RuntimeControlError("eperm")),
+        )
+        assert res_stop.ok is False
+        assert "Error stopping" in res_stop.status_message
+
+        res_destroy = destroy_compartment_with_instances(
+            "victim",
+            [snap],
+            ctx=ctx,
+            kill_fn=MagicMock(side_effect=RuntimeControlError("eperm")),
+        )
+        assert res_destroy.ok is False
+        assert "Refused to destroy" in res_destroy.status_message
+        assert (comp_root / "victim").is_dir()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("refresh_interval", [10.0, 0.0])
+    async def test_manual_refresh_uses_background_sampler_when_async_enabled(
+        self, tmp_path, refresh_interval
+    ):
+        comp_root = tmp_path / "compartments"
+        create_compartment("demo", base_dir=comp_root)
+        app = CompartmentManagerApp(
+            base_dir=comp_root,
+            running_dir=tmp_path / "running",
+            proc_root=tmp_path / "proc",
+            profiles_dir=tmp_path / "profiles",
+            refresh_interval=refresh_interval,
+        )
+        async with app.run_test(size=(120, 32)) as pilot:
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            with patch.object(app, "_poll_compartments_bg") as mock_bg:
+                app.action_refresh()
+                await pilot.pause()
+                mock_bg.assert_called_once()
+                assert mock_bg.call_args.kwargs["include_disk"] is True
+                assert mock_bg.call_args.kwargs["generation"] == app._poll_generation
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refresh_interval", [10.0, 0.0])
+async def test_initial_poll_pending_state_never_misreports_running_or_paused_as_stopped(
+    tmp_path, refresh_interval
+):
+    """Regression (#288): running/paused/stopped compartments show pending until first sample,
+    then confirmed statuses; subsequent refreshes preserve last confirmed state."""
+    import asyncio
+    import threading
+    from bui.manager import services as mgr_services
+
+    comp_root = tmp_path / "compartments"
+    running_dir = tmp_path / "running"
+    proc_root = tmp_path / "proc"
+
+    create_compartment("alpha", policy="ai-cli", color="green", base_dir=comp_root)
+    create_compartment("beta", policy="browser", color="orange", base_dir=comp_root)
+    create_compartment("gamma", policy="untrusted", color="blue", base_dir=comp_root)
+
+    _make_running_scope(
+        tmp_path,
+        running_dir=running_dir,
+        proc_root=proc_root,
+        instance_id="run1",
+        compartment="alpha",
+        pid=9201,
+        command=["/bin/bash"],
+    )
+    _make_running_scope(
+        tmp_path,
+        running_dir=running_dir,
+        proc_root=proc_root,
+        instance_id="pause1",
+        compartment="beta",
+        pid=9202,
+        command=["/bin/bash"],
+        frozen=True,
+    )
+
+    poll1_entered = threading.Event()
+    release_poll1 = threading.Event()
+    poll2_entered = threading.Event()
+    release_poll2 = threading.Event()
+    call_counter = [0]
+    real_inspect = mgr_services.inspect_all_running
+
+    def _controlled_inspect(*args, **kwargs):
+        call_counter[0] += 1
+        num = call_counter[0]
+        snaps = real_inspect(*args, **kwargs)
+        if num == 1:
+            poll1_entered.set()
+            release_poll1.wait(timeout=5.0)
+        elif num == 2:
+            poll2_entered.set()
+            release_poll2.wait(timeout=5.0)
+            raise RuntimeError("transient proc read error")
+        return snaps
+
+    app = CompartmentManagerApp(
+        base_dir=comp_root,
+        running_dir=running_dir,
+        proc_root=proc_root,
+        cgroup_root=tmp_path,
+        profiles_dir=tmp_path / "profiles",
+        refresh_interval=refresh_interval,
+    )
+
+    with patch.object(mgr_services, "inspect_all_running", side_effect=_controlled_inspect):
+        async with app.run_test(size=(130, 32)) as pilot:
+            for _ in range(100):
+                if poll1_entered.is_set():
+                    break
+                await asyncio.sleep(0.01)
+            await pilot.pause()
+            assert poll1_entered.is_set()
+
+            # Before first sample returns: all rows show pending, never stopped; summary does not claim Running: 0
+            for name in ("alpha", "beta", "gamma"):
+                assert app._rows[name].status == "pending"
+            table = app.query_one("#compartments-table", DataTable)
+            for row_key in ("alpha", "beta", "gamma"):
+                status_cell = str(table.get_row(row_key)[3])
+                assert "Pending" in status_cell
+                assert "Stopped" not in status_cell
+            summary_pending = str(app.query_one("#summary-bar", Static).render())
+            assert "Running: …" in summary_pending
+            assert "Running: 0" not in summary_pending
+
+            # Live-state-dependent controls stay disabled until live state is confirmed
+            assert app.query_one("#btn-pause", Button).disabled is True
+            assert app.query_one("#btn-net-cut", Button).disabled is True
+            assert app.query_one("#btn-stop", Button).disabled is True
+            assert app.query_one("#btn-destroy", Button).disabled is True
+
+            # Release first poll -> confirmed running, paused, stopped
+            release_poll1.set()
+            for _ in range(100):
+                if app._has_confirmed_sample:
+                    break
+                await asyncio.sleep(0.01)
+                await pilot.pause()
+            assert app._has_confirmed_sample is True
+
+            assert app._rows["alpha"].status == "running"
+            assert app._rows["beta"].status == "paused"
+            assert app._rows["gamma"].status == "stopped"
+            assert "Running" in str(table.get_row("alpha")[3])
+            assert "Paused" in str(table.get_row("beta")[3])
+            assert "Stopped" in str(table.get_row("gamma")[3])
+            summary_confirmed = str(app.query_one("#summary-bar", Static).render())
+            assert "Running: 1" in summary_confirmed
+            assert "Paused: 1" in summary_confirmed
+            # alpha is selected -> running controls are enabled
+            assert app.query_one("#btn-pause", Button).disabled is False
+            assert app.query_one("#btn-stop", Button).disabled is False
+            assert app.query_one("#btn-destroy", Button).disabled is False
+
+            # Trigger a later refresh that hangs and then fails: last confirmed state stays intact
+            app.action_refresh()
+            for _ in range(100):
+                if poll2_entered.is_set():
+                    break
+                await asyncio.sleep(0.01)
+                await pilot.pause()
+            assert poll2_entered.is_set()
+            assert app._rows["alpha"].status == "running"
+            assert app._rows["beta"].status == "paused"
+            assert app._rows["gamma"].status == "stopped"
+
+            release_poll2.set()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            # Failed subsequent refresh preserves confirmed statuses instead of flipping to stopped/unknown
+            assert app._rows["alpha"].status == "running"
+            assert app._rows["beta"].status == "paused"
+            assert app._rows["gamma"].status == "stopped"
+            assert "Refresh failed" in str(app.query_one("#status-bar", Static).render())
+
+
+@pytest.mark.asyncio
+async def test_failed_initial_poll_is_distinguished_from_confirmed_stopped_and_recovers(tmp_path):
+    """Regression (#288): failed initial poll renders unknown (not stopped) and recovers on retry."""
+    import asyncio
+    from bui.manager import services as mgr_services
+
+    comp_root = tmp_path / "compartments"
+    running_dir = tmp_path / "running"
+    proc_root = tmp_path / "proc"
+    create_compartment("alpha", policy="ai-cli", color="green", base_dir=comp_root)
+
+    fail_first = [True]
+    real_inspect = mgr_services.inspect_all_running
+
+    def _flaky_inspect(*args, **kwargs):
+        if fail_first[0]:
+            fail_first[0] = False
+            raise RuntimeError("registry unreadable")
+        return real_inspect(*args, **kwargs)
+
+    app = CompartmentManagerApp(
+        base_dir=comp_root,
+        running_dir=running_dir,
+        proc_root=proc_root,
+        cgroup_root=tmp_path,
+        profiles_dir=tmp_path / "profiles",
+        refresh_interval=0,
+    )
+
+    with patch.object(mgr_services, "inspect_all_running", side_effect=_flaky_inspect):
+        async with app.run_test(size=(130, 32)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+
+            assert app._has_confirmed_sample is False
+            assert app._rows["alpha"].status == "unknown"
+            table = app.query_one("#compartments-table", DataTable)
+            status_cell = str(table.get_row("alpha")[3])
+            assert "Unknown" in status_cell
+            assert "Stopped" not in status_cell
+            summary_err = str(app.query_one("#summary-bar", Static).render())
+            assert "Running: ?" in summary_err
+            assert "Running: 0" not in summary_err
+            assert "Live status unavailable" in str(app.query_one("#status-bar", Static).render())
+            assert app.query_one("#btn-destroy", Button).disabled is True
+
+            # Retry succeeds with empty live snapshots -> NOW transitions to confirmed stopped
+            app.action_refresh()
+            for _ in range(100):
+                if app._has_confirmed_sample:
+                    break
+                await asyncio.sleep(0.01)
+                await pilot.pause()
+            assert app._has_confirmed_sample is True
+            assert app._rows["alpha"].status == "stopped"
+            assert "Stopped" in str(table.get_row("alpha")[3])
+            assert "Running: 0" in str(app.query_one("#summary-bar", Static).render())
+            assert app.query_one("#btn-destroy", Button).disabled is False
+
+
+@pytest.mark.asyncio
+async def test_unreadable_registry_directory_shows_unknown_recovers_and_retains_confirmed_state(
+    tmp_path,
+):
+    """Regression (#288): real unreadable registry dir propagates RegistryStateError instead of looking Stopped."""
+    import os
+
+    if os.geteuid() == 0:
+        pytest.skip("root bypasses chmod 0o000 directory permissions")
+
+    comp_root = tmp_path / "compartments"
+    running_dir = tmp_path / "running"
+    proc_root = tmp_path / "proc"
+
+    create_compartment("alpha", policy="ai-cli", color="green", base_dir=comp_root)
+    _make_running_scope(
+        tmp_path,
+        running_dir=running_dir,
+        proc_root=proc_root,
+        instance_id="live-io-1",
+        compartment="alpha",
+        pid=9301,
+        command=["/bin/bash"],
+    )
+
+    running_dir.chmod(0o000)
+    try:
+        app = CompartmentManagerApp(
+            base_dir=comp_root,
+            running_dir=running_dir,
+            proc_root=proc_root,
+            cgroup_root=tmp_path,
+            profiles_dir=tmp_path / "profiles",
+            refresh_interval=0,
+        )
+        async with app.run_test(size=(130, 32)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+
+            # 1. First poll fails on unreadable registry -> Unknown, NOT Stopped; controls disabled
+            assert app._has_confirmed_sample is False
+            assert app._rows["alpha"].status == "unknown"
+            table = app.query_one("#compartments-table", DataTable)
+            assert "Unknown" in str(table.get_row("alpha")[3])
+            assert "Stopped" not in str(table.get_row("alpha")[3])
+            summary_unknown = str(app.query_one("#summary-bar", Static).render())
+            assert "Running: ?" in summary_unknown
+            assert "Running: 0" not in summary_unknown
+            assert app.query_one("#btn-pause", Button).disabled is True
+            assert app.query_one("#btn-net-cut", Button).disabled is True
+            assert app.query_one("#btn-stop", Button).disabled is True
+            assert app.query_one("#btn-destroy", Button).disabled is True
+            assert "Live status unavailable" in str(app.query_one("#status-bar", Static).render())
+
+            # Keyboard Destroy action is also blocked while live state is unknown
+            app.action_destroy_compartment()
+            await pilot.pause()
+            assert len(app.screen_stack) == 1
+
+            # 2. Restoring read access and refreshing recovers to confirmed Running
+            running_dir.chmod(0o700)
+            app.action_refresh()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+
+            assert app._has_confirmed_sample is True
+            assert app._rows["alpha"].status == "running"
+            assert "Running" in str(table.get_row("alpha")[3])
+            assert "Running: 1" in str(app.query_one("#summary-bar", Static).render())
+            assert app.query_one("#btn-pause", Button).disabled is False
+            assert app.query_one("#btn-stop", Button).disabled is False
+            assert app.query_one("#btn-destroy", Button).disabled is False
+
+            # 3. Removing read access again preserves the last confirmed Running state (never flips to Stopped)
+            running_dir.chmod(0o000)
+            app.action_refresh()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+
+            assert app._has_confirmed_sample is True
+            assert app._rows["alpha"].status == "running"
+            assert "Running" in str(table.get_row("alpha")[3])
+            assert "Stopped" not in str(table.get_row("alpha")[3])
+            assert "Running: 1" in str(app.query_one("#summary-bar", Static).render())
+            assert app.query_one("#btn-pause", Button).disabled is False
+            assert app.query_one("#btn-stop", Button).disabled is False
+            assert app.query_one("#btn-destroy", Button).disabled is False
+            assert "Refresh failed" in str(app.query_one("#status-bar", Static).render())
+    finally:
+        running_dir.chmod(0o700)

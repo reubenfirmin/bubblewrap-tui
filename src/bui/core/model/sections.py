@@ -154,7 +154,7 @@ class SectionBase:
         *,
         prefix: str = "",
     ) -> Any:
-        from bui.core.profiles import ProfileValidationError
+        from bui.core.model.errors import ProfileValidationError
 
         if self.section_name == "network" and key == "allow_loopback":
             if value is not None and not isinstance(value, bool):

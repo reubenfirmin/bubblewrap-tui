@@ -1,7 +1,7 @@
 """Network filtering widgets: PastaStatus, FilterModeRadio, FilterList, PortList."""
 
 import logging
-from typing import Callable
+from typing import Any, Callable
 
 from textual import on
 from textual.app import ComposeResult
@@ -96,16 +96,17 @@ class FilterModeRadio(Container):
         self.set_mode(value)
 
 
-class FilterListItem(Container):
-    """A single item in a filter list (hostname or CIDR)."""
+class EditableListItem(Container):
+    """A single item row with label and remove button inside :class:`EditableList` (#276)."""
 
-    def __init__(self, value: str, on_remove: Callable) -> None:
+    def __init__(self, value: Any, on_remove: Callable, *, label: str | None = None) -> None:
         super().__init__()
         self.value = value
+        self._label = label if label is not None else str(value)
         self._on_remove = on_remove
 
     def compose(self) -> ComposeResult:
-        yield Label(self.value, classes="filter-item-label")
+        yield Label(self._label, classes="filter-item-label")
         yield Button("x", classes="filter-remove-btn", variant="error")
 
     @on(Button.Pressed, ".filter-remove-btn")
@@ -114,19 +115,23 @@ class FilterListItem(Container):
         self._on_remove(self)
 
 
-class FilterList(Container):
-    """A list of filter items with add/remove functionality."""
+class EditableList(Container):
+    """Generic add/remove list widget with validation and duplicate suppression (#276)."""
+
+    item_cls: type[EditableListItem] = EditableListItem
 
     def __init__(
         self,
-        items: list[str],
+        items: list[Any],
         on_add: Callable,
         on_remove: Callable,
+        *,
         placeholder: str = "Enter value...",
         list_id: str = "",
         input_id: str = "",
         add_btn_id: str = "",
         validate_fn: Callable[[str], bool] | None = None,
+        parse_fn: Callable[[str], Any] | None = None,
     ) -> None:
         super().__init__(id=list_id)
         self._items = items
@@ -138,16 +143,20 @@ class FilterList(Container):
         self._input_id = input_id
         self._add_btn_id = add_btn_id
         self._validate_fn = validate_fn
+        self._parse_fn = parse_fn
+
+    def _make_item(self, value: Any) -> EditableListItem:
+        return self.item_cls(value, self._handle_remove)
 
     def compose(self) -> ComposeResult:
         with VerticalScroll(id=self._scroll_id, classes="filter-list-scroll"):
             for item in self._items:
-                yield FilterListItem(item, self._handle_remove)
+                yield self._make_item(item)
         with Horizontal(classes="filter-add-row"):
             yield Input(placeholder=self._placeholder, id=self._input_id)
             yield Button("+", id=self._add_btn_id, variant="success")
 
-    def _handle_remove(self, item: FilterListItem) -> None:
+    def _handle_remove(self, item: EditableListItem) -> None:
         """Handle item removal."""
         if item.value in self._items:
             self._items.remove(item.value)
@@ -167,72 +176,87 @@ class FilterList(Container):
             self._add_item()
 
     def _add_item(self) -> None:
-        """Add item from input field."""
+        """Validate, parse, and append an item from the input field."""
         try:
             input_widget = self.query_one(f"#{self._input_id}", Input)
-            value = input_widget.value.strip()
-            if not value:
+            raw = input_widget.value.strip()
+            if not raw:
                 return
-
-            # Validate if function provided
-            if self._validate_fn and not self._validate_fn(value):
+            if self._validate_fn and not self._validate_fn(raw):
                 return
-
-            # Avoid duplicates
-            if value in self._items:
+            parsed = self._parse_fn(raw) if self._parse_fn is not None else raw
+            if parsed in self._items:
                 input_widget.value = ""
                 return
-
-            self._items.append(value)
+            self._items.append(parsed)
             input_widget.value = ""
-
-            # Mount new item
             list_scroll = self.query_one(f"#{self._scroll_id}", VerticalScroll)
-            list_scroll.mount(FilterListItem(value, self._handle_remove))
-
-            self._on_add(value)
+            list_scroll.mount(self._make_item(parsed))
+            self._on_add(parsed)
         except NoMatches:
-            log.debug("FilterList widgets not mounted when adding item")
+            log.debug("%s widgets not mounted when adding item", type(self).__name__)
 
-    def refresh_items(self, items: list[str]) -> None:
+    def refresh_items(self, items: list[Any]) -> None:
         """Refresh the list with new items."""
         self._items = items
         try:
             list_scroll = self.query_one(f"#{self._scroll_id}", VerticalScroll)
-            # Remove existing items
-            for item in list(list_scroll.query(FilterListItem)):
+            for item in list(list_scroll.query(self.item_cls)):
                 item.remove()
-            # Add new items
             for value in items:
-                list_scroll.mount(FilterListItem(value, self._handle_remove))
+                list_scroll.mount(self._make_item(value))
         except NoMatches:
-            log.debug("FilterList scroll container not mounted during refresh")
+            log.debug("%s scroll container not mounted during refresh", type(self).__name__)
 
-    def set_value(self, value: list[str]) -> None:
+    def set_value(self, value: list[Any]) -> None:
         """Common interface for config sync."""
         self.refresh_items(value)
 
 
-class PortListItem(Container):
+class FilterListItem(EditableListItem):
+    """A single item in a filter list (hostname or CIDR)."""
+
+
+class FilterList(EditableList):
+    """A list of filter items with add/remove functionality."""
+
+    item_cls = FilterListItem
+
+    def __init__(
+        self,
+        items: list[str],
+        on_add: Callable,
+        on_remove: Callable,
+        placeholder: str = "Enter value...",
+        list_id: str = "",
+        input_id: str = "",
+        add_btn_id: str = "",
+        validate_fn: Callable[[str], bool] | None = None,
+    ) -> None:
+        super().__init__(
+            items,
+            on_add,
+            on_remove,
+            placeholder=placeholder,
+            list_id=list_id,
+            input_id=input_id,
+            add_btn_id=add_btn_id,
+            validate_fn=validate_fn,
+        )
+
+
+class PortListItem(EditableListItem):
     """A single port item in the port list."""
 
     def __init__(self, port: int, on_remove: Callable) -> None:
-        super().__init__()
+        super().__init__(port, on_remove, label=str(port))
         self.port = port
-        self._on_remove = on_remove
-
-    def compose(self) -> ComposeResult:
-        yield Label(str(self.port), classes="filter-item-label")
-        yield Button("x", classes="filter-remove-btn", variant="error")
-
-    @on(Button.Pressed, ".filter-remove-btn")
-    def on_remove_pressed(self, event: Button.Pressed) -> None:
-        event.stop()
-        self._on_remove(self)
 
 
-class PortList(Container):
+class PortList(EditableList):
     """A list of port numbers with add/remove functionality."""
+
+    item_cls = PortListItem
 
     def __init__(
         self,
@@ -243,88 +267,28 @@ class PortList(Container):
         input_id: str = "",
         add_btn_id: str = "",
     ) -> None:
-        super().__init__(id=list_id)
-        self._ports = ports
-        self._on_add = on_add
-        self._on_remove = on_remove
-        self._list_id = list_id
-        self._scroll_id = f"{list_id}-scroll" if list_id else ""
-        self._input_id = input_id
-        self._add_btn_id = add_btn_id
-
-    def compose(self) -> ComposeResult:
-        with VerticalScroll(id=self._scroll_id, classes="filter-list-scroll"):
-            for port in self._ports:
-                yield PortListItem(port, self._handle_remove)
-        with Horizontal(classes="filter-add-row"):
-            yield Input(placeholder="Port (1-65535)", id=self._input_id)
-            yield Button("+", id=self._add_btn_id, variant="success")
-
-    def _handle_remove(self, item: PortListItem) -> None:
-        """Handle port removal."""
-        if item.port in self._ports:
-            self._ports.remove(item.port)
-        item.remove()
-        self._on_remove(item.port)
-
-    @on(Button.Pressed)
-    def on_add_pressed(self, event: Button.Pressed) -> None:
-        if event.button.id == self._add_btn_id:
-            event.stop()
-            self._add_port()
-
-    @on(Input.Submitted)
-    def on_input_submitted(self, event: Input.Submitted) -> None:
-        if event.input.id == self._input_id:
-            event.stop()
-            self._add_port()
-
-    def _add_port(self) -> None:
-        """Add port from input field."""
         from bui.core.net import validate_port
 
-        try:
-            input_widget = self.query_one(f"#{self._input_id}", Input)
-            value = input_widget.value.strip()
-            if not value:
-                return
+        super().__init__(
+            ports,
+            on_add,
+            on_remove,
+            placeholder="Port (1-65535)",
+            list_id=list_id,
+            input_id=input_id,
+            add_btn_id=add_btn_id,
+            validate_fn=validate_port,
+            parse_fn=int,
+        )
 
-            # Validate port
-            if not validate_port(value):
-                return
+    @property
+    def _ports(self) -> list[int]:
+        return self._items
 
-            port = int(value)
-
-            # Avoid duplicates
-            if port in self._ports:
-                input_widget.value = ""
-                return
-
-            self._ports.append(port)
-            input_widget.value = ""
-
-            # Mount new item
-            list_scroll = self.query_one(f"#{self._scroll_id}", VerticalScroll)
-            list_scroll.mount(PortListItem(port, self._handle_remove))
-
-            self._on_add(port)
-        except NoMatches:
-            log.debug("PortList widgets not mounted when adding port")
+    @_ports.setter
+    def _ports(self, value: list[int]) -> None:
+        self._items = value
 
     def refresh_ports(self, ports: list[int]) -> None:
         """Refresh the list with new ports."""
-        self._ports = ports
-        try:
-            list_scroll = self.query_one(f"#{self._scroll_id}", VerticalScroll)
-            # Remove existing items
-            for item in list(list_scroll.query(PortListItem)):
-                item.remove()
-            # Add new items
-            for port in ports:
-                list_scroll.mount(PortListItem(port, self._handle_remove))
-        except NoMatches:
-            log.debug("PortList scroll container not mounted during refresh")
-
-    def set_value(self, value: list[int]) -> None:
-        """Common interface for config sync."""
-        self.refresh_ports(value)
+        self.refresh_items(ports)

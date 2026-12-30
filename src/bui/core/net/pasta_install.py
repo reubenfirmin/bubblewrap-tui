@@ -3,7 +3,7 @@
 import shutil
 
 from bui.core.detection import format_package_install_hint
-from bui.core.net.utils import detect_distro
+from bui.core.primitives.distro import detect_distro
 
 
 def check_pasta() -> bool:

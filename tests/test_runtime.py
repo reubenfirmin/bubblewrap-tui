@@ -30,6 +30,47 @@ from bui.core.runtime import (
     update_running_instance,
     wrap_with_systemd_scope,
 )
+import io
+import shutil
+import signal
+import socket
+import tempfile
+import threading
+import time
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+from bui.cli.runtime import follow_log_stream, handle_logs_command
+from bui.core.compartments import Compartment, create_compartment
+from bui.core.model.network_filter import AuditConfig, NetworkFilter, NetworkMode
+from bui.core.net import pasta_exec
+from bui.core.net.pasta_exec import execute_with_audit, execute_with_pasta
+from bui.core.net.control import NetControlClient
+from bui.core.net.dns_forward import read_dns_forwarding
+from bui.core.net.filtering import create_wrapper_script, validate_filtering_requirements
+from bui.core.net.pasta_args import generate_pasta_args
+from bui.core.process_runner import _read_log_snippet, _run_detached, _run_without_pty
+from bui.core.runtime.detach_holder import _BoundedLogRelay, clear_safe_log, open_safe_log_fd
+from bui.core.runtime.inspector import (
+    InstanceSnapshot,
+    ProcessInfo,
+    classify_inner_sandbox_pids,
+    inspect_instance,
+    is_dns_proxy_proc,
+    is_infra_proc,
+    read_process_info,
+)
+from bui.core.runtime.lifecycle import (
+    RuntimeControlError,
+    kill_instance,
+    kill_pid_in_instance,
+    pause_instance,
+    resume_instance,
+    signal_verified_pid,
+)
+from bui.core.runtime.ports import inspect_instance_ports
+from bui.core.runtime.registry import RunningInstance, read_pid_starttime
+from helpers.procfs import encode_v4 as _encode_v4, proc_net_line as _proc_net_line
+from bui.core.process_runner import _read_log_snippet
 
 
 class TestSystemdScopeHelpers:
@@ -309,17 +350,16 @@ class TestExecuteSandboxRuntimeIntegration:
              patch("bui.core.runtime.registry.get_running_dir", return_value=rdir), \
              patch("bui.core.command_execution._run_without_pty", side_effect=fake_run_without_pty), \
              patch("bui.core.commandoutput.print_execution_header"):
-            with pytest.raises(SystemExit) as exc:
-                execute_sandbox(
-                    minimal_config,
-                    None,
-                    lambda cfg, files: cfg.build_command(files),
-                    "work",
-                    [],
-                    use_pty=False,
-                )
+            rc = execute_sandbox(
+                minimal_config,
+                None,
+                lambda cfg, files: cfg.build_command(files),
+                "work",
+                [],
+                use_pty=False,
+            )
 
-        assert exc.value.code == 0
+        assert rc == 0
         # Command was wrapped in systemd-run --user --scope
         assert captured_cmds[0][0] == "/usr/bin/systemd-run"
         assert "--scope" in captured_cmds[0]
@@ -352,17 +392,16 @@ class TestExecuteSandboxRuntimeIntegration:
              patch("bui.core.runtime.find_scope_cgroup_path", return_value=cg_dir), \
              patch("bui.core.runtime.registry.get_running_dir", return_value=rdir), \
              patch("bui.core.command_execution._run_detached", side_effect=fake_detached):
-            with pytest.raises(SystemExit) as exc:
-                execute_sandbox(
-                    minimal_config,
-                    None,
-                    lambda cfg, files: cfg.build_command(files),
-                    "chrome",
-                    [],
-                    detach=True,
-                )
+            rc = execute_sandbox(
+                minimal_config,
+                None,
+                lambda cfg, files: cfg.build_command(files),
+                "chrome",
+                [],
+                detach=True,
+            )
 
-        assert exc.value.code == 0
+        assert rc == 0
         live = list_running_instances(running_dir=rdir, cgroup_root=tmp_path)
         assert len(live) == 1
         assert live[0].compartment == "chrome"
@@ -392,17 +431,16 @@ class TestExecuteSandboxRuntimeIntegration:
              patch("bui.core.runtime.registry.get_running_dir", return_value=rdir), \
              patch("bui.core.command_execution._run_without_pty", side_effect=fake_run_without_pty), \
              patch("bui.core.commandoutput.print_execution_header"):
-            with pytest.raises(SystemExit) as exc:
-                execute_sandbox(
-                    minimal_config,
-                    None,
-                    lambda cfg, files: cfg.build_command(files),
-                    "pi",
-                    [],
-                    use_pty=False,
-                )
+            rc = execute_sandbox(
+                minimal_config,
+                None,
+                lambda cfg, files: cfg.build_command(files),
+                "pi",
+                [],
+                use_pty=False,
+            )
 
-        assert exc.value.code == 0
+        assert rc == 0
         assert len(seen_after_info[0]) == 1
         rec = seen_after_info[0][0]
         assert rec.systemd_unit is None
@@ -610,9 +648,9 @@ class TestExecuteSandboxRuntimeIntegration:
 
     def test_strict_lookup_rejects_invalid_xdg_runtime_dir_mode(self, tmp_path, monkeypatch):
         """Regression (#191): 0700 -> 0750 -> 0700 transition must raise RegistryStateError in strict mode."""
+        from bui.core.compartments.lifecycle import destroy_compartment
         from bui.core.compartments.storage import (
             create_compartment,
-            destroy_compartment,
             reset_compartment,
         )
         from bui.core.runtime.registry import RegistryStateError
@@ -652,3 +690,914 @@ class TestExecuteSandboxRuntimeIntegration:
         # Non-existent XDG_RUNTIME_DIR still falls back cleanly to XDG_STATE_HOME under strict=True
         monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "does-not-exist"))
         assert list_running_instances(prune_stale=False, strict=True) == []
+
+    def test_transient_helper_cleanup_manifest_shared_and_preserves_pcap(self, tmp_path):
+        """Regression (#274): process_runner and detach_holder share one 10-entry cleanup manifest and preserve PCAPs."""
+        from bui.core import process_runner
+        from bui.core.runtime import detach_holder, launch_log
+
+        assert process_runner._TRANSIENT_HELPER_FILENAMES is detach_holder.TRANSIENT_HELPER_FILENAMES
+        assert launch_log.TRANSIENT_HELPER_FILENAMES is detach_holder.TRANSIENT_HELPER_FILENAMES
+        assert len(detach_holder.TRANSIENT_HELPER_FILENAMES) == 10
+
+        # Both host cleanup and detach_holder cleanup remove all 10 helpers while keeping audit.pcap
+        for idx, cleaner in enumerate((process_runner._cleanup_transient_launch_path, detach_holder._cleanup_path)):
+            audit_dir = tmp_path / f"bui-audit-manifest-{idx}"
+            audit_dir.mkdir()
+            for fname in detach_holder.TRANSIENT_HELPER_FILENAMES:
+                (audit_dir / fname).write_text("helper", encoding="utf-8")
+            pcap = audit_dir / "audit.pcap"
+            pcap.write_bytes(b"pcap-bytes")
+
+            cleaner(str(audit_dir))
+            assert pcap.exists() and pcap.read_bytes() == b"pcap-bytes"
+            for fname in detach_holder.TRANSIENT_HELPER_FILENAMES:
+                assert not (audit_dir / fname).exists()
+
+            # Once retained PCAP is removed, re-running cleanup removes the now-empty bui-audit-* dir
+            pcap.unlink()
+            cleaner(str(audit_dir))
+            assert not audit_dir.exists()
+
+    def test_launch_log_public_api_and_detach_holder_isolated_mode(self, tmp_path):
+        """Regression (#274): launch_log works cleanly and detach_holder.py stays python3 -I isolated."""
+        import subprocess
+        import sys
+        from bui.core.runtime import detach_holder, launch_log
+
+        log_path = tmp_path / "launch.log"
+        opened = launch_log.open_bounded_log(
+            log_path,
+            header="launch test",
+            details=["detail-1"],
+            max_log_bytes=4096,
+        )
+        assert opened is not None
+        fd, offset = opened
+        os.close(fd)
+        launch_log.append_log_line(log_path, "after-header", max_log_bytes=4096)
+        assert "after-header" in launch_log.read_log_snippet(log_path, offset)
+        assert launch_log.clear_safe_log(log_path) is True
+        assert log_path.read_bytes() == b""
+
+        # Standalone python3 -I execution of detach_holder.py imports zero bui.* modules
+        iso = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-c",
+                f"import runpy, sys; runpy.run_path({str(Path(detach_holder.__file__).resolve())!r}, run_name='test_iso'); "
+                "assert not any(m == 'bui' or m.startswith('bui.') for m in sys.modules)",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert iso.returncode == 0, iso.stderr
+
+    def test_host_modules_have_zero_imports_from_detach_holder(self):
+        """Regression (#274): host modules depend on launch_log, never on standalone detach_holder."""
+        import ast
+        from bui.core import command_execution, process_runner
+        from bui.core.runtime import detach_launcher, launch_log
+
+        for mod in (launch_log, detach_launcher, command_execution, process_runner):
+            src = Path(mod.__file__).read_text(encoding="utf-8")
+            tree = ast.parse(src, filename=str(mod.__file__))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        assert "detach_holder" not in alias.name, (
+                            f"{mod.__name__} must not import {alias.name}"
+                        )
+                elif isinstance(node, ast.ImportFrom):
+                    target = node.module or ""
+                    imported = [a.name for a in node.names]
+                    assert "detach_holder" not in target and "detach_holder" not in imported, (
+                        f"{mod.__name__} must not import from detach_holder ({target}: {imported})"
+                    )
+
+
+# ---------------------------------------------------------------------------
+# Detached cleanup, dir_fd logs, pasta PID-ns classification, and PID reuse (#232, #233, #246, #259)
+# ---------------------------------------------------------------------------
+
+
+class TestDetachedWrapperCleanup:
+    """Verify Filter and Audit detached failures clean up helpers & secrets while preserving PCAPs (#232)."""
+
+    @pytest.mark.parametrize("failure_mode", ["popen_oserror", "on_spawn_error", "holder_none"])
+    def test_detached_filter_cleans_wrapper_and_scoped_secret(self, tmp_path, monkeypatch, failure_mode):
+        marker = "BUI_SYNTH_MARKER_FILTER_9876"
+        scoped_secret = tmp_path / "bui-scoped-secrets-123-abcdef.env"
+        scoped_secret.write_text(f"{marker}=1\n", encoding="utf-8")
+        unrelated = tmp_path / "keep-me.txt"
+        unrelated.write_text("safe", encoding="utf-8")
+
+        created_dirs: list[Path] = []
+        orig_mkdtemp = tempfile.mkdtemp
+
+        def _track_mkdtemp(prefix="", suffix="", dir=None):
+            d = orig_mkdtemp(prefix=prefix, suffix=suffix, dir=str(tmp_path) if prefix == "bui-net-" else dir)
+            if prefix == "bui-net-":
+                created_dirs.append(Path(d))
+            return d
+
+        observed_modes: list[int] = []
+
+        def _capture_mode(cmd, *args, **kwargs):
+            for part in cmd:
+                if str(part).endswith("wrapper.sh") and Path(part).exists():
+                    observed_modes.append(stat.S_IMODE(Path(part).stat().st_mode))
+            if failure_mode == "popen_oserror":
+                raise OSError("simulated spawn failure")
+            mock_proc = MagicMock(pid=999999)
+            mock_proc.poll.return_value = 0
+            mock_proc.wait.return_value = 0
+            return mock_proc
+
+        def _on_spawn(_pid: int) -> None:
+            if failure_mode == "on_spawn_error":
+                raise RuntimeError("simulated registration failure")
+
+        cfg = SandboxConfig(command=["/usr/bin/true"])
+        cfg.network.share_net = True
+        cfg.network.network_mode = "filter"
+        cfg.network.ip_mode = "blacklist"
+        cfg.network.ip_cidrs = ["10.0.0.0/8"]
+        cfg.network.bind_resolv_conf = False
+        cfg.environment.custom_env_vars = {"SYNTH": marker}
+
+        monkeypatch.setattr(tempfile, "mkdtemp", _track_mkdtemp)
+        with (
+            patch("bui.core.net.pasta_exec.validate_filtering_requirements", return_value=("/sbin/iptables", "/sbin/ip6tables", False)),
+            patch("bui.core.net.utils.discover_host_and_lan_cidrs_with_status", return_value=([], [])),
+            patch("bui.core.net.pasta_exec.pasta_supports_scoped_auto", return_value=True),
+            patch("bui.core.net.pasta_exec._check_port_availability", return_value=set()),
+            patch("bui.core.process_runner.subprocess.Popen", side_effect=_capture_mode),
+            patch("bui.core.runtime.detach_launcher.spawn_detach_holder", return_value=None if failure_mode == "holder_none" else MagicMock()),
+        ):
+            if failure_mode == "on_spawn_error":
+                with pytest.raises(RuntimeError, match="simulated registration failure"):
+                    execute_with_pasta(
+                        cfg,
+                        None,
+                        lambda c, fm: ["bwrap", "--unshare-user", "--cap-drop", "ALL", "--", "/usr/bin/true"],
+                        "flt",
+                        detach=True,
+                        quiet=True,
+                        cleanup_paths=(str(scoped_secret),),
+                        on_spawn=_on_spawn,
+                    )
+            else:
+                execute_with_pasta(
+                    cfg,
+                    None,
+                    lambda c, fm: ["bwrap", "--unshare-user", "--cap-drop", "ALL", "--", "/usr/bin/true"],
+                    "flt",
+                    detach=True,
+                    quiet=True,
+                    cleanup_paths=(str(scoped_secret),),
+                    on_spawn=_on_spawn,
+                )
+
+        assert observed_modes == [0o700]
+        assert created_dirs and all(not d.exists() for d in created_dirs)
+        assert not scoped_secret.exists()
+        assert unrelated.read_text(encoding="utf-8") == "safe"
+
+    @pytest.mark.parametrize("external_pcap", [False, True])
+    @pytest.mark.parametrize("failure_mode", ["popen_oserror", "on_spawn_error", "holder_none"])
+    def test_detached_audit_cleans_helpers_and_preserves_pcap(
+        self, tmp_path, monkeypatch, external_pcap, failure_mode
+    ):
+        marker = "BUI_SYNTH_MARKER_AUDIT_5432"
+        scoped_secret = tmp_path / "bui-scoped-secrets-456-fedcba.env"
+        scoped_secret.write_text(f"{marker}=1\n", encoding="utf-8")
+        unrelated = tmp_path / "unrelated.txt"
+        unrelated.write_text("intact", encoding="utf-8")
+        ext_pcap = tmp_path / "capture.pcap"
+        if external_pcap:
+            ext_pcap.write_bytes(b"pcap-header")
+
+        created_dirs: list[Path] = []
+        orig_mkdtemp = tempfile.mkdtemp
+
+        def _track_mkdtemp(prefix="", suffix="", dir=None):
+            d = orig_mkdtemp(prefix=prefix, suffix=suffix, dir=str(tmp_path) if prefix == "bui-audit-" else dir)
+            if prefix == "bui-audit-":
+                created_dirs.append(Path(d))
+            return d
+
+        observed_modes: list[int] = []
+
+        def _capture_mode(cmd, *args, **kwargs):
+            for part in cmd:
+                if str(part).endswith("audit-wrapper.sh") and Path(part).exists():
+                    observed_modes.append(stat.S_IMODE(Path(part).stat().st_mode))
+            if not external_pcap and created_dirs:
+                (created_dirs[0] / "audit.pcap").write_bytes(b"pcap-in-tmp")
+            if failure_mode == "popen_oserror":
+                raise OSError("simulated audit spawn failure")
+            mock_proc = MagicMock(pid=999998)
+            mock_proc.poll.return_value = 0
+            mock_proc.wait.return_value = 0
+            return mock_proc
+
+        def _on_spawn(_pid: int) -> None:
+            if failure_mode == "on_spawn_error":
+                raise RuntimeError("simulated audit reg failure")
+
+        cfg = SandboxConfig(command=["/usr/bin/true"])
+        cfg.network.share_net = True
+        cfg.network.network_mode = "audit"
+        cfg.network.ip_mode = "off"
+        cfg.network.bind_resolv_conf = False
+        cfg.environment.custom_env_vars = {"SYNTH": marker}
+        nf = cfg.network_filter
+        if external_pcap:
+            nf.audit.pcap_path = ext_pcap
+
+        monkeypatch.setattr(tempfile, "mkdtemp", _track_mkdtemp)
+        from unittest.mock import PropertyMock
+        with (
+            patch.object(SandboxConfig, "network_filter", new_callable=PropertyMock, return_value=nf),
+            patch("bui.core.net.pasta_exec.validate_filtering_requirements", return_value=("/sbin/iptables", "/sbin/ip6tables", False)),
+            patch("bui.core.net.utils.discover_host_and_lan_cidrs_with_status", return_value=([], [])),
+            patch("bui.core.process_runner.subprocess.Popen", side_effect=_capture_mode),
+            patch("bui.core.runtime.detach_launcher.spawn_detach_holder", return_value=None if failure_mode == "holder_none" else MagicMock()),
+        ):
+            if failure_mode == "on_spawn_error":
+                with pytest.raises(RuntimeError, match="simulated audit reg failure"):
+                    execute_with_audit(
+                        cfg,
+                        None,
+                        lambda c, fm: ["bwrap", "--unshare-user", "--cap-drop", "ALL", "--", "/usr/bin/true"],
+                        "aud",
+                        detach=True,
+                        quiet=True,
+                        cleanup_paths=(str(scoped_secret),),
+                        on_spawn=_on_spawn,
+                    )
+            else:
+                execute_with_audit(
+                    cfg,
+                    None,
+                    lambda c, fm: ["bwrap", "--unshare-user", "--cap-drop", "ALL", "--", "/usr/bin/true"],
+                    "aud",
+                    detach=True,
+                    quiet=True,
+                    cleanup_paths=(str(scoped_secret),),
+                    on_spawn=_on_spawn,
+                )
+
+        assert observed_modes == [0o700]
+        assert not scoped_secret.exists()
+        assert unrelated.read_text(encoding="utf-8") == "intact"
+        if external_pcap:
+            assert ext_pcap.read_bytes() == b"pcap-header"
+            assert created_dirs and not created_dirs[0].exists()
+        else:
+            assert created_dirs and created_dirs[0].exists()
+            assert (created_dirs[0] / "audit.pcap").read_bytes() == b"pcap-in-tmp"
+            assert not (created_dirs[0] / "audit-wrapper.sh").exists()
+            assert not (created_dirs[0] / "dns_config.json").exists()
+
+
+class TestSafeLogOperations:
+    """Verify descriptor-based dir_fd + O_NOFOLLOW + S_ISREG checks in bui logs (#233)."""
+
+    def test_logs_read_clear_and_follow_across_rotation(self, tmp_path, capsys):
+        comp = create_compartment("logcomp", policy="untrusted", base_dir=tmp_path)
+        log_path = comp.get_log_path(tmp_path)
+        relay = _BoundedLogRelay(log_path, max_bytes=120)
+        try:
+            relay.write(b"line1\nline2\nline3\n")
+            handle_logs_command(["logcomp", "-n", "2"], base_dir=tmp_path)
+            assert capsys.readouterr().out == "line2\nline3\n"
+
+            handle_logs_command(["logcomp", "-n", "0"], base_dir=tmp_path)
+            assert capsys.readouterr().out == "line1\nline2\nline3\n"
+
+            # Clear coordinates with the writer lock and preserves private 0600 mode.
+            handle_logs_command(["logcomp", "--clear"], base_dir=tmp_path)
+            assert log_path.read_bytes() == b""
+            assert stat.S_IMODE(log_path.stat().st_mode) == 0o600
+
+            # Follow streams new lines across atomic rotation.
+            out = io.StringIO()
+            t = threading.Thread(
+                target=follow_log_stream,
+                args=(log_path, out),
+                kwargs={"poll_interval": 0.02, "max_idle_polls": 20},
+                daemon=True,
+            )
+            t.start()
+            import time
+            time.sleep(0.05)
+            relay.write(b"A" * 80 + b"\n")
+            relay.write(b"B" * 80 + b"\n")
+            t.join(timeout=2.0)
+            captured = out.getvalue()
+            assert "BBBBBBBB" in captured
+        finally:
+            relay.close()
+
+    def test_logs_refuses_symlinks_and_fifos_without_touching_target(self, tmp_path):
+        comp = create_compartment("symcomp", policy="untrusted", base_dir=tmp_path)
+        log_path = comp.get_log_path(tmp_path)
+        log_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+        secret_target = tmp_path / "host-secret.txt"
+        secret_target.write_text("do-not-read-or-truncate", encoding="utf-8")
+
+        # Symlink target refused on read, clear, and follow
+        log_path.symlink_to(secret_target)
+        for args in (
+            ["symcomp", "--clear"],
+            ["symcomp", "-n", "10"],
+            ["symcomp", "-n", "0"],
+            ["symcomp", "-f"],
+        ):
+            with pytest.raises(SystemExit) as exc:
+                handle_logs_command(args, base_dir=tmp_path)
+            assert exc.value.code == 1
+        assert secret_target.read_text(encoding="utf-8") == "do-not-read-or-truncate"
+
+        # FIFO refused without blocking on clear, read, or follow
+        log_path.unlink()
+        os.mkfifo(log_path, 0o600)
+        for args in (
+            ["symcomp", "--clear"],
+            ["symcomp", "-n", "10"],
+            ["symcomp", "-f"],
+        ):
+            with pytest.raises(SystemExit) as exc:
+                handle_logs_command(args, base_dir=tmp_path)
+            assert exc.value.code == 1
+
+        # Mid-follow symlink swap refuses cleanly without leaking target contents
+        log_path.unlink()
+        log_path.write_text("ok\n", encoding="utf-8")
+        out = io.StringIO()
+        errors: list[BaseException] = []
+
+        def _run_follow() -> None:
+            try:
+                follow_log_stream(log_path, out, poll_interval=0.02, max_idle_polls=40)
+            except BaseException as exc:
+                errors.append(exc)
+
+        t = threading.Thread(target=_run_follow, daemon=True)
+        t.start()
+        import time
+        time.sleep(0.05)
+        log_path.unlink()
+        log_path.symlink_to(secret_target)
+        t.join(timeout=2.0)
+        assert errors and isinstance(errors[0], OSError)
+        assert "do-not-read-or-truncate" not in out.getvalue()
+        assert secret_target.read_text(encoding="utf-8") == "do-not-read-or-truncate"
+
+
+class TestPastaPidnsClassificationAndPause:
+    """#246: Distinguish pasta-layer infra (depth 2) from inner bwrap payload (depth >= 3 / inner userns)."""
+
+    def test_depth2_pasta_infra_excluded_from_sigstop_and_port53_hidden(self, tmp_path):
+        proc_root = tmp_path / "proc"
+        (proc_root / "self" / "ns").mkdir(parents=True)
+        os.symlink("net:[1000]", proc_root / "self" / "ns" / "net")
+        os.symlink("user:[1000]", proc_root / "self" / "ns" / "user")
+
+        def _mk_proc(
+            pid: int,
+            ppid: int,
+            name: str,
+            cmdline: str,
+            nspids: list[int],
+            *,
+            netns: str,
+            userns: str,
+            sock_inode: int | None = None,
+            tcp_text: str | None = None,
+        ) -> None:
+            pdir = proc_root / str(pid)
+            (pdir / "ns").mkdir(parents=True)
+            os.symlink(netns, pdir / "ns" / "net")
+            os.symlink(userns, pdir / "ns" / "user")
+            (pdir / "status").write_text(
+                f"Name:\t{name}\nState:\tS (sleeping)\nPPid:\t{ppid}\n"
+                f"NSpid:\t{' '.join(str(x) for x in nspids)}\nVmRSS:\t1024 kB\n"
+            )
+            (pdir / "cmdline").write_bytes(cmdline.replace(" ", "\x00").encode() + b"\x00")
+            # /proc/<pid>/stat with starttime=5000 at field 22 (index 19 after ') ')
+            stat_fields = ["S"] + ["0"] * 18 + ["5000"] + ["0"] * 5
+            (pdir / "stat").write_text(f"{pid} ({name}) " + " ".join(stat_fields) + "\n")
+            (pdir / "fd").mkdir()
+            if sock_inode is not None:
+                os.symlink(f"socket:[{sock_inode}]", pdir / "fd" / "3")
+            if tcp_text is not None:
+                (pdir / "net").mkdir()
+                header = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+                (pdir / "net" / "tcp").write_text(header + tcp_text)
+                (pdir / "net" / "tcp6").write_text(header)
+                (pdir / "net" / "udp").write_text(header)
+                (pdir / "net" / "udp6").write_text(header)
+
+        tcp_lines = (
+            _proc_net_line(0, _encode_v4("127.0.0.1", 53), _encode_v4("0.0.0.0", 0), "0A", 8053)
+            + _proc_net_line(1, _encode_v4("127.0.0.1", 8080), _encode_v4("0.0.0.0", 0), "0A", 8080)
+            + _proc_net_line(2, _encode_v4("127.0.0.1", 9999), _encode_v4("0.0.0.0", 0), "0A", 8999)
+        )
+        # Depth 1: host pasta
+        _mk_proc(100, 1, "pasta", "pasta --config-net", [100], netns="net:[1000]", userns="user:[1000]")
+        # Depth 2 (pasta pidns + pasta userns): bwrap, control_server.py, dns_proxy_script.py
+        _mk_proc(101, 100, "bwrap", "bwrap --unshare-user", [101, 1], netns="net:[2000]", userns="user:[2000]")
+        _mk_proc(102, 101, "python3", "python3 /path/control_server.py --socket /tmp/c.sock", [102, 2], netns="net:[2000]", userns="user:[2000]")
+        _mk_proc(103, 101, "python3", "python3 /path/dns_proxy_script.py --config /tmp/bui-net-1/dns_config.json", [103, 3], netns="net:[2000]", userns="user:[2000]", sock_inode=8053, tcp_text=tcp_lines)
+        # Depth 3 (inner bwrap pidns + inner userns): real app + spoofer claiming control_server.py
+        _mk_proc(200, 101, "python3", "python3 -m http.server 8080", [200, 10, 1], netns="net:[2000]", userns="user:[3000]", sock_inode=8080, tcp_text=tcp_lines)
+        _mk_proc(201, 200, "python3", "python3 /tmp/bui-net-fake/dns_proxy_script.py --config /tmp/x", [201, 11, 2], netns="net:[2000]", userns="user:[3000]", sock_inode=8999, tcp_text=tcp_lines)
+
+        infos = [read_process_info(p, proc_root=proc_root) for p in (100, 101, 102, 103, 200, 201)]
+        assert all(i is not None for i in infos)
+        procs = [i for i in infos if i is not None]
+        assert procs[0].pidns_depth == 1
+        assert procs[2].pidns_depth == 2
+        assert procs[4].pidns_depth == 3
+
+        inner = classify_inner_sandbox_pids(procs, proc_root=proc_root, host_netns="net:[1000]")
+        assert inner == {200, 201}
+        assert is_dns_proxy_proc(procs[3], inner_pids=inner) is True
+        assert is_dns_proxy_proc(procs[5], inner_pids=inner) is False  # spoofer rejected
+        assert is_infra_proc(procs[2], proc_root=proc_root, host_netns="net:[1000]", inner_pids=inner) is True
+
+        # Port inspection hides internal DNS proxy :53 while listing app :8080 & spoofer :9999
+        inst = RunningInstance(
+            instance_id="p246",
+            compartment="dev",
+            command=["sh"],
+            root_pid=100,
+            network_mode="filter",
+            net_control_socket="/tmp/fake-ctrl.sock",
+        )
+        snap = InstanceSnapshot(instance=inst, status="running", processes=procs, process_tree=procs, memory_bytes=0)
+        ports = inspect_instance_ports(snap, proc_root=proc_root)
+        assert sorted(p.port for p in ports) == [8080, 9999]
+
+        # SIGSTOP fallback pause_instance() must signal ONLY inner payload {200, 201}, NEVER control_server/dns_proxy
+        sent_signals: list[tuple[int, int]] = []
+        with (
+            patch("bui.core.runtime.lifecycle.get_instance_pids", return_value=[100, 101, 102, 103, 200, 201]),
+            patch("bui.core.runtime.lifecycle.os.kill", side_effect=lambda p, s: sent_signals.append((p, s))),
+            patch("bui.core.runtime.lifecycle._wait_for_pids_stopped", return_value=True),
+        ):
+            method = pause_instance(
+                inst,
+                proc_root=proc_root,
+                cgroup_root=tmp_path / "no-cgroup",
+                timeout=0.1,
+            )
+        assert method == "sigstop"
+        assert {p for p, s in sent_signals if s == signal.SIGSTOP} == {200, 201}
+        assert 102 not in {p for p, _ in sent_signals}
+        assert 103 not in {p for p, _ in sent_signals}
+
+    def test_depth2_without_unshare_pid_distinguished_by_nested_userns(self):
+        pasta = ProcessInfo(pid=100, ppid=1, name="pasta", state="S", cmdline="pasta", pidns_depth=1, userns="user:[1000]")
+        bwrap = ProcessInfo(pid=101, ppid=100, name="bwrap", state="S", cmdline="bwrap", pidns_depth=2, in_inner_pidns=True, userns="user:[2000]")
+        ctrl = ProcessInfo(pid=102, ppid=101, name="python3", state="S", cmdline="python3 control_server.py", pidns_depth=2, in_inner_pidns=True, userns="user:[2000]")
+        app = ProcessInfo(pid=200, ppid=101, name="python3", state="S", cmdline="python3 control_server.py", pidns_depth=2, in_inner_pidns=True, userns="user:[3000]")
+        inner = classify_inner_sandbox_pids([pasta, bwrap, ctrl, app])
+        assert inner == {200}
+
+    @pytest.mark.skipif(
+        os.environ.get("BUI_TEST_NETWORK") != "1"
+        or not shutil.which("pasta")
+        or not shutil.which("bwrap"),
+        reason="Set BUI_TEST_NETWORK=1 with pasta and bwrap to run live #246 verification",
+    )
+    def test_live_pasta_pause_keeps_control_server_alive_and_hides_port53(self, untrusted_config, tmp_path):
+        host_resolv = tmp_path / "host-resolv.conf"
+        host_resolv.write_text("nameserver 127.0.0.53\n", encoding="utf-8")
+        dns = read_dns_forwarding(host_resolv)
+
+        untrusted_config.overlays = []
+        untrusted_config.network.ip_mode = "blacklist"
+        untrusted_config.network.ip_cidrs = ["10.0.0.0/8"]
+        untrusted_config.network.hostname_mode = "whitelist"
+        untrusted_config.network.hostname_hosts = ["example.com"]
+        untrusted_config.command = [
+            "python3",
+            "-c",
+            "import socket, time; s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); "
+            "s.bind(('127.0.0.1', 18442)); s.listen(4); print('LISTENING', flush=True); time.sleep(30)",
+        ]
+
+        nf = untrusted_config.network_filter
+        iptables, ip6tables, multicall = validate_filtering_requirements(nf)
+        work_dir = tmp_path / "work"
+        work_dir.mkdir()
+        ctrl_sock = tmp_path / "live-ctrl.sock"
+        wrapper = create_wrapper_script(
+            nf,
+            untrusted_config.build_command(),
+            iptables,
+            ip6tables,
+            multicall,
+            work_dir,
+            dns_forwarding=dns,
+            control_socket_path=ctrl_sock,
+        )
+        cmd = generate_pasta_args(nf, dns_forwarding=dns) + ["--", "/bin/sh", str(wrapper)]
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            # Wait for inner listener & control_server socket
+            deadline = time.monotonic() + 15.0
+            while not ctrl_sock.exists() and time.monotonic() < deadline:
+                assert proc.poll() is None, proc.stderr.read() if proc.stderr else ""
+                time.sleep(0.05)
+            assert ctrl_sock.exists(), "control_server.py socket never appeared"
+            assert proc.stdout is not None
+            ready_line = proc.stdout.readline()
+            assert "LISTENING" in ready_line, f"sandbox did not start listener: {ready_line!r}"
+
+            inst = RunningInstance(
+                instance_id="live-246",
+                compartment="dev",
+                command=["python3"],
+                root_pid=proc.pid,
+                root_pid_starttime=read_pid_starttime(proc.pid),
+                network_mode="filter",
+                net_control_socket=str(ctrl_sock),
+            )
+            snap = inspect_instance(inst, cgroup_root=tmp_path / "no-cg")
+            ports = inspect_instance_ports(snap)
+            port_nums = {p.port for p in ports}
+            assert 18442 in port_nums
+            assert 53 not in port_nums, f"Internal DNS proxy port 53 leaked in ports: {ports}"
+
+            # Pause via SIGSTOP fallback (no delegated cgroup) and verify control_server stays responsive!
+            method = pause_instance(inst, cgroup_root=tmp_path / "no-cg", timeout=1.0)
+            assert method == "sigstop"
+            client = NetControlClient(ctrl_sock, timeout=2.0)
+            cut_resp = client.cut_network()
+            assert cut_resp.get("cut") is True
+
+            res_method = resume_instance(inst, cgroup_root=tmp_path / "no-cg", timeout=1.0)
+            assert res_method == "sigcont"
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=3.0)
+
+
+class TestPidReuseVerification:
+    """#259: Recycled or unverified PIDs are never signaled."""
+
+    def test_signal_verified_pid_refuses_mismatched_or_missing_starttime(self, tmp_path):
+        proc_root = tmp_path / "proc"
+        (proc_root / "777").mkdir(parents=True)
+        stat_fields = ["S"] + ["0"] * 18 + ["9999"] + ["0"] * 5
+        (proc_root / "777" / "stat").write_text("777 (victim) " + " ".join(stat_fields) + "\n")
+
+        killed: list[tuple[int, int]] = []
+        with patch("bui.core.runtime.lifecycle.os.kill", side_effect=lambda p, s: killed.append((p, s))):
+            assert signal_verified_pid(777, None, signal.SIGKILL, proc_root=proc_root) is False
+            assert signal_verified_pid(777, 1234, signal.SIGKILL, proc_root=proc_root) is False
+            assert killed == []
+            assert signal_verified_pid(777, 9999, signal.SIGTERM, proc_root=proc_root) is True
+            assert killed == [(777, signal.SIGTERM)]
+
+    def test_kill_pid_in_instance_refuses_identity_change_before_signal(self, tmp_path):
+        proc_root = tmp_path / "proc"
+        (proc_root / "888").mkdir(parents=True)
+        stat_fields = ["S"] + ["0"] * 18 + ["4242"] + ["0"] * 5
+        (proc_root / "888" / "stat").write_text("888 (app) " + " ".join(stat_fields) + "\n")
+        inst = RunningInstance(instance_id="i259", compartment="dev", command=["sh"], root_pid=888)
+
+        calls = {"n": 0}
+
+        def _shifting_starttime(_pid: int, *, proc_root: Path = Path("/proc")) -> int | None:
+            calls["n"] += 1
+            return 4242 if calls["n"] == 1 else 7777  # PID reused between check & signal
+
+        killed: list[tuple[int, int]] = []
+        with (
+            patch("bui.core.runtime.lifecycle.get_instance_pids", return_value=[888]),
+            patch("bui.core.runtime.lifecycle.read_pid_starttime", side_effect=_shifting_starttime),
+            patch("bui.core.runtime.lifecycle.os.kill", side_effect=lambda p, s: killed.append((p, s))),
+        ):
+            with pytest.raises(RuntimeControlError, match="exited or no longer belongs"):
+                kill_pid_in_instance(inst, 888, proc_root=proc_root)
+        assert killed == []
+
+    def test_run_detached_refuses_unverified_bare_terminate_pid(self, tmp_path):
+        sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        try:
+            with patch("bui.core.runtime.detach_launcher.spawn_detach_holder", return_value=None):
+                rc = _run_detached(
+                    [sys.executable, "-c", "pass"],
+                    terminate_pids=(sleeper.pid,),
+                    log_path=tmp_path / "launch.log",
+                )
+            assert rc == 0
+            time.sleep(0.15)
+            # Bare unverified PID must NOT be signaled (#259)
+            assert sleeper.poll() is None
+        finally:
+            sleeper.kill()
+            sleeper.wait()
+
+    def test_run_without_pty_reap_does_not_sigkill_reused_descendant_pid(self):
+        fake_proc = MagicMock()
+        fake_proc.pid = 50000
+        fake_proc.wait.side_effect = [subprocess.TimeoutExpired(["cmd"], 2), 0]
+        killed: list[tuple[int, int]] = []
+        # Two starttime reads during verified _snapshot_descendants, one during SIGTERM, then recycled (9999) before SIGKILL
+        st_values = iter([1111, 1111, 1111, 9999])
+
+        def _fake_read_st(_pid: int, *, proc_root: Path = Path("/proc")) -> int | None:
+            try:
+                return next(st_values)
+            except StopIteration:
+                return 9999
+
+        with (
+            patch("bui.core.process_runner.subprocess.Popen", return_value=fake_proc),
+            patch("bui.core.process_runner._get_descendants", side_effect=[[50001], [50001], []]),
+            patch("bui.core.runtime.registry.read_pid_starttime", side_effect=_fake_read_st),
+            patch("bui.core.runtime.lifecycle.read_pid_starttime", side_effect=_fake_read_st),
+            patch("bui.core.runtime.lifecycle.os.kill", side_effect=lambda p, s: killed.append((p, s))),
+        ):
+            with pytest.raises(RuntimeError, match="boom"):
+                _run_without_pty(["cmd"], on_spawn=lambda _p: (_ for _ in ()).throw(RuntimeError("boom")))
+        assert (50001, signal.SIGTERM) in killed
+        assert (50001, signal.SIGKILL) not in killed
+
+
+class TestDetachedAuditAndSecretsCleanup:
+    """#232: Clean empty bui-audit-* pre-PCAP, terminate audit handoff, and cover pre-Popen setup errors."""
+
+    def test_detached_audit_pre_pcap_failure_removes_empty_dir_and_stops_handoff(self, tmp_path, monkeypatch):
+        from bui.core.runtime_bindings import RuntimeBindings
+
+        rt_dir = tmp_path / "rt"
+        rt_dir.mkdir(mode=0o700)
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(rt_dir))
+
+        created_dirs: list[Path] = []
+        orig_mkdtemp = pasta_exec.tempfile.mkdtemp
+
+        def _track_mkdtemp(*args, **kwargs):
+            d = orig_mkdtemp(*args, **kwargs)
+            created_dirs.append(Path(d))
+            return d
+
+        cfg = SimpleNamespace(
+            network=SimpleNamespace(bind_resolv_conf=False),
+            network_filter=NetworkFilter(mode=NetworkMode.AUDIT, audit=AuditConfig(pcap_path=None)),
+            runtime_bindings=RuntimeBindings(secrets_payload="API_KEY='supersecret'\n"),
+        )
+
+        real_popen = subprocess.Popen
+        spawned_handoffs: list[subprocess.Popen] = []
+
+        def _selective_popen(cmd, *args, **kwargs):
+            if cmd and Path(str(cmd[0])).name == "pasta":
+                raise OSError("simulated pre-pcap failure")
+            proc = real_popen(cmd, *args, **kwargs)
+            spawned_handoffs.append(proc)
+            return proc
+
+        with (
+            patch("bui.core.net.pasta_exec.tempfile.mkdtemp", side_effect=_track_mkdtemp),
+            patch("bui.core.net.utils.discover_host_and_lan_cidrs_with_status", return_value=([], [])),
+            patch("bui.core.net.pasta_exec.validate_filtering_requirements", return_value=("/sbin/iptables", "/sbin/ip6tables", False)),
+            patch("bui.core.net.pasta_exec.read_dns_forwarding", return_value=None),
+            patch("bui.core.process_runner.subprocess.Popen", side_effect=_selective_popen),
+        ):
+            rc = pasta_exec.execute_with_audit(
+                cfg,
+                None,
+                lambda _c, _f: [
+                    "bwrap", "--unshare-user", "--cap-drop", "ALL",
+                    "--ro-bind", "__bui_memfd_secrets__", "/run/bui-secrets.env",
+                    "--", "/bin/true",
+                ],
+                detach=True,
+                quiet=True,
+            )
+        assert rc == 1
+        # No audit.pcap was created -> empty bui-audit-* dir & runtime secrets handoff files MUST be removed (#232, #320)
+        assert created_dirs and not created_dirs[0].exists()
+        assert spawned_handoffs
+        for hp in spawned_handoffs:
+            hp.wait(timeout=3.0)
+            assert hp.poll() is not None
+        bui_rt = rt_dir / "bui"
+        if bui_rt.exists():
+            assert list(bui_rt.glob("s-*.sock")) == []
+            assert list(bui_rt.glob("s-*.tok")) == []
+
+    def test_run_detached_pre_popen_log_error_still_cleans_helpers(self, tmp_path):
+        helper = tmp_path / "wrapper.sh"
+        helper.write_text("#!/bin/sh\n", encoding="utf-8")
+        sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        try:
+            st = read_pid_starttime(sleeper.pid)
+            assert st is not None
+            with patch("bui.core.process_runner._open_bounded_log", side_effect=RuntimeError("disk fail")):
+                with pytest.raises(RuntimeError, match="disk fail"):
+                    _run_detached(
+                        [sys.executable, "-c", "pass"],
+                        log_path=tmp_path / "launch.log",
+                        cleanup_paths=(str(helper),),
+                        terminate_pids=(f"{sleeper.pid}:{st}",),
+                    )
+            assert not helper.exists()
+            sleeper.wait(timeout=3.0)
+            assert sleeper.poll() is not None
+        finally:
+            if sleeper.poll() is None:
+                sleeper.kill()
+                sleeper.wait()
+
+
+class TestDirFdAnchoredLogs:
+    """#233: Refuse directory/FIFO/symlink parent/lock, keep missing clear lock-free, and verify concurrent rotation."""
+
+    def test_refuses_directory_fifo_symlink_parent_and_symlink_lock(self, tmp_path):
+        # 1. Directory as log file
+        dlog = tmp_path / "dir.log"
+        dlog.mkdir()
+        with pytest.raises(OSError):
+            open_safe_log_fd(dlog, os.O_RDONLY)
+        with pytest.raises(OSError):
+            clear_safe_log(dlog)
+
+        # 2. FIFO as log file -> must NOT block in open_safe_log_fd, clear_safe_log, or _read_log_snippet
+        fifo = tmp_path / "fifo.log"
+        os.mkfifo(fifo)
+        with pytest.raises(OSError):
+            open_safe_log_fd(fifo, os.O_RDONLY)
+        with pytest.raises(OSError):
+            clear_safe_log(fifo)
+        assert _read_log_snippet(fifo, 0) == ""
+
+        # 3. Symlinked parent directory refused
+        real_dir = tmp_path / "real_dir"
+        real_dir.mkdir()
+        (real_dir / "launch.log").write_text("hi\n", encoding="utf-8")
+        sym_dir = tmp_path / "sym_dir"
+        sym_dir.symlink_to(real_dir)
+        with pytest.raises(OSError):
+            open_safe_log_fd(sym_dir / "launch.log", os.O_RDONLY)
+        with pytest.raises(OSError):
+            clear_safe_log(sym_dir / "launch.log")
+
+        # 4. Symlinked .launch.log.lock refused
+        lock_dir = tmp_path / "lock_dir"
+        lock_dir.mkdir()
+        log_f = lock_dir / "launch.log"
+        log_f.write_text("data\n", encoding="utf-8")
+        unrelated = tmp_path / "unrelated.txt"
+        unrelated.write_text("keep-me", encoding="utf-8")
+        (lock_dir / ".launch.log.lock").symlink_to(unrelated)
+        with pytest.raises(OSError):
+            clear_safe_log(log_f)
+        assert unrelated.read_text(encoding="utf-8") == "keep-me"
+
+    def test_clear_safe_log_missing_or_symlink_does_not_create_lock(self, tmp_path):
+        missing = tmp_path / "absent.log"
+        assert clear_safe_log(missing) is False
+        assert not (tmp_path / ".absent.log.lock").exists()
+
+        target = tmp_path / "target.txt"
+        target.write_text("untouched", encoding="utf-8")
+        sym = tmp_path / "sym.log"
+        sym.symlink_to(target)
+        with pytest.raises(OSError):
+            clear_safe_log(sym)
+        assert not (tmp_path / ".sym.log.lock").exists()
+        assert target.read_text(encoding="utf-8") == "untouched"
+
+    def test_concurrent_clear_and_bounded_relay_rotation(self, tmp_path):
+        log_f = tmp_path / "launch.log"
+        relay = _BoundedLogRelay(log_f, max_bytes=256)
+        errors: list[Exception] = []
+
+        def _writer():
+            try:
+                for i in range(40):
+                    relay.write(f"line-{i:03d}-" + ("x" * 30) + "\n".encode().decode() if False else f"line-{i:03d}-{'x'*30}\n".encode())
+            except Exception as e:
+                errors.append(e)
+
+        def _clearer():
+            try:
+                for _ in range(15):
+                    clear_safe_log(log_f)
+                    time.sleep(0.002)
+            except Exception as e:
+                errors.append(e)
+
+        t1 = threading.Thread(target=_writer)
+        t2 = threading.Thread(target=_clearer)
+        t1.start()
+        t2.start()
+        t1.join(timeout=5.0)
+        t2.join(timeout=5.0)
+        relay.close()
+        assert not errors
+        assert log_f.is_file() and not log_f.is_symlink()
+        assert stat.S_IMODE(log_f.stat().st_mode) == 0o600
+        assert log_f.stat().st_size <= 256
+
+
+class TestDescendantMembershipBeforeFirstStarttime:
+    """#259: Reject PIDs that leave the descendant tree before their first starttime read."""
+
+    def test_run_without_pty_does_not_signal_pid_recycled_before_first_starttime(self):
+        from bui.core.process_runner import _run_without_pty
+
+        fake_proc = MagicMock()
+        fake_proc.pid = 4000
+        fake_proc.wait.side_effect = [KeyboardInterrupt(), 0]
+
+        enum_calls = {"n": 0}
+
+        def _enum_once(root_pid: int) -> list[int]:
+            assert root_pid == 4000
+            enum_calls["n"] += 1
+            # PID 7777 is only a descendant on the very first enumeration; recycled before re-check!
+            return [7777] if enum_calls["n"] == 1 else []
+
+        sent: list[tuple[int, int, int]] = []
+
+        with (
+            patch("bui.core.process_runner.subprocess.Popen", return_value=fake_proc),
+            patch("bui.core.process_runner._get_descendants", side_effect=_enum_once),
+            patch("bui.core.runtime.registry.read_pid_starttime", return_value=9999),
+            patch(
+                "bui.core.runtime.lifecycle.signal_verified_pid",
+                side_effect=lambda p, st, s, **_kw: sent.append((p, st, s)) or True,
+            ),
+        ):
+            rc = _run_without_pty(["/bin/true"])
+
+        assert rc == 130
+        assert enum_calls["n"] >= 2
+        assert sent == [], f"Recycled PID must never be signaled: {sent}"
+
+    def test_grace_period_new_child_verified_and_signaled_while_recycled_child_skipped(self):
+        from bui.core.process_runner import _run_without_pty
+
+        fake_proc = MagicMock()
+        fake_proc.pid = 4100
+        # 1st wait (main loop) raises KeyboardInterrupt -> _reap_proc();
+        # 2nd wait (grace timeout) raises TimeoutExpired -> refresh descendants -> SIGKILL;
+        # 3rd wait returns 0.
+        fake_proc.wait.side_effect = [
+            KeyboardInterrupt(),
+            subprocess.TimeoutExpired(cmd=["app"], timeout=2),
+            0,
+        ]
+
+        # 1st _snapshot_descendants (TERM): initial=[], no candidates
+        # 2nd _snapshot_descendants (KILL): initial=[8888, 8889], confirmed=[8888] (8889 vanished!)
+        enums = iter([[], [8888, 8889], [8888]])
+        sent: list[tuple[int, int, int]] = []
+
+        with (
+            patch("bui.core.process_runner.subprocess.Popen", return_value=fake_proc),
+            patch("bui.core.process_runner._get_descendants", side_effect=lambda _p: next(enums)),
+            patch("bui.core.runtime.registry.read_pid_starttime", side_effect=lambda p: 1000 + p),
+            patch(
+                "bui.core.runtime.lifecycle.signal_verified_pid",
+                side_effect=lambda p, st, s, **_kw: sent.append((p, st, s)) or True,
+            ),
+        ):
+            rc = _run_without_pty(["/bin/true"])
+
+        assert rc == 130
+        assert sent == [(8888, 9888, signal.SIGKILL)]
+
+
+# ---------------------------------------------------------------------------
+# Log snippet symlink refusal
+# ---------------------------------------------------------------------------
+
+
+class TestLogSnippetSymlinkRefusal:
+    """Log snippet reader refuses symlinks."""
+
+    def test_read_log_snippet_refuses_symlinks(self, tmp_path):
+        secret_file = tmp_path / "secret.txt"
+        secret_file.write_text("TOP_SECRET\n", encoding="utf-8")
+        link = tmp_path / "launch.log"
+        link.symlink_to(secret_file)
+        assert _read_log_snippet(link, 0) == ""

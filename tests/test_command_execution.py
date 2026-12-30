@@ -43,10 +43,9 @@ def test_network_launch_matches_generated_isolation(minimal_config, tmp_path, mo
     with patch("bui.core.command_execution._execute_direct", return_value=23) as direct, \
          patch("bui.core.net.execute_with_pasta", return_value=23) as filtered, \
          patch("bui.core.net.execute_with_audit", return_value=23) as audit:
-        with pytest.raises(SystemExit) as exc:
-            execute_sandbox(config, None, lambda cfg, files: cfg.build_command(files), None, [])
+        rc = execute_sandbox(config, None, lambda cfg, files: cfg.build_command(files), None, [])
 
-    assert exc.value.code == 23
+    assert rc == 23
     for name, runner in {"direct": direct, "filter": filtered, "audit": audit}.items():
         assert runner.call_count == (1 if name == route else 0)
 
@@ -236,19 +235,420 @@ class TestExecuteDirect:
              patch("bui.core.command_execution._run_with_pty", return_value=0) as mock_pty, \
              patch("bui.core.command_execution._run_without_pty", return_value=0) as mock_nopty, \
              patch("bui.core.commandoutput.print_execution_header"):
-            with pytest.raises(SystemExit) as exc1:
-                execute_sandbox(cfg, None, fake_build, "box", [], use_pty=True, quiet=True)
-            assert exc1.value.code == 0
+            rc1 = execute_sandbox(cfg, None, fake_build, "box", [], use_pty=True, quiet=True)
+            assert rc1 == 0
             assert seen_new_session == [False]
             assert "--new-session" not in mock_pty.call_args[0][0]
             assert cfg.process.new_session is True  # restored cleanly
 
-            with pytest.raises(SystemExit) as exc2:
-                execute_sandbox(cfg, None, fake_build, "box", [], use_pty=False, quiet=True)
-            assert exc2.value.code == 0
+            rc2 = execute_sandbox(cfg, None, fake_build, "box", [], use_pty=False, quiet=True)
+            assert rc2 == 0
             assert seen_new_session == [False, True]
             assert "--new-session" in mock_nopty.call_args[0][0]
             assert cfg.process.new_session is True
+
+    def test_failed_detached_launch_cleans_up_wayland_and_dbus_and_preserves_die_with_parent(self, tmp_path):
+        """Regression (#262): failed detached launch cleans up desktop FDs/sockets and restores die_with_parent."""
+        import subprocess
+
+        from bui.core.desktop.dbus_proxy import DBusProxySession
+        from bui.core.desktop.wayland_security import WaylandSecurityContextSession
+        from bui.core.model import SandboxConfig
+        from bui.core.runtime import RuntimeRegistrationError
+
+        # Case 1: Failure BEFORE _run_detached (build_command_fn raises)
+        wl_r, wl_w = os.pipe()
+        dbus_r, dbus_w = os.pipe()
+        wl_sock = tmp_path / "wl-sec-pre.sock"
+        wl_sock.write_text("sock")
+        dbus_dir = tmp_path / "dbus-pre"
+        dbus_dir.mkdir()
+        dbus_sock = dbus_dir / "bus"
+        dbus_sock.write_text("bus")
+
+        wl_session = WaylandSecurityContextSession(
+            socket_path=wl_sock,
+            sandbox_socket_path="/run/user/1000/wayland-0",
+            sandbox_display_name="wayland-0",
+            close_write_fd=wl_w,
+        )
+        fake_proc = MagicMock(spec=subprocess.Popen)
+        fake_proc.poll.return_value = 0
+        fake_proc.stderr = None
+        dbus_session = DBusProxySession(
+            proxy_dir=dbus_dir,
+            socket_path=dbus_sock,
+            sandbox_socket_path="/run/user/1000/bus",
+            process=fake_proc,
+            hold_fd=dbus_w,
+        )
+
+        cfg = SandboxConfig(command=["/bin/true"])
+        cfg.desktop.allow_display = True
+        cfg.desktop.allow_dbus = True
+        cfg.process.die_with_parent = True
+
+        try:
+            with (
+                patch("bui.core.desktop.wayland_security.WaylandSecurityContextSession.start", return_value=wl_session),
+                patch("bui.core.desktop.dbus_proxy.DBusProxySession.start", return_value=dbus_session),
+                patch("bui.core.desktop.pipewire_media.check_media_policy_status", return_value=MagicMock(ready=False, reason="off")),
+                patch("bui.core.detection.detect_display_server", return_value=MagicMock(type="wayland")),
+                patch("bui.core.runtime.has_systemd_user_session", return_value=False),
+            ):
+                with pytest.raises(RuntimeError, match="build failed"):
+                    execute_sandbox(
+                        cfg,
+                        None,
+                        lambda _c, _f: (_ for _ in ()).throw(RuntimeError("build failed")),
+                        None,
+                        [],
+                        detach=True,
+                        quiet=True,
+                    )
+
+            assert cfg.process.die_with_parent is True
+            assert not wl_sock.exists()
+            assert not dbus_dir.exists()
+            assert os.read(wl_r, 1) == b""
+            assert os.read(dbus_r, 1) == b""
+        finally:
+            os.close(wl_r)
+            os.close(dbus_r)
+
+        # Case 2: Failure INSIDE _run_detached (on_spawn raises RuntimeRegistrationError)
+        # _run_detached closes hold_fds once and notifies via on_hold_fds_closed so stop_all
+        # still unlinks sockets & cleans proxy_dir without double-closing any FD.
+        wl_r2, wl_w2 = os.pipe()
+        wl_sock2 = tmp_path / "wl-sec-inner.sock"
+        wl_sock2.write_text("sock")
+        wl_session2 = WaylandSecurityContextSession(
+            socket_path=wl_sock2,
+            sandbox_socket_path="/run/user/1000/wayland-0",
+            sandbox_display_name="wayland-0",
+            close_write_fd=wl_w2,
+        )
+        cfg2 = SandboxConfig(command=[sys.executable, "-c", "import time; time.sleep(5)"])
+        cfg2.desktop.allow_display = True
+        cfg2.desktop.allow_dbus = False
+        cfg2.process.die_with_parent = True
+
+        try:
+            with (
+                patch("bui.core.desktop.wayland_security.WaylandSecurityContextSession.start", return_value=wl_session2),
+                patch("bui.core.desktop.pipewire_media.check_media_policy_status", return_value=MagicMock(ready=False, reason="off")),
+                patch("bui.core.detection.detect_display_server", return_value=MagicMock(type="wayland")),
+                patch("bui.core.runtime.has_systemd_user_session", return_value=False),
+                patch(
+                    "bui.core.runtime.register_running_instance",
+                    side_effect=RuntimeRegistrationError("reg failed"),
+                ),
+            ):
+                with pytest.raises(RuntimeRegistrationError, match="reg failed"):
+                    execute_sandbox(
+                        cfg2,
+                        None,
+                        lambda c, _f: list(c.command),
+                        None,
+                        [],
+                        detach=True,
+                        quiet=True,
+                    )
+            assert cfg2.process.die_with_parent is True
+            assert not wl_sock2.exists()
+            assert os.read(wl_r2, 1) == b""
+        finally:
+            os.close(wl_r2)
+
+    def test_display_error_after_dbus_start_stops_dbus_once_and_never_mutates_config(self, tmp_path):
+        """Regression (#262): mid-startup display error cleans up already-started D-Bus exactly once."""
+        from unittest.mock import MagicMock
+
+        from bui.core.command_execution import ExecutionOptions, run_sandbox
+        from bui.core.desktop.dbus_proxy import DBusProxySession
+        from bui.core.model import SandboxConfig
+
+        dbus_r, dbus_w = os.pipe()
+        dbus_dir = tmp_path / "dbus-mid-fail"
+        dbus_dir.mkdir()
+        dbus_sock = dbus_dir / "bus"
+        dbus_sock.write_text("sock")
+        fake_proc = MagicMock()
+        fake_proc.poll.return_value = 0
+        fake_proc.stderr = None
+        dbus_session = DBusProxySession(
+            proxy_dir=dbus_dir,
+            socket_path=dbus_sock,
+            sandbox_socket_path="/run/user/1000/bus",
+            process=fake_proc,
+            hold_fd=dbus_w,
+        )
+        stop_calls: list[int] = []
+        orig_stop = dbus_session.stop
+
+        def _counting_stop() -> None:
+            stop_calls.append(1)
+            orig_stop()
+
+        dbus_session.stop = _counting_stop  # type: ignore[method-assign]
+
+        cfg = SandboxConfig(command=["/bin/true"])
+        cfg.desktop.allow_dbus = True
+        cfg.desktop.allow_display = True
+        cfg.process.die_with_parent = True
+        cfg.process.new_session = True
+
+        try:
+            with (
+                patch("bui.core.desktop.dbus_proxy.DBusProxySession.start", return_value=dbus_session),
+                patch(
+                    "bui.core.detection.detect_display_server",
+                    side_effect=RuntimeError("display probe failed"),
+                ),
+            ):
+                with pytest.raises(RuntimeError, match="display probe failed"):
+                    run_sandbox(
+                        cfg,
+                        None,
+                        lambda c, _f: list(c.command),
+                        None,
+                        [],
+                        options=ExecutionOptions(detach=True, quiet=True),
+                    )
+            assert len(stop_calls) == 1
+            assert not dbus_dir.exists()
+            assert os.read(dbus_r, 1) == b""
+            assert cfg.process.die_with_parent is True
+            assert cfg.process.new_session is True
+            assert cfg.runtime_bindings is None
+        finally:
+            os.close(dbus_r)
+
+    def test_required_hold_fd_reaps_child_and_cleans_once_when_detach_holder_returns_none(self, tmp_path):
+        """Regression (#262): failed detach_holder with required hold FD reaps child, returns 1, stops session once."""
+        from unittest.mock import MagicMock
+
+        from bui.core.command_execution import ExecutionOptions, run_sandbox
+        from bui.core.desktop.wayland_security import WaylandSecurityContextSession
+        from bui.core.model import SandboxConfig
+
+        wl_r, wl_w = os.pipe()
+        wl_sock = tmp_path / "wl-sec-none.sock"
+        wl_sock.write_text("sock")
+        wl_session = WaylandSecurityContextSession(
+            socket_path=wl_sock,
+            sandbox_socket_path="/run/user/1000/wayland-0",
+            sandbox_display_name="wayland-0",
+            close_write_fd=wl_w,
+        )
+        stop_calls: list[int] = []
+        orig_stop = wl_session.stop
+
+        def _counting_stop() -> None:
+            stop_calls.append(1)
+            orig_stop()
+
+        wl_session.stop = _counting_stop  # type: ignore[method-assign]
+
+        cfg = SandboxConfig(command=[sys.executable, "-c", "import time; time.sleep(60)"])
+        cfg.desktop.allow_display = True
+        cfg.desktop.allow_dbus = False
+        cfg.process.die_with_parent = True
+        cfg.process.new_session = True
+
+        seen_caller_dwp_mid_launch: list[bool] = []
+        seen_run_dwp_mid_launch: list[bool] = []
+        spawned_pids: list[int] = []
+        unregistered_ids: list[str] = []
+
+        def _build_cmd(run_cfg, _file_map):
+            # Caller's config must remain untouched even while launch is in progress!
+            seen_caller_dwp_mid_launch.append(cfg.process.die_with_parent)
+            seen_run_dwp_mid_launch.append(run_cfg.process.die_with_parent)
+            return list(run_cfg.command)
+
+        def _fake_register(inst):
+            spawned_pids.append(inst.root_pid)
+
+        def _fake_unregister(inst_id):
+            unregistered_ids.append(inst_id)
+
+        try:
+            with (
+                patch("bui.core.desktop.wayland_security.WaylandSecurityContextSession.start", return_value=wl_session),
+                patch("bui.core.desktop.pipewire_media.check_media_policy_status", return_value=MagicMock(ready=False, reason="off")),
+                patch("bui.core.detection.detect_display_server", return_value=MagicMock(type="wayland")),
+                patch("bui.core.runtime.has_systemd_user_session", return_value=False),
+                patch("bui.core.runtime.register_running_instance", side_effect=_fake_register),
+                patch("bui.core.runtime.unregister_running_instance", side_effect=_fake_unregister),
+                patch("bui.core.runtime.detach_launcher.spawn_detach_holder", return_value=None),
+            ):
+                rc = run_sandbox(
+                    cfg,
+                    None,
+                    _build_cmd,
+                    None,
+                    [],
+                    options=ExecutionOptions(detach=True, quiet=True),
+                )
+
+            assert rc == 1
+            assert seen_caller_dwp_mid_launch == [True]
+            assert seen_run_dwp_mid_launch == [False]
+            assert cfg.process.die_with_parent is True
+            assert cfg.runtime_bindings is None
+            assert len(stop_calls) == 1
+            assert not wl_sock.exists()
+            assert os.read(wl_r, 1) == b""
+            assert len(spawned_pids) == 1
+            assert len(unregistered_ids) == 1
+            # Verify the spawned sleep child was actually reaped (not left alive)
+            with pytest.raises(ProcessLookupError):
+                os.kill(spawned_pids[0], 0)
+        finally:
+            os.close(wl_r)
+
+    def test_core_runners_never_raise_system_exit_on_setup_failure(self, tmp_path):
+        """Regression (#273): direct, pasta, and run_sandbox raise typed BuiError, never SystemExit."""
+        from unittest.mock import MagicMock
+
+        from bui.core.command_execution import (
+            ExecutionOptions,
+            SandboxExecutionError,
+            execute_sandbox,
+            run_sandbox,
+        )
+        from bui.core.desktop.dbus_proxy import DBusProxyError
+        from bui.core.model import BuiError, SandboxConfig
+        from bui.core.net.dns_forward import DNSConfigurationError
+        from bui.core.net.pasta_exec import execute_with_pasta
+        from bui.core.net.utils import HostnameResolutionError
+
+        # 1. D-Bus proxy start failure -> SandboxExecutionError (not SystemExit)
+        cfg_dbus = SandboxConfig(command=["/bin/true"])
+        cfg_dbus.desktop.allow_dbus = True
+        with patch("bui.core.desktop.dbus_proxy.DBusProxySession.start", side_effect=DBusProxyError("no dbus")):
+            with pytest.raises(SandboxExecutionError, match="no dbus") as exc_info:
+                run_sandbox(cfg_dbus, None, lambda c, _f: list(c.command), None, [])
+            assert isinstance(exc_info.value, BuiError)
+            with pytest.raises(SandboxExecutionError, match="no dbus"):
+                execute_sandbox(cfg_dbus, None, lambda c, _f: list(c.command), None, [])
+
+        # 2. Wayland required failure -> SandboxExecutionError (not SystemExit)
+        cfg_wl = SandboxConfig(command=["/bin/true"])
+        cfg_wl.desktop.allow_display = True
+        cfg_wl.desktop.require_wayland_security_context = True
+        with (
+            patch("bui.core.desktop.wayland_security.WaylandSecurityContextSession.start", return_value=None),
+            patch("bui.core.detection.detect_display_server", return_value=MagicMock(type="wayland")),
+        ):
+            with pytest.raises(SandboxExecutionError, match="Refusing to fall back"):
+                run_sandbox(cfg_wl, None, lambda c, _f: list(c.command), None, [])
+
+        # 3. Pasta DNS configuration failure -> DNSConfigurationError (not SystemExit)
+        cfg_pasta = SandboxConfig(command=["/bin/true"])
+        cfg_pasta.network.network_mode = "filter"
+        cfg_pasta.network.bind_resolv_conf = True
+        with (
+            patch("bui.core.net.pasta_exec.validate_filtering_requirements", return_value=("/sbin/iptables", "/sbin/ip6tables", False)),
+            patch("bui.core.net.pasta_exec.read_dns_forwarding", side_effect=DNSConfigurationError("no resolv")),
+        ):
+            with pytest.raises(DNSConfigurationError, match="no resolv"):
+                execute_with_pasta(cfg_pasta, None, lambda c, _f: list(c.command))
+
+        # 4. Pasta hostname resolution failure -> HostnameResolutionError (not SystemExit)
+        with (
+            patch("bui.core.net.pasta_exec.validate_filtering_requirements", return_value=("/sbin/iptables", "/sbin/ip6tables", False)),
+            patch("bui.core.net.pasta_exec.read_dns_forwarding", return_value=None),
+            patch("bui.core.net.pasta_exec.create_wrapper_script", side_effect=HostnameResolutionError("bad.host")),
+        ):
+            with pytest.raises(HostnameResolutionError, match="bad.host"):
+                execute_with_pasta(cfg_pasta, None, lambda c, _f: list(c.command))
+
+        # 5. Missing iptables in execute_with_pasta and execute_with_audit raises FilteringRequirementError, never SystemExit (#273)
+        from bui.core.net.filtering import FilteringRequirementError
+        from bui.core.net.pasta_exec import execute_with_audit
+
+        cfg_audit = SandboxConfig(command=["/bin/true"])
+        cfg_audit.network.network_mode = "audit"
+        with patch("bui.core.net.iptables.find_iptables", return_value=(None, None, False)):
+            with pytest.raises(FilteringRequirementError, match="iptables not found") as exc_p:
+                execute_with_pasta(cfg_pasta, None, lambda c, _f: list(c.command), quiet=True)
+            assert isinstance(exc_p.value, BuiError)
+            with pytest.raises(FilteringRequirementError, match="iptables not found") as exc_a:
+                execute_with_audit(cfg_audit, None, lambda c, _f: list(c.command), quiet=True)
+            assert isinstance(exc_a.value, BuiError)
+
+        # 6. Registration lock ownership is explicit (not inferred from on_registered)
+        assert ExecutionOptions().acquire_registration_lock is True
+        assert ExecutionOptions(on_registered=lambda: None).acquire_registration_lock is True
+        assert ExecutionOptions(on_registered=lambda: None, acquire_registration_lock=False).acquire_registration_lock is False
+
+    def test_keyboard_interrupt_during_holder_ready_reaps_holder_and_child_once(self, tmp_path):
+        """Regression (#262): KeyboardInterrupt inside _wait_for_ready reaps both holder and registered child once."""
+        from unittest.mock import MagicMock
+
+        from bui.core.command_execution import ExecutionOptions, run_sandbox
+        from bui.core.desktop.wayland_security import WaylandSecurityContextSession
+        from bui.core.model import SandboxConfig
+
+        wl_r, wl_w = os.pipe()
+        wl_sock = tmp_path / "wayland-kbint"
+        wl_sock.write_text("sock")
+        wl_session = WaylandSecurityContextSession(
+            socket_path=wl_sock,
+            sandbox_socket_path="/run/user/1000/wayland-0",
+            sandbox_display_name="wayland-0",
+            close_write_fd=wl_w,
+        )
+        cfg = SandboxConfig(command=["/usr/bin/true"])
+        cfg.desktop.allow_display = True
+        cfg.desktop.allow_dbus = False
+
+        child_proc = MagicMock(pid=777001)
+        child_proc.poll.return_value = None
+        child_proc.wait.return_value = -15
+
+        holder_proc = MagicMock(pid=777002)
+        holder_proc.poll.return_value = None
+        holder_proc.wait.return_value = -15
+
+        registered: list[str] = []
+        unregistered: list[str] = []
+
+        try:
+            with (
+                patch("bui.core.desktop.wayland_security.WaylandSecurityContextSession.start", return_value=wl_session),
+                patch("bui.core.desktop.pipewire_media.check_media_policy_status", return_value=MagicMock(ready=False, reason="off")),
+                patch("bui.core.detection.detect_display_server", return_value=MagicMock(type="wayland")),
+                patch("bui.core.runtime.has_systemd_user_session", return_value=False),
+                patch("bui.core.runtime.register_running_instance", side_effect=lambda inst: registered.append(inst.instance_id)),
+                patch("bui.core.runtime.unregister_running_instance", side_effect=lambda iid: unregistered.append(iid)),
+                patch("bui.core.process_runner.subprocess.Popen", return_value=child_proc),
+                patch("bui.core.runtime.detach_launcher._holder_popen", return_value=holder_proc),
+                patch("bui.core.runtime.detach_launcher._wait_for_ready", side_effect=KeyboardInterrupt("ctrl-c")),
+            ):
+                with pytest.raises(KeyboardInterrupt, match="ctrl-c"):
+                    run_sandbox(
+                        cfg,
+                        None,
+                        lambda c, _f: list(c.command),
+                        None,
+                        [],
+                        options=ExecutionOptions(detach=True, quiet=True),
+                    )
+
+            # Registration completed, then both holder and child were terminated + reaped once and unregistered
+            assert len(registered) == 1
+            assert unregistered == registered
+            holder_proc.terminate.assert_called_once()
+            holder_proc.wait.assert_called_once()
+            child_proc.terminate.assert_called_once()
+            child_proc.wait.assert_called_once()
+            assert not wl_sock.exists()
+            assert os.read(wl_r, 1) == b""  # hold FD closed cleanly once
+        finally:
+            os.close(wl_r)
 
 
 class TestPtyTerminalHandling:
@@ -351,3 +751,85 @@ class TestCopyWinsize:
             _copy_winsize(fd, fd)  # ioctl fails on a regular file -> no raise
         finally:
             os.close(fd)
+
+
+class TestRuntimeRegistrationErrorPropagation273:
+    """#273: Core runners propagate typed RuntimeRegistrationError while real child exit 1 returns 1."""
+
+    def test_execute_sandbox_distinguishes_child_exit_1_from_registration_failure(self, capsys):
+        from bui.core.model import SandboxConfig
+        from bui.core.runtime import RuntimeRegistrationError
+
+        cfg = SandboxConfig(command=["/bin/false"])
+        cfg.network.share_net = False
+
+        # 1. Real child exit status 1 returns 1 with empty stderr
+        with (
+            patch("bui.core.runtime.has_systemd_user_session", return_value=False),
+            patch("bui.core.command_execution._execute_direct", return_value=1),
+        ):
+            rc = execute_sandbox(cfg, None, lambda c, _f: list(c.command), None, [], quiet=True)
+        assert rc == 1
+        assert capsys.readouterr().err == ""
+
+        # 2. Registry write OSError inside on_spawn raises RuntimeRegistrationError with empty stderr
+        def _direct_calling_on_spawn(*_args, **kwargs):
+            cb = kwargs.get("on_spawn")
+            assert cb is not None
+            cb(os.getpid())
+            return 0
+
+        with (
+            patch("bui.core.runtime.has_systemd_user_session", return_value=False),
+            patch("bui.core.command_execution._execute_direct", side_effect=_direct_calling_on_spawn),
+            patch(
+                "bui.core.runtime.register_running_instance",
+                side_effect=OSError("test registry write failed"),
+            ),
+        ):
+            with pytest.raises(RuntimeRegistrationError, match="test registry write failed"):
+                execute_sandbox(cfg, None, lambda c, _f: list(c.command), None, [], quiet=True)
+        assert capsys.readouterr().err == ""
+
+    def test_execute_with_audit_propagates_runtime_registration_error_and_cli_formats_once(
+        self, tmp_path, capsys
+    ):
+        from bui.cli.launch_cli import invoke_launch_and_exit
+        from bui.core.model import SandboxConfig
+        from bui.core.net.pasta_exec import execute_with_audit
+        from bui.core.runtime import RuntimeRegistrationError
+
+        cfg = SandboxConfig(command=["/bin/true"])
+        cfg.network.share_net = True
+        cfg.network.network_mode = "audit"
+        cfg.network.bind_resolv_conf = False
+
+        fake_proc = MagicMock()
+        fake_proc.pid = 424242
+
+        def _failing_on_spawn(_pid: int) -> None:
+            raise RuntimeRegistrationError("audit reg boom")
+
+        with (
+            patch("bui.core.net.utils.discover_host_and_lan_cidrs_with_status", return_value=([], [])),
+            patch("bui.core.net.pasta_exec.validate_filtering_requirements", return_value=("/sbin/iptables", "/sbin/ip6tables", False)),
+            patch("bui.core.net.pasta_args.pasta_supports_scoped_auto", return_value=True),
+            patch("bui.core.net.pasta_exec.subprocess.Popen", return_value=fake_proc),
+        ):
+            with pytest.raises(RuntimeRegistrationError, match="audit reg boom"):
+                execute_with_audit(
+                    cfg,
+                    None,
+                    lambda _c, _f: ["bwrap", "--unshare-user", "--cap-drop", "ALL", "--", "/bin/true"],
+                    quiet=True,
+                    on_spawn=_failing_on_spawn,
+                )
+        fake_proc.terminate.assert_called_once()
+        assert capsys.readouterr().err == ""
+
+        # CLI boundary formats RuntimeRegistrationError once to stderr and exits 1
+        with pytest.raises(SystemExit) as exc:
+            invoke_launch_and_exit(lambda: (_ for _ in ()).throw(RuntimeRegistrationError("audit reg boom")))
+        assert exc.value.code == 1
+        err = capsys.readouterr().err
+        assert err.count("audit reg boom") == 1

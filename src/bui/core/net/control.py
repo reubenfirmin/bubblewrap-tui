@@ -7,11 +7,12 @@ import socket
 from pathlib import Path
 from typing import Any
 
+from bui.core.model.errors import BuiError
 from bui.core.net.port_forwarder import recv_scm_rights_socket
 from bui.core.runtime.registry import RunningInstance, get_running_dir
 
 
-class NetControlError(Exception):
+class NetControlError(BuiError):
     """Raised when communicating with a sandbox's live network controller fails."""
 
 

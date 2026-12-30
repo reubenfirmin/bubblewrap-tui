@@ -59,6 +59,11 @@
     padding: 0 1;
 }
 
+#bui-app-root #status-bar.status-error {
+    color: $error;
+    text-style: bold;
+}
+
 #bui-app-root #footer-buttons Button {
     margin-left: 1;
 }
@@ -284,6 +289,22 @@ OverlayItem {
     color: $text-muted;
     height: auto;
     margin-bottom: 1;
+}
+
+.dirs-error {
+    color: $error;
+    background: $error 15%;
+    border: solid $error;
+    padding: 0 1;
+    height: auto;
+    margin-bottom: 1;
+    text-style: bold;
+}
+
+.compact .dirs-error,
+ProfileEditorTabs.narrow .dirs-error {
+    border: none;
+    margin-bottom: 0;
 }
 
 #env-grid {

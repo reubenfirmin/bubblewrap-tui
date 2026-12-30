@@ -73,18 +73,22 @@ assert not bad, f"Forbidden modules loaded by bui.core: {bad}"
         assert result.returncode == 0, f"Core import boundary check failed:\n{result.stderr}"
 
     def test_bui_launch_help_does_not_import_textual(self):
-        """bui-launch --help runs headlessly without importing textual."""
+        """bui-launch --help runs headlessly via the CLI entrypoint without importing textual (#302)."""
         code = """
 import sys
-from bui.core.launch import main
+from bui.cli.launch_cli import main
 
 try:
     main(["--help"])
 except SystemExit as exc:
     assert exc.code == 0
 
-bad = [m for m in sys.modules if m == "textual" or m.startswith("textual.")]
-assert not bad, f"bui-launch imported textual: {bad}"
+bad = [
+    m for m in sys.modules
+    if m in ("textual", "bui.tui", "bui.manager")
+    or m.startswith(("textual.", "bui.tui.", "bui.manager."))
+]
+assert not bad, f"bui-launch imported UI packages: {bad}"
 """
         result = _run_python(code)
         assert result.returncode == 0, f"bui-launch check failed:\n{result.stderr}"
@@ -104,19 +108,23 @@ class TestPackagingMetadata:
         scripts = pyproject["project"]["scripts"]
         assert scripts == {
             "bui": "bui.cli:main",
-            "bui-launch": "bui.core.launch:main",
+            "bui-launch": "bui.cli.launch_cli:main",
         }
 
     def test_entrypoints_show_help(self):
         """bui and bui-launch --help exit 0 cleanly."""
-        for module in ("bui.cli", "bui.core.launch"):
+        for module in ("bui.cli", "bui.cli.launch_cli"):
             code = f"import sys; sys.argv = ['prog', '--help']; from {module} import main; main()"
             result = _run_python(code)
             assert result.returncode == 0, f"{module} --help failed:\n{result.stderr}"
             assert "usage:" in result.stdout.lower() or "bubblewrap" in result.stdout.lower()
 
     def test_package_resources_load(self):
-        """Packaged non-code assets (styles.css, executable dns_proxy_script.py) load cleanly."""
+        """Packaged non-code assets (styles.css, dns_proxy_script.py, WirePlumber Lua) load cleanly."""
+        import hashlib
+        import importlib.resources
+
+        from bui.core.desktop.media_policy import render_wireplumber_lua_script
         from bui.core.net.dns_proxy import DNS_PROXY_SCRIPT_PATH
         from bui.core.net import dns_proxy_script
         from bui.tui.app import APP_CSS
@@ -124,6 +132,56 @@ class TestPackagingMetadata:
         assert DNS_PROXY_SCRIPT_PATH.is_file()
         assert hasattr(dns_proxy_script, "DnsProxy")
         assert len(APP_CSS) > 100
+
+        lua_asset = importlib.resources.files("bui.core.desktop.assets").joinpath(
+            "bui-media-policy.lua"
+        )
+        assert lua_asset.is_file()
+        rendered_lua = render_wireplumber_lua_script()
+        assert (
+            hashlib.sha256(rendered_lua.encode("utf-8")).hexdigest()
+            == "032efc050927c2d573039a4e49413433f93570809f7f98cc6167fbff5c6a8d66"
+        )
+
+    def test_built_wheel_includes_wireplumber_lua_asset(self, tmp_path):
+        """Regression (#268): built wheel ships bui-media-policy.lua and loads via importlib.resources."""
+        import zipfile
+
+        build = subprocess.run(
+            ["uv", "build", "--wheel", "--offline", "--out-dir", str(tmp_path)],
+            cwd=PROJECT_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if build.returncode != 0:
+            pytest.skip(f"offline wheel build unavailable: {build.stderr.strip()}")
+        wheels = list(tmp_path.glob("*.whl"))
+        assert len(wheels) == 1
+        with zipfile.ZipFile(wheels[0]) as zf:
+            names = set(zf.namelist())
+        assert "bui/core/desktop/assets/bui-media-policy.lua" in names
+        assert "bui/core/desktop/assets/__init__.py" in names
+
+        # Import directly from the built wheel (without src/ on sys.path) and render Lua
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(wheels[0])
+        res = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "from bui.core.desktop.media_policy import render_wireplumber_lua_script; "
+                "import hashlib; "
+                "h = hashlib.sha256(render_wireplumber_lua_script().encode()).hexdigest(); "
+                "assert h == '032efc050927c2d573039a4e49413433f93570809f7f98cc6167fbff5c6a8d66', h",
+            ],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 0, res.stderr
 
     def test_etc_default_is_false(self):
         """bind_etc should default to False (unchecked)."""

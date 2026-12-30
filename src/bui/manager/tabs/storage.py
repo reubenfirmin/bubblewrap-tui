@@ -20,6 +20,7 @@ from bui.core.model.bound_directory import BoundDirectory
 from bui.core.runtime import format_bytes
 from bui.manager.inspector_modals import AddMountModal
 from bui.manager.modals import ConfirmActionModal
+from bui.manager.services import ManagerContext
 from bui.manager.tabs.messages import (
     CompartmentUpdated,
     InspectorStatus,
@@ -44,6 +45,10 @@ class StorageTab(Vertical):
     @property
     def manager_app(self) -> CompartmentManagerApp:
         return self.app  # type: ignore[return-value]
+
+    @property
+    def ctx(self) -> ManagerContext:
+        return ManagerContext.from_app(self.manager_app)
 
     def compose(self) -> ComposeResult:
         yield Static("", id="home-usage")
@@ -77,11 +82,11 @@ class StorageTab(Vertical):
             return
 
         if recalc_usage or self._cached_usage is None:
-            if self.manager_app.refresh_interval > 0:
+            if self.ctx.refresh_interval > 0:
                 self._render_widgets(calculating=True)
-                self._compute_home_usage_bg(compartment.get_home_dir(self.manager_app.base_dir))
+                self._compute_home_usage_bg(compartment.get_home_dir(self.ctx.base_dir))
                 return
-            self._cached_usage = dir_usage(compartment.get_home_dir(self.manager_app.base_dir))
+            self._cached_usage = dir_usage(compartment.get_home_dir(self.ctx.base_dir))
 
         self._render_widgets(calculating=False)
 
@@ -93,7 +98,7 @@ class StorageTab(Vertical):
         if comp.disposable:
             usage_widget.update("Home directory: Disposable (tmpfs in RAM — wiped on exit)")
         else:
-            home_dir = comp.get_home_dir(self.manager_app.base_dir)
+            home_dir = comp.get_home_dir(self.ctx.base_dir)
             if calculating and self._cached_usage is None:
                 usage_widget.update(f"Persistent home: {home_dir}   (calculating...)")
             else:
@@ -115,6 +120,12 @@ class StorageTab(Vertical):
         def _on_result(bd: BoundDirectory | None) -> None:
             if bd is None or self._compartment is None:
                 return
+            from bui.core.profiles import check_protected_bind_path
+
+            blocked = check_protected_bind_path(bd.path, bd.dest)
+            if blocked:
+                self.post_message(InspectorStatus(blocked))
+                return
             expected_media_id = self._compartment.media_id
 
             def _add_mount(fresh: Compartment) -> None:
@@ -124,7 +135,7 @@ class StorageTab(Vertical):
                 updated = update_compartment(
                     self.compartment_name,
                     _add_mount,
-                    base_dir=self.manager_app.base_dir,
+                    base_dir=self.ctx.base_dir,
                     expected_media_id=expected_media_id,
                 )
             except CompartmentError as e:
@@ -172,7 +183,7 @@ class StorageTab(Vertical):
             updated = update_compartment(
                 self.compartment_name,
                 _remove_mount,
-                base_dir=self.manager_app.base_dir,
+                base_dir=self.ctx.base_dir,
                 expected_media_id=expected_media_id,
             )
         except CompartmentError as e:
@@ -192,8 +203,8 @@ class StorageTab(Vertical):
             try:
                 reset_compartment(
                     self.compartment_name,
-                    base_dir=self.manager_app.base_dir,
-                    running_dir=self.manager_app.running_dir,
+                    base_dir=self.ctx.base_dir,
+                    running_dir=self.ctx.running_dir,
                 )
                 self._cached_usage = None
                 self.post_message(RefreshRequested(recalc_usage=True))

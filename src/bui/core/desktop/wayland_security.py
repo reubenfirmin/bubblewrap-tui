@@ -23,7 +23,7 @@ import os
 import socket
 import struct
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from bui.core.detection import RuntimeDirError, get_runtime_dir
@@ -59,7 +59,10 @@ _WL_CALLBACK_DONE = 0
 SECURITY_CONTEXT_INTERFACE = "wp_security_context_manager_v1"
 
 
-class WaylandSecurityContextError(Exception):
+from bui.core.model.errors import BuiError
+
+
+class WaylandSecurityContextError(BuiError):
     """Raised when communicating with Wayland wp_security_context_v1 fails."""
 
 
@@ -186,6 +189,7 @@ class WaylandSecurityContextSession:
     sandbox_display_name: str
     close_write_fd: int | None = None
     _handed_over: bool = False
+    _handed_over_fd: int | None = field(default=None, init=False, repr=False)
 
     @classmethod
     def start(
@@ -330,8 +334,23 @@ class WaylandSecurityContextSession:
         fd = self.close_write_fd
         os.set_inheritable(fd, True)
         self.close_write_fd = None
+        self._handed_over_fd = fd
         self._handed_over = True
         return fd
+
+    def abort_detach_handover(self, *, fd_closed: bool = False) -> None:
+        """Reclaim ownership if detached launch failed before lifecycle handoff (#262)."""
+        if not self._handed_over:
+            return
+        fd = self._handed_over_fd
+        self._handed_over_fd = None
+        self._handed_over = False
+        if fd is not None and not fd_closed:
+            try:
+                os.set_inheritable(fd, False)
+            except OSError:
+                pass
+            self.close_write_fd = fd
 
     def stop(self) -> None:
         """Close the lifecycle pipe (telling the compositor to tear down the listener)."""

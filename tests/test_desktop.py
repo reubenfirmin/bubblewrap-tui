@@ -25,6 +25,20 @@ from bui.core.desktop import (
     remove_desktop_entry,
     rewrite_desktop_exec,
 )
+from bui.core.desktop.entries import DesktopEntryError, DesktopEntryInfo, add_desktop_entry, parse_desktop_file
+from bui.core.desktop.parser import quote_desktop_exec_arg, rewrite_desktop_exec
+from bui.core.detection import detect_display_server
+from bui.core.model import SandboxConfig
+from bui.core.model.serializers import desktop_to_args
+import os
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+from bui.core.bwrap import BubblewrapSerializer
+from bui.core.compartments import create_compartment, load_compartment
+from bui.core.desktop import DesktopEntryError, DesktopEntryInfo, add_desktop_entry, remove_desktop_entry
+from bui.core.detection import find_gpu_paths
+from bui.manager.tabs.apps import AppsTab
+from helpers.procfs import can_run_live_bwrap as _can_run_real_bwrap
 
 SAMPLE_CHROME_DESKTOP = """\
 [Desktop Entry]
@@ -311,3 +325,687 @@ class TestDesktopCLI:
             search_dirs=[sys_apps],
         )
         assert created.icon_path == ""
+
+
+# ---------------------------------------------------------------------------
+# Desktop entry INI injection, icon validation, and strict X11 parsing (#249, #256)
+# ---------------------------------------------------------------------------
+
+
+class TestDesktopIniNewlineInjectionAndX11Scope:
+    """#249 (Medium): .desktop INI newline injection + #256 X11 socket scoping."""
+
+    def test_quote_and_rewrite_reject_newlines(self):
+        with pytest.raises(DesktopEntryError, match="control/newline"):
+            quote_desktop_exec_arg("ok\nExec=/bin/evil")
+        with pytest.raises(DesktopEntryError, match="control/newline"):
+            quote_desktop_exec_arg("ok\rExec=/bin/evil")
+        with pytest.raises(DesktopEntryError, match="control/newline"):
+            rewrite_desktop_exec(
+                "/usr/bin/app",
+                "work",
+                extra_binds=[Path("/tmp/safe\nDBusActivatable=true")],
+            )
+
+    def test_add_desktop_entry_rejects_newline_in_source_path_and_binds(self, tmp_path):
+        comp_root = tmp_path / "compartments"
+        apps_dir = tmp_path / "apps"
+        icons_dir = tmp_path / "icons"
+        sys_apps = tmp_path / "sys-apps"
+        sys_apps.mkdir()
+
+        create_compartment("work", policy="browser", base_dir=comp_root)
+
+        bad_desktop = sys_apps / "evil\nExec=id.desktop"
+        bad_desktop.write_text(
+            "[Desktop Entry]\nType=Application\nName=Evil\nExec=/usr/bin/true\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(DesktopEntryError, match="control/newline"):
+            add_desktop_entry(
+                "work",
+                str(bad_desktop),
+                base_dir=comp_root,
+                applications_dir=apps_dir,
+                icons_dir=icons_dir,
+            )
+
+        good_desktop = sys_apps / "good.desktop"
+        good_desktop.write_text(
+            "[Desktop Entry]\nType=Application\nName=Good\nExec=/usr/bin/true\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(DesktopEntryError, match="control/newline"):
+            add_desktop_entry(
+                "work",
+                str(good_desktop),
+                extra_binds=[Path("/tmp/a\nExec=/bin/evil")],
+                base_dir=comp_root,
+                applications_dir=apps_dir,
+                icons_dir=icons_dir,
+            )
+
+        fake_launcher = tmp_path / "bui-launch"
+        fake_launcher.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_launcher.chmod(0o755)
+        with patch("bui.core.desktop.shims.shutil.which", return_value=str(fake_launcher)):
+            created = add_desktop_entry(
+                "work",
+                str(good_desktop),
+                base_dir=comp_root,
+                applications_dir=apps_dir,
+                icons_dir=icons_dir,
+            )
+        sections = parse_desktop_file(created.path)
+        main = dict(sections[0][1])
+        assert shlex.split(main["Exec"])[0] == str(fake_launcher.resolve())
+
+    def test_detect_display_server_binds_only_single_x11_socket(self):
+        with (
+            patch.dict("os.environ", {"DISPLAY": ":2.0"}, clear=True),
+            patch("bui.core.detection.get_runtime_dir", return_value=Path("/run/user/1000")),
+            patch("bui.core.detection.Path.exists", return_value=True),
+        ):
+            info = detect_display_server()
+        assert info.type == "x11"
+        assert "/tmp/.X11-unix/X2" in info.paths
+        assert "/tmp/.X11-unix" not in info.paths
+
+
+class TestStrictX11DisplayParsing:
+    """#256: Bind only specific local X11 socket; never fall back to /tmp/.X11-unix directory."""
+
+    def test_local_and_remote_display_forms_never_bind_x11_directory(self, tmp_path, monkeypatch):
+        from bui.core.model.sections import DesktopConfig
+
+        rt_dir = tmp_path / "rt"
+        rt_dir.mkdir(mode=0o700)
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(rt_dir))
+        monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+        monkeypatch.delenv("XAUTHORITY", raising=False)
+
+        existing_sockets = {"/tmp/.X11-unix", "/tmp/.X11-unix/X2"}
+        orig_exists = Path.exists
+
+        def _fake_exists(self: Path) -> bool:
+            if str(self).startswith("/tmp/.X11-unix"):
+                return str(self) in existing_sockets
+            if str(self).endswith(".Xauthority"):
+                return False
+            return orig_exists(self)
+
+        with patch.object(Path, "exists", _fake_exists):
+            for local_disp in (":2.0", "unix:2.0", "unix/:2"):
+                monkeypatch.setenv("DISPLAY", local_disp)
+                info = detect_display_server()
+                assert info.paths == ["/tmp/.X11-unix/X2"]
+                cfg = DesktopConfig(allow_display=True, allow_dbus=False, prefer_wayland=False)
+                args = desktop_to_args(cfg)
+                assert "/tmp/.X11-unix/X2" in args
+                assert "/tmp/.X11-unix" not in args
+
+            for remote_or_bad in ("localhost:10.0", "127.0.0.1:0.0", "host.example:2.0", ":99.0", "not-a-display"):
+                monkeypatch.setenv("DISPLAY", remote_or_bad)
+                info = detect_display_server()
+                assert info.paths == []
+                assert info.type is None
+                cfg = DesktopConfig(allow_display=True, allow_dbus=False, prefer_wayland=False)
+                args = desktop_to_args(cfg)
+                assert "/tmp/.X11-unix" not in args
+
+
+class TestDesktopEntryStubbedIconInjection:
+    """#249: Stubbed DesktopEntryInfo.icon with LF/CR/NUL is refused with no generated files."""
+
+    @pytest.mark.parametrize("bad_icon", ["app\nExec=evil", "app\rName=fake", "app\x00icon"])
+    def test_add_desktop_entry_rejects_control_chars_in_stubbed_icon(self, tmp_path, bad_icon):
+        base_dir = tmp_path / "compartments"
+        apps_dir = tmp_path / "applications"
+        icons_dir = tmp_path / "icons"
+        create_compartment("desk", policy="browser", base_dir=base_dir)
+        src_desktop = tmp_path / "valid.desktop"
+        src_desktop.write_text("[Desktop Entry]\nName=Valid\nExec=/usr/bin/true\n", encoding="utf-8")
+
+        stub_info = DesktopEntryInfo(
+            desktop_id="valid.desktop",
+            path=src_desktop,
+            name="Valid",
+            exec_line="/usr/bin/true",
+            icon=bad_icon,
+        )
+        with patch("bui.core.desktop.entries.find_host_desktop_entry", return_value=stub_info):
+            with pytest.raises(DesktopEntryError):
+                add_desktop_entry(
+                    "desk",
+                    "valid.desktop",
+                    base_dir=base_dir,
+                    applications_dir=apps_dir,
+                    icons_dir=icons_dir,
+                )
+        assert not apps_dir.exists() or list(apps_dir.iterdir()) == []
+        assert not icons_dir.exists() or list(icons_dir.iterdir()) == []
+
+
+# ---------------------------------------------------------------------------
+# #220 & #224: Scoped GPU mounts and desktop entry ownership
+# ---------------------------------------------------------------------------
+
+
+class TestScopedGpuMounts:
+    def test_find_gpu_paths_excludes_card_nodes_and_broad_sysfs(self, tmp_path):
+        fake_render = Path("/dev/dri/renderD128")
+        fake_card = Path("/dev/dri/card1")
+
+        def _fake_glob(self, pattern):
+            if str(self) == "/dev/dri":
+                if pattern == "renderD*":
+                    return [fake_render]
+                if pattern == "card*":
+                    return [fake_card]
+            return []
+
+        def _fake_stat(p):
+            if str(p) == "/dev/dri/renderD128":
+                return SimpleNamespace(st_mode=0o020660, st_rdev=os.makedev(226, 128))
+            if str(p) == "/dev/dri/card1":
+                return SimpleNamespace(st_mode=0o020660, st_rdev=os.makedev(226, 1))
+            raise FileNotFoundError(p)
+
+        existing = {
+            "/sys/dev/char/226:128",
+            "/sys/dev/char/226:1",
+            "/sys/class/drm/renderD128",
+            "/sys/class/drm/renderD128/device",
+            "/sys/class/drm/card1",
+            "/sys/class/drm/card1/device",
+            "/sys/devices/pci0000:00/0000:00:02.0",
+        }
+        resolved = {
+            "/sys/devices": Path("/sys/devices"),
+            "/sys/class/drm/renderD128/device": Path("/sys/devices/pci0000:00/0000:00:02.0"),
+            "/sys/class/drm/renderD128": Path("/sys/devices/pci0000:00/0000:00:02.0/drm/renderD128"),
+            "/sys/class/drm/card1/device": Path("/sys/devices/pci0000:00/0000:00:02.0"),
+            "/sys/class/drm/card1": Path("/sys/devices/pci0000:00/0000:00:02.0/drm/card1"),
+        }
+
+        with (
+            patch.object(Path, "is_dir", autospec=True, side_effect=lambda self: str(self) == "/dev/dri"),
+            patch.object(Path, "glob", autospec=True, side_effect=_fake_glob),
+            patch.object(Path, "exists", autospec=True, side_effect=lambda self: str(self) in existing),
+            patch.object(
+                Path, "resolve", autospec=True, side_effect=lambda self: resolved.get(str(self), self)
+            ),
+            patch("bui.core.detection.os.stat", side_effect=_fake_stat),
+        ):
+            devs, sys_ro = find_gpu_paths()
+            assert devs == ["/dev/dri/renderD128"]
+            assert "/dev/dri" not in devs
+            assert "/dev/dri/card1" not in devs
+            assert "/sys/dev/char/226:128" in sys_ro
+            assert "/sys/class/drm/renderD128" in sys_ro
+            assert "/sys/devices/pci0000:00/0000:00:02.0" in sys_ro
+            assert "/sys/bus/pci" not in sys_ro
+            assert "/sys/dev/char" not in sys_ro
+            assert "/sys/class/drm" not in sys_ro
+
+            devs_with_cards, _ = find_gpu_paths(include_card_nodes=True)
+            assert devs_with_cards == ["/dev/dri/renderD128", "/dev/dri/card1"]
+
+            cfg = SandboxConfig(command=["app"])
+            cfg.desktop.allow_gpu = True
+            with (
+                patch(
+                    "bui.core.model.serializers.os.path.islink",
+                    side_effect=lambda p: p in ("/sys/dev/char/226:128", "/sys/class/drm/renderD128"),
+                ),
+                patch(
+                    "bui.core.model.serializers.os.readlink",
+                    return_value="../../devices/pci0000:00/0000:00:02.0/drm/renderD128",
+                ),
+            ):
+                args = BubblewrapSerializer(cfg).serialize()
+            triples = list(zip(args, args[1:], args[2:]))
+            assert ("--dev-bind", "/dev/dri/renderD128", "/dev/dri/renderD128") in triples
+            assert (
+                "--symlink",
+                "../../devices/pci0000:00/0000:00:02.0/drm/renderD128",
+                "/sys/dev/char/226:128",
+            ) in triples
+            assert (
+                "--symlink",
+                "../../devices/pci0000:00/0000:00:02.0/drm/renderD128",
+                "/sys/class/drm/renderD128",
+            ) in triples
+            assert (
+                "--ro-bind",
+                "/sys/devices/pci0000:00/0000:00:02.0",
+                "/sys/devices/pci0000:00/0000:00:02.0",
+            ) in triples
+            assert ("--dev-bind", "/dev/dri", "/dev/dri") not in triples
+            assert ("--ro-bind", "/sys/bus/pci", "/sys/bus/pci") not in triples
+
+    @pytest.mark.skipif(
+        not _can_run_real_bwrap(),
+        reason="requires live unprivileged bwrap user namespaces",
+    )
+    def test_live_bwrap_gpu_sysfs_symlinks_resolve(self):
+        devs, _sys_ro = find_gpu_paths()
+        if not devs:
+            pytest.skip("no host GPU render node (/dev/dri/renderD*) available")
+        py_bin = "/usr/bin/python3" if Path("/usr/bin/python3").exists() else shutil.which("python3")
+        assert py_bin
+        st = os.stat(devs[0])
+        maj, min_ = os.major(st.st_rdev), os.minor(st.st_rdev)
+
+        cfg = SandboxConfig(command=[py_bin, "-c", (
+            "import os, pathlib\n"
+            "dri = sorted(p.name for p in pathlib.Path('/dev/dri').iterdir())\n"
+            "assert dri and all(n.startswith('renderD') for n in dri), dri\n"
+            "assert not pathlib.Path('/sys/bus/pci').exists()\n"
+            f"dev = os.path.realpath('/sys/dev/char/{maj}:{min_}/device')\n"
+            "assert dev.startswith('/sys/devices/'), dev\n"
+            "uevent = pathlib.Path(dev) / 'uevent'\n"
+            "assert uevent.is_file() and uevent.read_text()\n"
+            "vendor = pathlib.Path(dev) / 'vendor'\n"
+            "if vendor.exists():\n"
+            "    assert vendor.read_text().strip()\n"
+            "print('OK')\n"
+        )])
+        cfg.desktop.allow_gpu = True
+        sys_binds: list[str] = []
+        for p in ("/usr", "/lib", "/lib64", "/bin", "/sbin"):
+            if os.path.islink(p):
+                sys_binds.extend(["--symlink", os.readlink(p), p])
+            elif os.path.isdir(p):
+                sys_binds.extend(["--ro-bind", p, p])
+        cmd = BubblewrapSerializer(cfg).serialize()
+        cmd = [cmd[0], *sys_binds, *cmd[1:]]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        assert res.returncode == 0, res.stderr
+        assert res.stdout.strip() == "OK"
+
+
+def _write_host_desktop(apps_dir: Path, icons_dir: Path, app_id: str = "demo") -> tuple[Path, Path]:
+    apps_dir.mkdir(parents=True, exist_ok=True)
+    icons_dir.mkdir(parents=True, exist_ok=True)
+    icon_file = icons_dir / f"{app_id}.svg"
+    icon_file.write_text('<svg xmlns="http://www.w3.org/2000/svg"></svg>', encoding="utf-8")
+    desktop_file = apps_dir / f"{app_id}.desktop"
+    desktop_file.write_text(
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        "Name=Demo App\n"
+        "Comment=Demo comment\n"
+        "Exec=/usr/bin/true %U\n"
+        f"Icon={icon_file}\n",
+        encoding="utf-8",
+    )
+    return desktop_file, icon_file
+
+
+class TestDesktopEntryOwnership:
+    @pytest.mark.parametrize(
+        "case",
+        ["other_owner", "unowned", "malformed", "symlink", "unreadable"],
+    )
+    def test_add_desktop_entry_refuses_without_mutating_entry_or_icon(self, tmp_path, case):
+        if case == "unreadable" and os.geteuid() == 0:
+            pytest.skip("chmod 0000 is readable as root")
+
+        comp_root = tmp_path / "compartments"
+        host_apps = tmp_path / "host-apps"
+        host_icons = tmp_path / "host-icons"
+        user_apps = tmp_path / "user-apps"
+        user_icons = tmp_path / "user-icons"
+        create_compartment("alpha", policy="ai-cli", color="blue", base_dir=comp_root)
+        _write_host_desktop(host_apps, host_icons, app_id="demo")
+
+        user_apps.mkdir(parents=True)
+        user_icons.mkdir(parents=True)
+        entry_id = "bui-alpha-demo"
+        dest_desktop = user_apps / f"{entry_id}.desktop"
+        dest_icon = user_icons / f"{entry_id}.svg"
+        orig_icon_bytes = b"<svg>ORIGINAL_ICON</svg>\n"
+        dest_icon.write_bytes(orig_icon_bytes)
+
+        target_file = tmp_path / "target.desktop"
+        if case == "other_owner":
+            dest_desktop.write_text(
+                "[Desktop Entry]\nName=Foreign\nExec=/bin/true\nX-Bui-Compartment=beta\n",
+                encoding="utf-8",
+            )
+        elif case == "unowned":
+            dest_desktop.write_text(
+                "[Desktop Entry]\nName=Unowned\nExec=/bin/true\n",
+                encoding="utf-8",
+            )
+        elif case == "malformed":
+            dest_desktop.write_text("[Other Section]\nFoo=Bar\n", encoding="utf-8")
+        elif case == "symlink":
+            target_file.write_text("[Desktop Entry]\nName=Target\nExec=/bin/true\n", encoding="utf-8")
+            dest_desktop.symlink_to(target_file)
+        elif case == "unreadable":
+            dest_desktop.write_text(
+                "[Desktop Entry]\nName=Locked\nExec=/bin/true\nX-Bui-Compartment=alpha\n",
+                encoding="utf-8",
+            )
+            dest_desktop.chmod(0o000)
+
+        try:
+            orig_desktop_bytes = None if case in ("symlink", "unreadable") else dest_desktop.read_bytes()
+            with pytest.raises(DesktopEntryError):
+                add_desktop_entry(
+                    "alpha",
+                    "demo",
+                    base_dir=comp_root,
+                    applications_dir=user_apps,
+                    icons_dir=user_icons,
+                    search_dirs=[host_apps],
+                )
+            assert dest_icon.read_bytes() == orig_icon_bytes
+            if case == "symlink":
+                assert dest_desktop.is_symlink()
+                assert target_file.read_text(encoding="utf-8").startswith("[Desktop Entry]")
+            elif case == "unreadable":
+                dest_desktop.chmod(0o644)
+                assert "Locked" in dest_desktop.read_text(encoding="utf-8")
+            else:
+                assert dest_desktop.read_bytes() == orig_desktop_bytes
+            assert load_compartment("alpha", base_dir=comp_root).launchers.desktop_entries == []
+        finally:
+            if case == "unreadable" and dest_desktop.exists():
+                dest_desktop.chmod(0o644)
+
+    def test_same_owner_update_succeeds_and_replaces_icon(self, tmp_path):
+        comp_root = tmp_path / "compartments"
+        host_apps = tmp_path / "host-apps"
+        host_icons = tmp_path / "host-icons"
+        user_apps = tmp_path / "user-apps"
+        user_icons = tmp_path / "user-icons"
+        create_compartment("alpha", policy="ai-cli", color="blue", base_dir=comp_root)
+        _write_host_desktop(host_apps, host_icons, app_id="demo")
+
+        first = add_desktop_entry(
+            "alpha",
+            "demo",
+            custom_name="First",
+            base_dir=comp_root,
+            applications_dir=user_apps,
+            icons_dir=user_icons,
+            search_dirs=[host_apps],
+        )
+        second = add_desktop_entry(
+            "alpha",
+            "demo",
+            custom_name="Second",
+            base_dir=comp_root,
+            applications_dir=user_apps,
+            icons_dir=user_icons,
+            search_dirs=[host_apps],
+        )
+        assert first.path == second.path
+        assert "Name=Second" in second.path.read_text(encoding="utf-8")
+        assert Path(second.icon_path).exists()
+        assert (user_apps.stat().st_mode & 0o777) == 0o755
+        assert (user_icons.stat().st_mode & 0o777) == 0o755
+
+    @pytest.mark.parametrize("case", ["malformed", "unowned", "symlink", "wrong_owner"])
+    def test_remove_desktop_entry_refuses_unsafe_targets(self, tmp_path, case):
+        user_apps = tmp_path / "user-apps"
+        user_icons = tmp_path / "user-icons"
+        user_apps.mkdir()
+        user_icons.mkdir()
+        stem = "bui-alpha-demo"
+        desktop = user_apps / f"{stem}.desktop"
+        icon = user_icons / f"{stem}.svg"
+        icon.write_bytes(b"<svg>KEEP</svg>\n")
+
+        if case == "malformed":
+            desktop.write_text("[Desktop Entry]\n", encoding="utf-8")
+        elif case == "unowned":
+            desktop.write_text("[Desktop Entry]\nName=Host\nExec=/bin/true\n", encoding="utf-8")
+        elif case == "symlink":
+            tgt = tmp_path / "real.desktop"
+            tgt.write_text("[Desktop Entry]\nName=Real\nX-Bui-Compartment=alpha\n", encoding="utf-8")
+            desktop.symlink_to(tgt)
+        elif case == "wrong_owner":
+            desktop.write_text(
+                "[Desktop Entry]\nName=Beta\nExec=/bin/true\nX-Bui-Compartment=beta\n",
+                encoding="utf-8",
+            )
+
+        with pytest.raises(DesktopEntryError):
+            remove_desktop_entry(
+                stem,
+                expected_compartment="alpha",
+                applications_dir=user_apps,
+                icons_dir=user_icons,
+            )
+        assert icon.read_bytes() == b"<svg>KEEP</svg>\n"
+        assert os.path.lexists(desktop)
+
+    def test_remove_refuses_tampered_cross_compartment_icon_and_preserves_both(self, tmp_path):
+        comp_root = tmp_path / "compartments"
+        host_apps = tmp_path / "host-apps"
+        host_icons = tmp_path / "host-icons"
+        user_apps = tmp_path / "user-apps"
+        user_icons = tmp_path / "user-icons"
+        create_compartment("alpha", policy="ai-cli", color="blue", base_dir=comp_root)
+        create_compartment("beta", policy="ai-cli", color="red", base_dir=comp_root)
+        _write_host_desktop(host_apps, host_icons, app_id="demo")
+
+        e1 = add_desktop_entry(
+            "alpha", "demo", base_dir=comp_root, applications_dir=user_apps, icons_dir=user_icons, search_dirs=[host_apps]
+        )
+        e2 = add_desktop_entry(
+            "beta", "demo", base_dir=comp_root, applications_dir=user_apps, icons_dir=user_icons, search_dirs=[host_apps]
+        )
+        # Tamper alpha's X-Bui-Icon to point at beta's cached SVG
+        tampered = e1.path.read_text(encoding="utf-8").replace(
+            f"X-Bui-Icon={e1.icon_path}",
+            f"X-Bui-Icon={e2.icon_path}",
+        )
+        e1.path.write_text(tampered, encoding="utf-8")
+
+        with pytest.raises(DesktopEntryError, match="unexpected X-Bui-Icon"):
+            remove_desktop_entry(
+                e1.entry_id,
+                expected_compartment="alpha",
+                base_dir=comp_root,
+                applications_dir=user_apps,
+                icons_dir=user_icons,
+            )
+        assert e1.path.exists()
+        assert e2.path.exists()
+        assert Path(e1.icon_path).exists()
+        assert Path(e2.icon_path).exists()
+        assert e1.path.name in load_compartment("alpha", base_dir=comp_root).launchers.desktop_entries
+        assert e2.path.name in load_compartment("beta", base_dir=comp_root).launchers.desktop_entries
+
+    def test_refuses_duplicate_conflicting_compartment_owner_keys(self, tmp_path):
+        comp_root = tmp_path / "compartments"
+        host_apps = tmp_path / "host-apps"
+        host_icons = tmp_path / "host-icons"
+        user_apps = tmp_path / "user-apps"
+        user_icons = tmp_path / "user-icons"
+        create_compartment("alpha", policy="ai-cli", color="blue", base_dir=comp_root)
+        _write_host_desktop(host_apps, host_icons, app_id="demo")
+
+        user_apps.mkdir()
+        user_icons.mkdir()
+        desktop = user_apps / "bui-alpha-demo.desktop"
+        icon = user_icons / "bui-alpha-demo.svg"
+        desktop.write_text(
+            "[Desktop Entry]\n"
+            "Name=Ambiguous\n"
+            "Exec=/bin/true\n"
+            "X-Bui-Compartment=beta\n"
+            "X-Bui-Compartment=alpha\n",
+            encoding="utf-8",
+        )
+        icon.write_bytes(b"<svg>KEEP</svg>\n")
+
+        with pytest.raises(DesktopEntryError, match="multiple X-Bui-Compartment"):
+            remove_desktop_entry(
+                "bui-alpha-demo",
+                expected_compartment="alpha",
+                base_dir=comp_root,
+                applications_dir=user_apps,
+                icons_dir=user_icons,
+            )
+        with pytest.raises(DesktopEntryError, match="multiple X-Bui-Compartment"):
+            add_desktop_entry(
+                "alpha",
+                "demo",
+                base_dir=comp_root,
+                applications_dir=user_apps,
+                icons_dir=user_icons,
+                search_dirs=[host_apps],
+            )
+        assert desktop.exists()
+        assert icon.read_bytes() == b"<svg>KEEP</svg>\n"
+
+    def test_refuses_duplicate_desktop_entry_sections_with_conflicting_owners(self, tmp_path):
+        comp_root = tmp_path / "compartments"
+        host_apps = tmp_path / "host-apps"
+        host_icons = tmp_path / "host-icons"
+        user_apps = tmp_path / "user-apps"
+        user_icons = tmp_path / "user-icons"
+        create_compartment("alpha", policy="ai-cli", color="blue", base_dir=comp_root)
+        _write_host_desktop(host_apps, host_icons, app_id="demo")
+
+        created = add_desktop_entry(
+            "alpha",
+            "demo",
+            base_dir=comp_root,
+            applications_dir=user_apps,
+            icons_dir=user_icons,
+            search_dirs=[host_apps],
+        )
+        # Append a second complete [Desktop Entry] section with a different owner
+        ambiguous_bytes = created.path.read_bytes() + (
+            b"\n[Desktop Entry]\n"
+            b"Type=Application\n"
+            b"Name=Shadow\n"
+            b"Exec=/bin/true\n"
+            b"X-Bui-Compartment=beta\n"
+        )
+        created.path.write_bytes(ambiguous_bytes)
+        icon_bytes = Path(created.icon_path).read_bytes()
+        meta_bytes = (comp_root / "alpha" / "compartment.json").read_bytes()
+
+        with pytest.raises(DesktopEntryError, match="duplicate \\[Desktop Entry\\]"):
+            add_desktop_entry(
+                "alpha",
+                "demo",
+                custom_name="Overwrite",
+                base_dir=comp_root,
+                applications_dir=user_apps,
+                icons_dir=user_icons,
+                search_dirs=[host_apps],
+            )
+        assert created.path.read_bytes() == ambiguous_bytes
+        assert Path(created.icon_path).read_bytes() == icon_bytes
+        assert (comp_root / "alpha" / "compartment.json").read_bytes() == meta_bytes
+
+        with pytest.raises(DesktopEntryError, match="duplicate \\[Desktop Entry\\]"):
+            remove_desktop_entry(
+                created.entry_id,
+                expected_compartment="alpha",
+                base_dir=comp_root,
+                applications_dir=user_apps,
+                icons_dir=user_icons,
+            )
+        assert created.path.read_bytes() == ambiguous_bytes
+        assert Path(created.icon_path).read_bytes() == icon_bytes
+        assert (comp_root / "alpha" / "compartment.json").read_bytes() == meta_bytes
+
+    def test_destroy_compartment_preserves_ambiguous_and_foreign_desktop_entries(self, tmp_path):
+        """Regression (#224): destroy_compartment() shares _verify_existing_desktop_ownership() and skips ambiguous/foreign entries."""
+        from bui.core.compartments import destroy_compartment
+
+        comp_root = tmp_path / "compartments"
+        host_apps = tmp_path / "host-apps"
+        host_icons = tmp_path / "host-icons"
+        user_apps = tmp_path / "user-apps"
+        user_icons = tmp_path / "user-icons"
+        create_compartment("alpha", policy="ai-cli", color="blue", base_dir=comp_root)
+        _write_host_desktop(host_apps, host_icons, app_id="demo")
+        create_compartment("beta", policy="untrusted", base_dir=comp_root)
+
+        ambig = add_desktop_entry(
+            "alpha",
+            "demo",
+            base_dir=comp_root,
+            applications_dir=user_apps,
+            icons_dir=user_icons,
+            search_dirs=[host_apps],
+        )
+        ambig_bytes = (
+            ambig.path.read_text(encoding="utf-8")
+            + "\n[Desktop Entry]\nX-Bui-Compartment=beta\n"
+        )
+        ambig.path.write_text(ambig_bytes, encoding="utf-8")
+        ambig_icon_bytes = Path(ambig.icon_path).read_bytes()
+
+        summary = destroy_compartment(
+            "alpha",
+            base_dir=comp_root,
+            bin_dir=tmp_path / "bin",
+            applications_dir=user_apps,
+            icons_dir=user_icons,
+            running_dir=tmp_path / "running",
+        )
+        assert summary["removed_desktop_entries"] == []
+        assert summary["removed_icons"] == []
+        assert any(str(ambig.path) in s for s in summary["skipped_desktop_entries"])
+        assert ambig.path.read_text(encoding="utf-8") == ambig_bytes
+        assert Path(ambig.icon_path).read_bytes() == ambig_icon_bytes
+
+        # Valid single-owner entry for beta IS removed cleanly
+        valid = add_desktop_entry(
+            "beta",
+            "demo",
+            base_dir=comp_root,
+            applications_dir=user_apps,
+            icons_dir=user_icons,
+            search_dirs=[host_apps],
+        )
+        summary_b = destroy_compartment(
+            "beta",
+            base_dir=comp_root,
+            bin_dir=tmp_path / "bin",
+            applications_dir=user_apps,
+            icons_dir=user_icons,
+            running_dir=tmp_path / "running",
+        )
+        assert str(valid.path) in summary_b["removed_desktop_entries"]
+        assert str(valid.icon_path) in summary_b["removed_icons"]
+        assert not valid.path.exists()
+        assert not Path(valid.icon_path).exists()
+
+    def test_apps_tab_passes_expected_compartment_on_remove(self, tmp_path):
+        tab = AppsTab("alpha")
+        tab._fake_app = SimpleNamespace(
+            base_dir=tmp_path,
+            applications_dir=tmp_path,
+            icons_dir=tmp_path,
+            bin_dir=tmp_path,
+        )
+        fake_table = MagicMock()
+        fake_table.cursor_row = 0
+
+        with (
+            patch.object(AppsTab, "manager_app", property(lambda self: self._fake_app)),
+            patch.object(tab, "query_one", return_value=fake_table),
+            patch.object(tab, "post_message"),
+            patch("bui.manager.tabs.apps.remove_desktop_entry") as mock_rm_desktop,
+            patch("bui.manager.tabs.apps.remove_shim") as mock_rm_shim,
+        ):
+            tab.launcher_rows = [("desktop", "bui-alpha-demo")]
+            tab._on_remove_launcher()
+            assert mock_rm_desktop.call_args.kwargs["expected_compartment"] == "alpha"
+
+            tab.launcher_rows = [("shim", "demo")]
+            tab._on_remove_launcher()
+            assert mock_rm_shim.call_args.kwargs["expected_compartment"] == "alpha"

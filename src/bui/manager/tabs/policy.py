@@ -16,15 +16,16 @@ from bui.core.compartments import (
     CompartmentError,
     update_compartment,
 )
-from bui.core.default_profiles import (
-    get_builtin_profile_data,
-    list_available_profile_names,
-    materialize_builtin_profile,
-)
-from bui.core.model.sandbox_config import SandboxConfig
+from bui.core.default_profiles import list_available_profile_names
 from bui.core.net.iptables import is_loopback_cidr
-from bui.core.profiles import Profile, ProfileError, ProfileValidationError, deserialize
+from bui.core.profiles import (
+    ProfileError,
+    ProfileValidationError,
+    resolve_policy,
+    resolve_policy_path,
+)
 from bui.manager.inspector_modals import PolicyEditorModal
+from bui.manager.services import ManagerContext
 from bui.manager.tabs.messages import CompartmentUpdated, InspectorStatus, RestartRequired
 
 if TYPE_CHECKING:
@@ -33,26 +34,17 @@ if TYPE_CHECKING:
 
 def _profile_allows_loopback(policy_name: str, profiles_dir: Path) -> bool:
     """Return True if the base profile permits intra-compartment loopback."""
-    cfg: SandboxConfig | None = None
-    profile_path = (
-        Path(policy_name).expanduser()
-        if "/" in policy_name
-        else profiles_dir / f"{policy_name}.json"
-    )
-    if profile_path.exists():
-        try:
-            cfg, _ = Profile(profile_path).load(["/bin/true"])
-        except (ProfileError, ProfileValidationError, OSError):
-            cfg = None
-    if cfg is None and "/" not in policy_name:
-        data = get_builtin_profile_data(policy_name)
-        if data is not None:
-            try:
-                cfg = deserialize(SandboxConfig, data, command=["/bin/true"])
-            except (ValueError, KeyError, TypeError):
-                cfg = None
-    if cfg is None:
+    try:
+        resolved = resolve_policy(
+            policy_name,
+            command=["/bin/true"],
+            profiles_dir=profiles_dir,
+            initialize=False,
+            validate=True,
+        )
+    except (ProfileError, OSError):
         return False
+    cfg = resolved.config
     if cfg.network.allow_loopback is not None:
         return bool(cfg.network.allow_loopback)
     if cfg.network.network_mode == "audit":
@@ -76,6 +68,10 @@ class PolicyTab(Vertical):
     @property
     def manager_app(self) -> CompartmentManagerApp:
         return self.app  # type: ignore[return-value]
+
+    @property
+    def ctx(self) -> ManagerContext:
+        return ManagerContext.from_app(self.manager_app)
 
     def compose(self) -> ComposeResult:
         with VerticalScroll(id="policy-form-scroll"):
@@ -105,7 +101,7 @@ class PolicyTab(Vertical):
     def _effective_loopback(self, policy_name: str, override: bool | None) -> bool:
         if override is not None:
             return override
-        return _profile_allows_loopback(policy_name, self.manager_app.profiles_dir)
+        return _profile_allows_loopback(policy_name, self.ctx.profiles_dir)
 
     def populate(self, compartment: Compartment | None) -> None:
         self._compartment = compartment
@@ -114,7 +110,7 @@ class PolicyTab(Vertical):
         self._populating = True
         self._loopback_touched = False
         try:
-            policies = list_available_profile_names(self.manager_app.profiles_dir)
+            policies = list_available_profile_names(self.ctx.profiles_dir)
             if compartment.policy not in policies:
                 policies.insert(0, compartment.policy)
 
@@ -147,7 +143,7 @@ class PolicyTab(Vertical):
         loopback_cb = self.query_one("#insp-allow-loopback", Checkbox)
         with loopback_cb.prevent(Checkbox.Changed):
             loopback_cb.value = _profile_allows_loopback(
-                str(event.value), self.manager_app.profiles_dir
+                str(event.value), self.ctx.profiles_dir
             )
 
     @on(Checkbox.Changed, "#insp-allow-loopback")
@@ -189,7 +185,7 @@ class PolicyTab(Vertical):
             if new_compact_header != old.compact_header:
                 fresh.compact_header = new_compact_header
             if loopback_touched:
-                base_allows = _profile_allows_loopback(fresh.policy, self.manager_app.profiles_dir)
+                base_allows = _profile_allows_loopback(fresh.policy, self.ctx.profiles_dir)
                 fresh.network.allow_loopback = (
                     None if loopback_checked == base_allows else loopback_checked
                 )
@@ -208,7 +204,7 @@ class PolicyTab(Vertical):
             updated = update_compartment(
                 old.name,
                 _apply_policy_edits,
-                base_dir=self.manager_app.base_dir,
+                base_dir=self.ctx.base_dir,
                 expected_media_id=old.media_id,
             )
         except CompartmentError as e:
@@ -226,17 +222,14 @@ class PolicyTab(Vertical):
         if self._compartment is None:
             return
         profile_name = self._compartment.policy
-        profile_path = (
-            Path(profile_name).expanduser()
-            if "/" in profile_name
-            else self.manager_app.profiles_dir / f"{profile_name}.json"
+        _stem, profile_path, _is_bare, expected_path = resolve_policy_path(
+            profile_name,
+            profiles_dir=self.ctx.profiles_dir,
+            initialize=False,
+            materialize_builtin=True,
         )
-        if not profile_path.exists() and "/" not in profile_name:
-            materialized = materialize_builtin_profile(profile_name, self.manager_app.profiles_dir)
-            if materialized is not None:
-                profile_path = materialized
-        if not profile_path.exists():
-            self.post_message(InspectorStatus(f"Policy file not found: {profile_path}"))
+        if profile_path is None:
+            self.post_message(InspectorStatus(f"Policy file not found: {expected_path}"))
             return
 
         def _on_saved(saved: bool) -> None:
@@ -246,7 +239,7 @@ class PolicyTab(Vertical):
                 loopback_cb = self.query_one("#insp-allow-loopback", Checkbox)
                 with loopback_cb.prevent(Checkbox.Changed):
                     loopback_cb.value = _profile_allows_loopback(
-                        self._compartment.policy, self.manager_app.profiles_dir
+                        self._compartment.policy, self.ctx.profiles_dir
                     )
             self.post_message(RestartRequired())
             self.post_message(InspectorStatus(f"Updated base policy '{profile_name}'"))

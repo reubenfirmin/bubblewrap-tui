@@ -190,7 +190,7 @@ class TestOptInDnsServer:
         with (
             patch("bui.core.net.pasta_exec.validate_filtering_requirements", return_value=("/sbin/iptables", None, False)),
             patch("bui.core.net.pasta_exec.read_dns_forwarding", side_effect=AssertionError("must not read host DNS")),
-            patch("bui.core.net.utils.discover_host_and_lan_cidrs", return_value=[]),
+            patch("bui.core.net.utils.discover_host_and_lan_cidrs_with_status", return_value=([], [])),
             patch("bui.core.net.pasta_exec._run_without_pty", return_value=0),
         ):
             rc = execute_with_pasta(
@@ -275,15 +275,14 @@ class TestBoundedDetachedLogAndLimitsWarning:
             log_path=tmp_path / "launch.log",
             resource_limits={"MemoryMax": "512M", "TasksMax": "128"},
         )
-        assert any("NOT enforced" in line and "MemoryMax=512M" in line for line in meta["log_details"])
+        assert any("NOT enforced" in line and "MemoryMax=512M" in line for line in meta.log_details)
 
         # Even with quiet=True, execute_sandbox prints the warning to stderr when no systemd scope
         with (
             patch("bui.core.runtime.has_systemd_user_session", return_value=False),
             patch("bui.core.command_execution._execute_direct", return_value=0),
-            pytest.raises(SystemExit) as exc,
         ):
-            execute_sandbox(
+            rc = execute_sandbox(
                 cfg,
                 None,
                 lambda c, fm: ["bwrap", "--", "/bin/true"],
@@ -292,7 +291,7 @@ class TestBoundedDetachedLogAndLimitsWarning:
                 use_pty=False,
                 quiet=True,
             )
-        assert exc.value.code == 0
+        assert rc == 0
         err = capsys.readouterr().err
         assert "NOT enforced" in err
         assert "MemoryMax=512M" in err
@@ -407,9 +406,8 @@ class TestFailClosedSecretsAndCliScoping:
         with (
             patch("bui.core.runtime.has_systemd_user_session", return_value=False),
             patch("bui.core.command_execution._execute_direct", return_value=0),
-            pytest.raises(SystemExit),
         ):
-            execute_sandbox(
+            rc = execute_sandbox(
                 SandboxConfig(command=["/bin/true"]),
                 None,
                 lambda c, fm: ["bwrap", "--", "/bin/true"],
@@ -420,24 +418,27 @@ class TestFailClosedSecretsAndCliScoping:
                 secrets_file=str(scoped_file),
                 secret_keys=scoped_keys,
             )
+        assert rc == 0
         assert not scoped_file.exists()
 
-        # 4. Missing secret key fails with exit 1
+        # 4. Missing secret key raises CompartmentError (no SystemExit in core, #273)
+        from bui.core.compartments import CompartmentError
+        from bui.core.launch import LaunchError
+
         with (
             patch("bui.core.launch.load_profile", return_value=untrusted_config),
             patch("bui.core.launch.validate_network_filter", return_value=True),
-            pytest.raises(SystemExit) as exc,
+            pytest.raises(CompartmentError),
         ):
             launch.run_compartment_command(
                 "work-ai", ["/bin/true"], base_dir=tmp_path, secret_names=["NONEXISTENT"]
             )
-        assert exc.value.code == 1
 
-        # 5. Combining --no-secrets and --secret fails with exit 1
+        # 5. Combining --no-secrets and --secret raises LaunchError (no SystemExit in core, #273)
         with (
             patch("bui.core.launch.load_profile", return_value=untrusted_config),
             patch("bui.core.launch.validate_network_filter", return_value=True),
-            pytest.raises(SystemExit) as exc,
+            pytest.raises(LaunchError, match="--no-secrets"),
         ):
             launch.run_compartment_command(
                 "work-ai",
@@ -446,7 +447,6 @@ class TestFailClosedSecretsAndCliScoping:
                 no_secrets=True,
                 secret_names=["GH_TOKEN"],
             )
-        assert exc.value.code == 1
 
     def test_cli_launch_and_shell_parsers_support_secret_scoping_flags(self, monkeypatch):
         args, cmd, comp = launch.parse_launch_args(
@@ -526,7 +526,7 @@ class TestFailClosedSecretsAndCliScoping:
         scoped_direct, _ = write_scoped_secrets_file("sec-own", ["GH_TOKEN"], base_dir=tmp_path)
         assert scoped_direct.exists()
         handed_off = []
-        with patch("bui.core.runtime.detach_holder.spawn_detach_holder", return_value=None):
+        with patch("bui.core.runtime.detach_launcher.spawn_detach_holder", return_value=None):
             rc = _run_detached(
                 ["/bin/true"],
                 cleanup_paths=(str(scoped_direct),),
@@ -544,10 +544,9 @@ class TestFailClosedSecretsAndCliScoping:
             patch("bui.core.runtime.has_systemd_user_session", return_value=False),
             patch("bui.core.runtime.register_running_instance"),
             patch("bui.core.runtime.unregister_running_instance"),
-            patch("bui.core.runtime.detach_holder.spawn_detach_holder", return_value=None),
-            pytest.raises(SystemExit) as exc,
+            patch("bui.core.runtime.detach_launcher.spawn_detach_holder", return_value=None),
         ):
-            execute_sandbox(
+            rc_det = execute_sandbox(
                 SandboxConfig(command=["/bin/true"]),
                 None,
                 lambda c, fm: ["/bin/true"],
@@ -559,7 +558,7 @@ class TestFailClosedSecretsAndCliScoping:
                 secrets_file=str(scoped_det),
                 secret_keys=scoped_keys,
             )
-        assert exc.value.code == 0
+        assert rc_det == 0
         assert not scoped_det.exists()
         assert primary.read_text(encoding="utf-8") == primary_before
 
@@ -570,9 +569,8 @@ class TestFailClosedSecretsAndCliScoping:
             patch("bui.core.runtime.has_systemd_user_session", return_value=False),
             patch("bui.core.runtime.register_running_instance"),
             patch("bui.core.runtime.unregister_running_instance"),
-            pytest.raises(SystemExit) as exc,
         ):
-            execute_sandbox(
+            rc_ok = execute_sandbox(
                 SandboxConfig(command=[sys.executable, "-c", "import time; time.sleep(0.1)"]),
                 None,
                 lambda c, fm: [sys.executable, "-c", "import time; time.sleep(0.1)"],
@@ -584,7 +582,7 @@ class TestFailClosedSecretsAndCliScoping:
                 secrets_file=str(scoped_ok),
                 secret_keys=scoped_keys,
             )
-        assert exc.value.code == 0
+        assert rc_ok == 0
         deadline = time.monotonic() + 5.0
         while scoped_ok.exists() and time.monotonic() < deadline:
             time.sleep(0.05)
@@ -643,8 +641,14 @@ class TestReleaseHardeningAndPinnedDocs:
         for expected_file in (
             "tests/test_security_invariants.py",
             "tests/test_executable_binding.py",
-            "tests/test_alpha2_batch2.py",
-            "tests/test_proxy_lifecycle.py",
+            "tests/test_audit.py",
+            "tests/test_seccomp_filter.py",
+            "tests/test_desktop.py",
+            "tests/test_port_forwarder.py",
+            "tests/test_dns_proxy_lifecycle.py",
+            "tests/test_dbus_proxy_lifecycle.py",
+            "tests/test_port_forwarder_lifecycle.py",
+            "tests/test_process_runner_lifecycle.py",
         ):
             assert expected_file in runner_text
         check_res = subprocess.run(
@@ -664,9 +668,9 @@ class TestReleaseHardeningAndPinnedDocs:
         "deselected_nodeid",
         [
             "tests/test_executable_binding.py::test_executable_runs_without_implicit_sibling_access[symlink-cwd]",
-            "tests/test_alpha2_batch2.py::TestAuditHardening::test_live_shell_launch_carries_profile_max_pcap_bytes[True]",
-            "tests/test_proxy_lifecycle.py::TestProcessRunnerAndDetachHolder::test_run_detached_crash_snippet_and_cleanup_on_errors",
-            "tests/test_proxy_lifecycle.py::TestProcessRunnerAndDetachHolder::test_detach_holder_log_relay_signals_quarantine_and_main",
+            "tests/test_audit.py::TestAuditHardening::test_live_shell_launch_carries_profile_max_pcap_bytes[True]",
+            "tests/test_process_runner_lifecycle.py::TestProcessRunnerAndDetachHolder::test_run_detached_crash_snippet_and_cleanup_on_errors",
+            "tests/test_process_runner_lifecycle.py::TestProcessRunnerAndDetachHolder::test_detach_holder_log_relay_signals_quarantine_and_main",
         ],
     )
     def test_run_live_tests_rejects_deselected_parameterized_variant(self, deselected_nodeid):
@@ -686,7 +690,7 @@ class TestReleaseHardeningAndPinnedDocs:
     def test_run_live_tests_exec_rejects_deselected_helper_cleanup(self):
         """Regression (#229): invoking run_live_tests.py directly fails before pytest runs if helper cleanup is deselected."""
         nodeid = (
-            "tests/test_proxy_lifecycle.py::TestProcessRunnerAndDetachHolder"
+            "tests/test_process_runner_lifecycle.py::TestProcessRunnerAndDetachHolder"
             "::test_run_detached_crash_snippet_and_cleanup_on_errors"
         )
         env = dict(os.environ)
@@ -701,12 +705,21 @@ class TestReleaseHardeningAndPinnedDocs:
         assert res.returncode != 0
         assert f"Missing required live test node ID: {nodeid}" in res.stderr
 
-    def test_readme_pins_pypi_install_and_upgrade_to_v2_0_0(self):
+    def test_readme_matches_active_distribution_channel_and_documents_secret_scoping(self):
+        """Regression (#207, #290): README documents the active source/local install channel and secret scoping."""
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
-        assert "uv tool install bubblewrap-tui==2.0.0" in readme
-        assert "uv tool install --force bubblewrap-tui==2.0.0" in readme
-        assert "git+https://github.com/reubenfirmin/bubblewrap-tui" not in readme
+        # Active alpha channel installs from source / local checkout rather than an unpublished PyPI 2.0.0 wheel
+        assert "uv tool install git+https://github.com/reubenfirmin/bubblewrap-tui.git" in readme
+        assert "uv sync --locked" in readme
+        assert "uv run bui --help" in readme
+        assert "uv tool install bubblewrap-tui==2.0.0" not in readme
+        assert "uv tool install --force bubblewrap-tui==2.0.0" not in readme
+        assert "gh attestation verify" in readme
         assert "--no-secrets" in readme and "--secret" in readme
+        # All local media assets referenced by README exist in the repo
+        for asset in ("assets/dashboard.gif", "assets/create-compartment.gif", "assets/policy.gif"):
+            assert asset in readme
+            assert (REPO_ROOT / asset).is_file()
 
     def test_scoped_secrets_cleaned_on_base_exception_and_unready_holder(self, tmp_path):
         """#208: KeyboardInterrupt during creation and crash/timeout of detach_holder clean scoped copy."""
@@ -734,7 +747,10 @@ class TestReleaseHardeningAndPinnedDocs:
             raise KeyboardInterrupt()
 
         with (
-            patch("bui.core.compartments.secrets.write_file_atomic", side_effect=_interrupt_during_write),
+            patch(
+                "bui.core.compartments.secrets.delivery.write_file_atomic",
+                side_effect=_interrupt_during_write,
+            ),
             pytest.raises(KeyboardInterrupt),
         ):
             write_scoped_secrets_file("sec-b3", ["GH_TOKEN"], base_dir=tmp_path)

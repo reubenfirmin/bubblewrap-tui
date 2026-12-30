@@ -30,6 +30,7 @@ from bui.core.desktop.dbus_proxy import (
 )
 from bui.core.model import SandboxConfig
 from bui.core.runtime_bindings import RuntimeBindings
+from bui.core.desktop.dbus_proxy import DEFAULT_DBUS_CALL, build_dbus_proxy_args
 
 
 class TestDBusNameValidationAndArgs:
@@ -242,16 +243,15 @@ class TestDBusProxySessionLifecycle:
 
         with patch("bui.core.desktop.dbus_proxy.DBusProxySession.start", return_value=mock_session) as mock_start, \
              patch("bui.core.command_execution._execute_direct", side_effect=fake_direct):
-            with pytest.raises(SystemExit) as exc:
-                execute_sandbox(
-                    minimal_config,
-                    None,
-                    lambda cfg, files: cfg.build_command(files),
-                    None,
-                    [],
-                )
+            rc = execute_sandbox(
+                minimal_config,
+                None,
+                lambda cfg, files: cfg.build_command(files),
+                None,
+                [],
+            )
 
-        assert exc.value.code == 0
+        assert rc == 0
         mock_start.assert_called_once()
         mock_session.stop.assert_called_once()
         assert captured_sockets[0] == str(tmp_path / "proxy-bus")
@@ -272,17 +272,16 @@ class TestDBusProxySessionLifecycle:
 
         with patch("bui.core.desktop.dbus_proxy.DBusProxySession.start", return_value=mock_session), \
              patch("bui.core.command_execution._execute_direct", side_effect=fake_direct):
-            with pytest.raises(SystemExit) as exc:
-                execute_sandbox(
-                    minimal_config,
-                    None,
-                    lambda cfg, files: cfg.build_command(files),
-                    None,
-                    [],
-                    detach=True,
-                )
+            rc = execute_sandbox(
+                minimal_config,
+                None,
+                lambda cfg, files: cfg.build_command(files),
+                None,
+                [],
+                detach=True,
+            )
 
-        assert exc.value.code == 0
+        assert rc == 0
         mock_session.detach_handover.assert_called_once()
         assert captured_kwargs[0]["extra_pass_fds"] == (42,)
 
@@ -306,3 +305,21 @@ class TestDBusProxySessionLifecycle:
         assert "org.mpris.MediaPlayer2.*" in untrusted_config.desktop.dbus_talk
         assert "com.example.AI" in untrusted_config.desktop.dbus_own
         assert "org.freedesktop.Secrets" in untrusted_config.desktop.dbus_see
+
+
+# ---------------------------------------------------------------------------
+# #226: Scoped D-Bus Properties rule
+# ---------------------------------------------------------------------------
+
+
+class TestDBusPropertiesScoped:
+    def test_default_dbus_call_excludes_properties_set_and_wildcard(self):
+        assert "org.freedesktop.portal.Desktop=org.freedesktop.DBus.Properties.Get" in DEFAULT_DBUS_CALL
+        assert "org.freedesktop.portal.Desktop=org.freedesktop.DBus.Properties.GetAll" in DEFAULT_DBUS_CALL
+        assert not any("DBus.Properties.*" in rule for rule in DEFAULT_DBUS_CALL)
+        assert not any("DBus.Properties.Set" in rule for rule in DEFAULT_DBUS_CALL)
+
+        args = build_dbus_proxy_args("unix:path=/run/user/1000/bus", "/tmp/p/bus", proxy_bin="/bin/true")
+        assert "--call=org.freedesktop.portal.Desktop=org.freedesktop.DBus.Properties.Get" in args
+        assert "--call=org.freedesktop.portal.Desktop=org.freedesktop.DBus.Properties.GetAll" in args
+        assert not any("DBus.Properties.*" in a or "DBus.Properties.Set" in a for a in args)

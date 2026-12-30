@@ -87,9 +87,8 @@ class TestStrictProfileAndRuntimeValidation:
 
         with patch("bui.core.launch.load_profile", return_value=untrusted_config), \
              patch("bui.core.launch.execute_sandbox") as mock_exec:
-            with pytest.raises(SystemExit) as exc:
+            with pytest.raises(ProfileValidationError):
                 launch.run_compartment_command("dev", ["true"], base_dir=comp_root, bind_cwd=False)
-            assert exc.value.code == 1
         mock_exec.assert_not_called()
 
     def test_nested_compartment_mount_validation_rejects_bad_types_and_combos(self, tmp_path, untrusted_config):
@@ -119,9 +118,8 @@ class TestStrictProfileAndRuntimeValidation:
 
             with patch("bui.core.launch.load_profile", return_value=untrusted_config), \
                  patch("bui.core.launch.execute_sandbox") as mock_exec:
-                with pytest.raises(SystemExit) as exc:
+                with pytest.raises(CompartmentValidationError):
                     launch.run_compartment_command("mounts", ["true"], base_dir=comp_root, bind_cwd=False)
-                assert exc.value.code == 1
             mock_exec.assert_not_called()
 
         # Profile deserialization and Profile.load also reject incompatible device+readonly

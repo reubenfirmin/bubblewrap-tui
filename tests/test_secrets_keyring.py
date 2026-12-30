@@ -1,4 +1,4 @@
-"""Tests for 2.0.0-alpha3 #236: encrypted keyring backend, migration, memfd delivery & explicit policy."""
+"""Tests for keyring secrets backend, memfd zero-disk delivery, and handoff (#236)."""
 
 from __future__ import annotations
 
@@ -35,126 +35,12 @@ from bui.core.compartments import (
 )
 from bui.core.default_profiles import ensure_profiles_initialized
 from bui.core.model import BoundDirectory, SandboxConfig
+from bui.core.net import secrets_handoff
 from bui.core.net.secrets_handoff import SECRETS_HANDOFF_SCRIPT, spawn_secrets_handoff_server
 from bui.core.process_runner import prepare_secrets_fd
 from bui.core.profiles import Profile
 from bui.core.runtime_bindings import RuntimeBindings
-
-
-class _FakeSecretTool:
-    """In-memory stand-in for host D-Bus Secret Service probe + ``secret-tool``."""
-
-    def __init__(self) -> None:
-        self.store: dict[tuple[str, str], bytes] = {}
-        self.locked_store: dict[tuple[str, str], bytes] = {}
-        self.calls: list[list[str]] = []
-        self.locked = False
-        self.service_unavailable = False
-        self.fail_lookup_key: str | None = None
-        self.corrupt_readback_key: str | None = None
-
-    def _search_items_json(self, argv: list[str]) -> str:
-        attrs: dict[str, str] = {}
-        if "a{ss}" in argv:
-            pos = argv.index("a{ss}")
-            count = int(argv[pos + 1])
-            pair_tokens = argv[pos + 2 : pos + 2 + 2 * count]
-            for i in range(0, len(pair_tokens), 2):
-                attrs[pair_tokens[i]] = pair_tokens[i + 1]
-        mid = attrs.get("bui.media_id", "")
-        key = attrs.get("bui.key")
-
-        def _matches(mapping: dict[tuple[str, str], bytes], col: str) -> list[str]:
-            out: list[str] = []
-            for idx, (m, k) in enumerate(sorted(mapping)):
-                if m == mid and (key is None or k == key):
-                    out.append(f"/org/freedesktop/secrets/collection/{col}/{idx}")
-            return out
-
-        if self.locked:
-            unlocked_paths: list[str] = []
-            locked_paths = _matches(self.store, "login") + _matches(self.locked_store, "secondary")
-        else:
-            unlocked_paths = _matches(self.store, "login")
-            locked_paths = _matches(self.locked_store, "secondary")
-        return json.dumps({"type": "aoao", "data": [unlocked_paths, locked_paths]})
-
-    def run(self, argv, *, input=None, text=False, **_kwargs):
-        self.calls.append(list(argv))
-        exe = Path(argv[0]).name
-
-        # D-Bus lock-state and SearchItems probes (busctl / gdbus / dbus-send) — never decrypts secrets
-        if exe in ("busctl", "gdbus", "dbus-send"):
-            if self.service_unavailable:
-                return subprocess.CompletedProcess(
-                    argv, 1, stdout="", stderr="org.freedesktop.DBus.Error.ServiceUnknown"
-                )
-            if "SearchItems" in argv:
-                return subprocess.CompletedProcess(
-                    argv, 0, stdout=self._search_items_json(argv), stderr=""
-                )
-            val = "b true\n" if self.locked else "b false\n"
-            return subprocess.CompletedProcess(argv, 0, stdout=val, stderr="")
-
-        assert argv[1] != "search", "detect_keyring_status must NEVER run secret-tool search"
-
-        if self.locked:
-            err = "Cannot access locked keyring" if text else b"Cannot access locked keyring"
-            empty = "" if text else b""
-            return subprocess.CompletedProcess(argv, 1, stdout=empty, stderr=err)
-
-        cmd = argv[1]
-        attrs: dict[str, str] = {}
-        idx = 2
-        while idx < len(argv):
-            if argv[idx].startswith("--"):
-                idx += 1
-                continue
-            if idx + 1 < len(argv):
-                attrs[argv[idx]] = argv[idx + 1]
-                idx += 2
-            else:
-                break
-        media_id = attrs.get("bui.media_id", "")
-        key = attrs.get("bui.key", "")
-        if cmd == "store":
-            raw = input.encode("utf-8") if isinstance(input, str) else (input or b"")
-            self.store[(media_id, key)] = raw
-            return subprocess.CompletedProcess(argv, 0, stdout=b"", stderr=b"")
-        if cmd == "lookup":
-            if self.fail_lookup_key == key:
-                return subprocess.CompletedProcess(argv, 1, stdout=b"", stderr=b"simulated lookup failure")
-            if (media_id, key) not in self.store:
-                return subprocess.CompletedProcess(argv, 1, stdout=b"", stderr=b"")
-            val = self.store[(media_id, key)]
-            if self.corrupt_readback_key == key:
-                val = val + b"_CORRUPTED"
-            return subprocess.CompletedProcess(argv, 0, stdout=val, stderr=b"")
-        if cmd == "clear":
-            if key:
-                self.store.pop((media_id, key), None)
-            else:
-                for mk in [k for k in self.store if k[0] == media_id]:
-                    del self.store[mk]
-            return subprocess.CompletedProcess(argv, 0, stdout=b"", stderr=b"")
-        return subprocess.CompletedProcess(argv, 2, stdout=b"", stderr=f"unexpected cmd {cmd}".encode())
-
-
-@pytest.fixture
-def fake_keyring(monkeypatch):
-    ft = _FakeSecretTool()
-
-    def _which(name: str) -> str | None:
-        if name == "secret-tool":
-            return "/usr/bin/secret-tool"
-        if name == "busctl":
-            return "/usr/bin/busctl"
-        return None
-
-    monkeypatch.setattr("bui.core.compartments.secrets.shutil.which", _which)
-    monkeypatch.setattr("bui.core.compartments.secrets._has_session_bus", lambda: True)
-    monkeypatch.setattr("bui.core.compartments.secrets.subprocess.run", ft.run)
-    return ft
+from helpers.secrets import FakeSecretTool as _FakeSecretTool
 
 
 class TestKeyringBackendAndMigration:
@@ -206,7 +92,7 @@ class TestKeyringBackendAndMigration:
             prepare_launch_secrets_payload("lockedcomp", keys=["TOK"], base_dir=tmp_path)
 
         # Unavailable secret-tool also fails explicitly
-        monkeypatch.setattr("bui.core.compartments.secrets.shutil.which", lambda _name: None)
+        monkeypatch.setattr("shutil.which", lambda _name: None)
         with pytest.raises(CompartmentError, match="not installed"):
             prepare_launch_secrets_payload("lockedcomp", keys=["TOK"], base_dir=tmp_path)
 
@@ -263,7 +149,7 @@ class TestKeyringBackendAndMigration:
             remove_compartment_secret("kconc", "K1", base_dir=tmp_path)
             rem_done.set()
 
-        with patch("bui.core.compartments.secrets.subprocess.run", side_effect=_paused_run):
+        with patch("subprocess.run", side_effect=_paused_run):
             t1 = threading.Thread(target=_add)
             t2 = threading.Thread(target=_rem)
             t1.start()
@@ -333,15 +219,16 @@ class TestExplicitDeliveryAndZeroDiskLaunch:
         assert mock_exec3.call_args.kwargs["secret_keys"] == ["TOKEN"]
         assert not list((comp_root / "u").glob("bui-scoped-secrets-*"))
 
-        # Missing requested key fails explicitly
+        # Missing requested key raises CompartmentError (no SystemExit in core, #273)
+        from bui.core.compartments import CompartmentError
+
         u_cfg3, _ = Profile(profiles_dir / "untrusted.json").load(["/usr/bin/true"])
         with (
             patch("bui.core.launch.load_profile", return_value=u_cfg3),
             patch("bui.core.launch.validate_network_filter", return_value=True),
-            pytest.raises(SystemExit) as exc,
+            pytest.raises(CompartmentError, match="NO_SUCH"),
         ):
             launch.run_compartment_command("u", ["/usr/bin/true"], secret_names=["NO_SUCH"], base_dir=comp_root, quiet=True)
-        assert exc.value.code == 1
 
 
 class TestSecretsCliAndInspectorUI:
@@ -728,3 +615,473 @@ class TestBatch3SecurityReviewRegressions:
             assert all("B_KEY" not in c for c in lookup_calls)
             assert "Revealed secret 'A_KEY'" in str(app.screen.query_one("#inspector-status").render())
 
+
+class TestSecretsHandoffNoFdLeak:
+    """#232: Close both readiness pipe ends and reap spawned helper on every error path."""
+
+    def test_repeated_spawn_failures_leak_zero_fds_in_filter_and_audit(self, tmp_path):
+        from bui.core.runtime_bindings import RuntimeBindings
+
+        def _fd_count() -> int:
+            return len(os.listdir("/proc/self/fd"))
+
+        base_fds = _fd_count()
+        for i in range(4):
+            memfd = os.memfd_create("bui-test-sec", os.MFD_CLOEXEC)
+            try:
+                with patch("bui.core.net.secrets_handoff.subprocess.Popen", side_effect=OSError("spawn fail")):
+                    with pytest.raises(OSError, match="spawn fail"):
+                        secrets_handoff.spawn_secrets_handoff_server(tmp_path / f"s{i}.sock", memfd)
+            finally:
+                os.close(memfd)
+        assert _fd_count() == base_fds
+
+        # Readiness exception AFTER spawn must terminate & reap helper and close both pipe ends
+        memfd2 = os.memfd_create("bui-test-sec2", os.MFD_CLOEXEC)
+        spawned: list[subprocess.Popen] = []
+        real_popen = subprocess.Popen
+
+        def _capture_popen(*args, **kwargs):
+            p = real_popen(*args, **kwargs)
+            spawned.append(p)
+            return p
+
+        try:
+            with (
+                patch("bui.core.net.secrets_handoff.subprocess.Popen", side_effect=_capture_popen),
+                patch("bui.core.net.secrets_handoff.select.select", side_effect=OSError("select interrupted")),
+            ):
+                with pytest.raises(OSError, match="select interrupted"):
+                    secrets_handoff.spawn_secrets_handoff_server(tmp_path / "sel.sock", memfd2)
+        finally:
+            os.close(memfd2)
+        assert spawned and spawned[0].poll() is not None
+        assert _fd_count() == base_fds
+
+
+class TestSecretsHandoffHardening320:
+    """#320: Harden pasta secrets.sock handoff against /tmp-bound sandbox interception."""
+
+    def test_handoff_uses_xdg_runtime_dir_and_state_fallback_never_tmp(self, tmp_path, monkeypatch):
+        import stat
+        from bui.core.detection import RuntimeDirError
+
+        fake_tmp = tmp_path / "bui-net-fake"
+        fake_tmp.mkdir(mode=0o700)
+
+        # 1. Primary: $XDG_RUNTIME_DIR/bui/
+        rt_dir = tmp_path / "rt"
+        rt_dir.mkdir(mode=0o700)
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(rt_dir))
+        with secrets_handoff.SecretsHandoffContext(fake_tmp, "API='rt_val'\n") as ctx:
+            assert ctx.socket_path is not None and ctx.token_path is not None
+            assert ctx.socket_path.parent == rt_dir / "bui"
+            assert ctx.token_path.parent == rt_dir / "bui"
+            assert not list(fake_tmp.iterdir())
+            assert stat.S_IMODE(ctx.socket_path.parent.stat().st_mode) == 0o700
+            assert stat.S_IMODE(ctx.token_path.stat().st_mode) == 0o600
+            assert len(os.fsencode(str(ctx.socket_path))) <= 104
+            saved_sock, saved_tok = ctx.socket_path, ctx.token_path
+        assert not saved_sock.exists()
+        assert not saved_tok.exists()
+
+        # 2. Fallback: $XDG_STATE_HOME/bui/runtime/ when XDG_RUNTIME_DIR is unavailable
+        state_home = tmp_path / "st"
+        monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+        monkeypatch.setenv("XDG_STATE_HOME", str(state_home))
+        with patch("bui.core.detection.get_runtime_dir", side_effect=RuntimeDirError("no runtime")):
+            with secrets_handoff.SecretsHandoffContext(fake_tmp, "API='state_val'\n") as ctx2:
+                assert ctx2.socket_path is not None and ctx2.token_path is not None
+                assert ctx2.socket_path.parent == state_home / "bui" / "runtime"
+                assert ctx2.token_path.parent == state_home / "bui" / "runtime"
+                assert not list(fake_tmp.iterdir())
+                saved_sock2, saved_tok2 = ctx2.socket_path, ctx2.token_path
+        assert not saved_sock2.exists()
+        assert not saved_tok2.exists()
+
+    def test_verify_peer_fails_closed_on_missing_peercred_wrong_uid_and_foreign_mnt_ns(self, monkeypatch):
+        import socket as sock_mod
+        import struct
+
+        class _FakeConn:
+            def __init__(self, pid: int, uid: int, gid: int = 0) -> None:
+                self._creds = struct.pack("3i", pid, uid, gid)
+
+            def getsockopt(self, _level, _opt, _buflen):
+                return self._creds
+
+        # 1. Missing SO_PEERCRED must fail CLOSED (False)
+        monkeypatch.delattr(sock_mod, "SO_PEERCRED", raising=False)
+        assert secrets_handoff._verify_peer(_FakeConn(os.getpid(), os.getuid())) is False
+
+    def test_verify_peer_rejects_wrong_uid_bwrap_root_bwrap_ancestor_and_wrong_cgroup(self):
+        import socket as sock_mod
+        import struct
+
+        if not hasattr(sock_mod, "SO_PEERCRED"):
+            pytest.skip("SO_PEERCRED unavailable")
+
+        class _FakeConn:
+            def __init__(self, pid: int, uid: int, gid: int = 0) -> None:
+                self._creds = struct.pack("3i", pid, uid, gid)
+
+            def getsockopt(self, _level, _opt, _buflen):
+                return self._creds
+
+        # Wrong UID rejected
+        assert secrets_handoff._verify_peer(_FakeConn(os.getpid(), os.getuid() + 1)) is False
+        # Non-positive PID rejected
+        assert secrets_handoff._verify_peer(_FakeConn(0, os.getuid())) is False
+
+        host_root = ("0:39", "/root", "btrfs", "/dev/mapper/root")
+        bwrap_root = ("0:110", "/newroot", "tmpfs", "tmpfs")
+
+        # 1. Pivoted bwrap tmpfs /newroot rejected (even when UID matches)
+        with (
+            patch(
+                "bui.core.net.secrets_handoff._read_root_mount_identity",
+                side_effect=lambda p: host_root if p == "self" else bwrap_root,
+            ),
+            patch("bui.core.net.secrets_handoff._has_bwrap_ancestor", return_value=False),
+            patch("bui.core.net.secrets_handoff._read_peer_cgroup_segments", return_value=["user.slice"]),
+        ):
+            assert secrets_handoff._verify_peer(_FakeConn(os.getpid(), os.getuid())) is False
+
+        # 2. bwrap ancestor rejected even if root mount check were unavailable
+        with (
+            patch("bui.core.net.secrets_handoff._read_root_mount_identity", return_value=host_root),
+            patch("bui.core.net.secrets_handoff._has_bwrap_ancestor", return_value=True),
+            patch("bui.core.net.secrets_handoff._read_peer_cgroup_segments", return_value=["user.slice"]),
+        ):
+            assert secrets_handoff._verify_peer(_FakeConn(os.getpid(), os.getuid())) is False
+
+        # 3. Foreign bui-*.scope rejected when no scope unit expected
+        with (
+            patch("bui.core.net.secrets_handoff._read_root_mount_identity", return_value=host_root),
+            patch("bui.core.net.secrets_handoff._has_bwrap_ancestor", return_value=False),
+            patch(
+                "bui.core.net.secrets_handoff._read_peer_cgroup_segments",
+                return_value=["user.slice", "bui-other-deadbeef.scope", "payload"],
+            ),
+        ):
+            assert secrets_handoff._verify_peer(_FakeConn(os.getpid(), os.getuid())) is False
+            # Wrong expected scope unit rejected
+            assert (
+                secrets_handoff._verify_peer(
+                    _FakeConn(os.getpid(), os.getuid()),
+                    expected_cgroup_unit="bui-mine-12345678.scope",
+                )
+                is False
+            )
+            # Matching expected scope unit (including delegated /payload child cgroup) accepted
+            assert (
+                secrets_handoff._verify_peer(
+                    _FakeConn(os.getpid(), os.getuid()),
+                    expected_cgroup_unit="bui-other-deadbeef.scope",
+                )
+                is True
+            )
+
+        # 4. Matching host root + no bwrap ancestor + non-foreign cgroup accepted (modern pasta without systemd)
+        with (
+            patch("bui.core.net.secrets_handoff._read_root_mount_identity", return_value=host_root),
+            patch("bui.core.net.secrets_handoff._has_bwrap_ancestor", return_value=False),
+            patch("bui.core.net.secrets_handoff._read_peer_cgroup_segments", return_value=["user.slice", "app.slice"]),
+        ):
+            assert secrets_handoff._verify_peer(_FakeConn(os.getpid(), os.getuid())) is True
+
+    def test_recv_exec_reports_clean_error_without_traceback_on_bad_token(self, tmp_path):
+        handoff_dir = tmp_path / "h-err"
+        handoff_dir.mkdir(mode=0o700)
+        sock_path = handoff_dir / "s-err.sock"
+        bad_tok_path = handoff_dir / "s-bad.tok"
+        secrets_handoff._write_private_token_file(bad_tok_path, b"Z" * 32)
+
+        memfd = create_secrets_memfd("K='v'\n")
+        srv_proc = spawn_secrets_handoff_server(sock_path, memfd, timeout=5.0, token=b"A" * 32)
+        os.close(memfd)
+        try:
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    str(SECRETS_HANDOFF_SCRIPT),
+                    "--recv-exec",
+                    str(sock_path),
+                    "9",
+                    "--token-file",
+                    str(bad_tok_path),
+                    "--",
+                    "/bin/true",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            assert res.returncode == 1
+            assert "[bui-secrets] Error:" in res.stderr
+            assert "Traceback" not in res.stderr
+            assert not bad_tok_path.exists()
+            assert sock_path.exists()  # Bad probe did not DoS server
+        finally:
+            if srv_proc.poll() is None:
+                srv_proc.terminate()
+                srv_proc.wait(timeout=2.0)
+
+    def test_live_pasta_filter_and_audit_secrets_delivery_and_withholding(self, tmp_path, monkeypatch):
+        """Live regression (#320): verify selected-key delivery, --no-secrets, and withheld delivery
+        through real pasta + bwrap in both Filter and Audit modes (without systemd scope)."""
+        import shutil
+        from bui.core.default_profiles import ensure_profiles_initialized
+        from bui.core.launch import run_compartment_command
+
+        if not shutil.which("pasta") or not shutil.which("bwrap"):
+            pytest.skip("pasta or bwrap unavailable")
+        probe = subprocess.run(
+            ["pasta", "--config-net", "--foreground", "--quiet", "--", "/bin/true"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if probe.returncode != 0:
+            pytest.skip(f"live pasta userns unavailable in this environment: {probe.stderr.strip()}")
+
+        home = tmp_path / "home"
+        home.mkdir()
+        cfg_home = home / ".config"
+        state_home = home / ".local" / "state"
+        rt_dir = tmp_path / "rt"
+        rt_dir.mkdir(mode=0o700)
+
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(cfg_home))
+        monkeypatch.setenv("XDG_STATE_HOME", str(state_home))
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(rt_dir))
+        monkeypatch.setenv("BUI_DISABLE_SYSTEMD", "1")
+        monkeypatch.setenv("BUI_NO_UPDATE_CHECK", "1")
+
+        policies_dir = cfg_home / "bui" / "policies"
+        ensure_profiles_initialized(policies_dir)
+        monkeypatch.setattr("bui.core.profiles.BUI_PROFILES_DIR", policies_dir)
+        monkeypatch.setattr("bui.core.launch.BUI_PROFILES_DIR", policies_dir)
+
+        comp_root = state_home / "bui" / "compartments"
+        create_compartment("livefilter", policy="untrusted", base_dir=comp_root)
+        set_compartment_secret("livefilter", "CHECK_KEY", "synth_live_ok_320", base_dir=comp_root)
+
+        # Create an audit-mode copy of untrusted policy
+        audit_pol_path = policies_dir / "untrusted-audit.json"
+        import json as _json
+
+        raw_untrusted = _json.loads((policies_dir / "untrusted.json").read_text(encoding="utf-8"))
+        raw_untrusted["_network_group"]["_values"]["network_mode"] = "audit"
+        raw_untrusted["_network_group"]["_values"]["audit_pcap_path"] = str(tmp_path / "live-audit.pcap")
+        audit_pol_path.write_text(_json.dumps(raw_untrusted, indent=2), encoding="utf-8")
+        os.chmod(audit_pol_path, 0o600)
+        create_compartment("liveaudit", policy="untrusted-audit", base_dir=comp_root)
+        set_compartment_secret("liveaudit", "CHECK_KEY", "synth_audit_ok_320", base_dir=comp_root)
+
+        check_present_py = (
+            "import os, sys; "
+            "assert os.environ.get('CHECK_KEY') == sys.argv[1], repr(os.environ.get('CHECK_KEY')); "
+            "assert not os.path.exists('/run/bui-secrets.env')"
+        )
+        check_absent_py = (
+            "import os; "
+            "assert 'CHECK_KEY' not in os.environ, 'secret leaked'; "
+            "assert not os.path.exists('/run/bui-secrets.env')"
+        )
+
+        # Use system /usr/bin/python3 (mounted via /usr) rather than sys.executable, which on
+        # GitHub Actions points into /opt/hostedtoolcache and needs libpython outside /usr.
+        sandbox_py = "/usr/bin/python3" if os.path.exists("/usr/bin/python3") else sys.executable
+
+        # 1. Filter mode: --secret delivers key; --no-secrets & default explicit withholding omit it
+        rc_f_sec = run_compartment_command(
+            "livefilter",
+            [sandbox_py, "-c", check_present_py, "synth_live_ok_320"],
+            bind_cwd=False,
+            use_pty=False,
+            quiet=True,
+            secret_names=["CHECK_KEY"],
+            base_dir=comp_root,
+        )
+        assert rc_f_sec == 0
+
+        rc_f_nosec = run_compartment_command(
+            "livefilter",
+            [sandbox_py, "-c", check_absent_py],
+            bind_cwd=False,
+            use_pty=False,
+            quiet=True,
+            no_secrets=True,
+            base_dir=comp_root,
+        )
+        assert rc_f_nosec == 0
+
+        rc_f_withheld = run_compartment_command(
+            "livefilter",
+            [sandbox_py, "-c", check_absent_py],
+            bind_cwd=False,
+            use_pty=False,
+            quiet=True,
+            base_dir=comp_root,
+        )
+        assert rc_f_withheld == 0
+
+        # 2. Audit mode: --secret delivers key; --no-secrets omits it
+        rc_a_sec = run_compartment_command(
+            "liveaudit",
+            [sandbox_py, "-c", check_present_py, "synth_audit_ok_320"],
+            bind_cwd=False,
+            use_pty=False,
+            quiet=True,
+            secret_names=["CHECK_KEY"],
+            base_dir=comp_root,
+        )
+        assert rc_a_sec == 0
+
+        rc_a_nosec = run_compartment_command(
+            "liveaudit",
+            [sandbox_py, "-c", check_absent_py],
+            bind_cwd=False,
+            use_pty=False,
+            quiet=True,
+            no_secrets=True,
+            base_dir=comp_root,
+        )
+        assert rc_a_nosec == 0
+
+        # No leftover handoff sockets or token files in runtime dir
+        bui_rt = rt_dir / "bui"
+        if bui_rt.exists():
+            assert list(bui_rt.glob("s-*.sock")) == []
+            assert list(bui_rt.glob("s-*.tok")) == []
+
+        # 3. Real bwrap sandbox peer with the EXACT valid token is still rejected by _verify_peer()
+        #    (pivoted tmpfs /newroot + bwrap ancestor check), leaving the socket alive for a valid client
+        atk_dir = tmp_path / "atk"
+        atk_dir.mkdir(mode=0o700)
+        atk_sock = atk_dir / "s-atk.sock"
+        tok_bytes = b"K" * 32
+        memfd = create_secrets_memfd("TOP='secret'\n")
+        srv_proc = spawn_secrets_handoff_server(atk_sock, memfd, timeout=10.0, token=tok_bytes)
+        os.close(memfd)
+        try:
+            attacker_py = (
+                "import socket\n"
+                f"s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+                "s.settimeout(3.0)\n"
+                f"s.connect({str(atk_sock)!r})\n"
+                f"s.sendall({tok_bytes!r})\n"
+                "try:\n"
+                "    msg, anc, _, _ = s.recvmsg(64, socket.CMSG_SPACE(16))\n"
+                "    assert msg == b'' and anc == [], f'unexpected FD: {msg!r} {anc!r}'\n"
+                "except ConnectionResetError:\n"
+                "    pass\n"
+            )
+            atk_res = subprocess.run(
+                [
+                    "bwrap",
+                    "--unshare-user",
+                    "--unshare-pid",
+                    "--cap-drop",
+                    "ALL",
+                    "--ro-bind",
+                    "/usr",
+                    "/usr",
+                    "--ro-bind",
+                    "/lib",
+                    "/lib",
+                    "--ro-bind",
+                    "/lib64",
+                    "/lib64",
+                    "--ro-bind",
+                    "/bin",
+                    "/bin",
+                    "--bind",
+                    str(atk_dir),
+                    str(atk_dir),
+                    "--",
+                    "/usr/bin/python3",
+                    "-c",
+                    attacker_py,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            assert atk_res.returncode == 0, atk_res.stderr
+            assert atk_sock.exists()
+            assert srv_proc.poll() is None
+        finally:
+            if srv_proc.poll() is None:
+                srv_proc.terminate()
+                srv_proc.wait(timeout=2.0)
+            atk_sock.unlink(missing_ok=True)
+
+    def test_bad_token_probes_rejected_without_dos_and_legitimate_token_file_succeeds(self, tmp_path):
+        import socket as sock_mod
+
+        handoff_dir = tmp_path / "h"
+        handoff_dir.mkdir(mode=0o700)
+        sock_path = handoff_dir / "s-tok.sock"
+        tok_path = handoff_dir / "s-tok.tok"
+        good_token = b"A" * 32
+        secrets_handoff._write_private_token_file(tok_path, good_token)
+
+        payload = "SECRET_TOKEN='handoff_verified_320'\n"
+        memfd = create_secrets_memfd(payload)
+        srv_proc = spawn_secrets_handoff_server(sock_path, memfd, timeout=10.0, token=good_token)
+        os.close(memfd)
+        try:
+            # 1. Attacker connects with wrong token -> gets NO FD, socket stays alive (no DoS)
+            for bad_payload in (b"B" * 32, b"short", b""):
+                attacker = sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM)
+                attacker.settimeout(2.0)
+                try:
+                    attacker.connect(str(sock_path))
+                    if bad_payload:
+                        attacker.sendall(bad_payload)
+                    attacker.shutdown(sock_mod.SHUT_WR)
+                    msg, ancdata, _flags, _addr = attacker.recvmsg(64, sock_mod.CMSG_SPACE(16))
+                    assert msg == b""
+                    assert ancdata == []
+                finally:
+                    attacker.close()
+            assert sock_path.exists()
+            assert srv_proc.poll() is None
+
+            # 2. Legitimate --recv-exec --token-file client succeeds, reads FD 9, and unlinks token & socket
+            child_py = (
+                "import os\n"
+                "data = os.read(9, 4096).decode('utf-8')\n"
+                "assert data == \"SECRET_TOKEN='handoff_verified_320'\\n\", repr(data)\n"
+            )
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    str(SECRETS_HANDOFF_SCRIPT),
+                    "--recv-exec",
+                    str(sock_path),
+                    "9",
+                    "--token-file",
+                    str(tok_path),
+                    "--",
+                    sys.executable,
+                    "-c",
+                    child_py,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            assert res.returncode == 0, res.stderr
+            assert srv_proc.wait(timeout=5.0) == 0
+            assert not tok_path.exists()
+            assert not sock_path.exists()
+        finally:
+            if srv_proc.poll() is None:
+                srv_proc.terminate()
+                srv_proc.wait(timeout=2.0)

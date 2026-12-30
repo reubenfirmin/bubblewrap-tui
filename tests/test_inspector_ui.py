@@ -13,30 +13,23 @@ from textual.widgets import Checkbox, DataTable, Input, Select, Static, TabbedCo
 from bui.core.default_profiles import ensure_profiles_initialized
 from bui.core.compartments import create_compartment, load_compartment
 from bui.core.desktop import list_managed_desktop_entries
+from bui.core.model import SandboxConfig
 from bui.core.profiles import Profile
 from bui.core.runtime import RunningInstance, register_running_instance
 from bui.manager.app import CompartmentManagerApp
 from bui.manager.inspector import CompartmentInspectorScreen
 
 
-def _write_fake_proc(
-    proc_root: Path,
-    *,
-    pid: int,
-    ppid: int,
-    name: str,
-    cmdline: list[str],
-    ns_pid: int | None = None,
-    rss_kb: int = 2048,
-) -> None:
-    pdir = proc_root / str(pid)
-    pdir.mkdir(parents=True, exist_ok=True)
-    nspid_line = f"NSpid:\t{pid}\t{ns_pid}\n" if ns_pid is not None else f"NSpid:\t{pid}\n"
-    (pdir / "status").write_text(
-        f"Name:\t{name}\nState:\tS (sleeping)\nPPid:\t{ppid}\n{nspid_line}VmRSS:\t{rss_kb} kB\n"
-    )
-    (pdir / "cmdline").write_bytes(b"\x00".join(c.encode() for c in cmdline) + b"\x00")
-    (pdir / "stat").write_text(f"{pid} ({name}) S {ppid} 1 1 0 -1 0 0 0 0 0 10 5 0 0 20 0 1 0 0 0 0\n")
+from helpers.procfs import write_fake_proc as _write_fake_proc
+from unittest.mock import MagicMock
+from bui.cli import net as net_cli
+import os
+from textual.app import App
+from textual.widgets import OptionList
+from bui.core.model.bound_directory import BoundDirectory
+from bui.manager.inspector_modals import AddMountModal
+from bui.manager.modals import NewCompartmentModal
+from bui.manager.path_suggest import collect_path_suggestions, format_path_suggestion
 
 
 def _seed_running_compartment(
@@ -111,7 +104,7 @@ class TestCompartmentInspectorUI:
             assert proc_table.row_count == 2
             assert [p.pid for _, p in app.screen._proc_rows] == [6001, 6002]
 
-            with patch("bui.manager.inspector.kill_pid_in_instance") as mock_kill_pid:
+            with patch("bui.manager.services.kill_pid_in_instance") as mock_kill_pid:
                 await pilot.click("#btn-kill-pid")
                 await pilot.pause()
                 await pilot.click("#confirm-ok-btn")
@@ -601,6 +594,7 @@ class TestCompartmentInspectorUI:
     async def test_compact_mode_slims_bottom_buttons_across_inspector_and_modals(self, tmp_path):
         """All Inspector tabs, modals, and editor screens slim bottom buttons to height 1 in compact mode."""
         from textual.widgets import Button
+        from bui.core.desktop.pipewire_media import MediaPolicyStatus
         from bui.manager.inspector_modals import ExposePortModal
         from bui.manager.modals import ConfirmActionModal, NewCompartmentModal
         from bui.tui.app import BubblewrapTUI
@@ -608,6 +602,19 @@ class TestCompartmentInspectorUI:
 
         comp_root = tmp_path / "compartments"
         create_compartment("my-project", policy="ai-cli", base_dir=comp_root)
+        # Deterministic media snapshot so host WirePlumber setup cannot hide #btn-media-setup (#276).
+        deterministic_media = (
+            MediaPolicyStatus(
+                pipewire_available=True,
+                pw_container_available=True,
+                pw_metadata_available=True,
+                wireplumber_version=(0, 5, 8),
+                policy_files_installed=False,
+                policy_active=False,
+            ),
+            None,
+            None,
+        )
         app = CompartmentManagerApp(
             base_dir=comp_root,
             running_dir=tmp_path / "running",
@@ -615,61 +622,65 @@ class TestCompartmentInspectorUI:
             profiles_dir=tmp_path / "profiles",
             refresh_interval=0,
         )
-        async with app.run_test(size=(85, 30)) as pilot:
-            await pilot.pause()
-            # Dashboard bottom buttons
-            assert app.query_one("#btn-new", Button).outer_size.height == 1
-
-            # NewCompartmentModal bottom buttons
-            from textual.widgets import Checkbox, Input, Select
-
-            app.push_screen(NewCompartmentModal(["ai-cli"]))
-            await pilot.pause()
-            assert app.screen.has_class("compact")
-            assert app.screen.query_one("#new-comp-create-btn", Button).outer_size.height == 1
-            assert app.screen.query_one("#new-comp-disposable", Checkbox).outer_size.height == 1
-            assert app.screen.query_one("#new-comp-name", Input).outer_size.height == 1
-            assert app.screen.query_one("#new-comp-policy", Select).outer_size.height == 1
-            await pilot.press("escape")
-            await pilot.pause()
-
-            # ConfirmActionModal bottom buttons
-            app.push_screen(ConfirmActionModal("Title", "Body"))
-            await pilot.pause()
-            assert app.screen.has_class("compact")
-            assert app.screen.query_one("#confirm-ok-btn", Button).outer_size.height == 1
-            await pilot.press("escape")
-            await pilot.pause()
-
-            # Inspector tabs bottom buttons
-            await pilot.press("i")
-            await pilot.pause()
-            assert app.screen.has_class("compact")
-            for tab_id, btn_id in (
-                ("tab-processes", "#btn-kill-pid"),
-                ("tab-network", "#btn-net-toggle-cut"),
-                ("tab-apps", "#btn-sandbox-app"),
-                ("tab-storage", "#btn-add-mount"),
-                ("tab-secrets", "#btn-add-secret"),
-                ("tab-policy", "#btn-save-policy"),
-                ("tab-media", "#btn-media-setup"),
-            ):
-                app.screen.query_one("#inspector-tabs").active = tab_id
+        with (
+            patch("bui.manager.inspector.read_media_snapshot", return_value=deterministic_media),
+            patch("bui.manager.services.read_media_snapshot", return_value=deterministic_media),
+        ):
+            async with app.run_test(size=(85, 30)) as pilot:
                 await pilot.pause()
-                assert app.screen.query_one(btn_id, Button).outer_size.height == 1, f"{tab_id} {btn_id}"
-                if tab_id == "tab-network":
-                    assert app.screen.query_one("#net-persist-checkbox", Checkbox).outer_size.height == 1
-                elif tab_id == "tab-policy":
-                    assert app.screen.query_one("#insp-disposable", Checkbox).outer_size.height == 1
-                    assert app.screen.query_one("#insp-allow-loopback", Checkbox).outer_size.height == 1
-                    assert app.screen.query_one("#insp-description", Input).outer_size.height == 1
-                    assert app.screen.query_one("#insp-policy-select", Select).outer_size.height == 1
+                # Dashboard bottom buttons
+                assert app.query_one("#btn-new", Button).outer_size.height == 1
 
-            # ExposePortModal bottom buttons
-            app.push_screen(ExposePortModal(sandbox_port=8080, host_port=8080))
-            await pilot.pause()
-            assert app.screen.has_class("compact")
-            assert app.screen.query_one("#expose-port-ok-btn", Button).outer_size.height == 1
+                # NewCompartmentModal bottom buttons
+                from textual.widgets import Checkbox, Input, Select
+
+                app.push_screen(NewCompartmentModal(["ai-cli"]))
+                await pilot.pause()
+                assert app.screen.has_class("compact")
+                assert app.screen.query_one("#new-comp-create-btn", Button).outer_size.height == 1
+                assert app.screen.query_one("#new-comp-disposable", Checkbox).outer_size.height == 1
+                assert app.screen.query_one("#new-comp-name", Input).outer_size.height == 1
+                assert app.screen.query_one("#new-comp-policy", Select).outer_size.height == 1
+                await pilot.press("escape")
+                await pilot.pause()
+
+                # ConfirmActionModal bottom buttons
+                app.push_screen(ConfirmActionModal("Title", "Body"))
+                await pilot.pause()
+                assert app.screen.has_class("compact")
+                assert app.screen.query_one("#confirm-ok-btn", Button).outer_size.height == 1
+                await pilot.press("escape")
+                await pilot.pause()
+
+                # Inspector tabs bottom buttons
+                await pilot.press("i")
+                await pilot.pause()
+                assert app.screen.has_class("compact")
+                for tab_id, btn_id in (
+                    ("tab-processes", "#btn-kill-pid"),
+                    ("tab-network", "#btn-net-toggle-cut"),
+                    ("tab-apps", "#btn-sandbox-app"),
+                    ("tab-storage", "#btn-add-mount"),
+                    ("tab-secrets", "#btn-add-secret"),
+                    ("tab-policy", "#btn-save-policy"),
+                    ("tab-media", "#btn-media-setup"),
+                ):
+                    app.screen.query_one("#inspector-tabs").active = tab_id
+                    await pilot.pause()
+                    assert app.screen.query_one(btn_id, Button).outer_size.height == 1, f"{tab_id} {btn_id}"
+                    if tab_id == "tab-network":
+                        assert app.screen.query_one("#net-persist-checkbox", Checkbox).outer_size.height == 1
+                    elif tab_id == "tab-policy":
+                        assert app.screen.query_one("#insp-disposable", Checkbox).outer_size.height == 1
+                        assert app.screen.query_one("#insp-allow-loopback", Checkbox).outer_size.height == 1
+                        assert app.screen.query_one("#insp-description", Input).outer_size.height == 1
+                        assert app.screen.query_one("#insp-policy-select", Select).outer_size.height == 1
+
+                # ExposePortModal bottom buttons
+                app.push_screen(ExposePortModal(sandbox_port=8080, host_port=8080))
+                await pilot.pause()
+                assert app.screen.has_class("compact")
+                assert app.screen.query_one("#expose-port-ok-btn", Button).outer_size.height == 1
 
         # Policy/sandbox editor TUI footer and modal buttons
         tui_app = BubblewrapTUI(command=["bash"])
@@ -696,9 +707,11 @@ class TestCompartmentInspectorUI:
         from bui.tui.app import BubblewrapTUI
         from bui.tui.ui.widgets import BoundDirItem
 
+        sample_dir = tmp_path / "sample-dir"
+        sample_dir.mkdir()
         cfg = SandboxConfig(
             command=["/usr/bin/python3", "-m", "http.server", "--directory", "/home/user/very/long/path"],
-            bound_dirs=[BoundDirectory(path=Path("/tmp"), readonly=True)],
+            bound_dirs=[BoundDirectory(path=sample_dir, readonly=True)],
             overlays=[OverlayConfig(mode="persistent", source="/tmp", dest="/tmp", write_dir="/tmp/w")],
         )
         tui_app = BubblewrapTUI(command=cfg.command, config=cfg)
@@ -781,3 +794,882 @@ class TestCompartmentInspectorUI:
                     assert sb_inputs and sb_inputs[0].outer_size.height == 1
             assert app.screen.query_one("#policy-editor-cancel-btn", Button).outer_size.height == 1
             assert app.screen.query_one("#policy-editor-save-btn", Button).outer_size.height == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("width,expect_compact", [(104, True), (105, False)])
+    async def test_compact_ui_width_boundary_across_inspector_editor_and_modal(
+        self, tmp_path, width, expect_compact
+    ):
+        """Regression (#276): shared COMPACT_UI_WIDTH boundary (104 vs 105) matches across Inspector, editor, and modals."""
+        from bui.manager.inspector_modals import ExposePortModal
+        from bui.tui.app import BubblewrapTUI
+        from bui.tui.ui.modals import SaveProfileModal
+        from bui.tui.ui.responsive import COMPACT_UI_WIDTH
+        from bui.tui.ui.tabs.environment import EnvironmentTab, env_column_count_for_width
+
+        assert COMPACT_UI_WIDTH == 105
+        assert env_column_count_for_width(width) == (2 if expect_compact else 3)
+
+        comp_root = tmp_path / "compartments"
+        create_compartment("my-project", policy="ai-cli", base_dir=comp_root)
+        app = CompartmentManagerApp(
+            base_dir=comp_root,
+            running_dir=tmp_path / "running",
+            proc_root=tmp_path / "proc",
+            profiles_dir=tmp_path / "profiles",
+            refresh_interval=0,
+        )
+        async with app.run_test(size=(width, 32)) as pilot:
+            await pilot.pause()
+            assert app.screen.has_class("compact") is expect_compact
+
+            # Inspector inherits boundary on mount and header rendering
+            await pilot.press("i")
+            await pilot.pause()
+            assert app.screen.has_class("compact") is expect_compact
+            assert app.screen.has_class("narrow") is expect_compact
+            hdr_text = str(app.screen.query_one("#inspector-header", Static).render())
+            if expect_compact:
+                assert "my-project | ai-cli |" in hdr_text
+                assert "Policy:" not in hdr_text
+            else:
+                assert "Policy: ai-cli" in hdr_text
+
+            # Pushed modal inherits the exact same boundary
+            app.push_screen(ExposePortModal(sandbox_port=8080, host_port=8080))
+            await pilot.pause()
+            assert app.screen.has_class("compact") is expect_compact
+
+        # Policy editor and pushed modal share the exact same boundary
+        tui_app = BubblewrapTUI(command=["bash"])
+        async with tui_app.run_test(size=(width, 32)) as pilot:
+            await pilot.pause()
+            assert tui_app.screen.has_class("compact") is expect_compact
+            env_tab = tui_app.query_one(EnvironmentTab)
+            assert env_tab.num_columns == (2 if expect_compact else 3)
+
+            tui_app.push_screen(SaveProfileModal())
+            await pilot.pause()
+            assert tui_app.screen.has_class("compact") is expect_compact
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("modal_kind", ["add_mount", "new_compartment"])
+    async def test_mount_modals_debounced_async_suggestions_discard_stale_scans(
+        self, tmp_path, modal_kind
+    ):
+        """Regression (#212): both mount modals scan off the UI thread, stay responsive while slow
+        scans block, and discard stale results when a newer query finishes first."""
+        import asyncio
+        import threading
+        from textual.app import App
+        from textual.widgets import OptionList
+        from bui.manager import path_suggest
+        from bui.manager.inspector_modals import AddMountModal
+        from bui.manager.modals import NewCompartmentModal
+        from bui.manager.path_suggest import PathSuggestion
+
+        fake_home = tmp_path / "home"
+        fake_home.mkdir()
+        ui_thread_id = threading.get_ident()
+        slow_started = threading.Event()
+        release_slow = threading.Event()
+        scan_threads: list[int] = []
+
+        def _fake_collect(raw_input: str, *, home_dir=None, max_results=30):
+            scan_threads.append(threading.get_ident())
+            if raw_input == "~/slow":
+                slow_started.set()
+                release_slow.wait(timeout=5.0)
+                return (
+                    [PathSuggestion("~/slow_dir/", fake_home / "slow_dir", "slow_dir", True)],
+                    None,
+                )
+            if raw_input == "~/fast":
+                return (
+                    [PathSuggestion("~/fast_dir/", fake_home / "fast_dir", "fast_dir", True)],
+                    None,
+                )
+            return ([], None)
+
+        class _Host(App):
+            pass
+
+        app = _Host()
+        with patch.object(path_suggest, "collect_path_suggestions", side_effect=_fake_collect):
+            async with app.run_test(size=(110, 34)) as pilot:
+                if modal_kind == "add_mount":
+                    modal = AddMountModal(home_dir=fake_home, debounce_seconds=0.02)
+                    input_id = "#mount-path-input"
+                    list_id = "#mount-path-suggestions"
+                else:
+                    modal = NewCompartmentModal(
+                        ["untrusted"], home_dir=fake_home, debounce_seconds=0.02
+                    )
+                    input_id = "#new-comp-mount"
+                    list_id = "#new-comp-mount-suggestions"
+
+                app.push_screen(modal)
+                await pilot.pause()
+
+                path_input = modal.query_one(input_id, Input)
+                opt_list = modal.query_one(list_id, OptionList)
+
+                # Trigger slow first scan
+                path_input.value = "~/slow"
+                for _ in range(100):
+                    if slow_started.is_set():
+                        break
+                    await asyncio.sleep(0.01)
+                assert slow_started.is_set(), "Slow scan did not start in background worker"
+
+                # Typing remains responsive while slow scan is still blocked
+                path_input.value = "~/fast"
+                for _ in range(100):
+                    if opt_list.option_count == 1 and "fast_dir" in str(opt_list.get_option_at_index(0).prompt):
+                        break
+                    await asyncio.sleep(0.01)
+                    await pilot.pause()
+                assert opt_list.option_count == 1
+                assert "fast_dir" in str(opt_list.get_option_at_index(0).prompt)
+
+                # Release the slow scan so it finishes LAST; its stale result must be discarded
+                release_slow.set()
+                await app.workers.wait_for_complete()
+                await pilot.pause()
+
+                assert opt_list.option_count == 1
+                rendered = str(opt_list.get_option_at_index(0).prompt)
+                assert "fast_dir" in rendered
+                assert "slow_dir" not in rendered
+                assert scan_threads and all(tid != ui_thread_id for tid in scan_threads)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("modal_kind", ["add_mount", "new_compartment"])
+    async def test_mount_modals_invalidate_stale_suggestions_for_tab_click_and_keyboard(
+        self, tmp_path, modal_kind
+    ):
+        """Regression (#212): changing input invalidates prior suggestions immediately so Tab, click,
+        and arrow/Enter selection can never apply an outdated path while the new scan is pending."""
+        import asyncio
+        import threading
+        from textual.widgets.option_list import Option
+        from bui.manager import path_suggest
+        from bui.manager.path_suggest import PathSuggestion
+
+        fake_home = tmp_path / "home"
+        fake_home.mkdir()
+        new_started = threading.Event()
+        release_new = threading.Event()
+
+        def _fake_collect(raw_input: str, *, home_dir=None, max_results=30):
+            if raw_input == "~/old":
+                return (
+                    [PathSuggestion("~/old_dir/", fake_home / "old_dir", "old_dir", True)],
+                    None,
+                )
+            if raw_input == "~/new":
+                new_started.set()
+                release_new.wait(timeout=5.0)
+                return (
+                    [PathSuggestion("~/new_dir/", fake_home / "new_dir", "new_dir", True)],
+                    None,
+                )
+            return ([], None)
+
+        class _Host(App):
+            pass
+
+        app = _Host()
+        with patch.object(path_suggest, "collect_path_suggestions", side_effect=_fake_collect):
+            async with app.run_test(size=(110, 34)) as pilot:
+                if modal_kind == "add_mount":
+                    modal = AddMountModal(home_dir=fake_home, debounce_seconds=0.02)
+                    input_id = "#mount-path-input"
+                    list_id = "#mount-path-suggestions"
+                else:
+                    modal = NewCompartmentModal(
+                        ["untrusted"], home_dir=fake_home, debounce_seconds=0.02
+                    )
+                    input_id = "#new-comp-mount"
+                    list_id = "#new-comp-mount-suggestions"
+
+                app.push_screen(modal)
+                await pilot.pause()
+
+                path_input = modal.query_one(input_id, Input)
+                opt_list = modal.query_one(list_id, OptionList)
+                path_input.focus()
+
+                # 1. Let lookup for ~/old finish with ~/old_dir/ highlighted
+                path_input.value = "~/old"
+                for _ in range(100):
+                    if opt_list.option_count == 1 and "old_dir" in str(opt_list.get_option_at_index(0).prompt):
+                        break
+                    await asyncio.sleep(0.01)
+                    await pilot.pause()
+                assert opt_list.option_count == 1
+                assert "old_dir" in str(opt_list.get_option_at_index(0).prompt)
+
+                # 2. Type ~/new and hold its lookup open
+                path_input.value = "~/new"
+                await pilot.pause()
+                for _ in range(100):
+                    if new_started.is_set():
+                        break
+                    await asyncio.sleep(0.01)
+                assert new_started.is_set()
+
+                # Stale options were invalidated immediately on input change
+                assert opt_list.option_count == 0
+                assert modal._path_suggester.is_current("~/new") is False
+
+                # 3. Tab, Down+Tab, and synthetic OptionSelected click CANNOT revert input to ~/old_dir/
+                path_input.focus()
+                await pilot.press("down")
+                await pilot.press("tab")
+                await pilot.pause()
+                assert path_input.value == "~/new"
+
+                opt_list.post_message(OptionList.OptionSelected(opt_list, Option("stale", id="0"), 0))
+                await pilot.pause()
+                assert path_input.value == "~/new"
+
+                # 4. Once ~/new finishes, ~/new_dir/ appears and Tab completes it
+                release_new.set()
+                await app.workers.wait_for_complete()
+                await pilot.pause()
+                assert opt_list.option_count == 1
+                assert "new_dir" in str(opt_list.get_option_at_index(0).prompt)
+                path_input.focus()
+                await pilot.press("tab")
+                await pilot.pause()
+                assert path_input.value == "~/new_dir/"
+
+
+# ---------------------------------------------------------------------------
+# Inspector save isolation regressions (policy, loopback checkbox, mounts)
+# ---------------------------------------------------------------------------
+
+
+class TestInspectorSaveIsolationRegressions:
+    """Inspector saves preserve concurrent CLI unexpose and sibling tab state."""
+
+    @pytest.mark.asyncio
+    async def test_inspector_policy_save_does_not_revert_cli_unexpose(self, tmp_path):
+        """Regression (#225): unrelated Inspector description save must not restore a port removed via CLI."""
+        from textual.widgets import Input
+        from bui.cli.net import _unpersist_expose_port
+        from bui.core.compartments import create_compartment, load_compartment
+        from bui.core.compartments.model import NetworkOverrides
+        from bui.manager.app import CompartmentManagerApp
+
+        comp_root = tmp_path / "compartments"
+        profiles_dir = tmp_path / "policies"
+        profiles_dir.mkdir(mode=0o700)
+        create_compartment(
+            "web",
+            policy="untrusted",
+            network=NetworkOverrides(expose_ports=[8080]),
+            description="initial",
+            base_dir=comp_root,
+        )
+
+        app = CompartmentManagerApp(
+            base_dir=comp_root,
+            running_dir=tmp_path / "running",
+            proc_root=tmp_path / "proc",
+            profiles_dir=profiles_dir,
+            refresh_interval=0,
+        )
+        async with app.run_test(size=(120, 38)) as pilot:
+            await pilot.pause()
+            await pilot.press("i")
+            await pilot.pause()
+            await pilot.click("#--content-tab-tab-policy")
+            await pilot.pause()
+
+            # Remove persisted port 8080 via CLI helper while Inspector is open
+            assert _unpersist_expose_port("web", 8080, base_dir=comp_root) is True
+            assert load_compartment("web", base_dir=comp_root).network.expose_ports == []
+
+            # Edit only description and click Save in Inspector
+            app.screen.query_one("#insp-description", Input).value = "updated desc"
+            await pilot.click("#btn-save-policy")
+            await pilot.pause()
+
+        final = load_compartment("web", base_dir=comp_root)
+        assert final.description == "updated desc"
+        assert final.network.expose_ports == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("initial_override", [None, True, False])
+    async def test_inspector_audit_loopback_checkbox_and_description_save(
+        self, tmp_path, initial_override
+    ):
+        """Regression (#219): Audit loopback checkbox reflects baseline and description-only save preserves explicit overrides."""
+        from textual.widgets import Checkbox, Input
+        from bui.core.compartments import apply_compartment_to_config, create_compartment, load_compartment
+        from bui.core.compartments.model import NetworkOverrides
+        from bui.core.net.iptables import is_loopback_cidr
+        from bui.core.net.pasta_exec import _build_audit_baseline_filter
+        from bui.core.profiles import Profile
+        from bui.manager.app import CompartmentManagerApp
+
+        comp_root = tmp_path / "compartments"
+        profiles_dir = tmp_path / "policies"
+        profiles_dir.mkdir(mode=0o700)
+
+        cfg = SandboxConfig(command=["/usr/bin/true"])
+        cfg.network.share_net = True
+        cfg.network.network_mode = "audit"
+        cfg.network.ip_mode = "off"
+        Profile(profiles_dir / "audit-base.json").save(cfg)
+
+        create_compartment(
+            "aud",
+            policy="audit-base",
+            network=NetworkOverrides(allow_loopback=initial_override),
+            description="before",
+            base_dir=comp_root,
+        )
+
+        app = CompartmentManagerApp(
+            base_dir=comp_root,
+            running_dir=tmp_path / "running",
+            proc_root=tmp_path / "proc",
+            profiles_dir=profiles_dir,
+            refresh_interval=0,
+        )
+        expected_checked = initial_override is True
+        async with app.run_test(size=(120, 38)) as pilot:
+            await pilot.pause()
+            await pilot.press("i")
+            await pilot.pause()
+            await pilot.click("#--content-tab-tab-policy")
+            await pilot.pause()
+
+            cb = app.screen.query_one("#insp-allow-loopback", Checkbox)
+            assert cb.value is expected_checked
+
+            app.screen.query_one("#insp-description", Input).value = "after"
+            await pilot.click("#btn-save-policy")
+            await pilot.pause()
+
+        saved = load_compartment("aud", base_dir=comp_root)
+        assert saved.description == "after"
+        assert saved.network.allow_loopback is initial_override
+
+        applied_cfg = SandboxConfig(command=["/usr/bin/true"])
+        applied_cfg.network.share_net = True
+        applied_cfg.network.network_mode = "audit"
+        applied_cfg.network.ip_mode = "off"
+        apply_compartment_to_config(applied_cfg, saved, base_dir=comp_root)
+        baseline = _build_audit_baseline_filter(allow_loopback=applied_cfg.network.allow_loopback)
+        blocks_lo = any(is_loopback_cidr(c) for c in baseline.ip_filter.cidrs)
+        assert blocks_lo is (not expected_checked)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "concurrent_mode",
+        ["uncheck_in_second_inspector", "explicit_false_on_disk"],
+    )
+    async def test_two_inspectors_description_save_does_not_reenable_audit_loopback(
+        self, tmp_path, concurrent_mode
+    ):
+        """Regression (#219): description-only save in stale Inspector A preserves B's loopback disable."""
+        from textual.widgets import Checkbox, Input
+        from bui.core.compartments import (
+            apply_compartment_to_config,
+            create_compartment,
+            load_compartment,
+            update_compartment,
+        )
+        from bui.core.compartments.model import NetworkOverrides
+        from bui.core.net.iptables import is_loopback_cidr
+        from bui.core.net.pasta_exec import _build_audit_baseline_filter
+        from bui.core.profiles import Profile
+        from bui.manager.app import CompartmentManagerApp
+
+        comp_root = tmp_path / "compartments"
+        profiles_dir = tmp_path / "policies"
+        profiles_dir.mkdir(mode=0o700)
+
+        cfg = SandboxConfig(command=["/usr/bin/true"])
+        cfg.network.share_net = True
+        cfg.network.network_mode = "audit"
+        cfg.network.ip_mode = "off"
+        Profile(profiles_dir / "audit-base.json").save(cfg)
+
+        create_compartment(
+            "aud",
+            policy="audit-base",
+            network=NetworkOverrides(allow_loopback=True),
+            description="before",
+            base_dir=comp_root,
+        )
+
+        app_a = CompartmentManagerApp(
+            base_dir=comp_root,
+            running_dir=tmp_path / "running",
+            proc_root=tmp_path / "proc",
+            profiles_dir=profiles_dir,
+            refresh_interval=0,
+        )
+        async with app_a.run_test(size=(120, 38)) as pilot_a:
+            await pilot_a.pause()
+            await pilot_a.press("i")
+            await pilot_a.pause()
+            await pilot_a.click("#--content-tab-tab-policy")
+            await pilot_a.pause()
+
+            cb_a = app_a.screen.query_one("#insp-allow-loopback", Checkbox)
+            assert cb_a.value is True
+
+            if concurrent_mode == "uncheck_in_second_inspector":
+                app_b = CompartmentManagerApp(
+                    base_dir=comp_root,
+                    running_dir=tmp_path / "running",
+                    proc_root=tmp_path / "proc",
+                    profiles_dir=profiles_dir,
+                    refresh_interval=0,
+                )
+                async with app_b.run_test(size=(120, 38)) as pilot_b:
+                    await pilot_b.pause()
+                    await pilot_b.press("i")
+                    await pilot_b.pause()
+                    await pilot_b.click("#--content-tab-tab-policy")
+                    await pilot_b.pause()
+
+                    cb_b = app_b.screen.query_one("#insp-allow-loopback", Checkbox)
+                    assert cb_b.value is True
+                    await pilot_b.click("#insp-allow-loopback")
+                    await pilot_b.pause()
+                    assert cb_b.value is False
+                    await pilot_b.click("#btn-save-policy")
+                    await pilot_b.pause()
+
+                expected_override = None
+                assert load_compartment("aud", base_dir=comp_root).network.allow_loopback is None
+            else:
+                def _set_false(fresh):
+                    fresh.network.allow_loopback = False
+
+                update_compartment("aud", _set_false, base_dir=comp_root)
+                expected_override = False
+                assert load_compartment("aud", base_dir=comp_root).network.allow_loopback is False
+
+            # Inspector A modifies ONLY description and saves without touching loopback
+            app_a.screen.query_one("#insp-description", Input).value = "after"
+            await pilot_a.click("#btn-save-policy")
+            await pilot_a.pause()
+
+            assert cb_a.value is False
+
+        saved = load_compartment("aud", base_dir=comp_root)
+        assert saved.description == "after"
+        assert saved.network.allow_loopback is expected_override
+
+        applied_cfg = SandboxConfig(command=["/usr/bin/true"])
+        applied_cfg.network.share_net = True
+        applied_cfg.network.network_mode = "audit"
+        applied_cfg.network.ip_mode = "off"
+        apply_compartment_to_config(applied_cfg, saved, base_dir=comp_root)
+        baseline = _build_audit_baseline_filter(allow_loopback=applied_cfg.network.allow_loopback)
+        assert any(is_loopback_cidr(c) and "." in c for c in baseline.ip_filter.cidrs)
+        assert any(is_loopback_cidr(c) and ":" in c for c in baseline.ip_filter.cidrs)
+
+    @pytest.mark.asyncio
+    async def test_inspector_storage_mounts_do_not_revert_cli_unexpose_or_stale_replace(self, tmp_path):
+        """Regression (#225): Add/Remove Mount preserve CLI port removals and reject stale saves after delete+recreate."""
+        from textual.widgets import Input
+        from bui.cli.net import _unpersist_expose_port
+        from bui.core.compartments import (
+            CompartmentError,
+            create_compartment,
+            destroy_compartment,
+            load_compartment,
+            save_compartment,
+        )
+        from bui.core.compartments.model import NetworkOverrides
+        from bui.core.model.bound_directory import BoundDirectory
+        from bui.manager.app import CompartmentManagerApp
+
+        comp_root = tmp_path / "compartments"
+        profiles_dir = tmp_path / "policies"
+        profiles_dir.mkdir(mode=0o700)
+        mount_a = tmp_path / "mount-a"
+        mount_b = tmp_path / "mount-b"
+        mount_a.mkdir()
+        mount_b.mkdir()
+
+        create_compartment(
+            "web",
+            policy="untrusted",
+            bound_dirs=[BoundDirectory(path=mount_a, readonly=True)],
+            network=NetworkOverrides(expose_ports=[8080]),
+            description="orig",
+            base_dir=comp_root,
+        )
+
+        app = CompartmentManagerApp(
+            base_dir=comp_root,
+            running_dir=tmp_path / "running",
+            proc_root=tmp_path / "proc",
+            profiles_dir=profiles_dir,
+            refresh_interval=0,
+        )
+        async with app.run_test(size=(120, 38)) as pilot:
+            await pilot.pause()
+            await pilot.press("i")
+            await pilot.pause()
+            await pilot.click("#--content-tab-tab-storage")
+            await pilot.pause()
+
+            # Remove persisted port 8080 via CLI while Storage tab is open
+            assert _unpersist_expose_port("web", 8080, base_dir=comp_root) is True
+            assert load_compartment("web", base_dir=comp_root).network.expose_ports == []
+
+            # Add Mount must keep expose_ports == []
+            await pilot.click("#btn-add-mount")
+            await pilot.pause()
+            app.screen.query_one("#mount-path-input", Input).value = str(mount_b)
+            await pilot.click("#mount-ok-btn")
+            await pilot.pause()
+            after_add = load_compartment("web", base_dir=comp_root)
+            assert after_add.network.expose_ports == []
+            assert len(after_add.bound_dirs) == 2
+
+            # Remove Mount must keep expose_ports == []
+            await pilot.click("#btn-remove-mount")
+            await pilot.pause()
+            after_rm = load_compartment("web", base_dir=comp_root)
+            assert after_rm.network.expose_ports == []
+            assert len(after_rm.bound_dirs) == 1
+
+            # Delete & recreate same name while Inspector still holds stale media_id
+            stale_comp = load_compartment("web", base_dir=comp_root)
+            destroy_compartment("web", base_dir=comp_root, bin_dir=tmp_path / "bin")
+            replacement = create_compartment(
+                "web",
+                policy="untrusted",
+                description="replacement",
+                network=NetworkOverrides(expose_ports=[9090]),
+                base_dir=comp_root,
+            )
+            assert replacement.media_id != stale_comp.media_id
+
+            # Direct save_compartment with stale identity must fail closed
+            with pytest.raises(CompartmentError, match="identity changed"):
+                save_compartment(stale_comp, base_dir=comp_root)
+
+            # Stale Inspector Remove Mount must refuse to overwrite replacement
+            await pilot.click("#btn-remove-mount")
+            await pilot.pause()
+            # Stale Inspector Policy save must refuse to overwrite replacement
+            await pilot.click("#--content-tab-tab-policy")
+            await pilot.pause()
+            app.screen.query_one("#insp-description", Input).value = "stale-write"
+            await pilot.click("#btn-save-policy")
+            await pilot.pause()
+
+        on_disk = load_compartment("web", base_dir=comp_root)
+        assert on_disk.media_id == replacement.media_id
+        assert on_disk.description == "replacement"
+        assert on_disk.network.expose_ports == [9090]
+
+# ---------------------------------------------------------------------------
+# Filesystem path autosuggest in AddMountModal & NewCompartmentModal (#212)
+# ---------------------------------------------------------------------------
+
+
+class TestPathAutosuggest:
+    """#212: filesystem path autosuggest in AddMountModal and NewCompartmentModal."""
+
+    def test_collect_path_suggestions_tilde_prefix_drill_dotfiles_and_errors(self, tmp_path):
+        fake_home = tmp_path / "home"
+        (fake_home / "projects" / "alpha").mkdir(parents=True)
+        (fake_home / "projects" / "beta.txt").write_text("hi")
+        (fake_home / "notes.md").write_text("note")
+        (fake_home / ".secret_dir").mkdir()
+
+        # Empty input lists home entries with dirs before files, hiding dotfiles
+        items, hint = collect_path_suggestions("", home_dir=fake_home)
+        assert hint is None
+        assert [i.display_path for i in items] == ["~/projects/", "~/notes.md"]
+        assert items[0].is_dir is True
+        assert items[1].is_dir is False
+        assert "[dir ]" in str(format_path_suggestion(items[0]))
+        assert "[file]" in str(format_path_suggestion(items[1]))
+
+        # Prefix match under ~
+        items_pro, _ = collect_path_suggestions("~/pro", home_dir=fake_home)
+        assert [i.display_path for i in items_pro] == ["~/projects/"]
+
+        # Trailing slash drills into subdirectory
+        items_sub, _ = collect_path_suggestions("~/projects/", home_dir=fake_home)
+        assert [i.display_path for i in items_sub] == ["~/projects/alpha/", "~/projects/beta.txt"]
+
+        # Leading dot reveals hidden entries
+        items_dot, _ = collect_path_suggestions("~/.sec", home_dir=fake_home)
+        assert [i.display_path for i in items_dot] == ["~/.secret_dir/"]
+
+        # Non-existent parent fails gracefully with hint
+        items_missing, hint_missing = collect_path_suggestions(
+            str(tmp_path / "no-such-dir" / "x"), home_dir=fake_home
+        )
+        assert items_missing == []
+        assert hint_missing and "does not exist" in hint_missing
+
+        # Unreadable directory fails gracefully without raising
+        locked_dir = tmp_path / "locked"
+        locked_dir.mkdir()
+        os.chmod(locked_dir, 0o000)
+        try:
+            items_locked, hint_locked = collect_path_suggestions(f"{locked_dir}/", home_dir=fake_home)
+            if os.geteuid() != 0:
+                assert items_locked == []
+                assert hint_locked is not None
+        finally:
+            os.chmod(locked_dir, 0o700)
+
+    @pytest.mark.asyncio
+    async def test_add_mount_modal_keyboard_autosuggest_tab_and_enter(self, tmp_path):
+        fake_home = tmp_path / "home"
+        target_dir = fake_home / "projects" / "myapp"
+        target_dir.mkdir(parents=True)
+        (fake_home / "docs").mkdir()
+
+        class _Host(App):
+            pass
+
+        app = _Host()
+        results: list[BoundDirectory | None] = []
+        async with app.run_test(size=(110, 32)) as pilot:
+            modal = AddMountModal(home_dir=fake_home)
+            app.push_screen(modal, results.append)
+            await pilot.pause()
+
+            # Empty Enter must show validation error instead of auto-submitting a suggestion
+            await pilot.press("enter")
+            await pilot.pause()
+            assert results == []
+            assert "Enter a host path" in str(modal.query_one("#mount-error", Static).render())
+
+            # Type partial prefix "~/pro" -> Tab completes to "~/projects/" and drills in
+            path_input = modal.query_one("#mount-path-input", Input)
+            path_input.value = "~/pro"
+            await pilot.pause(0.08)
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            opt_list = modal.query_one("#mount-path-suggestions", OptionList)
+            assert opt_list.option_count == 1
+
+            await pilot.press("tab")
+            await pilot.pause(0.08)
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert path_input.value == "~/projects/"
+            # Drilled into ~/projects/ -> "myapp/" is now suggested
+            assert opt_list.option_count == 1
+
+            # Down selects highlighted suggestion, Enter confirms
+            await pilot.press("down")
+            await pilot.pause()
+            modal.query_one("#mount-rw-checkbox", Checkbox).value = True
+            path_input.focus()
+            await pilot.pause()
+            await pilot.press("enter")
+            await pilot.pause()
+
+            assert len(results) == 1
+            assert results[0] is not None
+            assert results[0].path == target_dir.resolve()
+            assert results[0].readonly is False
+
+    @pytest.mark.asyncio
+    async def test_new_compartment_modal_mount_field_autosuggests(self, tmp_path):
+        fake_home = tmp_path / "home"
+        (fake_home / "workspace").mkdir(parents=True)
+
+        class _Host(App):
+            pass
+
+        app = _Host()
+        async with app.run_test(size=(110, 34)) as pilot:
+            modal = NewCompartmentModal(["untrusted"], home_dir=fake_home)
+            app.push_screen(modal)
+            await pilot.pause()
+
+            opt_list = modal.query_one("#new-comp-mount-suggestions", OptionList)
+            assert opt_list.has_class("hidden")
+
+            mount_input = modal.query_one("#new-comp-mount", Input)
+            mount_input.focus()
+            mount_input.value = "~/work"
+            await pilot.pause(0.08)
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert not opt_list.has_class("hidden")
+            assert opt_list.option_count == 1
+
+            await pilot.press("tab")
+            await pilot.pause(0.08)
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert mount_input.value == "~/workspace/"
+
+
+class TestManagerProtectedBindRefusalUX321:
+    """#321: PolicyEditorModal, AddMountModal, NewCompartmentModal, and CLI clearly refuse protected binds."""
+
+    @pytest.mark.asyncio
+    async def test_policy_editor_modal_refuses_protected_bind_with_clear_ux(self, tmp_path, monkeypatch):
+        from bui.core.model import SandboxConfig
+        from bui.core.profiles import Profile
+        from bui.manager.inspector_modals import PolicyEditorModal
+
+        cfg_home = tmp_path / "cfg"
+        bui_cfg = cfg_home / "bui"
+        bui_cfg.mkdir(parents=True)
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(cfg_home))
+
+        profiles_dir = tmp_path / "policies"
+        profiles_dir.mkdir(mode=0o700)
+        profile_path = profiles_dir / "custom.json"
+        Profile(profile_path).save(SandboxConfig(command=["/bin/bash"]))
+
+        comp_root = tmp_path / "compartments"
+        create_compartment("demo", policy="custom", base_dir=comp_root)
+
+        app = CompartmentManagerApp(
+            base_dir=comp_root,
+            running_dir=tmp_path / "running",
+            proc_root=tmp_path / "proc",
+            profiles_dir=profiles_dir,
+            refresh_interval=0,
+        )
+        async with app.run_test(size=(110, 34)) as pilot:
+            await pilot.pause()
+            app.push_screen(PolicyEditorModal(profile_path))
+            await pilot.pause()
+            modal = app.screen
+            assert isinstance(modal, PolicyEditorModal)
+            modal.query_one("#config-tabs").active = "dirs-tab"
+            await pilot.pause()
+
+            path_input = modal.query_one("#path-input", Input)
+            dirs_err = modal.query_one("#dirs-error", Static)
+            editor_status = modal.query_one("#policy-editor-status", Static)
+
+            # Submitting /tmp displays clear inline refusal banner & error status
+            path_input.value = "/tmp"
+            await path_input.action_submit()
+            await pilot.pause()
+            assert not dirs_err.has_class("hidden")
+            assert "Blocked:" in str(dirs_err.render())
+            assert "/tmp/my-project" in str(dirs_err.render())
+            assert editor_status.has_class("status-error")
+            assert path_input.has_class("input-error")
+
+            # Submitting bui config dir also refuses cleanly
+            path_input.value = str(bui_cfg)
+            await path_input.action_submit()
+            await pilot.pause()
+            assert not dirs_err.has_class("hidden")
+            assert "config directory" in str(dirs_err.render())
+
+            # Adding a safe directory clears the error and allows saving
+            safe_dir = tmp_path / "safe-proj"
+            safe_dir.mkdir()
+            path_input.value = str(safe_dir)
+            await path_input.action_submit()
+            await pilot.pause()
+            assert dirs_err.has_class("hidden")
+            assert not editor_status.has_class("status-error")
+
+    @pytest.mark.asyncio
+    async def test_add_mount_and_new_compartment_modals_refuse_protected_paths_inline(
+        self, tmp_path, monkeypatch
+    ):
+        state_home = tmp_path / "state"
+        bui_state = state_home / "bui"
+        bui_state.mkdir(parents=True)
+        safe_dir = tmp_path / "work"
+        safe_dir.mkdir()
+        monkeypatch.setenv("XDG_STATE_HOME", str(state_home))
+
+        class _Host(App):
+            pass
+
+        # 1. AddMountModal stays open with inline error on /tmp and bui state, then accepts safe dir
+        app1 = _Host()
+        mount_results: list[BoundDirectory | None] = []
+        async with app1.run_test(size=(110, 32)) as pilot:
+            modal = AddMountModal(debounce_seconds=0.02)
+            app1.push_screen(modal, mount_results.append)
+            await pilot.pause()
+
+            path_input = modal.query_one("#mount-path-input", Input)
+            err = modal.query_one("#mount-error", Static)
+
+            path_input.value = "/tmp"
+            await path_input.action_submit()
+            await pilot.pause()
+            assert mount_results == []
+            assert "Blocked:" in str(err.render())
+            assert "/tmp/my-project" in str(err.render())
+            assert path_input.has_class("input-error")
+
+            path_input.value = str(bui_state)
+            await path_input.action_submit()
+            await pilot.pause()
+            assert mount_results == []
+            assert "state directory" in str(err.render())
+
+            path_input.value = str(safe_dir)
+            await pilot.pause()
+            assert not path_input.has_class("input-error")
+            await path_input.action_submit()
+            await pilot.pause()
+            assert len(mount_results) == 1 and mount_results[0] is not None
+            assert mount_results[0].path == safe_dir.resolve()
+
+        # 2. NewCompartmentModal stays open with inline error when initial host mount is /tmp
+        app2 = _Host()
+        comp_results: list[dict | None] = []
+        async with app2.run_test(size=(110, 34)) as pilot:
+            modal = NewCompartmentModal(["untrusted"], debounce_seconds=0.02)
+            app2.push_screen(modal, comp_results.append)
+            await pilot.pause()
+
+            modal.query_one("#new-comp-name", Input).value = "demo"
+            mount_input = modal.query_one("#new-comp-mount", Input)
+            mount_input.value = "/tmp"
+            await pilot.click("#new-comp-create-btn")
+            await pilot.pause()
+            assert comp_results == []
+            err = modal.query_one("#new-comp-error", Static)
+            assert not err.has_class("hidden")
+            assert "Blocked:" in str(err.render())
+            assert mount_input.has_class("input-error")
+
+            mount_input.value = str(safe_dir)
+            await pilot.pause()
+            assert not mount_input.has_class("input-error")
+            await pilot.click("#new-comp-create-btn")
+            await pilot.pause()
+            assert len(comp_results) == 1 and comp_results[0] is not None
+            assert comp_results[0]["bound_dirs"] == [(safe_dir.resolve(), True)]
+
+    def test_cli_compartment_create_refuses_protected_bind(self, tmp_path, capsys):
+        from bui.cli.compartments import handle_compartment_command
+
+        with pytest.raises(SystemExit) as exc:
+            handle_compartment_command(
+                ["create", "bad-comp", "--bind", "/tmp"],
+                base_dir=tmp_path / "compartments",
+            )
+        assert exc.value.code == 1
+        err = capsys.readouterr().err
+        assert "Blocked:" in err
+        assert not (tmp_path / "compartments" / "bad-comp").exists()

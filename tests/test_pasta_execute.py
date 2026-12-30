@@ -213,18 +213,21 @@ class TestValidateFilteringRequirements:
     """Tests for validate_filtering_requirements function."""
 
     @patch("bui.core.net.iptables.find_iptables")
-    def test_exits_when_iptables_missing(self, mock_find_iptables):
-        """Calls sys.exit when iptables not found."""
+    def test_raises_when_iptables_missing(self, mock_find_iptables):
+        """Raises FilteringRequirementError (never SystemExit) when iptables not found (#273)."""
+        from bui.core.net.filtering import FilteringRequirementError
+
         mock_find_iptables.return_value = (None, None, False)
         nf = NetworkFilter(mode=NetworkMode.FILTER)
 
-        with pytest.raises(SystemExit) as exc_info:
+        with pytest.raises(FilteringRequirementError, match="iptables not found"):
             validate_filtering_requirements(nf)
-        assert exc_info.value.code == 1
 
     @patch("bui.core.net.iptables.find_iptables")
-    def test_exits_when_ip6tables_missing_but_needed(self, mock_find_iptables):
-        """Exits when IPv6 filtering needed but no ip6tables."""
+    def test_raises_when_ip6tables_missing_but_needed(self, mock_find_iptables):
+        """Raises FilteringRequirementError when IPv6 filtering needed but no ip6tables (#273)."""
+        from bui.core.net.filtering import FilteringRequirementError
+
         mock_find_iptables.return_value = ("/usr/bin/iptables", None, False)
 
         # Hostname filter enables IPv6 filtering
@@ -235,9 +238,8 @@ class TestValidateFilteringRequirements:
             ),
         )
 
-        with pytest.raises(SystemExit) as exc_info:
+        with pytest.raises(FilteringRequirementError, match="ip6tables not found"):
             validate_filtering_requirements(nf)
-        assert exc_info.value.code == 1
 
     @patch("bui.core.net.iptables.find_iptables")
     def test_returns_paths_when_all_available(self, mock_find_iptables):
@@ -257,7 +259,9 @@ class TestValidateFilteringRequirements:
 
     @patch("bui.core.net.iptables.find_iptables")
     def test_requires_ip6tables_for_ipv4_only_and_empty_ip_whitelist(self, mock_find_iptables):
-        """Regression (#120 / #170): IPv4-only and empty IP whitelists fail closed when ip6tables is missing."""
+        """Regression (#120 / #170 / #273): IPv4-only and empty IP whitelists fail closed when ip6tables is missing."""
+        from bui.core.net.filtering import FilteringRequirementError
+
         mock_find_iptables.return_value = ("/usr/bin/iptables", None, False)
 
         for cidrs in (["10.0.0.0/8"], []):
@@ -265,9 +269,8 @@ class TestValidateFilteringRequirements:
                 mode=NetworkMode.FILTER,
                 ip_filter=IPFilter(mode=FilterMode.WHITELIST, cidrs=cidrs),
             )
-            with pytest.raises(SystemExit) as exc_info:
+            with pytest.raises(FilteringRequirementError, match="ip6tables not found"):
                 validate_filtering_requirements(nf)
-            assert exc_info.value.code == 1
 
     @patch("bui.core.net.iptables.find_iptables")
     def test_allows_missing_ip6tables_for_ipv4_only_blacklist_and_disables_ipv6_in_pasta(self, mock_find_iptables):
@@ -464,9 +467,8 @@ class TestExecuteWithPasta:
                 "Failed to resolve 'bad.hostname'"
             )
 
-            with pytest.raises(SystemExit) as exc_info:
+            with pytest.raises(HostnameResolutionError, match="bad.hostname"):
                 execute_with_pasta(minimal_config, None, mock_build_command)
-            assert exc_info.value.code == 1
 
 
 class TestExecuteWithAudit:
@@ -893,3 +895,84 @@ class TestCheckIptables:
         from bui.core.net.iptables import check_iptables
 
         assert check_iptables() is False
+
+
+class TestPastaSecretsHandoffWiring320:
+    """#320: Detached pasta launch wires runtime-dir token file and cleanup paths."""
+
+    def test_pasta_detached_wires_token_file_and_handoff_cleanup_paths(self, tmp_path, monkeypatch):
+        from bui.core.net.pasta_exec import execute_with_pasta
+        from bui.core.runtime_bindings import RuntimeBindings
+
+        rt_dir = tmp_path / "rt"
+        rt_dir.mkdir(mode=0o700)
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(rt_dir))
+
+        cfg = SandboxConfig(command=["/bin/true"])
+        cfg.network.share_net = True
+        cfg.network.network_mode = "filter"
+        cfg.network.bind_resolv_conf = False
+        cfg.runtime_bindings = RuntimeBindings(secrets_payload="API_KEY='xyz'\n")
+
+        captured_wrapper_text: list[str] = []
+        captured_detach_kwargs: list[dict] = []
+
+        def _fake_run_detached(full_cmd, **kwargs):
+            wrapper_path = Path(full_cmd[-1])
+            captured_wrapper_text.append(wrapper_path.read_text(encoding="utf-8"))
+            captured_detach_kwargs.append(kwargs)
+            return 0
+
+        with (
+            patch("bui.core.net.pasta_exec.validate_filtering_requirements", return_value=("/sbin/iptables", "/sbin/ip6tables", False)),
+            patch("bui.core.net.pasta_exec.pasta_supports_scoped_auto", return_value=True),
+            patch("bui.core.net.pasta_exec._run_detached", side_effect=_fake_run_detached),
+            patch("bui.core.net.utils.discover_host_and_lan_cidrs_with_status", return_value=([], [])),
+        ):
+            rc = execute_with_pasta(
+                cfg,
+                None,
+                lambda _c, _f: [
+                    "bwrap",
+                    "--unshare-user",
+                    "--cap-drop",
+                    "ALL",
+                    "--ro-bind",
+                    "__BUI_SECRETS_MEMFD__",
+                    "/run/bui-secrets.env",
+                    "--",
+                    "/bin/true",
+                ],
+                detach=True,
+                quiet=True,
+            )
+
+        assert rc == 0
+        assert captured_wrapper_text and captured_detach_kwargs
+        script = captured_wrapper_text[0]
+        assert "--recv-exec" in script
+        assert "--token-file" in script
+        assert str(rt_dir / "bui") in script
+
+        cleanup_paths = captured_detach_kwargs[0].get("cleanup_paths", ())
+        sock_cleanups = [p for p in cleanup_paths if p.endswith(".sock")]
+        tok_cleanups = [p for p in cleanup_paths if p.endswith(".tok")]
+        assert len(sock_cleanups) == 1 and str(rt_dir / "bui") in sock_cleanups[0]
+        assert len(tok_cleanups) == 1 and str(rt_dir / "bui") in tok_cleanups[0]
+
+        # Terminate the spawned handoff server and clean up temp dir from mock run
+        import shutil
+        import signal
+
+        for target in captured_detach_kwargs[0].get("terminate_pids", ()):
+            pid = int(str(target).split(":", 1)[0])
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+        for p in cleanup_paths:
+            path = Path(p)
+            if path.is_dir():
+                shutil.rmtree(path, ignore_errors=True)
+            else:
+                path.unlink(missing_ok=True)

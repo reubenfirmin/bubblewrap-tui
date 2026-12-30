@@ -39,6 +39,9 @@ from bui.core.compartments import (
 )
 from bui.core.model import BoundDirectory, OverlayConfig, SandboxConfig
 from bui.core.model.network_filter import FilterMode, NetworkMode
+from bui.core.compartments import apply_compartment_to_config, create_compartment
+from bui.core.model import SandboxConfig
+from bui.core.validators import validate_hostname
 
 
 class TestValidation:
@@ -721,3 +724,30 @@ class TestCompartmentCLI:
         assert ("--tmpfs", str(secret_dir)) in pairs
         assert ("--remount-ro", str(secret_dir)) in pairs
         assert pairs.index(("--tmpfs", str(secret_dir))) < pairs.index(("--remount-ro", str(secret_dir)))
+
+
+# ---------------------------------------------------------------------------
+# Compartment hostname RFC1123 derivation
+# ---------------------------------------------------------------------------
+
+
+class TestCompartmentHostnameDerivation:
+    """Applying a compartment derives a valid RFC-1123 hostname."""
+
+    @pytest.mark.parametrize(
+        ("comp_name", "expected_prefix"),
+        [
+            ("my_app.v2", "my-app-v2"),
+            ("foo_bar-", "foo-bar"),
+            ("a" * 64, "a" * 63),
+        ],
+    )
+    def test_apply_compartment_derives_valid_rfc1123_hostname(self, tmp_path, comp_name, expected_prefix):
+        comp = create_compartment(comp_name, policy="ai-cli", color="blue", base_dir=tmp_path)
+        cfg = SandboxConfig(command=["true"])
+        cfg.hostname.unshare_uts = True
+        cfg.hostname.custom_hostname = "sandbox"
+        apply_compartment_to_config(cfg, comp, base_dir=tmp_path)
+        derived = cfg.hostname.custom_hostname
+        assert derived == expected_prefix
+        assert validate_hostname(derived) == derived

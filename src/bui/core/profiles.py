@@ -8,25 +8,30 @@ import logging
 import os
 import re
 import stat
+import tempfile
 import types
-from dataclasses import fields, is_dataclass
+from dataclasses import dataclass, fields, is_dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Any, Union, get_args, get_origin, get_type_hints
 
 from bui.core.constants import MAX_UID_GID
 from bui.core.model import SandboxConfig, SectionBase
-from bui.core.paths import get_policies_dir
+from bui.core.model.errors import (
+    BuiError,
+    ProfileError,
+    ProfileNotFoundError,
+    ProfileValidationError,
+)
+from bui.core.paths import (
+    get_config_dir,
+    get_policies_dir,
+    get_state_dir,
+    get_xdg_config_home,
+    get_xdg_state_home,
+)
 
 log = logging.getLogger(__name__)
-
-
-class ProfileValidationError(Exception):
-    """Raised when profile validation fails."""
-
-
-class ProfileError(Exception):
-    """Raised when policy loading or saving fails."""
 
 
 class LegacyPolicyMigrationError(ProfileError):
@@ -55,6 +60,197 @@ def validate_profile_name(name: str) -> str:
             "be 1-64 chars of [a-zA-Z0-9._-], and contain no path traversal ('..')."
         )
     return cleaned
+
+
+def _path_forms(path: Path) -> tuple[Path, ...]:
+    """Return deduplicated lexical-normalized and symlink-resolved forms of ``path``."""
+    from bui.core.primitives.path_policy import canonical_posix_path
+
+    lex = canonical_posix_path(path, abspath=True)
+    res = path.resolve(strict=False)
+    if res == lex:
+        return (lex,)
+    return (lex, res)
+
+
+def check_protected_bind_path(
+    path: Path,
+    dest: Path | None = None,
+) -> str | None:
+    """Return a clear, actionable refusal reason if binding ``path`` (at ``dest``) is forbidden (#321).
+
+    Unconditionally refuses non-internal host binds exposing:
+    - Root filesystem ``/``
+    - Host ``/tmp`` (and ``tempfile.gettempdir()``) or ``/tmp/bui-*`` internal helper dirs
+      (narrow non-bui subdirectories like ``/tmp/my-project`` remain allowed)
+    - ``/run``, ``/run/user``, ``/run/user/<uid>``, ``$XDG_RUNTIME_DIR``, and any path
+      at or beneath ``$XDG_RUNTIME_DIR/bui*`` or ``$XDG_STATE_HOME/bui/runtime``
+    - ``bui``'s own state and config directories (``$XDG_STATE_HOME/bui``,
+      ``$XDG_CONFIG_HOME/bui``) and ``$XDG_STATE_HOME`` itself
+
+    Explicit ``$HOME`` and ``~/.config`` binds are not refused here (they emit
+    warnings in :func:`validate_config`).
+    """
+    from bui.core.detection import RuntimeDirError, get_runtime_dir
+    from bui.core.primitives.path_policy import canonical_posix_path, is_within_path
+
+    src_forms = _path_forms(path)
+    dest_norm = (
+        canonical_posix_path(dest, abspath=False)
+        if dest is not None
+        else src_forms[0]
+    )
+
+    # Intentional warning-only exceptions (validated as warnings in validate_config()):
+    # - $HOME itself (explicit user override)
+    # - $XDG_CONFIG_HOME itself (Quick Shortcut bind_user_config, ONLY when it does not
+    #   also enclose bui's state or runtime directories)
+    try:
+        home_forms: set[Path] = set(_path_forms(Path.home()))
+    except RuntimeError:
+        home_forms = set()
+    xdg_config_home_forms: set[Path] = set(_path_forms(get_xdg_config_home()))
+
+    # 1. Root filesystem /
+    if Path("/") in src_forms or dest_norm == Path("/"):
+        return (
+            "Blocked: binding '/' exposes the entire host filesystem, runtime sockets, "
+            "and bui state. Bind only the specific project directory you need."
+        )
+
+    # 2. Host /tmp (and $TMPDIR) as well as /tmp/bui-* internal helper directories
+    tmp_roots: list[Path] = []
+    for raw_tmp in (Path("/tmp"), Path(tempfile.gettempdir())):
+        for form in _path_forms(raw_tmp):
+            if form not in tmp_roots:
+                tmp_roots.append(form)
+
+    for p in src_forms:
+        if p in tmp_roots:
+            if p == Path("/tmp"):
+                return (
+                    "Blocked: binding host '/tmp' exposes host runtime files, X11 sockets, "
+                    "and helper data across compartments. Bind a specific subdirectory "
+                    "(e.g. /tmp/my-project) instead."
+                )
+            return (
+                f"Blocked: binding host temp directory '{path}' exposes shared runtime "
+                "and helper data across compartments. Bind a specific subdirectory instead."
+            )
+        for tmp_root in tmp_roots:
+            if p != tmp_root and is_within_path(p, tmp_root):
+                rel = p.relative_to(tmp_root)
+                if rel.parts and rel.parts[0].startswith("bui-"):
+                    return (
+                        f"Blocked: '{path}' is inside a bui internal temp directory "
+                        f"({tmp_root / rel.parts[0]}), which holds sandbox helper scripts "
+                        "and runtime files."
+                    )
+
+    # 3. Host /run, /run/user, /run/user/<uid>, $XDG_RUNTIME_DIR, $XDG_RUNTIME_DIR/bui*,
+    #    and any enclosing ancestor of $XDG_RUNTIME_DIR/bui (except explicit $HOME)
+    uid_rt = Path(f"/run/user/{os.getuid()}")
+    runtime_ancestors: set[Path] = set()
+    for anc in (Path("/run"), Path("/var/run"), Path("/run/user"), uid_rt):
+        runtime_ancestors.update(_path_forms(anc))
+
+    user_rt_bases: list[Path] = list(_path_forms(uid_rt))
+    env_rt = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if env_rt and Path(env_rt).is_absolute():
+        for form in _path_forms(Path(env_rt)):
+            runtime_ancestors.add(form)
+            if form not in user_rt_bases:
+                user_rt_bases.append(form)
+    try:
+        for form in _path_forms(Path(get_runtime_dir())):
+            runtime_ancestors.add(form)
+            if form not in user_rt_bases:
+                user_rt_bases.append(form)
+    except RuntimeDirError:
+        pass
+
+    src_hits_rt_ancestor = any(p in runtime_ancestors for p in src_forms)
+    dest_hits_rt_ancestor = dest_norm in runtime_ancestors
+    if src_hits_rt_ancestor or dest_hits_rt_ancestor:
+        if dest is not None and dest_hits_rt_ancestor and not src_hits_rt_ancestor:
+            return (
+                f"Blocked: mounting onto '{dest_norm}' would shadow or expose host "
+                "runtime sockets (D-Bus, Wayland, PipeWire, and bui control sockets)."
+            )
+        return (
+            f"Blocked: binding '{path}' exposes host runtime sockets "
+            "(D-Bus, Wayland, PipeWire, and bui control sockets)."
+        )
+
+    for p in (*src_forms, dest_norm):
+        for rt_base in user_rt_bases:
+            if p != rt_base and is_within_path(p, rt_base):
+                rel = p.relative_to(rt_base)
+                if rel.parts and (rel.parts[0] == "bui" or rel.parts[0].startswith("bui-")):
+                    return (
+                        f"Blocked: '{path}' accesses bui's private runtime directory "
+                        f"({rt_base / rel.parts[0]}), which holds compartment control, "
+                        "proxy, and secrets handoff sockets."
+                    )
+
+    for p in src_forms:
+        if p in home_forms:
+            continue
+        for rt_base in user_rt_bases:
+            if is_within_path(rt_base, p):
+                return (
+                    f"Blocked: binding '{path}' exposes host runtime directory "
+                    f"({rt_base}) and its control/proxy sockets. Bind a specific "
+                    "subdirectory instead."
+                )
+
+    # 4. bui's own state tree ($XDG_STATE_HOME/bui, including runtime fallback) and
+    #    EVERY enclosing ancestor (e.g. ~/.local, ~/.local/state, custom XDG parents)
+    #    except the intentional $HOME warning-only override
+    state_dir = get_state_dir()
+    state_forms = _path_forms(state_dir)
+    for p in src_forms:
+        for sf in state_forms:
+            if is_within_path(p, sf):
+                if is_within_path(p, sf / "runtime"):
+                    return (
+                        f"Blocked: '{path}' is inside bui's runtime fallback directory "
+                        f"({state_dir / 'runtime'}), which holds private control and "
+                        "secrets handoff sockets."
+                    )
+                return (
+                    f"Blocked: '{path}' is inside bui's state directory ({state_dir}), "
+                    "which holds compartment homes, metadata, and secrets."
+                )
+            if is_within_path(sf, p) and p not in home_forms:
+                return (
+                    f"Blocked: binding '{path}' exposes bui's state directory ({state_dir}), "
+                    "which holds compartment homes, metadata, and secrets. Bind a specific "
+                    "subdirectory instead."
+                )
+
+    # 5. bui's own config tree ($XDG_CONFIG_HOME/bui) and EVERY enclosing ancestor
+    #    (e.g. custom XDG parent dirs) except explicit $HOME and $XDG_CONFIG_HOME
+    config_dir = get_config_dir()
+    config_forms = _path_forms(config_dir)
+    for p in src_forms:
+        for cf in config_forms:
+            if is_within_path(p, cf):
+                return (
+                    f"Blocked: '{path}' is inside bui's config directory ({config_dir}), "
+                    "which holds sandbox policies."
+                )
+            if (
+                is_within_path(cf, p)
+                and p not in home_forms
+                and p not in xdg_config_home_forms
+            ):
+                return (
+                    f"Blocked: binding '{path}' exposes bui's config directory ({config_dir}), "
+                    "which holds sandbox policies. Bind a specific subdirectory instead."
+                )
+
+    return None
 
 
 def validate_config(config: SandboxConfig, profile_name: str | None = None) -> list[str]:
@@ -268,63 +464,45 @@ def validate_config(config: SandboxConfig, profile_name: str | None = None) -> l
                     f"(use normalized path {canon_bd_path!r} without leading double slashes)"
                 )
 
-    # Reject user binds targeting $XDG_RUNTIME_DIR / /run/user/<uid> / /run when mediated
-    # desktop services are active, since mounting the host runtime dir exposes raw sockets (#248).
-    mediated_desktop_active = (
-        (config.desktop.allow_dbus and not config.desktop.dbus_raw)
-        or (
-            config.desktop.allow_display
-            and (
-                config.desktop.prefer_wayland is not False
-                or config.desktop.require_wayland_security_context
-            )
-        )
-        or (config.desktop.allow_audio and not config.desktop.allow_pipewire_raw)
-    )
-    if mediated_desktop_active:
-        from bui.core.detection import RuntimeDirError, get_runtime_dir
-
-        protected_runtime_ancestors = {
-            Path("/"),
-            Path("/run"),
-            Path("/run/user"),
-            Path(f"/run/user/{os.getuid()}"),
-        }
-        env_rt = os.environ.get("XDG_RUNTIME_DIR")
-        if env_rt:
-            protected_runtime_ancestors.add(Path(env_rt).resolve(strict=False))
-        try:
-            protected_runtime_ancestors.add(Path(get_runtime_dir()).resolve(strict=False))
-        except RuntimeDirError:
-            pass
-        for i, bd in enumerate(config.bound_dirs):
-            if bd.empty_tmpfs or bd.internal_system:
-                continue
-            src_resolved = bd.path.resolve(strict=False)
-            dest_raw = str(bd.dest if bd.dest is not None else bd.path)
-            dest_norm = os.path.normpath(dest_raw)
-            if dest_norm.startswith("//"):
-                dest_norm = "/" + dest_norm.lstrip("/")
-            dest_resolved = Path(dest_norm)
-            if src_resolved in protected_runtime_ancestors or dest_resolved in protected_runtime_ancestors:
-                raise ProfileValidationError(
-                    f"{prefix}bound_dirs[{i}]: refusing bind on {bd.path} (dest {dest_resolved}) while mediated "
-                    "desktop services (D-Bus/Wayland/PipeWire) are active; this would expose "
-                    "raw host runtime sockets"
-                )
+    # Unconditionally refuse dangerous host runtime, /tmp, and bui state/config binds (#248, #321).
+    for i, bd in enumerate(config.bound_dirs):
+        if bd.empty_tmpfs or bd.internal_system:
+            continue
+        blocked_reason = check_protected_bind_path(bd.path, bd.dest)
+        if blocked_reason:
+            raise ProfileValidationError(f"{prefix}bound_dirs[{i}]: {blocked_reason}")
 
     # Warn about non-existent bound directories (don't fail - they might be created later)
     for bd in config.bound_dirs:
         if not bd.path.exists():
             warnings.append(f"Bound directory does not exist: {bd.path}")
 
-    # Warn about VFS conflicts
+    # Warn about VFS conflicts and broad personal host binds ($HOME, ~/.config)
+    try:
+        home_resolved = Path.home().resolve(strict=False)
+    except RuntimeError:
+        home_resolved = None
+    xdg_config_resolved = get_xdg_config_home().resolve(strict=False)
+
     for bd in config.bound_dirs:
-        resolved = bd.path.resolve()
-        if resolved == Path("/proc") and config.vfs.mount_proc:
+        if bd.empty_tmpfs or bd.internal_system:
+            continue
+        src_resolved = bd.path.resolve(strict=False)
+        dest_resolved = (bd.dest if bd.dest is not None else bd.path).resolve(strict=False)
+        if dest_resolved == Path("/proc") and config.vfs.mount_proc:
             warnings.append("/proc bound directory conflicts with VFS /proc option")
-        if resolved == Path("/tmp") and config.vfs.mount_tmp:
+        if dest_resolved == Path("/tmp") and config.vfs.mount_tmp:
             warnings.append("/tmp bound directory conflicts with VFS /tmp option")
+        if home_resolved is not None and src_resolved == home_resolved:
+            warnings.append(
+                f"Binding your entire host home directory ({bd.path}) exposes personal "
+                "files, credentials, and bui state/config inside the sandbox"
+            )
+        elif src_resolved == xdg_config_resolved:
+            warnings.append(
+                f"Binding host config directory ({bd.path}) exposes application settings "
+                "and bui policies inside the sandbox"
+            )
 
     return warnings
 
@@ -358,6 +536,166 @@ def resolve_legacy_policy_path(policies_dir: Path, stem: str) -> Path | None:
     if stat.S_ISLNK(file_st.st_mode) or not stat.S_ISREG(file_st.st_mode) or file_st.st_uid != my_uid:
         return None
     return candidate
+
+
+@dataclass(frozen=True)
+class ResolvedPolicy:
+    """Resolved policy lookup result (from disk, legacy ``profiles/``, or built-in starter)."""
+
+    stem: str
+    path: Path | None
+    is_bare_name: bool
+    is_builtin: bool
+    config: SandboxConfig
+    raw_data: dict[str, Any]
+    warnings: list[str]
+    repaired_notices: list[str]
+    repair_errors: list[str]
+
+
+def resolve_policy_path(
+    policy_ref: str,
+    *,
+    profiles_dir: Path | None = None,
+    initialize: bool = False,
+    validate_bare_name: bool = False,
+    materialize_builtin: bool = False,
+) -> tuple[str, Path | None, bool, Path]:
+    """Locate a policy file path without loading it.
+
+    Handles bare names vs explicit paths, optional starter initialization,
+    sibling legacy ``profiles/`` fallback, and optional built-in materialization.
+
+    Returns:
+        ``(stem, existing_path_or_none, is_bare_name, expected_path)``
+    """
+    from bui.core.default_profiles import (
+        ensure_profiles_initialized,
+        materialize_builtin_profile,
+    )
+
+    target_dir = profiles_dir if profiles_dir is not None else BUI_PROFILES_DIR
+    is_bare = "/" not in policy_ref and "\\" not in policy_ref
+    if is_bare:
+        if validate_bare_name:
+            stem = validate_profile_name(policy_ref)
+        else:
+            stem = policy_ref[:-5] if policy_ref.endswith(".json") else policy_ref
+        if initialize:
+            ensure_profiles_initialized(target_dir)
+        expected = target_dir / f"{stem}.json"
+    else:
+        expected = Path(policy_ref).expanduser().resolve()
+        stem = expected.stem
+
+    path: Path | None = expected if expected.exists() else None
+    if path is None and is_bare:
+        legacy = resolve_legacy_policy_path(target_dir, stem)
+        if legacy is not None:
+            path = legacy
+
+    if path is None and is_bare and materialize_builtin:
+        materialized = materialize_builtin_profile(stem, target_dir)
+        if materialized is not None and materialized.exists():
+            path = materialized
+
+    return stem, path, is_bare, expected
+
+
+def resolve_policy(
+    policy_ref: str,
+    *,
+    command: list[str] | None = None,
+    profiles_dir: Path | None = None,
+    initialize: bool = True,
+    validate_bare_name: bool = False,
+    repair_permissions: bool = False,
+    materialize_builtin: bool = False,
+    validate: bool = True,
+) -> ResolvedPolicy:
+    """Single canonical policy resolver across CLI, launcher, TUI, and Manager (#275).
+
+    Resolves bare names (with starter seeding, sibling legacy ``profiles/``
+    fallback, and non-deleted built-in starter fallback) as well as explicit
+    filesystem paths, optionally repairing managed file permissions before
+    loading and validating the resulting ``SandboxConfig``.
+    """
+    from bui.core.default_profiles import get_builtin_profile_data
+
+    target_dir = profiles_dir if profiles_dir is not None else BUI_PROFILES_DIR
+    effective_cmd = list(command) if command is not None else ["/bin/bash"]
+
+    stem, existing_path, is_bare, expected_path = resolve_policy_path(
+        policy_ref,
+        profiles_dir=target_dir,
+        initialize=initialize,
+        validate_bare_name=validate_bare_name,
+        materialize_builtin=materialize_builtin,
+    )
+
+    if existing_path is None:
+        if is_bare and not (target_dir / ".defaults" / f"{stem}.json").exists():
+            builtin_data = get_builtin_profile_data(stem)
+            if builtin_data is not None:
+                config = deserialize(SandboxConfig, builtin_data, command=effective_cmd)
+                warnings = (
+                    validate_config(config, profile_name=stem) if validate else []
+                )
+                return ResolvedPolicy(
+                    stem=stem,
+                    path=None,
+                    is_bare_name=True,
+                    is_builtin=True,
+                    config=config,
+                    raw_data=builtin_data,
+                    warnings=warnings,
+                    repaired_notices=[],
+                    repair_errors=[],
+                )
+        raise ProfileNotFoundError(
+            f"Policy not found: {expected_path}",
+            path=expected_path,
+        )
+
+    repaired_notices: list[str] = []
+    repair_errors: list[str] = []
+    if repair_permissions and is_bare and os.path.lexists(existing_path):
+        managed_dir_for_repair = existing_path.parent
+        if managed_dir_for_repair == target_dir or (
+            target_dir.name == "policies"
+            and managed_dir_for_repair == target_dir.parent / "profiles"
+        ):
+            repaired_notices, repair_errors = repair_managed_profile_permissions(
+                existing_path,
+                managed_profiles_dir=managed_dir_for_repair,
+            )
+
+    try:
+        raw_data = json.loads(existing_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as e:
+        raise ProfileError(f"Corrupted policy {existing_path}: {e}") from e
+    except OSError as e:
+        raise ProfileError(f"Failed to read policy {existing_path}: {e}") from e
+
+    # Deserialize and validate strictly from the single JSON read above so a concurrent
+    # save can never leave raw_data and config describing different versions (#275).
+    profile = Profile(existing_path)
+    config, warnings = profile.load_from_data(raw_data, effective_cmd, validate=validate)
+
+    if repair_errors:
+        warnings = [w for w in warnings if "overly permissive mode" not in w]
+
+    return ResolvedPolicy(
+        stem=stem,
+        path=existing_path,
+        is_bare_name=is_bare,
+        is_builtin=False,
+        config=config,
+        raw_data=raw_data if isinstance(raw_data, dict) else {},
+        warnings=warnings,
+        repaired_notices=repaired_notices,
+        repair_errors=repair_errors,
+    )
 
 # Fields excluded from profile JSON (system_paths is UI-only, derived from bound_dirs)
 EXCLUDE_FIELDS = {"command", "system_paths", "runtime_bindings"}
@@ -679,23 +1017,17 @@ class Profile:
         except (OSError, PermissionError) as e:
             raise ProfileError(f"Failed to save policy to {self.path}: {e}") from e
 
-    def load(self, command: list[str]) -> tuple[SandboxConfig, list[str]]:
-        """Load profile and create config with given command.
-
-        Returns:
-            Tuple of (config, warnings) where warnings is a list of non-critical issues.
-
-        Raises:
-            ProfileError: For file read or JSON parse failures.
-            ProfileValidationError: For critical validation failures.
-        """
-        try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError as e:
-            raise ProfileError(f"Corrupted policy {self.path}: {e}") from e
-        except OSError as e:
-            raise ProfileError(f"Failed to read policy {self.path}: {e}") from e
+    def load_from_data(
+        self,
+        data: Any,
+        command: list[str],
+        *,
+        validate: bool = True,
+    ) -> tuple[SandboxConfig, list[str]]:
+        """Deserialize and optionally validate an already-read JSON payload (#275)."""
         config = deserialize(SandboxConfig, data, command=command)
+        if not validate:
+            return config, []
         warnings = validate_config(config, profile_name=self.name)
         try:
             mode = stat.S_IMODE(os.stat(self.path).st_mode)
@@ -711,6 +1043,24 @@ class Profile:
 
         warnings.extend(detect_legacy_starter_security_regressions(self.path, config))
         return config, warnings
+
+    def load(self, command: list[str]) -> tuple[SandboxConfig, list[str]]:
+        """Load profile and create config with given command from a single read.
+
+        Returns:
+            Tuple of (config, warnings) where warnings is a list of non-critical issues.
+
+        Raises:
+            ProfileError: For file read or JSON parse failures.
+            ProfileValidationError: For critical validation failures.
+        """
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as e:
+            raise ProfileError(f"Corrupted policy {self.path}: {e}") from e
+        except OSError as e:
+            raise ProfileError(f"Failed to read policy {self.path}: {e}") from e
+        return self.load_from_data(data, command, validate=True)
 
     def delete(self) -> None:
         """Delete the profile file."""

@@ -88,6 +88,7 @@ class CompartmentRowData:
 
     compartment: Compartment
     snapshots: list[InstanceSnapshot] = field(default_factory=list)
+    live_state: str = "confirmed"  # "pending" | "confirmed" | "error"
     net_cut: bool = False
     net_cut_count: int = 0
     net_partial_count: int = 0
@@ -107,6 +108,10 @@ class CompartmentRowData:
 
     @property
     def status(self) -> str:
+        if self.live_state == "pending":
+            return "pending"
+        if self.live_state == "error":
+            return "unknown"
         if not self.snapshots:
             return "stopped"
         if all(s.status == "paused" for s in self.snapshots):
@@ -183,6 +188,10 @@ def status_badge(status: str) -> Text:
         return Text("● Running", style="bold #22C55E")
     if status == "paused":
         return Text("⏸ Paused", style="bold #EAB308")
+    if status == "pending":
+        return Text("… Pending", style="dim")
+    if status == "unknown":
+        return Text("⚠ Unknown", style="bold #F59E0B")
     return Text("○ Stopped", style="dim")
 
 
@@ -229,7 +238,7 @@ def spawn_compartment_launcher(
     Returns ``(ok, status_message)``.
     """
     launcher = shutil.which("bui-launch")
-    base_cmd = [launcher] if launcher else [sys.executable, "-I", "-m", "bui.core.launch"]
+    base_cmd = [launcher] if launcher else [sys.executable, "-I", "-m", "bui.cli.launch_cli"]
     full_cmd = [*base_cmd, compartment]
     if detach:
         full_cmd.append("--detach")

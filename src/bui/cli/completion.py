@@ -10,74 +10,31 @@ import argparse
 import sys
 from pathlib import Path
 
-from bui.core.compartments import list_compartments
-from bui.core.default_profiles import list_available_profile_names
-from bui.core.runtime import list_running_instances
-
-TOP_LEVEL_SUBCOMMANDS: tuple[str, ...] = (
-    "shell",
-    "policy",
-    "compartment",
-    "secret",
-    "desktop",
-    "shim",
-    "ps",
-    "top",
-    "pause",
-    "resume",
-    "kill",
-    "logs",
-    "media",
-    "net",
-    "completion",
-)
-
-SUBCOMMAND_ACTIONS: dict[str, tuple[str, ...]] = {
-    "policy": ("edit", "list", "show", "delete"),
-    "compartment": ("create", "list", "show", "clone", "reset", "destroy"),
-    "secret": ("set", "list", "remove", "status", "migrate"),
-    "desktop": ("list-host", "add", "list", "remove"),
-    "shim": ("add", "list", "remove"),
-    "media": ("status", "setup", "set"),
-    "net": ("status", "cut", "restore", "allow-host", "block-host", "log", "ports", "expose", "unexpose"),
-    "completion": ("bash", "zsh", "fish"),
-}
-
-SHELL_FLAGS: tuple[str, ...] = (
-    "--no-pty",
-    "--bind-cwd",
-    "--no-bind-cwd",
-    "--bind",
-    "--bind-rw",
-    "--bind-env",
-    "--no-secrets",
-    "--secret",
-    "--policy",
-)
-
-LAUNCH_FLAGS: tuple[str, ...] = (
-    "--compartment",
-    "--policy",
-    "--bind",
-    "--bind-rw",
-    "--bind-cwd",
-    "--no-bind-cwd",
-    "--bind-env",
-    "--no-secrets",
-    "--secret",
-    "--detach",
-    "--no-pty",
-    "--quiet",
+from bui.cli.registry import (
+    BUI_TOP_LEVEL_FLAGS,
+    BUI_VALUE_FLAGS,
+    CLEAN_FLAGS,
+    LAUNCH_FLAGS,
+    LAUNCH_VALUE_FLAGS,
+    SETUP_ACCEPT_FLAGS,
+    SHELL_FLAGS,
+    SUBCOMMAND_ACTIONS,
+    TOP_LEVEL_SUBCOMMANDS,
+    UNINSTALL_FLAGS,
 )
 
 
 def _compartment_names(base_dir: Path | None = None) -> list[str]:
-    return [c.name for c in list_compartments(base_dir=base_dir)]
+    from bui.core.compartments.storage import list_compartments
+
+    return [c.name for c in list_compartments(base_dir=base_dir, migrate=False)]
 
 
 def _running_targets(running_dir: Path | None = None) -> list[str]:
+    from bui.core.runtime.registry import list_running_instances
+
     targets: list[str] = []
-    for inst in list_running_instances(prune_stale=True, running_dir=running_dir):
+    for inst in list_running_instances(prune_stale=False, running_dir=running_dir):
         if inst.compartment and inst.compartment not in targets:
             targets.append(inst.compartment)
         if inst.instance_id not in targets:
@@ -86,7 +43,9 @@ def _running_targets(running_dir: Path | None = None) -> list[str]:
 
 
 def _profile_names(profiles_dir: Path | None = None) -> list[str]:
-    return list_available_profile_names(profiles_dir)
+    from bui.core.default_profiles import list_available_profile_names
+
+    return list_available_profile_names(profiles_dir, initialize=False)
 
 
 def complete_words(
@@ -122,31 +81,59 @@ def complete_words(
     if prog == "bui-launch":
         if cur.startswith("-"):
             return _filter(LAUNCH_FLAGS)
-        positionals = [w for w in before if not w.startswith("-")]
+        positionals: list[str] = []
+        i = 0
+        while i < len(before):
+            tok = before[i]
+            if tok in LAUNCH_VALUE_FLAGS:
+                i += 2
+                continue
+            if tok.startswith("-"):
+                i += 1
+                continue
+            positionals.append(tok)
+            i += 1
         if not positionals:
             return _filter(_compartment_names(base_dir))
         return []
 
-    # `bui ...`
-    if cword <= 1:
-        if cur.startswith("-"):
-            return _filter(
-                (
-                    "--compartment",
-                    "--policy",
-                    "--bind-cwd",
-                    "--no-bind-cwd",
-                    "--detach",
-                    "--refresh",
-                    "--list-policies",
-                    "--clean",
-                    "--version",
-                    "--help",
-                )
-            )
-        return _filter(TOP_LEVEL_SUBCOMMANDS)
+    # `bui ...`: skip leading switches and value-taking options (before `--`) so
+    # top-level option completion works after earlier options (e.g. `bui --quiet --bind`,
+    # `bui --policy browser --bind`) (#270).
+    sub_idx: int | None = None
+    i = 0
+    while i < len(before):
+        tok = before[i]
+        if tok in BUI_VALUE_FLAGS:
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        sub_idx = i + 1
+        break
 
-    sub = words[1]
+    if sub_idx is None:
+        if cur.startswith("-"):
+            if "--clean" in before:
+                return _filter(CLEAN_FLAGS)
+            if "--uninstall" in before:
+                return _filter(UNINSTALL_FLAGS)
+            if any(
+                tok in LAUNCH_VALUE_FLAGS
+                or tok in LAUNCH_FLAGS
+                or tok == "--refresh"
+                or tok.startswith(("--policy=", "--profile=", "--compartment=", "--refresh="))
+                for tok in before
+            ):
+                return _filter(tuple(f for f in LAUNCH_FLAGS) + ("--yes", "--help"))
+            return _filter(BUI_TOP_LEVEL_FLAGS)
+        if not before or all(tok in SETUP_ACCEPT_FLAGS for tok in before):
+            return _filter(TOP_LEVEL_SUBCOMMANDS)
+        return []
+
+    sub = words[sub_idx]
+    sub_pos = cword - sub_idx  # 1 == first arg after subcommand
 
     if sub == "shell":
         if cur.startswith("-"):
@@ -164,69 +151,73 @@ def complete_words(
         return _filter(_compartment_names(base_dir))
 
     if sub == "media":
-        if cword == 2:
+        if sub_pos == 1:
             return _filter(SUBCOMMAND_ACTIONS["media"])
-        action = words[2] if len(words) > 2 else ""
+        action = words[sub_idx + 1] if len(words) > sub_idx + 1 else ""
         if action == "set":
-            if cword == 3:
+            if sub_pos == 2:
                 return _filter(["global", *_compartment_names(base_dir)])
-            if cword == 4:
+            if sub_pos == 3:
                 return _filter(("speaker", "camera", "mic"))
-            if cword == 5:
+            if sub_pos == 4:
                 return _filter(("on", "off"))
         return []
 
     if sub == "net":
-        if cword == 2:
+        if sub_pos == 1:
             return _filter(SUBCOMMAND_ACTIONS["net"])
-        if cword == 3:
+        if sub_pos == 2:
             return _filter(_running_targets(running_dir))
         return []
 
     if sub in ("policy", "profile"):
-        if cword == 2:
+        if sub_pos == 1:
             # Offer both actions (edit/list/show/delete) and policy names (shorthand `bui policy <name>`)
             candidates = list(dict.fromkeys([*SUBCOMMAND_ACTIONS["policy"], *_profile_names(profiles_dir)]))
             return _filter(candidates)
-        action = words[2] if len(words) > 2 else ""
-        if action in ("edit", "show", "delete", "rm") and cword == 3:
+        action = words[sub_idx + 1] if len(words) > sub_idx + 1 else ""
+        if action in ("edit", "show", "delete", "rm") and sub_pos == 2:
             return _filter(_profile_names(profiles_dir))
         return []
 
     if sub == "compartment":
-        if cword == 2:
+        if sub_pos == 1:
             return _filter(SUBCOMMAND_ACTIONS["compartment"])
-        action = words[2] if len(words) > 2 else ""
-        if action in ("show", "clone", "reset", "destroy") and cword == 3:
+        action = words[sub_idx + 1] if len(words) > sub_idx + 1 else ""
+        if action in ("show", "clone", "reset", "destroy") and sub_pos == 2:
             return _filter(_compartment_names(base_dir))
         return []
 
     if sub == "secret":
-        if cword == 2:
+        if sub_pos == 1:
             return _filter(SUBCOMMAND_ACTIONS["secret"])
-        action = words[2] if len(words) > 2 else ""
-        if action in ("set", "list", "remove", "rm", "unset", "status", "migrate") and cword == 3:
+        action = words[sub_idx + 1] if len(words) > sub_idx + 1 else ""
+        if action in ("set", "list", "remove", "rm", "unset", "status", "migrate") and sub_pos == 2:
             return _filter(_compartment_names(base_dir))
-        if action == "migrate" and cword == 4:
+        if action == "migrate" and sub_pos == 3:
             return _filter(("keyring", "plaintext"))
-        if action in ("remove", "rm", "unset") and cword == 4:
+        if action in ("remove", "rm", "unset") and sub_pos == 3:
             from bui.core.compartments import CompartmentError, list_compartment_secret_keys
 
             try:
-                return _filter(list_compartment_secret_keys(words[3], base_dir=base_dir))
+                return _filter(
+                    list_compartment_secret_keys(
+                        words[sub_idx + 2], base_dir=base_dir, read_only=True
+                    )
+                )
             except (CompartmentError, OSError):
                 return []
         return []
 
     if sub in ("desktop", "shim"):
-        if cword == 2:
+        if sub_pos == 1:
             return _filter(SUBCOMMAND_ACTIONS[sub])
-        action = words[2] if len(words) > 2 else ""
-        if action in ("add", "list") and cword == 3:
+        action = words[sub_idx + 1] if len(words) > sub_idx + 1 else ""
+        if action in ("add", "list") and sub_pos == 2:
             return _filter(_compartment_names(base_dir))
         return []
 
-    if sub == "completion" and cword == 2:
+    if sub == "completion" and sub_pos == 1:
         return _filter(SUBCOMMAND_ACTIONS["completion"])
 
     return []

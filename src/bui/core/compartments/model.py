@@ -38,7 +38,10 @@ _VALID_FILTER_MODES = {"off", "whitelist", "blacklist"}
 VALID_SECRETS_BACKENDS = frozenset({"plaintext", "keyring"})
 
 
-class CompartmentError(Exception):
+from bui.core.model.errors import BuiError
+
+
+class CompartmentError(BuiError):
     """Base error for compartment operations."""
 
 

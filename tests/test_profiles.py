@@ -20,64 +20,16 @@ from bui.core.profiles import (
 )
 
 
-def make_config(
-    command=None,
-    filesystem=None,
-    network=None,
-    user=None,
-    namespace=None,
-    process=None,
-    environment=None,
-    desktop=None,
-    bound_dirs=None,
-    overlays=None,
-    drop_caps=None,
-):
-    """Helper to create SandboxConfig with the new group-based architecture."""
-    config = SandboxConfig(
-        command=command or ["bash"],
-        bound_dirs=bound_dirs or [],
-        overlays=overlays or [],
-        drop_caps=drop_caps or set(),
-    )
-
-    # Apply VFS / system_paths settings
-    if filesystem:
-        for key, value in filesystem.items():
-            target = config.vfs if key in ("dev_mode", "mount_proc", "mount_tmp", "mount_shm", "tmpfs_size") else config.system_paths
-            setattr(target, key, value)
-
-    # Apply network settings
-    if network:
-        for key, value in network.items():
-            setattr(config.network, key, value)
-
-    # Apply user settings (unshare_user, uid, gid, username)
-    if user:
-        for key, value in user.items():
-            setattr(config.user, key, value)
-
-    # Apply namespace settings (pid, ipc, uts, cgroup)
-    if namespace:
-        for key, value in namespace.items():
-            setattr(config.namespace, key, value)
-
-    # Apply process settings
-    if process:
-        for key, value in process.items():
-            setattr(config.process, key, value)
-
-    # Apply environment settings
-    if environment:
-        for key, value in environment.items():
-            setattr(config.environment, key, value)
-
-    # Apply desktop settings
-    if desktop:
-        for key, value in desktop.items():
-            setattr(config.desktop, key, value)
-
-    return config
+from helpers.config import make_config
+import os
+import stat
+from unittest.mock import patch
+from bui.core.compartments.lifecycle import destroy_compartment
+from bui.core.compartments.secrets import get_secrets_path, set_compartment_secret, write_scoped_secrets_file
+from bui.core.compartments.storage import clone_compartment, create_compartment, reset_compartment
+from bui.core.default_profiles import ensure_profiles_initialized
+from bui.core.model import SandboxConfig
+from bui.core.profiles import Profile
 
 
 class TestSerialize:
@@ -616,3 +568,685 @@ class TestProfileSecurityValidation:
             cfg_dns.network.dns_server = bad_dns
             with pytest.raises(ProfileValidationError, match="not allowed"):
                 validate_config(cfg_dns)
+
+
+class TestSingleReadPolicyResolution:
+    """Regression tests for single-read resolve_policy and ProfileManager reuse (#275)."""
+
+    def test_resolve_policy_reads_file_once_under_concurrent_save(self, tmp_path, monkeypatch):
+        """resolve_policy reads a policy JSON file once so concurrent saves cannot split raw/config views."""
+        from bui.core.profiles import Profile, resolve_policy
+
+        policy_dir = tmp_path / "policies"
+        policy_dir.mkdir(mode=0o700)
+
+        cfg_v1 = SandboxConfig(command=["bash"])
+        cfg_v1.hostname.custom_hostname = "v1-host"
+        profile_path = policy_dir / "race.json"
+        Profile(profile_path).save(cfg_v1)
+
+        cfg_v2 = SandboxConfig(command=["bash"])
+        cfg_v2.hostname.custom_hostname = "v2-host"
+
+        real_read_text = Path.read_text
+        read_count = 0
+
+        def _counting_read_text(self, *args, **kwargs):
+            nonlocal read_count
+            if self.resolve() == profile_path.resolve():
+                read_count += 1
+                data = real_read_text(self, *args, **kwargs)
+                # Mutate file on disk immediately after the first read; a second read would see v2-host.
+                Profile(profile_path).save(cfg_v2)
+                return data
+            return real_read_text(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", _counting_read_text)
+
+        resolved = resolve_policy("race", command=["bash"], profiles_dir=policy_dir, initialize=False)
+        assert read_count == 1
+        assert resolved.config.hostname.custom_hostname == "v1-host"
+        assert resolved.raw_data["_hostname_group"]["_values"]["custom_hostname"] == "v1-host"
+
+    def test_profile_manager_load_profile_uses_canonical_resolver(self, tmp_path):
+        """ProfileManager.load_profile delegates bare-name and path lookup to resolve_policy."""
+        from bui.core.profiles import Profile
+        from bui.tui.profile_manager import ProfileManager
+
+        policy_dir = tmp_path / "policies"
+        policy_dir.mkdir(mode=0o700)
+
+        cfg = SandboxConfig(command=["bash"])
+        cfg.hostname.custom_hostname = "picker-host"
+        Profile(policy_dir / "picker.json").save(cfg)
+
+        state = {"config": SandboxConfig(command=["bash"]), "loaded": 0, "statuses": []}
+        pm = ProfileManager(
+            app=None,  # type: ignore[arg-type]
+            get_config=lambda: state["config"],
+            set_config=lambda c: state.__setitem__("config", c),
+            on_status=lambda msg: state["statuses"].append(msg),
+            on_config_loaded=lambda: state.__setitem__("loaded", state["loaded"] + 1),
+            profiles_dir=policy_dir,
+        )
+        pm.load_profile("picker")
+        assert state["loaded"] == 1
+        assert state["config"].hostname.custom_hostname == "picker-host"
+        assert any("Loaded policy: picker" in s for s in state["statuses"])
+
+        pm.load_profile("does-not-exist")
+        assert state["loaded"] == 1
+        assert any("Error loading policy:" in s for s in state["statuses"])
+
+
+# ---------------------------------------------------------------------------
+# #222: Private profile saves, retention, and legacy migration regressions
+# ---------------------------------------------------------------------------
+
+
+class TestPrivateProfileSavesAndRetention:
+    """#222: Profile writes are atomic 0600 in 0700 dirs; retention boundaries hold."""
+
+    @pytest.mark.parametrize("umask_val", [0o022, 0o077])
+    def test_profile_save_modes_and_interrupted_write_preservation(self, tmp_path, umask_val):
+        pdir = tmp_path / f"profiles-{oct(umask_val)}"
+        profile_path = pdir / "work.json"
+        cfg = SandboxConfig(command=["bash"])
+        cfg.environment.custom_env_vars["MY_CUSTOM_ENV"] = "env-val-123"
+
+        old_umask = os.umask(umask_val)
+        try:
+            Profile(profile_path).save(cfg)
+            assert stat.S_IMODE(pdir.stat().st_mode) == 0o700
+            assert stat.S_IMODE(profile_path.stat().st_mode) == 0o600
+            before = profile_path.read_text(encoding="utf-8")
+
+            # Interrupted write leaves prior profile intact
+            cfg2 = SandboxConfig(command=["bash"])
+            cfg2.environment.custom_env_vars["MY_CUSTOM_ENV"] = "new-val"
+            with (
+                patch("bui.core.fileutils.os.replace", side_effect=OSError("interrupted")),
+                pytest.raises(Exception),
+            ):
+                Profile(profile_path).save(cfg2)
+            assert profile_path.read_text(encoding="utf-8") == before
+            assert stat.S_IMODE(profile_path.stat().st_mode) == 0o600
+        finally:
+            os.umask(old_umask)
+
+    def test_profile_load_warns_on_permissive_file(self, tmp_path):
+        profile_path = tmp_path / "custom.json"
+        Profile(profile_path).save(SandboxConfig(command=["bash"]))
+        _, ok_warnings = Profile(profile_path).load(["bash"])
+        assert not any("permissive mode" in w for w in ok_warnings)
+
+        os.chmod(profile_path, 0o644)
+        _, perm_warnings = Profile(profile_path).load(["bash"])
+        assert any("permissive mode" in w and "0o644" in w for w in perm_warnings)
+
+    def test_shell_launch_repairs_managed_profile_permissions_with_notice_box(self, tmp_path, monkeypatch, capsys):
+        """Regression (#222): shell launch repairs 0755/0644 -> 0700/0600, emits banner, second run quiet, failed repair actionable."""
+        from bui.core import launch
+
+        profiles_dir = tmp_path / "profiles"
+        ensure_profiles_initialized(profiles_dir)
+        ai_cli_path = profiles_dir / "ai-cli.json"
+        data = json.loads(ai_cli_path.read_text(encoding="utf-8"))
+        secret_env_val = "ULTRA_SECRET_ENV_VALUE_999"
+        data.setdefault("_environment_group", {}).setdefault("_values", {})["custom_env_vars"] = {
+            "MY_ENV": secret_env_val
+        }
+        ai_cli_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        os.chmod(profiles_dir, 0o755)
+        os.chmod(ai_cli_path, 0o644)
+        before_bytes = ai_cli_path.read_bytes()
+
+        monkeypatch.setattr(launch, "BUI_PROFILES_DIR", profiles_dir)
+
+        # First launch auto-repairs dir -> 0700 and file -> 0600 with titled notice box
+        launch.load_profile("ai-cli", ["/bin/true"])
+        err1 = capsys.readouterr().err
+        assert stat.S_IMODE(profiles_dir.stat().st_mode) == 0o700
+        assert stat.S_IMODE(ai_cli_path.stat().st_mode) == 0o600
+        assert ai_cli_path.read_bytes() == before_bytes
+        assert "Policy permissions repaired" in err1
+        assert "╭─" in err1
+        assert secret_env_val not in err1
+
+        # Second launch is completely quiet
+        launch.load_profile("ai-cli", ["/bin/true"])
+        assert capsys.readouterr().err == ""
+
+        # Failed repair (fchmod denied) emits actionable titled banner
+        os.chmod(ai_cli_path, 0o644)
+        with patch("bui.core.profiles.os.fchmod", side_effect=PermissionError("operation not permitted")):
+            launch.load_profile("ai-cli", ["/bin/true"])
+        err3 = capsys.readouterr().err
+        assert "Policy permission repair failed" in err3
+        assert "chmod 600" in err3
+        assert secret_env_val not in err3
+        assert stat.S_IMODE(ai_cli_path.stat().st_mode) == 0o644
+
+        # Symlinked profile refused without touching target
+        target = tmp_path / "external.json"
+        target.write_bytes(before_bytes)
+        os.chmod(target, 0o644)
+        ai_cli_path.unlink()
+        ai_cli_path.symlink_to(target)
+        launch.load_profile("ai-cli", ["/bin/true"])
+        err4 = capsys.readouterr().err
+        assert "symlink" in err4.lower()
+        assert "Policy permission repair failed" in err4
+        assert stat.S_IMODE(target.stat().st_mode) == 0o644
+
+    def test_linked_profiles_dir_never_chmods_target_file_or_prints_success(self, tmp_path, monkeypatch, capsys):
+        """Regression (#222): symlinked profiles dir stops before file repair and never chmods outside it."""
+        from bui.core import launch
+        from bui.core.profiles import repair_managed_profile_permissions
+
+        real_dir = tmp_path / "external-profiles"
+        real_dir.mkdir(mode=0o755)
+        real_profile = real_dir / "ai-cli.json"
+        real_profile.write_text(json.dumps({
+            "_environment_group": {"_values": {"custom_env_vars": {"K": "SENSITIVE_VAL_XYZ"}}},
+        }), encoding="utf-8")
+        os.chmod(real_dir, 0o755)
+        os.chmod(real_profile, 0o644)
+
+        linked_dir = tmp_path / "profiles"
+        linked_dir.symlink_to(real_dir)
+        linked_profile = linked_dir / "ai-cli.json"
+
+        repaired, errors = repair_managed_profile_permissions(
+            linked_profile,
+            managed_profiles_dir=linked_dir,
+        )
+        assert repaired == []
+        assert any("symlink" in e.lower() for e in errors)
+        assert stat.S_IMODE(real_dir.stat().st_mode) == 0o755
+        assert stat.S_IMODE(real_profile.stat().st_mode) == 0o644
+
+        monkeypatch.setattr(launch, "BUI_PROFILES_DIR", linked_dir)
+        launch.load_profile("ai-cli", ["/bin/true"])
+        err = capsys.readouterr().err
+        assert "Policy permission repair failed" in err
+        assert "Policy permissions repaired" not in err
+        assert "SENSITIVE_VAL_XYZ" not in err
+        assert stat.S_IMODE(real_dir.stat().st_mode) == 0o755
+        assert stat.S_IMODE(real_profile.stat().st_mode) == 0o644
+
+    def test_resource_limit_warning_without_systemd_uses_notice_box(self, monkeypatch, capsys):
+        """Regression (#222): systemd-unavailable resource limit warning uses titled notice box."""
+        from bui.core import command_execution
+
+        cfg = SandboxConfig(command=["/bin/true"])
+        cfg.process.memory_max = "256M"
+        cfg.namespace.enable_seccomp = False
+        cfg.namespace.seccomp_strict = False
+        cfg.network.share_net = False
+
+        monkeypatch.setattr("bui.core.runtime.has_systemd_user_session", lambda: False)
+        monkeypatch.setattr(command_execution, "_execute_direct", lambda *a, **k: 0)
+        rc = command_execution.execute_sandbox(
+            cfg,
+            None,
+            lambda c, _f: ["bwrap", "--", "/bin/true"],
+            None,
+            [],
+            use_pty=False,
+            quiet=False,
+        )
+        assert rc == 0
+        err = capsys.readouterr().err
+        assert "Resource limits not enforced" in err
+        assert "╭─" in err
+        assert "MemoryMax=256M" in err
+
+    def test_short_write_loops_and_preserves_prior_profile_on_partial_failure(self, tmp_path):
+        from bui.core.fileutils import write_file_atomic
+
+        profile_path = tmp_path / "work.json"
+        cfg = SandboxConfig(command=["bash"])
+        cfg.environment.custom_env_vars["BIG"] = "x" * 2048
+        Profile(profile_path).save(cfg)
+        orig_bytes = profile_path.read_bytes()
+        assert len(orig_bytes) > 2000
+
+        real_write = os.write
+        calls = 0
+
+        def _partial_then_fail(fd, buf):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return real_write(fd, bytes(buf[:8]))
+            raise OSError("simulated disk full after short write")
+
+        cfg2 = SandboxConfig(command=["bash"])
+        cfg2.environment.custom_env_vars["BIG"] = "y" * 2048
+        with (
+            patch("bui.core.fileutils.os.write", side_effect=_partial_then_fail),
+            pytest.raises(Exception),
+        ):
+            Profile(profile_path).save(cfg2)
+        assert profile_path.read_bytes() == orig_bytes
+
+        # Multi-chunk short write completes cleanly without truncation
+        chunked_path = tmp_path / "chunked.txt"
+        payload = "hello world " * 20
+
+        def _chunk_write(fd, buf):
+            return real_write(fd, bytes(buf[:7]))
+
+        with patch("bui.core.fileutils.os.write", side_effect=_chunk_write):
+            write_file_atomic(chunked_path, payload, 0o600)
+        assert chunked_path.read_text(encoding="utf-8") == payload
+
+    def test_retention_boundaries_across_clone_reset_and_destroy(self, tmp_path):
+        from bui.core.compartments.model import get_compartment_log_path
+        from bui.core.process_runner import _open_bounded_log
+        from bui.core.runtime.detach_holder import append_bounded_log
+        from bui.core.runtime.registry import RunningInstance, register_running_instance
+
+        comp_root = tmp_path / "compartments"
+        run_dir = tmp_path / "run"
+        profile_path = tmp_path / "profiles" / "shared-pol.json"
+        profile_env_marker = "PROFILE_ENV_MARKER_111"
+        secret_marker = "SECRET_MARKER_9a8b7c"
+        env_marker = "ENV_MARKER_1d2e3f"
+        arg_marker = "ARG_MARKER_4g5h6i"
+        out_marker = "OUT_MARKER_7j8k9l"
+
+        pcfg = SandboxConfig(command=["true"])
+        pcfg.environment.custom_env_vars["SHARED_PROF_ENV"] = profile_env_marker
+        Profile(profile_path).save(pcfg)
+
+        comp = create_compartment("ret-src", policy="shared-pol", base_dir=comp_root)
+        comp.env_vars["APP_ENV"] = env_marker
+        from bui.core.compartments.storage import save_compartment
+
+        save_compartment(comp, base_dir=comp_root)
+        set_compartment_secret("ret-src", "API_TOKEN", secret_marker, base_dir=comp_root)
+        home_file = comp.get_home_dir(comp_root) / "note.txt"
+        home_file.write_text("home-data", encoding="utf-8")
+
+        # Exercise real launch header, registry entry, and launch.log output destinations
+        log_path = get_compartment_log_path("ret-src", base_dir=comp_root)
+        opened = _open_bounded_log(
+            log_path,
+            header="launch ret-src",
+            details=[f"[bui] exec: echo {arg_marker}"],
+        )
+        assert opened is not None
+        os.close(opened[0])
+        append_bounded_log(log_path, f"{out_marker}\n")
+
+        reg_dir = tmp_path / "reg"
+        inst = RunningInstance(
+            instance_id="ret-inst-1",
+            compartment="ret-src",
+            command=["echo", arg_marker],
+            root_pid=os.getpid(),
+        )
+        reg_path = register_running_instance(inst, running_dir=reg_dir)
+        assert arg_marker in log_path.read_text(encoding="utf-8")
+        assert out_marker in log_path.read_text(encoding="utf-8")
+        assert arg_marker in reg_path.read_text(encoding="utf-8")
+
+        # Secret file is private 0600 and scoped copy lives under private dir
+        sec_path = get_secrets_path("ret-src", base_dir=comp_root)
+        assert stat.S_IMODE(sec_path.stat().st_mode) == 0o600
+        scoped, _ = write_scoped_secrets_file("ret-src", ["API_TOKEN"], base_dir=comp_root)
+        assert stat.S_IMODE(scoped.stat().st_mode) == 0o600
+        scoped.unlink()
+
+        # Clone copies compartment env_vars, references same profile, excludes secrets
+        clone_compartment("ret-src", "ret-dst", base_dir=comp_root)
+        dst_meta = json.loads((comp_root / "ret-dst" / "compartment.json").read_text(encoding="utf-8"))
+        assert dst_meta["policy"] == "shared-pol"
+        assert dst_meta["env_vars"]["APP_ENV"] == env_marker
+        assert not get_secrets_path("ret-dst", base_dir=comp_root).exists()
+
+        # Reset wipes home dir while retaining secrets and launch.log
+        reset_compartment("ret-src", base_dir=comp_root, running_dir=run_dir)
+        assert not home_file.exists()
+        assert secret_marker in sec_path.read_text(encoding="utf-8")
+        assert out_marker in log_path.read_text(encoding="utf-8")
+
+        # Destroy removes compartment dir (secrets, env_vars, logs) while retaining shared profile JSON
+        destroy_compartment("ret-src", base_dir=comp_root, running_dir=run_dir)
+        assert not (comp_root / "ret-src").exists()
+        assert profile_path.exists()
+        assert profile_env_marker in profile_path.read_text(encoding="utf-8")
+
+
+class TestLegacyProfileMigrationRegressions:
+    """Fail-closed legacy profile migration and permission repair regressions."""
+
+    def test_failed_migration_fails_closed_without_seeding_and_recovers_on_retry(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        """Regression (#218): blocked/failed legacy profiles/ -> policies/ migration must never silently seed defaults."""
+        from bui.core import launch
+
+        cfg_root = tmp_path / "bui"
+        legacy_dir = cfg_root / "profiles"
+        policies_dir = cfg_root / "policies"
+        ensure_profiles_initialized(legacy_dir)
+        ai_cli_path = legacy_dir / "ai-cli.json"
+        data = json.loads(ai_cli_path.read_text(encoding="utf-8"))
+        data["_network_group"]["_values"]["share_net"] = False
+        data["_process_group"]["_values"]["bind_cwd"] = False
+        ai_cli_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+        monkeypatch.setattr(launch, "BUI_PROFILES_DIR", policies_dir)
+        monkeypatch.setattr("bui.core.profiles.BUI_PROFILES_DIR", policies_dir)
+
+        # Simulated rename failure on first and second launch -> raises LegacyPolicyMigrationError, NEVER seeds policies/
+        from bui.core.profiles import LegacyPolicyMigrationError
+
+        with patch("bui.core.default_profiles.os.rename", side_effect=PermissionError("denied")):
+            for _ in range(2):
+                with pytest.raises(LegacyPolicyMigrationError):
+                    launch.load_profile("ai-cli", ["/bin/true"])
+                assert not policies_dir.exists()
+
+        # Retry succeeds -> migrates atomically and preserves share_net=False & bind_cwd=False
+        loaded_cfg = launch.load_profile("ai-cli", ["/bin/true"])
+        assert policies_dir.is_dir()
+        assert not legacy_dir.exists()
+        assert loaded_cfg.network.share_net is False
+        assert loaded_cfg.process.bind_cwd is False
+
+        # Subsequent launch also preserves user restrictions
+        loaded_cfg2 = launch.load_profile("ai-cli", ["/bin/true"])
+        assert loaded_cfg2.network.share_net is False
+        assert loaded_cfg2.process.bind_cwd is False
+
+        # Symlinked legacy profiles/ dir refuses launch without seeding
+        cfg2 = tmp_path / "bui2"
+        cfg2.mkdir()
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (cfg2 / "profiles").symlink_to(outside)
+        monkeypatch.setattr(launch, "BUI_PROFILES_DIR", cfg2 / "policies")
+        with pytest.raises(LegacyPolicyMigrationError):
+            launch.load_profile("ai-cli", ["/bin/true"])
+        assert not (cfg2 / "policies").exists()
+
+    def test_legacy_fallback_repairs_permissions_once_and_refuses_symlinks(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        """Regression (#222): empty policies/ + permissive legacy profiles/ai-cli.json repairs once and stays quiet."""
+        from bui.core import launch
+
+        cfg_root = tmp_path / "bui"
+        policies_dir = cfg_root / "policies"
+        legacy_dir = cfg_root / "profiles"
+        policies_dir.mkdir(parents=True, mode=0o700)
+        ensure_profiles_initialized(legacy_dir)
+        ai_cli_path = legacy_dir / "ai-cli.json"
+        before_bytes = ai_cli_path.read_bytes()
+        os.chmod(legacy_dir, 0o755)
+        os.chmod(ai_cli_path, 0o644)
+
+        monkeypatch.setattr(launch, "BUI_PROFILES_DIR", policies_dir)
+        monkeypatch.setattr("bui.core.profiles.BUI_PROFILES_DIR", policies_dir)
+
+        # First launch repairs 0755/0644 -> 0700/0600 and emits banner
+        launch.load_profile("ai-cli", ["/bin/true"])
+        err1 = capsys.readouterr().err
+        assert stat.S_IMODE(legacy_dir.stat().st_mode) == 0o700
+        assert stat.S_IMODE(ai_cli_path.stat().st_mode) == 0o600
+        assert ai_cli_path.read_bytes() == before_bytes
+        assert "Policy permissions repaired" in err1
+
+        # Second launch is completely quiet
+        launch.load_profile("ai-cli", ["/bin/true"])
+        assert capsys.readouterr().err == ""
+
+        # Symlinked legacy ai-cli.json is ignored by fallback and target mode stays 0644
+        target = tmp_path / "ext.json"
+        target.write_bytes(before_bytes)
+        os.chmod(target, 0o644)
+        ai_cli_path.unlink()
+        ai_cli_path.symlink_to(target)
+        cfg_builtin = launch.load_profile("ai-cli", ["/bin/true"])
+        assert cfg_builtin is not None
+        assert stat.S_IMODE(target.stat().st_mode) == 0o644
+
+
+class TestProtectedBindPaths321:
+    """#321: Unconditionally refuse host /tmp, /tmp/bui-*, /run, $XDG_RUNTIME_DIR, and bui state/config binds."""
+
+    @pytest.mark.parametrize("desktop_enabled", [False, True])
+    def test_refuses_all_protected_host_paths_for_cli_and_gui_configs(
+        self, tmp_path, monkeypatch, desktop_enabled
+    ):
+        from bui.core.profiles import check_protected_bind_path
+
+        fake_home = tmp_path / "home"
+        fake_home.mkdir()
+        rt_dir = tmp_path / "rt"
+        rt_dir.mkdir(mode=0o700)
+        state_home = fake_home / ".local" / "state"
+        cfg_home = fake_home / ".config"
+        custom_tmp = tmp_path / "custom-tmp"
+        custom_tmp.mkdir()
+
+        monkeypatch.setenv("HOME", str(fake_home))
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(rt_dir))
+        monkeypatch.setenv("XDG_STATE_HOME", str(state_home))
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(cfg_home))
+        monkeypatch.setenv("TMPDIR", str(custom_tmp))
+        monkeypatch.setattr("tempfile.tempdir", None)
+
+        symlink_to_tmp = tmp_path / "link-to-tmp"
+        symlink_to_tmp.symlink_to("/tmp")
+        symlink_to_state = tmp_path / "link-to-bui-state"
+        symlink_to_state.symlink_to(state_home / "bui")
+
+        forbidden_paths = [
+            Path("/"),
+            Path("/tmp"),
+            custom_tmp,
+            Path("/tmp/bui-net-abc123"),
+            Path("/tmp/bui-audit-xyz/wrapper.sh"),
+            custom_tmp / "bui-net-test",
+            Path("/run"),
+            Path("/var/run"),
+            Path("/run/user"),
+            Path(f"/run/user/{os.getuid()}"),
+            rt_dir,
+            rt_dir / "bui",
+            rt_dir / "bui" / "s-deadbeef.sock",
+            rt_dir / "bui" / "demo.net.sock",
+            state_home,
+            state_home / "bui",
+            state_home / "bui" / "compartments" / "other" / "secrets.env",
+            state_home / "bui" / "runtime",
+            state_home / "bui" / "runtime" / "s-1234.sock",
+            cfg_home / "bui",
+            cfg_home / "bui" / "policies",
+            symlink_to_tmp,
+            symlink_to_state,
+        ]
+
+        for bad in forbidden_paths:
+            reason = check_protected_bind_path(bad)
+            assert reason is not None and reason.startswith("Blocked:"), f"Expected block for {bad}"
+            cfg = SandboxConfig(
+                command=["/bin/true"],
+                bound_dirs=[BoundDirectory(path=bad, readonly=True)],
+            )
+            cfg.desktop.allow_dbus = desktop_enabled
+            cfg.desktop.allow_display = desktop_enabled
+            with pytest.raises(ProfileValidationError, match="Blocked:"):
+                validate_config(cfg)
+
+        # Remapped destination targeting /run or $XDG_RUNTIME_DIR/bui is also refused
+        safe_dir = tmp_path / "project"
+        safe_dir.mkdir()
+        for bad_dest in (Path("/"), Path("/run"), rt_dir, rt_dir / "bui"):
+            cfg_dest = SandboxConfig(
+                command=["/bin/true"],
+                bound_dirs=[BoundDirectory(path=safe_dir, dest=bad_dest, readonly=True)],
+            )
+            cfg_dest.desktop.allow_dbus = desktop_enabled
+            with pytest.raises(ProfileValidationError, match="Blocked:"):
+                validate_config(cfg_dest)
+
+    def test_allows_narrow_tmp_subdir_internal_binds_and_warns_on_home_and_xdg_config(
+        self, tmp_path, monkeypatch
+    ):
+        fake_home = tmp_path / "home"
+        fake_home.mkdir()
+        cfg_home = fake_home / ".config"
+        cfg_home.mkdir()
+        state_home = fake_home / ".local" / "state"
+        state_home.mkdir(parents=True)
+        rt_dir = tmp_path / "rt"
+        rt_dir.mkdir(mode=0o700)
+
+        monkeypatch.setenv("HOME", str(fake_home))
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(cfg_home))
+        monkeypatch.setenv("XDG_STATE_HOME", str(state_home))
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(rt_dir))
+
+        # Narrow non-bui subdirectory under /tmp is allowed
+        narrow_tmp = Path("/tmp/my-project")
+        cfg_ok = SandboxConfig(
+            command=["/bin/true"],
+            bound_dirs=[
+                BoundDirectory(path=narrow_tmp, readonly=True),
+                BoundDirectory(path=Path("/run"), readonly=True, internal_system=True),
+                BoundDirectory(path=Path("/tmp"), empty_tmpfs=True),
+            ],
+        )
+        validate_config(cfg_ok)
+
+        # Explicit $HOME bind is allowed with a clear warning (not refused)
+        cfg_home_bind = SandboxConfig(
+            command=["/bin/true"],
+            bound_dirs=[BoundDirectory(path=fake_home, readonly=True)],
+        )
+        home_warnings = validate_config(cfg_home_bind)
+        assert any("entire host home directory" in w for w in home_warnings)
+
+        # Explicit ~/.config bind is allowed with a clear warning (Quick Shortcut compatibility)
+        cfg_xdg_bind = SandboxConfig(
+            command=["/bin/true"],
+            bound_dirs=[BoundDirectory(path=cfg_home, readonly=True)],
+        )
+        xdg_warnings = validate_config(cfg_xdg_bind)
+        assert any("host config directory" in w for w in xdg_warnings)
+
+    @pytest.mark.parametrize("readonly", [True, False])
+    def test_refuses_enclosing_ancestors_for_default_and_custom_xdg_roots_in_saved_policies_and_cli(
+        self, tmp_path, monkeypatch, capsys, readonly
+    ):
+        """Regression (#321): enclosing ancestors such as ~/.local and custom XDG parent dirs are refused
+        across saved Profile.save()/load() and CLI compartment create, while narrow sibling projects remain allowed."""
+        from bui.cli.compartments import handle_compartment_command
+        from bui.core.default_profiles import ensure_profiles_initialized
+
+        # 1. Default XDG layout under temporary HOME: ~/.local encloses ~/.local/state/bui
+        fake_home = tmp_path / "default-home"
+        local_dir = fake_home / ".local"
+        local_dir.mkdir(parents=True)
+        sibling_proj = fake_home / "projects" / "app"
+        sibling_proj.mkdir(parents=True)
+        rt_dir = tmp_path / "rt-default"
+        rt_dir.mkdir(mode=0o700)
+        seeded_dir = tmp_path / "seeded-starters"
+        ensure_profiles_initialized(seeded_dir)
+
+        monkeypatch.setenv("HOME", str(fake_home))
+        monkeypatch.delenv("XDG_STATE_HOME", raising=False)
+        monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(rt_dir))
+
+        for starter_name in ("untrusted", "browser"):
+            starter, _ = Profile(seeded_dir / f"{starter_name}.json").load(["/bin/true"])
+            starter.bound_dirs.append(BoundDirectory(path=local_dir, readonly=readonly))
+            pol_path = tmp_path / f"{starter_name}-{readonly}.json"
+            Profile(pol_path).save(starter)
+            with pytest.raises(ProfileValidationError, match="Blocked:"):
+                Profile(pol_path).load(["/bin/true"])
+
+        # CLI compartment create also refuses ~/.local
+        flag = "--bind" if readonly else "--bind-rw"
+        with pytest.raises(SystemExit) as exc:
+            handle_compartment_command(
+                ["create", f"bad-local-{readonly}", flag, str(local_dir)],
+                base_dir=tmp_path / "comps-default",
+            )
+        assert exc.value.code == 1
+        assert "Blocked:" in capsys.readouterr().err
+
+        # Narrow sibling project under the same home remains allowed
+        ok_cfg = SandboxConfig(
+            command=["/bin/true"],
+            bound_dirs=[BoundDirectory(path=sibling_proj, readonly=readonly)],
+        )
+        ok_pol = tmp_path / f"ok-default-{readonly}.json"
+        Profile(ok_pol).save(ok_cfg)
+        Profile(ok_pol).load(["/bin/true"])
+
+        # 2. Custom multi-level XDG_STATE_HOME and XDG_CONFIG_HOME: every enclosing ancestor is refused
+        custom_root = tmp_path / "custom-env"
+        custom_state_parent = custom_root / "nested-state"
+        custom_cfg_parent = custom_root / "nested-cfg"
+        custom_state_home = custom_state_parent / "state"
+        custom_cfg_home = custom_cfg_parent / "config"
+        custom_sibling = custom_root / "safe-sibling-project"
+        for d in (custom_state_home, custom_cfg_home, custom_sibling):
+            d.mkdir(parents=True)
+
+        monkeypatch.setenv("XDG_STATE_HOME", str(custom_state_home))
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(custom_cfg_home))
+
+        for bad_ancestor in (
+            custom_root,
+            custom_state_parent,
+            custom_state_home,
+            custom_cfg_parent,
+        ):
+            cfg_bad = SandboxConfig(
+                command=["/bin/true"],
+                bound_dirs=[BoundDirectory(path=bad_ancestor, readonly=readonly)],
+            )
+            pol_bad = tmp_path / f"custom-bad-{bad_ancestor.name}-{readonly}.json"
+            Profile(pol_bad).save(cfg_bad)
+            with pytest.raises(ProfileValidationError, match="Blocked:"):
+                Profile(pol_bad).load(["/bin/true"])
+
+        # CLI refuses custom enclosing ancestor too
+        with pytest.raises(SystemExit) as exc2:
+            handle_compartment_command(
+                ["create", f"bad-custom-{readonly}", flag, str(custom_cfg_parent)],
+                base_dir=tmp_path / "comps-custom",
+            )
+        assert exc2.value.code == 1
+        assert "Blocked:" in capsys.readouterr().err
+
+        # Narrow sibling project next to custom XDG roots remains usable
+        cfg_sib = SandboxConfig(
+            command=["/bin/true"],
+            bound_dirs=[BoundDirectory(path=custom_sibling, readonly=readonly)],
+        )
+        pol_sib = tmp_path / f"custom-ok-sibling-{readonly}.json"
+        Profile(pol_sib).save(cfg_sib)
+        Profile(pol_sib).load(["/bin/true"])
+
+        # Explicit custom XDG_CONFIG_HOME remains warning-only when it does not enclose state/runtime
+        cfg_xdg_custom = SandboxConfig(
+            command=["/bin/true"],
+            bound_dirs=[BoundDirectory(path=custom_cfg_home, readonly=readonly)],
+        )
+        assert any("host config directory" in w for w in validate_config(cfg_xdg_custom))
+
+        # If XDG_STATE_HOME overlaps XDG_CONFIG_HOME, it MUST fail closed (state overrides config exception)
+        monkeypatch.setenv("XDG_STATE_HOME", str(custom_cfg_home))
+        with pytest.raises(ProfileValidationError, match="Blocked:"):
+            validate_config(cfg_xdg_custom)

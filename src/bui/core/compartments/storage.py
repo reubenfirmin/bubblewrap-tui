@@ -25,9 +25,9 @@ from bui.core.compartments.model import (
     resolve_base_dir,
     validate_compartment_name,
 )
-from bui.core.fileutils import _reopen_dir_chain, atomic_write_json, safe_rmtree
+from bui.core.fileutils import atomic_write_json
 from bui.core.model.bound_directory import BoundDirectory
-from bui.core.paths import get_applications_dir, get_bin_dir, get_icons_dir
+from bui.core.primitives.fs_tree import safe_rmtree, select_eviction_index
 
 
 _lock_state = threading.local()
@@ -40,6 +40,87 @@ def _thread_held_locks() -> dict[Path, bool]:
         held = {}
         _lock_state.held = held
     return held
+
+
+def _open_inventory_lock_fd(*, base_dir: Path | None = None) -> tuple[int, Path]:
+    root = resolve_base_dir(base_dir)
+    locks_dir = root / ".locks"
+    locks_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if locks_dir.is_symlink():
+        raise CompartmentError(f"Refusing to use symlinked lock directory: {locks_dir}")
+    lock_path = (locks_dir / ".inventory.lock").resolve(strict=False)
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(str(lock_path), flags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+    except OSError:
+        pass
+    return fd, lock_path
+
+
+@contextlib.contextmanager
+def compartments_inventory_lock(
+    *,
+    base_dir: Path | None = None,
+    shared: bool = False,
+) -> Iterator[None]:
+    """Coordinate compartment creation/cloning (shared) with whole-tree uninstall (exclusive) (#261).
+
+    Always acquire before any per-compartment ``compartment_lock`` to maintain a
+    strict lock ordering (inventory -> per-compartment) with zero deadlock risk.
+    Re-verifies inode identity after ``flock`` so waiters retry cleanly if a
+    concurrent uninstall unlinked the previous lock file before releasing it.
+    """
+    root = resolve_base_dir(base_dir)
+    expected_lock_path = (root / ".locks" / ".inventory.lock").resolve(strict=False)
+    held = _thread_held_locks()
+    prev = held.get(expected_lock_path)
+    if prev is True or (shared and prev is False):
+        yield
+        return
+
+    while True:
+        fd, lock_path = _open_inventory_lock_fd(base_dir=base_dir)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
+            fd_st = os.fstat(fd)
+            try:
+                path_st = os.lstat(lock_path)
+            except FileNotFoundError:
+                path_st = None
+            if (
+                path_st is not None
+                and stat.S_ISREG(path_st.st_mode)
+                and (fd_st.st_dev, fd_st.st_ino) == (path_st.st_dev, path_st.st_ino)
+            ):
+                break
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(fd)
+
+    try:
+        held[lock_path] = not shared
+        try:
+            yield
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+    finally:
+        if prev is None:
+            held.pop(lock_path, None)
+        else:
+            held[lock_path] = prev
+        os.close(fd)
 
 
 def _open_compartment_lock_fd(name: str, *, base_dir: Path | None = None) -> tuple[int, Path]:
@@ -172,38 +253,27 @@ def load_and_lock_compartment_for_launch(
 def _resolve_policy_network_modes(policy: str) -> tuple[str | None, str | None]:
     """Best-effort lookup of ``(hostname_mode, ip_mode)`` for a base profile/policy."""
     from bui.core.default_profiles import build_starter_profiles
-    from bui.core.profiles import BUI_PROFILES_DIR, resolve_legacy_policy_path
+    from bui.core.profiles import BUI_PROFILES_DIR, resolve_policy_path
 
     data: dict[str, Any] | None = None
-    is_bare = "/" not in policy and "\\" not in policy
-    if is_bare:
-        stem = policy[:-5] if policy.endswith(".json") else policy
-        candidate = BUI_PROFILES_DIR / f"{stem}.json"
-        if not candidate.is_file():
-            legacy = resolve_legacy_policy_path(BUI_PROFILES_DIR, stem)
-            if legacy is not None:
-                candidate = legacy
-        if candidate.is_file():
-            try:
-                loaded = json.loads(candidate.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    data = loaded
-            except (OSError, ValueError):
-                pass
-        if data is None:
-            starters = build_starter_profiles()
-            raw = starters.get(stem)
-            if isinstance(raw, dict):
-                data = raw
-    else:
-        candidate = Path(policy).expanduser()
-        if candidate.is_file():
-            try:
-                loaded = json.loads(candidate.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    data = loaded
-            except (OSError, ValueError):
-                pass
+    stem, candidate, is_bare, _expected = resolve_policy_path(
+        policy,
+        profiles_dir=BUI_PROFILES_DIR,
+        initialize=False,
+        materialize_builtin=False,
+    )
+    if candidate is not None and candidate.is_file():
+        try:
+            loaded = json.loads(candidate.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data = loaded
+        except (OSError, ValueError):
+            pass
+    if data is None and is_bare:
+        starters = build_starter_profiles()
+        raw = starters.get(stem)
+        if isinstance(raw, dict):
+            data = raw
 
     if not data:
         return None, None
@@ -361,18 +431,19 @@ def create_compartment(
         secrets_backend=secrets_backend,
     )
 
-    with compartment_lock(name, base_dir=base_dir, shared=False):
-        comp_dir = compartment.get_dir(base_dir)
-        meta_path = compartment.get_metadata_path(base_dir)
-        if meta_path.exists() or comp_dir.exists():
-            raise CompartmentExistsError(f"Compartment '{name}' already exists")
+    with compartments_inventory_lock(base_dir=base_dir, shared=True):
+        with compartment_lock(name, base_dir=base_dir, shared=False):
+            comp_dir = compartment.get_dir(base_dir)
+            meta_path = compartment.get_metadata_path(base_dir)
+            if meta_path.exists() or comp_dir.exists():
+                raise CompartmentExistsError(f"Compartment '{name}' already exists")
 
-        comp_dir.mkdir(parents=True, mode=0o700)
-        if not compartment.disposable:
-            compartment.get_home_dir(base_dir).mkdir(mode=0o700)
+            comp_dir.mkdir(parents=True, mode=0o700)
+            if not compartment.disposable:
+                compartment.get_home_dir(base_dir).mkdir(mode=0o700)
 
-        _stamp_saved_addition_modes(compartment, existing=None, is_existing_file=False)
-        atomic_write_json(meta_path, compartment.to_dict())
+            _stamp_saved_addition_modes(compartment, existing=None, is_existing_file=False)
+            atomic_write_json(meta_path, compartment.to_dict())
     return compartment
 
 
@@ -491,8 +562,13 @@ def save_compartment(compartment: Compartment, base_dir: Path | None = None) -> 
     atomic_write_json(meta_path, compartment.to_dict())
 
 
-def list_compartments(base_dir: Path | None = None) -> list[Compartment]:
-    """Return all valid compartments sorted by name."""
+def list_compartments(base_dir: Path | None = None, *, migrate: bool = True) -> list[Compartment]:
+    """Return all valid compartments sorted by name.
+
+    When ``migrate=False``, discovers compartments strictly read-only without
+    creating ``.locks/`` or rewriting legacy ``compartment.json`` files lacking
+    ``media_id`` (#261).
+    """
     root = resolve_base_dir(base_dir)
     if not root.exists():
         return []
@@ -505,7 +581,13 @@ def list_compartments(base_dir: Path | None = None) -> list[Compartment]:
         if not meta_path.exists():
             continue
         try:
-            compartments.append(load_compartment(entry.name, base_dir=base_dir))
+            if migrate:
+                compartments.append(load_compartment(entry.name, base_dir=base_dir))
+            else:
+                comp, _ = _load_compartment_unlocked(
+                    entry.name, base_dir=base_dir, migrate_media_id=False
+                )
+                compartments.append(comp)
         except CompartmentError:
             continue
     return compartments
@@ -552,36 +634,19 @@ def _safe_copy_tree_fd(src_dir: Path, dst_dir: Path) -> None:
             open_pairs -= 1
 
     def _evict_pairs_for_budget(target_max: int, *, protect_from: int, exclude: int = -1) -> None:
-        """Close non-root cached (src_fd, dst_fd) pairs until ``open_pairs <= target_max`` (#251).
-
-        Evicts the cached checkpoint creating the smallest gap between surrounding
-        open ancestors so checkpoints stay evenly distributed across deep trees.
-        """
+        """Close non-root cached (src_fd, dst_fd) pairs until ``open_pairs <= target_max`` (#251)."""
         while open_pairs > target_max:
             open_idxs = [
                 j
                 for j in range(len(stack))
                 if stack[j][1] is not None or stack[j][2] is not None
             ]
-            evictable = [
-                pos
-                for pos, j in enumerate(open_idxs)
-                if 0 < j < protect_from and j != exclude
-            ]
-            if not evictable:
-                evictable = [
-                    pos for pos, j in enumerate(open_idxs) if j > 0 and j != exclude
-                ]
-            if not evictable:
-                return
-            best_pos = min(
-                evictable,
-                key=lambda pos: (
-                    (open_idxs[pos + 1] if pos + 1 < len(open_idxs) else len(stack))
-                    - open_idxs[pos - 1]
-                ),
+            victim = select_eviction_index(
+                open_idxs, len(stack), protect_from=protect_from, exclude=exclude
             )
-            _close_pair(open_idxs[best_pos])
+            if victim is None:
+                return
+            _close_pair(victim)
 
     def _ensure_pair(idx: int) -> tuple[int, int]:
         nonlocal open_pairs
@@ -790,6 +855,7 @@ def clone_compartment(
     validate_compartment_name(dst_name)
 
     with contextlib.ExitStack() as stack:
+        stack.enter_context(compartments_inventory_lock(base_dir=base_dir, shared=True))
         for lock_name in sorted({src_name, dst_name}):
             is_shared = (lock_name == src_name) and (lock_name != dst_name) and (not copy_home)
             stack.enter_context(compartment_lock(lock_name, base_dir=base_dir, shared=is_shared))
@@ -875,108 +941,3 @@ def reset_compartment(
             safe_rmtree(home_dir)
         if not compartment.disposable:
             home_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-
-
-def destroy_compartment(
-    name: str,
-    *,
-    base_dir: Path | None = None,
-    bin_dir: Path | None = None,
-    applications_dir: Path | None = None,
-    icons_dir: Path | None = None,
-    running_dir: Path | None = None,
-) -> dict[str, list[str]]:
-    """Destroy a compartment, stopping running instances and removing launchers and state."""
-    from bui.core.desktop.entries import DesktopEntryError, _verify_existing_desktop_ownership
-    from bui.core.desktop.pipewire_media import PipeWireMediaError, clear_compartment_media_permissions
-    from bui.core.desktop.shims import _parse_shim_metadata
-
-    with compartment_lock(name, base_dir=base_dir, shared=False):
-        compartment, _ = _load_compartment_unlocked(name, base_dir=base_dir)
-        _stop_running_compartment_instances(compartment.name, running_dir=running_dir)
-        bin_root = bin_dir if bin_dir is not None else get_bin_dir()
-        apps_root = applications_dir if applications_dir is not None else get_applications_dir()
-        icons_root = icons_dir if icons_dir is not None else get_icons_dir()
-
-        removed_shims: list[str] = []
-        for shim_name in compartment.launchers.shims:
-            if "/" in shim_name or "\\" in shim_name or shim_name in ("", ".", ".."):
-                continue
-            shim_path = bin_root / shim_name
-            if not shim_path.exists() or shim_path.is_symlink():
-                continue
-            parsed_shim = _parse_shim_metadata(shim_path)
-            if parsed_shim is not None and parsed_shim.compartment == compartment.name:
-                shim_path.unlink()
-                removed_shims.append(str(shim_path))
-
-        removed_desktop: list[str] = []
-        removed_icons: list[str] = []
-        skipped_desktop: list[str] = []
-        for desktop_id in compartment.launchers.desktop_entries:
-            if "/" in desktop_id or "\\" in desktop_id or desktop_id in ("", ".", ".."):
-                continue
-            filename = desktop_id if desktop_id.endswith(".desktop") else f"{desktop_id}.desktop"
-            stem = filename[:-8]
-            desktop_path = apps_root / filename
-            if not desktop_path.exists() and not desktop_path.is_symlink():
-                continue
-            icon_path = icons_root / f"{stem}.svg"
-            try:
-                _verify_existing_desktop_ownership(
-                    desktop_path,
-                    action="remove",
-                    expected_compartment=compartment.name,
-                    entry_id=stem,
-                    expected_icon_path=icon_path,
-                )
-            except (DesktopEntryError, OSError) as e:
-                skipped_desktop.append(f"{desktop_path}: {e}")
-                continue
-            desktop_path.unlink()
-            removed_desktop.append(str(desktop_path))
-            if icon_path.is_file() and not icon_path.is_symlink():
-                icon_path.unlink()
-                removed_icons.append(str(icon_path))
-
-        # Purge keyring secrets BEFORE deleting comp_dir (so media_id & pending purge
-        # state are preserved if the keyring is locked or unavailable during an outage, #236).
-        if (
-            compartment.secrets_backend == "keyring"
-            or compartment.secret_keys
-            or compartment.pending_keyring_purge
-            or compartment.pending_keyring_unresolved_keys
-        ):
-            from bui.core.compartments.secrets import (
-                detect_keyring_status,
-                purge_compartment_keyring_secrets,
-            )
-
-            kr = detect_keyring_status()
-            if not kr.ready:
-                raise CompartmentError(
-                    f"Cannot purge keyring secrets for compartment '{name}': {kr.reason}. "
-                    "Restore/unlock the keyring before destroying this compartment."
-                )
-            keys_to_purge = sorted(
-                set(compartment.secret_keys)
-                | set(compartment.pending_keyring_purge_keys)
-                | set(compartment.pending_keyring_unresolved_keys)
-            )
-            purge_compartment_keyring_secrets(compartment.media_id, keys_to_purge)
-
-        comp_dir = compartment.get_dir(base_dir)
-        safe_rmtree(comp_dir)
-
-    try:
-        clear_compartment_media_permissions(compartment.media_id)
-    except (PipeWireMediaError, OSError):
-        pass
-
-    return {
-        "removed_shims": removed_shims,
-        "removed_desktop_entries": removed_desktop,
-        "removed_icons": removed_icons,
-        "skipped_desktop_entries": skipped_desktop,
-        "removed_dir": [str(comp_dir)],
-    }

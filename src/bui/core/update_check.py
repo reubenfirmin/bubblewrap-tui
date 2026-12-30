@@ -29,7 +29,18 @@ CACHE_FILENAME = "update_check.json"
 _VERSION_RE = re.compile(r"^v?(\d+(?:\.\d+){1,3})$")
 _TRUTHY_ENV = frozenset({"1", "true", "yes", "on"})
 _SKIP_SUBCOMMANDS = frozenset({"__complete", "completion"})
-_SKIP_FLAGS = frozenset({"--json", "--quiet", "-q", "--version", "-V"})
+_SKIP_FLAGS = frozenset({
+    "--json",
+    "--quiet",
+    "-q",
+    "--version",
+    "-V",
+    "--uninstall",
+    "--clean",
+    "--dry-run",
+    "--help",
+    "-h",
+})
 
 
 def parse_version(version: str) -> tuple[int, ...] | None:
@@ -74,7 +85,10 @@ def should_skip_update_check(
     if "--" in own_args:
         own_args = own_args[: own_args.index("--")]
 
-    if own_args and own_args[0] in _SKIP_SUBCOMMANDS:
+    idx = 0
+    while idx < len(own_args) and own_args[idx] in ("-y", "--yes"):
+        idx += 1
+    if idx < len(own_args) and own_args[idx] in _SKIP_SUBCOMMANDS:
         return True
     if any(arg in _SKIP_FLAGS for arg in own_args):
         return True

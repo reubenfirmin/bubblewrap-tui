@@ -126,13 +126,12 @@ print("CONNECTED" if connected else "ISOLATED", flush=True)
         with monkeypatch.context() as scoped:
             scoped.setattr("bui.core.virtual_files.tempfile.tempdir", str(tmp_path))
             vfiles = create_virtual_files(loaded)
-        with pytest.raises(SystemExit) as exc:
-            execute_sandbox(
-                loaded, vfiles.get_file_map(), lambda cfg, files: cfg.build_command(files),
-                None, [],
-            )
+        rc = execute_sandbox(
+            loaded, vfiles.get_file_map(), lambda cfg, files: cfg.build_command(files),
+            None, [],
+        )
         result = results[-1]
-        assert exc.value.code == 0, result.stdout + result.stderr
+        assert rc == 0, result.stdout + result.stderr
         assert ("CONNECTED" if share_net else "ISOLATED") in result.stdout
 
     host_control()

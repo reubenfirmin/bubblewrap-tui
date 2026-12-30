@@ -1,20 +1,15 @@
-"""Bubblewrap command serialization and summarization.
+"""Bubblewrap command serialization.
 
-Uses the group-based architecture for color-matched command/summary display.
+Display/Rich formatting and summarization live in ``bui.core.bwrap_display``
+so the hot-path launcher never imports ``rich`` (#265).
 """
 
 from __future__ import annotations
 
 import logging
 import os
-import shlex
-import sys
 from pathlib import Path
-from typing import TYPE_CHECKING
-
-from rich.markup import escape as escape_markup
-
-from bui.core.model.groups import COLORS, DEFAULT_COLOR
+from typing import TYPE_CHECKING, Any
 
 log = logging.getLogger(__name__)
 
@@ -153,48 +148,47 @@ class BubblewrapSerializer:
 
         return args
 
-    def serialize(
+    def serialize_groups(
         self,
         file_map: dict[str, str] | None = None,
         runtime_bindings: RuntimeBindings | None = None,
-    ) -> list[str]:
-        """Build the complete bwrap command.
+    ) -> tuple[list[tuple[str, list[str]]], list[str]]:
+        """Build the canonical grouped bwrap flag plan and target command (#265).
 
-        Args:
-            file_map: Optional mapping of dest_path -> source_file_path for virtual user files
-            runtime_bindings: Optional typed runtime sockets/helper bindings (defaults to
-                ``self.config.runtime_bindings``)
+        Both ``serialize()`` and ``serialize_colored()`` consume this single plan
+        so execution and TUI previews never drift in mount ordering or flags.
         """
-        bindings = runtime_bindings if runtime_bindings is not None else getattr(self.config, "runtime_bindings", None)
-        args = ["bwrap"]
+        bindings = (
+            runtime_bindings
+            if runtime_bindings is not None
+            else getattr(self.config, "runtime_bindings", None)
+        )
+        groups: list[tuple[str, list[str]]] = []
         desktop_args: list[str] = []
 
         # Get args from all groups
         for group in self.config.get_all_groups():
-            # Special handling for process group (needs isolation group)
             if group.name == "process":
-                args.extend(self._get_process_args())
-            # Special handling for network group (needs network_filter)
+                group_args = self._get_process_args()
             elif group.name == "network":
-                args.extend(self._get_network_args())
-            # Special handling for desktop group (mediated proxy sockets are layered
-            # after user binds & overlays below so they cannot be shadowed, #248)
+                group_args = self._get_network_args()
             elif group.name == "desktop":
+                # Mediated proxy sockets are layered after user binds & overlays below
+                # so they cannot be shadowed (#248).
                 desktop_args = self._get_desktop_args(bindings)
-                args.extend(desktop_args)
+                group_args = desktop_args
             else:
-                args.extend(group.to_args())
+                group_args = group.to_args()
+
+            if group_args:
+                groups.append((group.name, group_args))
 
         # Partition bound dirs into pre-overlay and post-overlay phases.
         # Promote any pre-overlay RO/empty_tmpfs bind that lies at or beneath a
         # post-overlay RW Git ancestor anchor OR any overlay destination into the
         # post-overlay phase so neither RW anchors nor overlays can silently shadow
         # explicit restrictions (#186, #188, #248).
-        def _canonical_posix_path(raw: Any) -> Path:
-            norm = os.path.normpath(str(raw))
-            if norm.startswith("//"):
-                norm = "/" + norm.lstrip("/")
-            return Path(norm)
+        from bui.core.primitives.path_policy import canonical_posix_path as _canonical_posix_path
 
         def _bind_dest_path(bd: Any) -> Path:
             return _canonical_posix_path(bd.dest if bd.dest is not None else bd.path)
@@ -226,32 +220,43 @@ class BubblewrapSerializer:
                 kept_pre.append(bd)
             pre_binds = kept_pre
 
+        pre_dir_args: list[str] = []
         for bound_dir in sorted(pre_binds, key=_bind_sort_key):
-            args.extend(bound_dir.to_args())
+            pre_dir_args.extend(bound_dir.to_args())
+        if pre_dir_args:
+            groups.append(("pre_binds", pre_dir_args))
 
         # Overlays (override bound directories for specific subdirectories)
+        overlay_args: list[str] = []
         for overlay in self.config.overlays:
-            args.extend(overlay.to_args())
+            overlay_args.extend(overlay.to_args())
+        if overlay_args:
+            groups.append(("overlays", overlay_args))
 
         # Post-overlay protection binds (e.g. .git RO anchors, host $PATH, command executable)
         # MUST come after overlays so an ancestor overlay cannot shadow read-only protections,
         # also depth-sorted so nested guards always layer over shallower ancestors (#186, #188).
+        post_dir_args: list[str] = []
         for bound_dir in sorted(post_binds, key=_bind_sort_key):
-            args.extend(bound_dir.to_args())
+            post_dir_args.extend(bound_dir.to_args())
+        if post_dir_args:
+            groups.append(("post_binds", post_dir_args))
 
         # Mediated desktop proxy / security-context sockets (D-Bus, Wayland, PipeWire)
         # MUST layer after user binds and overlays so mounting /run or $XDG_RUNTIME_DIR
         # cannot shadow the proxy sockets and expose raw host sockets (#248).
-        args.extend(
-            self._get_desktop_mediated_socket_args(
-                bindings,
-                desktop_emitted=bool(desktop_args),
-            )
+        mediated_args = self._get_desktop_mediated_socket_args(
+            bindings,
+            desktop_emitted=bool(desktop_args),
         )
+        if mediated_args:
+            groups.append(("desktop_mediated", mediated_args))
 
         # Virtual user setup (must come AFTER overlays so bindings layer on top)
         if file_map:
-            args.extend(self._serialize_virtual_user_args(file_map))
+            vuser_args = self._serialize_virtual_user_args(file_map)
+            if vuser_args:
+                groups.append(("virtual_user", vuser_args))
 
         # Optional per-compartment secrets (mounted RO or via memfd sentinel;
         # sourced & unlinked before exec so values never appear in argv/cmdline)
@@ -265,17 +270,16 @@ class BubblewrapSerializer:
             )
 
             source_token = secrets_file if secrets_file else SANDBOX_SECRETS_MEMFD_SENTINEL
-            args.extend(["--ro-bind", source_token, SANDBOX_SECRETS_PATH])
+            groups.append(("secrets", ["--ro-bind", source_token, SANDBOX_SECRETS_PATH]))
 
         # Always drop all capabilities by default so sandboxed processes never
         # retain user-namespace capabilities (including CAP_NET_ADMIN / CAP_SYS_ADMIN).
-        args.extend(["--cap-drop", "ALL"])
+        cap_args = ["--cap-drop", "ALL"]
         for cap in self.config.drop_caps:
             if cap != "ALL":
-                args.extend(["--cap-drop", cap])
+                cap_args.extend(["--cap-drop", cap])
+        groups.append(("capabilities", cap_args))
 
-        # Command separator and command
-        args.append("--")
         target_cmd = list(self.config.command)
         if has_secrets:
             from bui.core.compartments.secrets import SANDBOX_SECRETS_PATH
@@ -292,8 +296,30 @@ class BubblewrapSerializer:
                 "bui-secrets",
                 *target_cmd,
             ]
-        args.extend(target_cmd)
 
+        return groups, target_cmd
+
+    def serialize(
+        self,
+        file_map: dict[str, str] | None = None,
+        runtime_bindings: RuntimeBindings | None = None,
+    ) -> list[str]:
+        """Build the complete bwrap command.
+
+        Args:
+            file_map: Optional mapping of dest_path -> source_file_path for virtual user files
+            runtime_bindings: Optional typed runtime sockets/helper bindings (defaults to
+                ``self.config.runtime_bindings``)
+        """
+        flag_groups, target_cmd = self.serialize_groups(
+            file_map=file_map,
+            runtime_bindings=runtime_bindings,
+        )
+        args = ["bwrap"]
+        for _group_name, group_args in flag_groups:
+            args.extend(group_args)
+        args.append("--")
+        args.extend(target_cmd)
         return args
 
     def _get_process_args(self) -> list[str]:
@@ -375,321 +401,25 @@ class BubblewrapSerializer:
 
         return args
 
-    def serialize_colored(self) -> str:
+    def serialize_colored(
+        self,
+        file_map: dict[str, str] | None = None,
+        runtime_bindings: RuntimeBindings | None = None,
+    ) -> str:
         """Build the command with Rich color markup, rotating colors by group."""
-        parts = ["[bold]bwrap[/bold]"]
-        color_idx = 0
+        from bui.core.bwrap_display import format_colored_command
 
-        # Process groups in order
-        for group in self.config.get_all_groups():
-            # Special handling for process group
-            if group.name == "process":
-                args = self._get_process_args()
-            # Special handling for network group
-            elif group.name == "network":
-                args = self._get_network_args()
-            else:
-                args = group.to_args()
-
-            if not args:
-                continue
-
-            color = COLORS[color_idx % len(COLORS)]
-            color_idx += 1
-
-            for arg in args:
-                parts.append(f"[{color}]{escape_markup(shlex.quote(arg))}[/]")
-
-        # Partition and sort bound directories (matching serialize())
-        def _fmt_dest(bd: Any) -> Path:
-            return Path(os.path.normpath(str(bd.dest if bd.dest is not None else bd.path)))
-
-        def _fmt_sort_key(bd: Any) -> tuple[int, int]:
-            return (len(_fmt_dest(bd).parts), 1 if (bd.readonly or bd.empty_tmpfs) else 0)
-
-        pre_binds = [bd for bd in self.config.bound_dirs if not bd.layer_after_overlays]
-        post_binds = [bd for bd in self.config.bound_dirs if bd.layer_after_overlays]
-        post_rw_dests = [
-            _fmt_dest(bd)
-            for bd in post_binds
-            if not bd.readonly and not bd.empty_tmpfs
-        ]
-        if post_rw_dests:
-            kept_pre: list[Any] = []
-            for bd in pre_binds:
-                if bd.readonly or bd.empty_tmpfs:
-                    d = _fmt_dest(bd)
-                    if any(d == p or p in d.parents for p in post_rw_dests):
-                        post_binds.append(bd)
-                        continue
-                kept_pre.append(bd)
-            pre_binds = kept_pre
-
-        pre_dir_args = []
-        for bound_dir in sorted(pre_binds, key=_fmt_sort_key):
-            pre_dir_args.extend(bound_dir.to_args())
-        if pre_dir_args:
-            color = COLORS[color_idx % len(COLORS)]
-            color_idx += 1
-            for arg in pre_dir_args:
-                parts.append(f"[{color}]{escape_markup(shlex.quote(arg))}[/]")
-
-        # Overlays (get their own color)
-        overlay_args = []
-        for overlay in self.config.overlays:
-            overlay_args.extend(overlay.to_args())
-        if overlay_args:
-            color = COLORS[color_idx % len(COLORS)]
-            color_idx += 1
-            for arg in overlay_args:
-                parts.append(f"[{color}]{escape_markup(shlex.quote(arg))}[/]")
-
-        # Post-overlay protection binds (e.g. .git RO anchors, host $PATH, command executable)
-        post_dir_args = []
-        for bound_dir in sorted(post_binds, key=_fmt_sort_key):
-            post_dir_args.extend(bound_dir.to_args())
-        if post_dir_args:
-            color = COLORS[color_idx % len(COLORS)]
-            color_idx += 1
-            for arg in post_dir_args:
-                parts.append(f"[{color}]{escape_markup(shlex.quote(arg))}[/]")
-
-        # Capability drops (always drop ALL plus any explicit entries)
-        cap_args = ["--cap-drop", "ALL"]
-        for cap in self.config.drop_caps:
-            if cap != "ALL":
-                cap_args.extend(["--cap-drop", cap])
-        if cap_args:
-            color = COLORS[color_idx % len(COLORS)]
-            color_idx += 1
-            for arg in cap_args:
-                parts.append(f"[{color}]{escape_markup(shlex.quote(arg))}[/]")
-
-        # Separator and command (white, not colored - it's what the user asked to run)
-        parts.append("[dim]--[/]")
-        for arg in self.config.command:
-            parts.append(escape_markup(shlex.quote(arg)))
-
-        result = " ".join(parts)
-
-        # Add pasta command if network filtering is active
-        nf = self.config.network_filter
-        if self.config.network.share_net and nf.requires_pasta():
-            from bui.core.net.pasta_args import generate_pasta_args
-            color = COLORS[color_idx % len(COLORS)]
-            pasta_parts = [f"[bold {color}]pasta[/]"]
-            pasta_args = generate_pasta_args(nf)
-            # Skip first element (pasta itself) since we handle it specially
-            for arg in pasta_args[1:]:
-                pasta_parts.append(f"[{color}]{escape_markup(arg)}[/]")
-            # Add placeholder for the bwrap command
-            pasta_parts.append("[dim]--[/]")
-            pasta_parts.append("[dim]<bwrap...>[/]")
-            result += "\n\n" + " ".join(pasta_parts)
-
-        return result
-
-
-class BubblewrapSummarizer:
-    """Generates human-readable summaries of SandboxConfig."""
-
-    def __init__(self, config: SandboxConfig) -> None:
-        self.config = config
-
-    def summarize(self) -> str:
-        """Generate a human-readable explanation of the sandbox."""
-        lines: list[str] = []
-
-        def _add_bulleted(summary: str) -> None:
-            """Add summary lines with bullets for top-level items only."""
-            for line in summary.split("\n"):
-                if line and not line[0].isspace():
-                    lines.append(f"• {line}")
-                else:
-                    lines.append(line)
-
-        # Get summaries from all groups
-        for group in self.config.get_all_groups():
-            # Special handling for process group
-            if group.name == "process":
-                summary = self._get_process_summary()
-            # Special handling for isolation group
-            elif group.name == "isolation":
-                summary = self._get_isolation_summary()
-            # Special handling for network group (includes SSL/OpenSSL RO paths, #238)
-            elif group.name == "network":
-                summary = self._get_network_summary()
-            else:
-                summary = group.to_summary()
-
-            if summary:
-                _add_bulleted(summary)
-
-        # Overlays
-        if self.config.overlays:
-            lines.append(f"• Overlays ({len(self.config.overlays)}):")
-            for ov in self.config.overlays:
-                if ov.mode == "tmpfs":
-                    lines.append(f"  - {ov.source} → {ov.dest}: Changes stored in RAM, discarded on exit")
-                else:
-                    lines.append(f"  - {ov.source} → {ov.dest}: Changes saved to {ov.write_dir}, originals untouched")
-
-        # Capabilities
-        if self.config.drop_caps:
-            lines.append("• Sandbox CANNOT:")
-            for cap in sorted(self.config.drop_caps):
-                desc = ALL_CAPS.get(cap, "unknown")
-                lines.append(f"  ✗ {desc.capitalize()}")
-
-        # Bound directories
-        if self.config.bound_dirs:
-            ro_dirs = [str(d.path) for d in self.config.bound_dirs if d.readonly]
-            rw_dirs = [str(d.path) for d in self.config.bound_dirs if not d.readonly]
-            if ro_dirs:
-                lines.append(f"• Host paths (read-only): {', '.join(ro_dirs)} — sandbox cannot modify")
-            if rw_dirs:
-                lines.append(f"• Host paths (read-write): {', '.join(rw_dirs)} — sandbox can modify these files")
-
-        # Virtual files (synthetic passwd/group, etc.)
-        virtual_files = self._get_virtual_files_summary()
-        if virtual_files:
-            lines.append("• Virtual files injected:")
-            for vf_line in virtual_files:
-                lines.append(f"  - {vf_line}")
-
-        # Network filtering
-        nf = self.config.network_filter
-        if self.config.network.share_net and nf.requires_pasta():
-            lines.append("• Network filtering (pasta):")
-            for summary_line in nf.get_filtering_summary():
-                lines.append(f"  - {summary_line}")
-
-        # Command
-        lines.append(f"• Running: {' '.join(self.config.command)}")
-
-        return "\n".join(lines)
-
-    def _get_process_summary(self) -> str | None:
-        """Get process summary (needs environment and isolation sections)."""
-        from bui.core.model.serializers import process_to_summary
-        return process_to_summary(
-            self.config.process,
-            self.config.environment,
-            self.config.namespace,
+        return format_colored_command(
+            self,
+            file_map=file_map,
+            runtime_bindings=runtime_bindings,
         )
 
-    def _get_isolation_summary(self) -> str | None:
-        """Get isolation summary."""
-        from bui.core.model.serializers import isolation_to_summary
-        return isolation_to_summary(self.config.namespace)
 
-    def _get_network_summary(self) -> str | None:
-        """Get network summary (needs network_filter context)."""
-        from bui.core.model.serializers import network_to_summary
-        return network_to_summary(
-            self.config.network,
-            self.config.network_filter,
-        )
+def __getattr__(name: str) -> Any:
+    """Lazily re-export display/summary symbols without importing ``rich`` at module load (#265)."""
+    if name in {"BubblewrapSummarizer", "COLORS", "DEFAULT_COLOR", "format_colored_command"}:
+        from bui.core import bwrap_display
 
-    def _get_virtual_files_summary(self) -> list[str]:
-        """Get summary of virtual files that will be injected."""
-        from bui.core.seccomp_filter import SeccompError
-        from bui.core.virtual_files import create_virtual_files
-
-        try:
-            vfiles = create_virtual_files(self.config)
-            summary = vfiles.get_summary()
-            vfiles.cleanup()
-            return summary
-        except SeccompError as e:
-            return [f"/seccomp.bpf: UNAVAILABLE — {e}"]
-
-    def summarize_colored(self) -> str:
-        """Generate a colored summary matching command group colors."""
-        lines: list[str] = []
-        color_idx = 0
-
-        # Process groups in order (matching serializer)
-        for group in self.config.get_all_groups():
-            # Special handling for process group
-            if group.name == "process":
-                args = BubblewrapSerializer(self.config)._get_process_args()
-                summary = self._get_process_summary()
-            # Special handling for isolation group
-            elif group.name == "isolation":
-                args = group.to_args()
-                summary = self._get_isolation_summary()
-            # Special handling for network group (needs network_filter context)
-            elif group.name == "network":
-                args = group.to_args()
-                summary = self._get_network_summary()
-            else:
-                args = group.to_args()
-                summary = group.to_summary()
-
-            if not summary:
-                continue
-
-            # Check if this group has args (for color selection)
-            if args:
-                color = COLORS[color_idx % len(COLORS)]
-                color_idx += 1
-            else:
-                color = DEFAULT_COLOR
-
-            # Handle multi-line summaries - add bullets to top-level lines only
-            for line in summary.split("\n"):
-                safe_line = escape_markup(line)
-                # Add bullet to lines that don't start with whitespace (not nested items)
-                if line and not line[0].isspace():
-                    lines.append(f"[{color}]• {safe_line}[/]")
-                else:
-                    lines.append(f"[{color}]{safe_line}[/]")
-
-        # Overlays
-        if self.config.overlays:
-            color = COLORS[color_idx % len(COLORS)]
-            color_idx += 1
-            lines.append(f"[{color}]• Overlays ({len(self.config.overlays)}):[/]")
-            for ov in self.config.overlays:
-                src = escape_markup(str(ov.source))
-                dst = escape_markup(str(ov.dest))
-                if ov.mode == "tmpfs":
-                    lines.append(f"[{color}]  - {src} → {dst}: Changes stored in RAM, discarded on exit[/]")
-                else:
-                    wdir = escape_markup(str(ov.write_dir))
-                    lines.append(f"[{color}]  - {src} → {dst}: Changes saved to {wdir}, originals untouched[/]")
-
-        # Capabilities
-        if self.config.drop_caps:
-            color = COLORS[color_idx % len(COLORS)]
-            color_idx += 1
-            lines.append(f"[{color}]• Sandbox CANNOT:[/]")
-            for cap in sorted(self.config.drop_caps):
-                desc = ALL_CAPS.get(cap, "unknown")
-                lines.append(f"[{color}]  ✗ {escape_markup(desc.capitalize())}[/]")
-
-        # Bound directories
-        if self.config.bound_dirs:
-            color = COLORS[color_idx % len(COLORS)]
-            color_idx += 1
-            ro_dirs = [escape_markup(str(d.path)) for d in self.config.bound_dirs if d.readonly]
-            rw_dirs = [escape_markup(str(d.path)) for d in self.config.bound_dirs if not d.readonly]
-            if ro_dirs:
-                lines.append(f"[{color}]• Host paths (read-only): {', '.join(ro_dirs)} — sandbox cannot modify[/]")
-            if rw_dirs:
-                lines.append(f"[{color}]• Host paths (read-write): {', '.join(rw_dirs)} — sandbox can modify these files[/]")
-
-        # Network filtering
-        nf = self.config.network_filter
-        if self.config.network.share_net and nf.requires_pasta():
-            color = COLORS[color_idx % len(COLORS)]
-            color_idx += 1
-            lines.append(f"[{color}]• Network filtering (pasta):[/]")
-            for summary_line in nf.get_filtering_summary():
-                lines.append(f"[{color}]  - {escape_markup(summary_line)}[/]")
-
-        # Command (white, not colored - it's what the user asked to run)
-        lines.append(f"• Running: {escape_markup(' '.join(self.config.command))}")
-
-        return "\n".join(lines)
+        return getattr(bwrap_display, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

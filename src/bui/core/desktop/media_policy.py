@@ -1,0 +1,234 @@
+"""WirePlumber 0.5 policy evaluation, rendering, and installation for mediated PipeWire media (#209, #268, #304).
+
+Depends strictly one-way on ``bui.core.desktop.media_discovery`` (never imports
+``media_metadata``) and contains zero reverse facade lookups.
+"""
+
+from __future__ import annotations
+
+import importlib.resources
+import logging
+import shutil
+import subprocess
+import time
+from pathlib import Path
+
+from bui.core.desktop import media_discovery
+from bui.core.desktop.media_discovery import (  # noqa: F401 — re-exported for callers
+    BUI_MEDIA_METADATA_NAME,
+    BUI_MEDIA_POLICY_VERSION,
+    BUI_MEDIA_VERSION_KEY,
+    MEDIA_CLASSES,
+    MIN_WIREPLUMBER_VERSION,
+    WIREPLUMBER_CONF_NAME,
+    WIREPLUMBER_SCRIPT_REL,
+    MediaPermissions,
+    MediaPolicyStatus,
+    MediaReadError,
+    MediaState,
+    PipeWireMediaError,
+    _validate_media_class,
+    check_wireplumber_access_scripts,
+    detect_pipewire_socket,
+    detect_wireplumber_version,
+    find_alsa_paths,
+    find_pw_container,
+    find_pw_metadata,
+    get_wireplumber_policy_paths,
+)
+from bui.core.fileutils import write_file_atomic
+
+log = logging.getLogger(__name__)
+
+
+def render_wireplumber_conf() -> str:
+    """Render ``50-bui-media.conf`` registering ``bui-media-access.lua`` in WirePlumber 0.5."""
+    return """# Managed by bui (PipeWire-only mediated media controls, #209)
+wireplumber.components = [
+  {
+    name = client/bui-media-access.lua, type = script/lua
+    provides = script.bui.media-access
+    requires = [
+      script.client.select-access,
+      script.client.access-config,
+      script.client.access-default,
+      script.client.apply-access
+    ]
+  }
+]
+
+wireplumber.profiles = {
+  main = {
+    script.bui.media-access = required
+  }
+}
+"""
+
+
+def _load_wireplumber_lua_body() -> str:
+    """Load the packaged WirePlumber Lua policy body via ``importlib.resources`` (#268)."""
+    return (
+        importlib.resources.files("bui.core.desktop.assets")
+        .joinpath("bui-media-policy.lua")
+        .read_text(encoding="utf-8")
+    )
+
+
+def render_wireplumber_lua_script() -> str:
+    """Render WirePlumber 0.5.15+ Lua enforcement script (strict allowlist + linking guard)."""
+    preamble = (
+        "-- Managed by bui (PipeWire-only mediated media controls, #209)\n"
+        "-- Enforces independent Speaker / Camera / Microphone permissions per compartment\n"
+        "-- with Global Master kill switches using a strict ALLOWLIST PermissionManager,\n"
+        "-- blocks link-factory / .monitor eavesdropping / metadata tampering, and\n"
+        "-- immediately severs active links when toggled OFF.\n"
+        "\n"
+        'cutils = require ("common-utils")\n'
+        'lutils = require ("linking-utils")\n'
+        'log = Log.open_topic ("s-bui-media")\n'
+        "\n"
+        f'local POLICY_VERSION = "{BUI_MEDIA_POLICY_VERSION}"\n'
+        f'local METADATA_NAME = "{BUI_MEDIA_METADATA_NAME}"\n'
+        f'local VERSION_KEY = "{BUI_MEDIA_VERSION_KEY}"\n'
+    )
+    return preamble + _load_wireplumber_lua_body()
+
+
+def check_media_policy_status(
+    *,
+    config_home: Path | None = None,
+    data_home: Path | None = None,
+) -> MediaPolicyStatus:
+    """Empirically verify PipeWire, ``pw-container``, WirePlumber >= 0.5.15, and active policy (read-only)."""
+    pw_sock = media_discovery.detect_pipewire_socket()
+    pw_container = media_discovery.find_pw_container()
+    pw_meta = media_discovery.find_pw_metadata()
+    wp_ver = media_discovery.detect_wireplumber_version()
+    wp_hooks = (
+        media_discovery.check_wireplumber_access_scripts()
+        if wp_ver is not None
+        else False
+    )
+    conf_path, script_path = media_discovery.get_wireplumber_policy_paths(
+        config_home=config_home,
+        data_home=data_home,
+    )
+    files_installed = conf_path.is_file() and script_path.is_file()
+
+    policy_version: str | None = None
+    policy_active = False
+    read_error: str | None = None
+    validated_state: MediaState | None = None
+    if pw_sock is not None and pw_meta is not None:
+        try:
+            state = media_discovery.read_media_state(raise_on_error=True)
+            policy_version = state.policy_version
+            policy_active = policy_version == BUI_MEDIA_POLICY_VERSION
+            if policy_active:
+                validated_state = state
+        except MediaReadError as e:
+            read_error = str(e)
+            policy_active = False
+
+    return MediaPolicyStatus(
+        pipewire_available=pw_sock is not None,
+        pw_container_available=pw_container is not None,
+        pw_metadata_available=pw_meta is not None,
+        wireplumber_version=wp_ver,
+        wireplumber_hooks_available=wp_hooks,
+        policy_files_installed=files_installed,
+        policy_active=policy_active,
+        policy_version=policy_version,
+        read_error=read_error,
+        state=validated_state,
+    )
+
+
+def _restore_or_unlink(path: Path, previous_content: str | None) -> None:
+    try:
+        if previous_content is None:
+            path.unlink(missing_ok=True)
+        else:
+            write_file_atomic(path, previous_content, 0o644)
+    except OSError:
+        pass
+
+
+def install_wireplumber_policy(
+    *,
+    config_home: Path | None = None,
+    data_home: Path | None = None,
+    restart_service: bool = True,
+    verify_timeout: float = 5.0,
+) -> tuple[Path, Path, MediaPolicyStatus]:
+    """Install ``50-bui-media.conf`` + ``bui-media-access.lua`` and reload WirePlumber with rollback."""
+    pre_status = check_media_policy_status(config_home=config_home, data_home=data_home)
+    if restart_service and not pre_status.wireplumber_supported:
+        raise PipeWireMediaError(pre_status.reason)
+
+    conf_path, script_path = media_discovery.get_wireplumber_policy_paths(
+        config_home=config_home,
+        data_home=data_home,
+    )
+    prev_conf = conf_path.read_text(encoding="utf-8") if conf_path.is_file() else None
+    prev_script = script_path.read_text(encoding="utf-8") if script_path.is_file() else None
+
+    conf_path.parent.mkdir(parents=True, exist_ok=True)
+    script_path.parent.mkdir(parents=True, exist_ok=True)
+    write_file_atomic(conf_path, render_wireplumber_conf(), 0o644)
+    write_file_atomic(script_path, render_wireplumber_lua_script(), 0o644)
+
+    if restart_service:
+        systemctl = shutil.which("systemctl")
+        if not systemctl:
+            _restore_or_unlink(conf_path, prev_conf)
+            _restore_or_unlink(script_path, prev_script)
+            raise PipeWireMediaError(
+                "systemctl not found; restart WirePlumber manually to activate the bui media policy."
+            )
+
+        def _rollback_and_raise(message: str) -> None:
+            _restore_or_unlink(conf_path, prev_conf)
+            _restore_or_unlink(script_path, prev_script)
+            try:
+                subprocess.run(
+                    [systemctl, "--user", "restart", "wireplumber.service"],
+                    capture_output=True,
+                    text=True,
+                    timeout=10.0,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
+            raise PipeWireMediaError(f"{message} (rolled back WirePlumber policy files)")
+
+        try:
+            res = subprocess.run(
+                [systemctl, "--user", "restart", "wireplumber.service"],
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as e:
+            _rollback_and_raise(f"Failed to restart wireplumber.service: {e}")
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout).strip()
+            _rollback_and_raise(
+                f"Failed to restart wireplumber.service (exit {res.returncode})"
+                + (f": {detail}" if detail else "")
+            )
+
+        deadline = time.monotonic() + max(0.5, verify_timeout)
+        status = check_media_policy_status(config_home=config_home, data_home=data_home)
+        while not status.policy_active and time.monotonic() < deadline:
+            time.sleep(0.15)
+            status = check_media_policy_status(config_home=config_home, data_home=data_home)
+        if not status.policy_active:
+            _rollback_and_raise(
+                f"WirePlumber restarted but bui media policy did not activate: {status.reason}"
+            )
+        return conf_path, script_path, status
+
+    status = check_media_policy_status(config_home=config_home, data_home=data_home)
+    return conf_path, script_path, status

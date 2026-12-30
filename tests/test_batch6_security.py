@@ -39,23 +39,12 @@ from bui.core.seccomp_filter import (
 )
 
 
-def _encode_v4(ip: str, port: int) -> str:
-    word = struct.unpack("=I", socket.inet_pton(socket.AF_INET, ip))[0]
-    return f"{word:08X}:{port:04X}"
-
-
-def _proc_net_line(idx: int, local: str, remote: str, state: str, inode: int) -> str:
-    return (
-        f"  {idx}: {local} {remote} {state} 00000000:00000000 "
-        f"00:00000000 00000000  1000        0 {inode} 1 0000000000000000 100 0 0 10 0\n"
-    )
+from helpers.dns import build_dns_query
+from helpers.procfs import encode_v4 as _encode_v4, proc_net_line as _proc_net_line
 
 
 def _make_dns_query(qname: str, *, txid: int = 0x1234, qtype: int = 1) -> bytes:
-    header = struct.pack("!HHHHHH", txid, 0x0100, 1, 0, 0, 0)
-    labels = b"".join(bytes([len(p)]) + p.encode("ascii") for p in qname.rstrip(".").split(".")) + b"\x00"
-    question = labels + struct.pack("!HH", qtype, 1)
-    return header + question
+    return build_dns_query(qname, qtype=qtype, txid=txid)
 
 
 def _make_dns_a_response(query: bytes, ip: str, *, ttl: int = 60) -> bytes:

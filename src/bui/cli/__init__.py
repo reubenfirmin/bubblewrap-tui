@@ -15,44 +15,74 @@ Profile & compartment execution delegates directly to ``bui.core.launch``.
 from __future__ import annotations
 
 import argparse
+import importlib
 import os
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from bui import BUI_VERSION
-from bui.cli.compartments import handle_compartment_command
-from bui.cli.completion import handle_complete_internal, handle_completion_command
-from bui.cli.desktop import handle_desktop_command, handle_shim_command
-from bui.cli.media import handle_media_command
-from bui.cli.net import handle_net_command
-from bui.cli.profiles import handle_profile_command
-from bui.cli.runtime import (
-    _print_ps_table,
-    handle_lifecycle_command,
-    handle_logs_command,
-    handle_ps_command,
-    handle_shell_command,
-    handle_top_command,
-)
-from bui.cli.secrets import handle_secret_command
-from bui.core.command_execution import execute_sandbox
-from bui.core.default_profiles import list_profiles
-from bui.core.fileutils import clean_temp_files
-from bui.core.launch import (
-    _build_bwrap_command,
+from bui.cli.registry import (
+    CLI_SUBCOMMANDS,
+    LaunchRequest,
+    SUBCOMMAND_DISPATCH,
     add_common_launch_args,
-    load_profile,
-    print_error_box,
-    run_compartment_command,
-    run_profile_command,
-    setup_virtual_files,
-    validate_network_filter,
+    create_shell_parser,
+    extract_leading_subcommand,
+    split_bui_argv,
+    validate_launch_options,
 )
 
 if TYPE_CHECKING:
     from bui.core.model import SandboxConfig
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "_build_bwrap_command": ("bui.core.launch", "_build_bwrap_command"),
+    "_print_ps_table": ("bui.cli.runtime", "_print_ps_table"),
+    "clean_temp_files": ("bui.core.runtime.cleanup", "clean_temp_files"),
+    "maybe_run_first_run_setup": ("bui.core.install_lifecycle", "maybe_run_first_run_setup"),
+    "run_uninstall": ("bui.core.install_lifecycle", "run_uninstall"),
+    "execute_sandbox": ("bui.core.command_execution", "execute_sandbox"),
+    "handle_compartment_command": ("bui.cli.compartments", "handle_compartment_command"),
+    "handle_complete_internal": ("bui.cli.completion", "handle_complete_internal"),
+    "handle_completion_command": ("bui.cli.completion", "handle_completion_command"),
+    "handle_desktop_command": ("bui.cli.desktop", "handle_desktop_command"),
+    "handle_lifecycle_command": ("bui.cli.runtime", "handle_lifecycle_command"),
+    "handle_logs_command": ("bui.cli.runtime", "handle_logs_command"),
+    "handle_media_command": ("bui.cli.media", "handle_media_command"),
+    "handle_net_command": ("bui.cli.net", "handle_net_command"),
+    "handle_profile_command": ("bui.cli.profiles", "handle_profile_command"),
+    "handle_ps_command": ("bui.cli.runtime", "handle_ps_command"),
+    "handle_secret_command": ("bui.cli.secrets", "handle_secret_command"),
+    "handle_shell_command": ("bui.cli.runtime", "handle_shell_command"),
+    "handle_shim_command": ("bui.cli.desktop", "handle_shim_command"),
+    "handle_top_command": ("bui.cli.runtime", "handle_top_command"),
+    "list_profiles": ("bui.core.default_profiles", "list_profiles"),
+    "load_profile": ("bui.core.launch", "load_profile"),
+    "print_error_box": ("bui.core.launch", "print_error_box"),
+    "run_compartment_command": ("bui.core.launch", "run_compartment_command"),
+    "run_profile_command": ("bui.core.launch", "run_profile_command"),
+    "setup_virtual_files": ("bui.core.launch", "setup_virtual_files"),
+    "validate_network_filter": ("bui.core.launch", "validate_network_filter"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    target = _LAZY_EXPORTS.get(name)
+    if target is not None:
+        mod_name, attr_name = target
+        mod = importlib.import_module(mod_name)
+        return getattr(mod, attr_name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _resolve(name: str) -> Any:
+    """Resolve a lazy export while respecting ``unittest.mock.patch('bui.cli.<name>')``."""
+    g = globals()
+    if name in g:
+        return g[name]
+    return __getattr__(name)
 
 __all__ = [
     "BuiHelpFormatter",
@@ -137,7 +167,8 @@ class BuiHelpFormatter(argparse.RawDescriptionHelpFormatter):
             "  bui --detach, -d                      Launch detached without PTY (for GUI apps)",
             "  bui --no-pty                          Run foreground without allocating a PTY",
             "  bui --list-policies                   List available policies (alias for `bui policy list`)",
-            "  bui --clean                           Remove temporary runtime files in /tmp",
+            "  bui --clean [--dry-run]               Remove (or preview) temporary runtime files in /tmp",
+            "  bui --uninstall [--keep-data] [--dry-run] Preview and cleanly remove all bui host files",
             "",
             "Compartment Management:",
             "  bui compartment create <name>         Create a compartment (--policy, --color, --disposable)",
@@ -232,9 +263,83 @@ def create_parser() -> argparse.ArgumentParser:
         help=argparse.SUPPRESS,
     )
     parser.add_argument("--clean", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--uninstall", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--keep-data", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--dry-run", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("-y", "--yes", action="store_true", help=argparse.SUPPRESS)
 
     parser.add_argument("command", nargs="*", help=argparse.SUPPRESS)
     return parser
+
+
+def _has_launch_options(args: argparse.Namespace) -> bool:
+    return bool(
+        args.profile
+        or args.compartment
+        or args.bind
+        or args.bind_rw
+        or args.bind_cwd is not None
+        or args.bind_env
+        or args.detach
+        or args.no_pty
+        or args.no_secrets
+        or args.secret
+        or getattr(args, "compact_header", None) is not None
+    )
+
+
+def _validate_top_level_args(
+    parser: argparse.ArgumentParser,
+    args: argparse.Namespace,
+    command_args: list[str],
+    has_sep: bool,
+) -> None:
+    """Validate top-level action and modifier combinations before setup or dispatch (#284, #285)."""
+    actions: list[str] = []
+    if args.list_profiles:
+        actions.append("--list-policies")
+    if args.clean:
+        actions.append("--clean")
+    if args.uninstall:
+        actions.append("--uninstall")
+
+    if len(actions) > 1:
+        parser.error(f"Conflicting actions: {' and '.join(actions)} cannot be used together.")
+
+    if args.dry_run and not (args.clean or args.uninstall):
+        parser.error("--dry-run is only supported with --clean or --uninstall.")
+
+    if args.keep_data and not args.uninstall:
+        parser.error("--keep-data is only supported with --uninstall.")
+
+    if actions and (
+        _has_launch_options(args)
+        or args.refresh is not None
+        or bool(args.command)
+        or bool(command_args)
+        or has_sep
+    ):
+        parser.error(f"{actions[0]} cannot be combined with launch or manager options.")
+
+    if args.refresh is not None and (_has_launch_options(args) or bool(args.command) or bool(command_args) or has_sep):
+        parser.error("--refresh can only be used when opening the Compartment Manager.")
+
+    validate_launch_options(parser, args, has_compartment=bool(args.compartment))
+
+
+def _will_open_manager(
+    args: argparse.Namespace,
+    command_args: list[str],
+    has_sep: bool,
+) -> bool:
+    """Return True if parsed top-level arguments select the Compartment Manager TUI."""
+    if args.list_profiles or args.clean or args.uninstall:
+        return False
+    if args.command or command_args or has_sep:
+        return False
+    if _has_launch_options(args) or args.quiet:
+        return False
+    return True
 
 
 def parse_args() -> ParsedArgs:
@@ -252,72 +357,53 @@ def parse_args() -> ParsedArgs:
             open_manager=True,
         )
 
-    if "--" in argv:
-        sep_idx = argv.index("--")
-        bui_args = argv[:sep_idx]
-        command_args = argv[sep_idx + 1 :]
-    else:
-        bui_args = argv
-        command_args = []
+    own_args, command_args, has_sep = split_bui_argv(argv)
+    subcmd, sub_args, _leading_yes = extract_leading_subcommand(own_args)
+    if subcmd is not None:
+        handler_name, call_style = SUBCOMMAND_DISPATCH[subcmd]
+        handler = _resolve(handler_name)
+        if call_style == "raw_args":
+            raw_sub_args = [*sub_args, "--", *command_args] if has_sep else sub_args
+            handler(raw_sub_args)
+        elif call_style == "args_cmd":
+            handler(sub_args, command_args)
+        elif call_style == "subcmd_args":
+            handler(subcmd, sub_args)
+        else:
+            handler(sub_args)
+        sys.exit(0)
 
-    if bui_args:
-        subcmd = bui_args[0]
-        if subcmd == "compartment":
-            handle_compartment_command(bui_args[1:])
-            sys.exit(0)
-        if subcmd in ("policy", "profile"):
-            handle_profile_command(bui_args[1:])
-            sys.exit(0)
-        if subcmd == "desktop":
-            handle_desktop_command(bui_args[1:])
-            sys.exit(0)
-        if subcmd == "shim":
-            handle_shim_command(bui_args[1:])
-            sys.exit(0)
-        if subcmd == "ps":
-            handle_ps_command(bui_args[1:])
-            sys.exit(0)
-        if subcmd == "top":
-            handle_top_command(bui_args[1:])
-            sys.exit(0)
-        if subcmd in ("pause", "resume", "kill"):
-            handle_lifecycle_command(subcmd, bui_args[1:])
-            sys.exit(0)
-        if subcmd == "shell":
-            handle_shell_command(bui_args[1:], command_args)
-            sys.exit(0)
-        if subcmd == "logs":
-            handle_logs_command(bui_args[1:])
-            sys.exit(0)
-        if subcmd == "net":
-            handle_net_command(bui_args[1:])
-            sys.exit(0)
-        if subcmd == "media":
-            handle_media_command(bui_args[1:])
-            sys.exit(0)
-        if subcmd == "secret":
-            handle_secret_command(bui_args[1:])
-            sys.exit(0)
-        if subcmd == "completion":
-            handle_completion_command(bui_args[1:])
-            sys.exit(0)
-        if subcmd == "__complete":
-            handle_complete_internal(bui_args[1:])
-            sys.exit(0)
-
-    args = parser.parse_args(bui_args)
+    args = parser.parse_args(own_args)
+    _validate_top_level_args(parser, args, command_args, has_sep)
 
     if args.list_profiles:
-        list_profiles()
+        _resolve("list_profiles")()
         sys.exit(0)
 
     if args.clean:
-        clean_temp_files()
+        if args.dry_run:
+            _resolve("clean_temp_files")(dry_run=True)
+        else:
+            _resolve("clean_temp_files")()
         sys.exit(0)
+
+    if args.uninstall:
+        from bui.core.install_lifecycle import UninstallError
+
+        try:
+            rc = _resolve("run_uninstall")(
+                keep_data=bool(args.keep_data),
+                dry_run=bool(args.dry_run),
+                assume_yes=bool(args.yes),
+            )
+        except UninstallError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            sys.exit(1)
+        sys.exit(rc)
 
     command = command_args if command_args else args.command
     if not command:
-        if args.refresh is not None and not args.compartment and not args.profile:
+        if _will_open_manager(args, command_args, has_sep):
             return ParsedArgs(
                 command=[],
                 profile_path=None,
@@ -325,7 +411,7 @@ def parse_args() -> ParsedArgs:
                 bind_paths=[],
                 bind_env=[],
                 open_manager=True,
-                refresh_interval=args.refresh,
+                refresh_interval=args.refresh if args.refresh is not None else 2.0,
             )
         parser.print_help()
         sys.exit(0)
@@ -370,7 +456,14 @@ def execute_bwrap(config: SandboxConfig) -> None:
             print(f"Error: Git protection failed: {e}", file=sys.stderr)
             sys.exit(1)
 
-    vfiles = setup_virtual_files(config)
+    from bui.cli.launch_cli import format_launch_error
+    from bui.core.model.errors import BuiError
+
+    try:
+        vfiles = _resolve("setup_virtual_files")(config)
+    except (BuiError, OSError) as e:
+        format_launch_error(e)
+        sys.exit(1)
     file_map = vfiles.get_file_map()
     cmd = config.build_command(file_map if file_map else None)
     seccomp_fd: int | None = None
@@ -394,54 +487,105 @@ def execute_bwrap(config: SandboxConfig) -> None:
         sys.exit(1)
 
 
-_CLI_SUBCOMMANDS = frozenset(
-    {
-        "compartment",
-        "policy",
-        "profile",
-        "desktop",
-        "shim",
-        "ps",
-        "top",
-        "pause",
-        "resume",
-        "kill",
-        "shell",
-        "logs",
-        "media",
-        "net",
-        "secret",
-        "completion",
-        "__complete",
-    }
-)
+_CLI_SUBCOMMANDS = CLI_SUBCOMMANDS
 
 
 def _is_tui_invocation(argv: list[str]) -> bool:
     """Return True if ``argv`` will open a full-screen Textual TUI."""
-    own_args = argv[: argv.index("--")] if "--" in argv else list(argv)
-    if any(flag in own_args for flag in ("-h", "--help", "--version", "-V", "--list-policies", "--list-profiles", "--clean")):
+    own_args, command_args, has_sep = split_bui_argv(argv)
+    if any(
+        flag in own_args
+        for flag in (
+            "-h",
+            "--help",
+            "--version",
+            "-V",
+            "--list-policies",
+            "--list-profiles",
+            "--clean",
+            "--uninstall",
+            "--dry-run",
+        )
+    ):
         return False
     if not own_args:
         # `bui` (manager) or `bui -- <cmd>` (BubblewrapTUI)
         return True
-    subcmd = own_args[0]
-    if subcmd in ("policy", "profile"):
-        # `bui policy` / `bui policy <name>` opens Policy Editor TUI; list/show/delete are CLI.
-        rest = own_args[1:]
-        return not (rest and rest[0] in ("list", "show", "delete"))
-    if subcmd in _CLI_SUBCOMMANDS:
+    subcmd, sub_args, _leading_yes = extract_leading_subcommand(own_args)
+    if subcmd is not None:
+        if subcmd in ("policy", "profile"):
+            # `bui policy` / `bui policy <name>` opens Policy Editor TUI; list/show/delete are CLI.
+            return not (sub_args and sub_args[0] in ("list", "show", "delete"))
         return False
     if any(
-        a in ("--policy", "--profile", "--compartment")
+        a in ("--policy", "--profile", "--compartment", "-c")
         or a.startswith(("--policy=", "--profile=", "--compartment="))
         for a in own_args
     ):
         return False
     if "--refresh" in own_args or any(a.startswith("--refresh=") for a in own_args):
         return True
+    if not has_sep and all(a in ("-y", "--yes") for a in own_args):
+        return True
     # Bare `bui <cmd>` without --profile/--compartment opens BubblewrapTUI.
-    return "--" in argv or not own_args[0].startswith("-")
+    return bool(command_args) or not own_args[0].startswith("-")
+
+
+def _is_machine_readable_invocation(argv: list[str]) -> bool:
+    """Return True if ``argv`` requests machine-readable output (e.g. ``--json``) before ``--`` (#300)."""
+    own_args, _command_args, _has_sep = split_bui_argv(argv)
+    return "--json" in own_args
+
+
+def _preflight_invocation(argv: list[str]) -> tuple[bool, bool, bool]:
+    """Validate requested action and modifiers BEFORE setup, desktop install, or update checks (#284, #285, #287).
+
+    Returns ``(skip_setup, assume_yes, skip_update_check)``. Exits immediately
+    via ``argparse`` or ``sys.exit`` on invalid flag combinations, ``--help``,
+    ``--version``, or help-only invocations without touching the host.
+    """
+    own_args, command_args, has_sep = split_bui_argv(argv)
+    subcmd, sub_args, leading_yes = extract_leading_subcommand(own_args)
+
+    if subcmd is not None:
+        is_help_or_version = any(f in sub_args for f in ("-h", "--help", "--version", "-V"))
+        is_completion = subcmd in ("__complete", "completion")
+        if (
+            subcmd != "__complete"
+            and not is_help_or_version
+            and any(tok == "--dry-run" or tok.startswith("--dry-run=") for tok in sub_args)
+        ):
+            argparse.ArgumentParser(prog=f"bui {subcmd}", add_help=False).error(
+                "--dry-run is only supported with --clean or --uninstall."
+            )
+        if subcmd == "shell" and not is_help_or_version:
+            shell_parser = create_shell_parser()
+            shell_args = shell_parser.parse_args(sub_args)
+            validate_launch_options(shell_parser, shell_args, has_compartment=True)
+        skip_setup = is_completion or is_help_or_version
+        skip_update = is_completion or is_help_or_version
+        return skip_setup, leading_yes, skip_update
+
+    parser = create_parser()
+    args = parser.parse_args(own_args)
+    _validate_top_level_args(parser, args, command_args, has_sep)
+
+    # Help-only fallthrough (e.g. `bui --` or `bui --quiet` with no command):
+    # print help and exit before setup, desktop creation, or update checks.
+    command = command_args if command_args else args.command
+    if (
+        not args.list_profiles
+        and not args.clean
+        and not args.uninstall
+        and not command
+        and not _will_open_manager(args, command_args, has_sep)
+    ):
+        parser.print_help()
+        sys.exit(0)
+
+    skip_setup = bool(args.clean or args.uninstall or args.dry_run)
+    skip_update = bool(args.clean or args.uninstall or args.dry_run)
+    return skip_setup, bool(args.yes), skip_update
 
 
 def main() -> None:
@@ -449,18 +593,31 @@ def main() -> None:
     from bui.core.update_check import format_update_banner, maybe_check_and_notify
 
     argv = sys.argv[1:]
-    if not (argv and argv[0] == "__complete") and not any(
-        flag in argv for flag in ("-h", "--help", "--version", "-V")
-    ):
-        from bui.core.desktop import ensure_manager_desktop_entry
+    skip_setup, assume_yes, skip_update = _preflight_invocation(argv)
 
-        ensure_manager_desktop_entry()
+    if not skip_setup:
+        setup_kwargs: dict[str, object] = {"assume_yes": assume_yes}
+        if _is_machine_readable_invocation(argv):
+            setup_kwargs["machine_readable"] = True
+        if not _resolve("maybe_run_first_run_setup")(**setup_kwargs):
+            sys.exit(0)
+        from bui.core.desktop import ensure_manager_desktop_entry
+        from bui.core.install_lifecycle import HostPaths, is_first_run_setup_needed
+
+        # Defer desktop-entry installation until first-run setup has completed with
+        # explicit consent so non-interactive reads never suppress the next prompt (#261).
+        if not is_first_run_setup_needed(HostPaths.resolve()):
+            ensure_manager_desktop_entry()
 
     is_tui = _is_tui_invocation(argv)
-    update_available = maybe_check_and_notify(
-        BUI_VERSION,
-        argv,
-        print_now=not is_tui,
+    update_available = (
+        None
+        if skip_update
+        else maybe_check_and_notify(
+            BUI_VERSION,
+            argv,
+            print_now=not is_tui,
+        )
     )
 
     try:
@@ -475,68 +632,87 @@ def main() -> None:
             CompartmentManagerApp(**manager_kwargs).run()
             sys.exit(0)
 
-        if args.compartment_name:
-            comp_kwargs: dict[str, object] = {
-                "compartment_name": args.compartment_name,
-                "command": args.command,
-                "profile_override": args.profile_path,
-                "bind_cwd": args.bind_cwd_explicit,
-                "bind_paths": args.bind_paths,
-                "bind_rw_paths": args.bind_rw_paths,
-                "bind_env": args.bind_env,
-                "detach": args.detach,
-                "use_pty": args.use_pty,
-                "quiet": args.quiet,
-                "no_secrets": args.no_secrets,
-                "secret_names": args.secret_names,
-            }
-            if args.compact_header is not None:
-                comp_kwargs["compact_header"] = args.compact_header
-            run_compartment_command(**comp_kwargs)  # type: ignore[arg-type]
-            return
+        launch_request = LaunchRequest(
+            command=tuple(args.command),
+            compartment_name=args.compartment_name,
+            profile_path=args.profile_path,
+            bind_cwd=(
+                args.bind_cwd_explicit
+                if args.bind_cwd_explicit is not None
+                else (True if args.bind_cwd else None)
+            ),
+            bind_paths=tuple(args.bind_paths),
+            bind_rw_paths=tuple(args.bind_rw_paths),
+            bind_env=tuple(args.bind_env),
+            detach=args.detach,
+            use_pty=args.use_pty,
+            quiet=args.quiet,
+            no_secrets=args.no_secrets,
+            secret_names=tuple(args.secret_names),
+            compact_header=args.compact_header,
+        )
 
-        if args.secret_names:
-            print("Error: --secret requires --compartment.", file=sys.stderr)
-            sys.exit(1)
+        if launch_request.compartment_name:
+            from bui.cli.launch_cli import invoke_launch_and_exit
 
-        if args.profile_path:
-            run_profile_command(
-                profile_path=args.profile_path,
-                command=args.command,
-                bind_cwd=args.bind_cwd,
-                bind_paths=args.bind_paths,
-                bind_rw_paths=args.bind_rw_paths,
-                bind_env=args.bind_env,
-                detach=args.detach,
-                use_pty=args.use_pty,
-                quiet=args.quiet,
-                execute_fn=execute_sandbox,
+            invoke_launch_and_exit(
+                _resolve("run_compartment_command"),
+                **launch_request.compartment_kwargs(),
             )
             return
 
+        if launch_request.secret_names:
+            print("Error: --secret requires --compartment.", file=sys.stderr)
+            sys.exit(2)
+        if launch_request.no_secrets:
+            print("Error: --no-secrets requires --compartment.", file=sys.stderr)
+            sys.exit(2)
+
+        if launch_request.profile_path:
+            from bui.cli.launch_cli import invoke_launch_and_exit
+
+            prof_kwargs = launch_request.profile_kwargs()
+            prof_kwargs["execute_fn"] = _resolve("execute_sandbox")
+            invoke_launch_and_exit(_resolve("run_profile_command"), **prof_kwargs)
+            return
+
         # Otherwise show TUI for configuration (lazy-import textual only when needed)
+        from bui.core.launch import LaunchOverrides, execute_ephemeral_config
         from bui.tui.app import BubblewrapTUI
 
-        app = BubblewrapTUI(args.command, version=BUI_VERSION)
+        editor_overrides = LaunchOverrides(
+            bind_cwd=launch_request.bind_cwd,
+            bind_paths=launch_request.bind_paths,
+            bind_rw_paths=launch_request.bind_rw_paths,
+            bind_env=launch_request.bind_env,
+            detach=launch_request.detach,
+            use_pty=launch_request.use_pty,
+            quiet=launch_request.quiet,
+            compact_header=launch_request.compact_header,
+        )
+        app = BubblewrapTUI(
+            list(launch_request.command),
+            version=BUI_VERSION,
+            launch_overrides=editor_overrides,
+        )
         app.run()
 
         if app._execute_command:
-            from bui.core.launch import prepare_ephemeral_config
+            from bui.cli.launch_cli import invoke_launch_and_exit
 
-            overlay_dirs = prepare_ephemeral_config(app.config)
-
-            if not validate_network_filter(app.config):
-                sys.exit(1)
-
-            vfiles = setup_virtual_files(app.config)
-            file_map = vfiles.get_file_map()
-
-            execute_sandbox(
+            invoke_launch_and_exit(
+                execute_ephemeral_config,
                 app.config,
-                file_map if file_map else None,
-                _build_bwrap_command,
-                sandbox_name=None,
-                overlay_dirs=overlay_dirs,
+                detach=editor_overrides.detach,
+                use_pty=editor_overrides.use_pty,
+                quiet=editor_overrides.quiet,
+                compact_header=editor_overrides.compact_header,
+                bind_host_command=False,
+                execute_fn=_resolve("execute_sandbox"),
+                validate_net_fn=_resolve("validate_network_filter"),
+                setup_vfiles_fn=_resolve("setup_virtual_files"),
+                build_cmd_fn=_resolve("_build_bwrap_command"),
+                pass_positional_args=False,
             )
         else:
             print("Cancelled.")

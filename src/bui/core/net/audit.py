@@ -675,14 +675,9 @@ def _is_private_ipv6(ip: str) -> bool:
 
 def _format_bytes(num_bytes: int) -> str:
     """Format bytes as human-readable string."""
-    if num_bytes < 1024:
-        return f"{num_bytes} B"
-    elif num_bytes < 1024 * 1024:
-        return f"{num_bytes / 1024:.1f} KB"
-    elif num_bytes < 1024 * 1024 * 1024:
-        return f"{num_bytes / (1024 * 1024):.1f} MB"
-    else:
-        return f"{num_bytes / (1024 * 1024 * 1024):.1f} GB"
+    from bui.core.primitives.formatting import format_bytes
+
+    return format_bytes(num_bytes, iec=False)
 
 
 def _reverse_dns_lookup(ip: str, timeout: float = 1.5) -> str | None:

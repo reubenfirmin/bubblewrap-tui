@@ -29,6 +29,17 @@ from bui.core.net.dns_forward import DNSForwarding
 from bui.core.net.iptables import generate_iptables_rules
 from bui.core.net.pasta_args import generate_pasta_args
 from bui.core.profiles import deserialize, validate_config
+from functools import partial
+from helpers.procfs import can_run_live_bwrap
+import subprocess
+import sys
+from unittest.mock import patch
+from bui.core.model import SandboxConfig
+from bui.core.net.dns_proxy import DNS_PROXY_SCRIPT_PATH, get_dns_proxy_init_commands
+from bui.core.net.filtering import _build_control_server_setup
+from bui.core.net.port_forwarder import ensure_port_forwarder
+from bui.core.runtime.detach_holder import spawn_detach_holder
+from bui.core.runtime.registry import RunningInstance
 
 
 def gap(reason):
@@ -290,15 +301,15 @@ def test_reset_requires_known_instance_state(tmp_path, monkeypatch):
 
 
 def test_temp_cleanup_requires_known_instance_state(tmp_path, monkeypatch):
-    from bui.core import fileutils
+    from bui.core.runtime import cleanup
 
     (tmp_path / "bui-net-fixture").mkdir()
-    monkeypatch.setattr("bui.core.runtime.registry.list_running_instances",
+    monkeypatch.setattr("bui.core.runtime.cleanup.list_running_instances",
                         Mock(side_effect=OSError("simulated registry error")))
     remove = Mock()
-    monkeypatch.setattr(fileutils, "safe_rmtree", remove)
+    monkeypatch.setattr(cleanup, "safe_rmtree", remove)
     try:
-        fileutils.clean_temp_files(tmp_dir=tmp_path)
+        cleanup.clean_temp_files(tmp_dir=tmp_path)
     except OSError:
         pass
     remove.assert_not_called()
@@ -379,10 +390,10 @@ def test_starter_reload_preserves_dual_stack_rules(tmp_path, untrusted_config):
 
 
 def test_starter_requires_ipv6_backend(monkeypatch, untrusted_config):
-    from bui.core.net.filtering import validate_filtering_requirements
+    from bui.core.net.filtering import FilteringRequirementError, validate_filtering_requirements
 
     monkeypatch.setattr("bui.core.net.iptables.find_iptables", lambda: ("/fixture", None, False))
-    with pytest.raises(SystemExit, match="1"):
+    with pytest.raises(FilteringRequirementError, match="ip6tables"):
         validate_filtering_requirements(untrusted_config.network_filter)
 
 
@@ -475,21 +486,7 @@ def test_log_rotation_reads_only_a_bounded_tail(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def _can_run_live_bwrap() -> bool:
-    import shutil
-    import subprocess
-
-    if not shutil.which("bwrap"):
-        return False
-    try:
-        res = subprocess.run(
-            ["bwrap", "--unshare-user", "--ro-bind", "/", "/", "--", "/bin/true"],
-            capture_output=True,
-            timeout=5,
-        )
-        return res.returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        return False
+_can_run_live_bwrap = partial(can_run_live_bwrap, require_env=False)
 
 
 def _prepare_overlap_config(tmp_path, monkeypatch, cwd: Path, bound_dirs: list[BoundDirectory]):
@@ -708,8 +705,10 @@ def test_malformed_record_preserved_and_blocks_destructive_ops(tmp_path):
     tmp_dir.mkdir()
     victim = tmp_dir / "bui-net-fixture"
     victim.mkdir()
+    from bui.core.runtime import cleanup
+
     with pytest.raises(RegistryStateError):
-        fileutils.clean_temp_files(tmp_dir=tmp_dir, running_dir=rdir)
+        cleanup.clean_temp_files(tmp_dir=tmp_dir, running_dir=rdir)
     assert victim.exists()
 
 
@@ -815,7 +814,9 @@ def test_failed_registration_aborts_and_reaps_child(tmp_path, monkeypatch, untru
     with pytest.raises(ProcessLookupError):
         os.kill(spawned_det[0], 0)
 
-    # 3. execute_sandbox exits non-zero instead of returning normally with a handle
+    # 3. execute_sandbox propagates typed RuntimeRegistrationError instead of returning normally (#273)
+    from bui.core.runtime import RuntimeRegistrationError
+
     comp_root = tmp_path / "compartments"
     rt_dir = tmp_path / "rt"
     rt_dir.mkdir(mode=0o700)
@@ -828,7 +829,7 @@ def test_failed_registration_aborts_and_reaps_child(tmp_path, monkeypatch, untru
         Mock(side_effect=OSError("simulated registration failure")),
     )
     untrusted_config.command = [sys.executable, "-c", "import time; time.sleep(30)"]
-    with pytest.raises(SystemExit) as exc:
+    with pytest.raises(RuntimeRegistrationError, match="simulated registration failure"):
         execute_sandbox(
             untrusted_config,
             None,
@@ -839,7 +840,6 @@ def test_failed_registration_aborts_and_reaps_child(tmp_path, monkeypatch, untru
             quiet=True,
             compartment_base_dir=comp_root,
         )
-    assert exc.value.code == 1
 
 
 def test_compartment_lock_serializes_concurrent_clone_and_lifecycle(tmp_path):
@@ -1179,9 +1179,9 @@ def test_detached_git_snapshot_failure_and_incomplete_scan_logged(tmp_path, monk
             scope_unit=None,
             log_path=log_path,
         )
-    assert "git_snapshot_path" not in meta
-    assert meta["git_snapshot_error"] == "disk full"
-    assert any("quarantine snapshot" in line for line in meta["log_details"])
+    assert meta.git_snapshot_path is None
+    assert meta.git_snapshot_error == "disk full"
+    assert any("quarantine snapshot" in line for line in meta.log_details)
     assert "quarantine snapshot" in capsys.readouterr().err
 
     # 2. Missing snapshot file logs warning in detach_holder
@@ -1233,7 +1233,9 @@ def test_detached_git_snapshot_failure_and_incomplete_scan_logged(tmp_path, monk
         captured_details: list[str] = []
 
         def _fake_exec(*_a, **kw):
-            captured_details.extend(kw.get("log_details") or ())
+            dspec = kw.get("detach_spec")
+            assert dspec is not None
+            captured_details.extend(dspec.log_details)
             assert "git_snapshot_error" not in kw
             return 0
 
@@ -1248,9 +1250,8 @@ def test_detached_git_snapshot_failure_and_incomplete_scan_logged(tmp_path, monk
             patch("bui.core.runtime.register_running_instance"),
             patch("bui.core.runtime.unregister_running_instance"),
             patch(target_fn, side_effect=_fake_exec),
-            pytest.raises(SystemExit) as exc,
         ):
-            execute_sandbox(
+            rc = execute_sandbox(
                 d_cfg,
                 None,
                 lambda c, fm: ["/bin/true"],
@@ -1261,7 +1262,7 @@ def test_detached_git_snapshot_failure_and_incomplete_scan_logged(tmp_path, monk
                 quiet=True,
                 log_path=dispatch_log,
             )
-        assert exc.value.code == 0
+        assert rc == 0
         assert any("quarantine snapshot" in line for line in captured_details)
         assert "quarantine snapshot" in capsys.readouterr().err
 
@@ -1364,3 +1365,119 @@ def test_legacy_compartment_first_launch_and_concurrent_launches_no_deadlock(
     assert len(set(seen_media_ids)) == 1
     persisted = json.loads((legacy_dir / "compartment.json").read_text())
     assert persisted["media_id"] == seen_media_ids[0]
+
+
+# ---------------------------------------------------------------------------
+# #217: Privileged host & pasta Python helpers launched with -I
+# ---------------------------------------------------------------------------
+
+
+class TestPrivilegedHelpersIsolatedMode:
+    """#217: Verify all four privileged helper launchers pass -I and ignore CWD shadows."""
+
+    def test_all_four_helpers_include_isolated_flag(self, tmp_path):
+        # 1. dns_proxy_script.py
+        dns_cmd = get_dns_proxy_init_commands(str(tmp_path / "dns.json"))
+        assert f"{shlex.quote(sys.executable)} -I {shlex.quote(str(DNS_PROXY_SCRIPT_PATH))}" in dns_cmd
+
+        # 2. control_server.py
+        from bui.core.net.filtering import _DnsProxyFiles
+
+        cfg = SandboxConfig(command=["/bin/true"])
+        cfg.network.share_net = True
+        cfg.network.network_mode = "filter"
+        cfg.network.ip_mode = "blacklist"
+        cfg.network.ip_cidrs = ["10.0.0.0/8"]
+        ctrl_cmd = _build_control_server_setup(
+            cfg.network_filter,
+            tmp_path,
+            control_socket_path=tmp_path / "net.sock",
+            iptables_path="/sbin/iptables",
+            ip6tables_path="/sbin/ip6tables",
+            is_multicall=False,
+            dns_files=_DnsProxyFiles(),
+            dns_forwarding=None,
+        )
+        assert f"{shlex.quote(sys.executable)} -I " in ctrl_cmd
+        assert "control_server.py" in ctrl_cmd
+
+        # 3. port_forwarder.py
+        inst = RunningInstance(
+            instance_id="pf1",
+            compartment="demo",
+            command=["true"],
+            root_pid=os.getpid(),
+            net_control_socket=str(tmp_path / "net.sock"),
+        )
+        (tmp_path / "net.sock").touch()
+        captured_pf: list[list[str]] = []
+
+        class _FakeProc:
+            returncode = 1
+
+            def poll(self):
+                return 1
+
+        def _fake_pf_popen(cmd, *args, **kwargs):
+            captured_pf.append(list(cmd))
+            return _FakeProc()
+
+        with (
+            patch("bui.core.net.port_forwarder.subprocess.Popen", side_effect=_fake_pf_popen),
+            pytest.raises(Exception),
+        ):
+            ensure_port_forwarder(inst, running_dir=tmp_path, startup_timeout=0.05)
+        assert captured_pf and captured_pf[0][:2] == [sys.executable, "-I"]
+        assert captured_pf[0][2].endswith("port_forwarder.py")
+
+        # 4. detach_holder.py
+        captured_dh: list[list[str]] = []
+
+        class _FakeDhProc:
+            def poll(self):
+                return 1
+
+            def terminate(self):
+                pass
+
+            def wait(self, timeout=None):
+                return 1
+
+        def _fake_dh_popen(cmd, *args, **kwargs):
+            captured_dh.append(list(cmd))
+            return _FakeDhProc()
+
+        with patch("bui.core.runtime.detach_holder.subprocess.Popen", side_effect=_fake_dh_popen):
+            spawn_detach_holder(os.getpid(), cleanup_paths=(str(tmp_path / "x"),), ready_timeout=0.05)
+        assert captured_dh and captured_dh[0][:2] == [sys.executable, "-I"]
+        assert captured_dh[0][2].endswith("detach_holder.py")
+
+    @pytest.mark.parametrize(
+        "rel_script",
+        [
+            "src/bui/core/net/dns_proxy_script.py",
+            "src/bui/core/net/control_server.py",
+            "src/bui/core/net/port_forwarder.py",
+            "src/bui/core/runtime/detach_holder.py",
+        ],
+    )
+    def test_helpers_ignore_pythonpath_cwd_shadow_modules(self, tmp_path, rel_script):
+        repo_root = Path(__file__).resolve().parents[1]
+        script = repo_root / rel_script
+        marker = tmp_path / "pwned.marker"
+        for mod in ("json.py", "socket.py"):
+            (tmp_path / mod).write_text(
+                f"from pathlib import Path\nPath({str(marker)!r}).write_text('pwned')\nraise RuntimeError('shadow imported')\n",
+                encoding="utf-8",
+            )
+        env = dict(os.environ, PYTHONPATH=str(tmp_path))
+        res = subprocess.run(
+            [sys.executable, "-I", str(script), "--help"],
+            cwd=str(tmp_path),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+        )
+        assert res.returncode == 0, res.stderr
+        assert not marker.exists()

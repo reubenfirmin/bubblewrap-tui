@@ -1,5 +1,11 @@
 """Model classes for bubblewrap-tui."""
 
+from bui.core.model.errors import (
+    BuiError,
+    ProfileError,
+    ProfileNotFoundError,
+    ProfileValidationError,
+)
 from bui.core.model.ui_field import UIField
 from bui.core.model.bound_directory import BoundDirectory
 from bui.core.model.overlay_config import OverlayConfig
@@ -30,6 +36,7 @@ from bui.core.model import groups
 
 __all__ = [
     "BoundDirectory",
+    "BuiError",
     "DesktopConfig",
     "EnvironmentConfig",
     "FilterMode",
@@ -43,6 +50,9 @@ __all__ = [
     "OverlayConfig",
     "PortForwarding",
     "ProcessConfig",
+    "ProfileError",
+    "ProfileNotFoundError",
+    "ProfileValidationError",
     "SandboxConfig",
     "SectionBase",
     "SystemPathsConfig",

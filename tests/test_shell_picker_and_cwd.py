@@ -17,6 +17,10 @@ from bui.core.default_profiles import ensure_profiles_initialized
 from bui.core.profiles import Profile
 from bui.core.runtime import RunningInstance, register_running_instance
 from bui.manager.picker import CompartmentPickerApp, filter_compartments
+import asyncio
+from textual.widgets import OptionList, Static
+from bui.core.compartments import Compartment, create_compartment
+from bui.manager.picker import CompartmentPickerApp
 
 
 class TestDefaultCompartmentBindCwd:
@@ -679,3 +683,251 @@ class TestColoredCommandOutput:
         assert str(pcap) in audit_out
         assert "4.0 KB" in audit_out
         assert "bwrap" not in audit_out
+
+
+# ---------------------------------------------------------------------------
+# Shell picker identity and narrow-terminal layout regressions (#235)
+# ---------------------------------------------------------------------------
+
+
+class TestShellPickerIdentity:
+    """Verify full name/policy & distinguishing suffixes remain visible in CompartmentPickerApp (#235)."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("size", [(120, 30), (64, 22)])
+    async def test_picker_distinguishes_long_prefix_names_and_matches_enter(self, tmp_path, size):
+        comp_prod = create_compartment(
+            "engineering-europe-services-prod",
+            policy="ai-cli",
+            color="blue",
+            description="",
+            base_dir=tmp_path,
+        )
+        comp_test = create_compartment(
+            "engineering-europe-services-test",
+            policy="ai-cli",
+            color="blue",
+            description="",
+            base_dir=tmp_path,
+        )
+
+        app = CompartmentPickerApp(compartments=[comp_prod, comp_test], running_names=set())
+        async with app.run_test(size=size) as pilot:
+            await pilot.pause()
+            opt_list = app.query_one("#picker-list", OptionList)
+            row0 = opt_list.get_option_at_index(0).prompt.plain
+            row1 = opt_list.get_option_at_index(1).prompt.plain
+            assert row0 != row1
+            assert "prod" in row0
+            assert "test" in row1
+
+            desc0 = str(app.query_one("#picker-desc", Static).render())
+            assert "engineering-europe-services-prod" in desc0
+            assert "[ai-cli]" in desc0
+
+            # Navigate down and confirm detail panel updates to full -test identity
+            await pilot.press("down")
+            await pilot.pause()
+            desc1 = str(app.query_one("#picker-desc", Static).render())
+            assert "engineering-europe-services-test" in desc1
+            assert "[ai-cli]" in desc1
+
+            # Filter to -prod and confirm Enter returns the displayed target
+            await pilot.press("p", "r", "o", "d")
+            await pilot.pause()
+            desc_f = str(app.query_one("#picker-desc", Static).render())
+            assert "engineering-europe-services-prod" in desc_f
+            await pilot.press("enter")
+            await pilot.pause()
+        assert app.return_value == "engineering-europe-services-prod"
+
+
+class TestNarrowPickerLayoutAndSelection:
+    """#235: Distinguish long-prefix compartments at narrow width and select highlighted target."""
+
+    def test_narrow_picker_preserves_suffix_full_identity_and_down_enter_target(self):
+        from textual.widgets import OptionList, Static
+
+        from bui.manager.picker import CompartmentPickerApp
+
+        c1 = Compartment(
+            name="engineering-europe-services-prod-0123456789abcdef0123456789abcd",
+            policy="ai-cli-strict-long-policy-name",
+            color="blue",
+            description="",
+        )
+        c2 = Compartment(
+            name="engineering-europe-services-test-0123456789abcdef0123456789ef99",
+            policy="ai-cli-strict-long-policy-name",
+            color="blue",
+            description="",
+        )
+
+        async def _run():
+            app = CompartmentPickerApp(compartments=[c1, c2], running_names={c2.name})
+            async with app.run_test(size=(40, 22)) as pilot:
+                await pilot.pause()
+                opt_list = app.query_one("#picker-list", OptionList)
+                avail_w = opt_list.content_size.width
+                assert avail_w > 0
+
+                row0 = opt_list.get_option_at_index(0).prompt.plain
+                row1 = opt_list.get_option_at_index(1).prompt.plain
+                # Both rows must fit within content_size.width without right-clipping the suffix!
+                assert len(row0) <= avail_w, f"row0 ({len(row0)} > {avail_w}): {row0!r}"
+                assert len(row1) <= avail_w, f"row1 ({len(row1)} > {avail_w}): {row1!r}"
+                assert row0 != row1
+                assert row0.strip().endswith(("abcd", "○", "●")) and "abcd" in row0
+                assert "ef99" in row1
+
+                # Move down to second compartment and verify #picker-desc shows FULL untruncated name + policy
+                await pilot.press("down")
+                await pilot.pause()
+                desc_widget = app.query_one("#picker-desc", Static)
+                rendered_desc = str(desc_widget.render())
+                assert c2.name in rendered_desc
+                assert c2.policy in rendered_desc
+
+                # Pressing Enter launches the exact displayed second compartment
+                await pilot.press("enter")
+                await pilot.pause()
+            return app.return_value
+
+        chosen = asyncio.run(_run())
+        assert chosen == c2.name
+
+
+class TestNarrowPickerRenderedScreen:
+    """#235: At 40x22, #picker-list has visible rows and rendered screen shows unclipped identity/policy."""
+
+    def test_rendered_screen_at_40x22_shows_visible_rows_and_full_identity_after_nav_filter_resize(self):
+        from textual.widgets import OptionList, Static
+
+        from bui.manager.picker import CompartmentPickerApp
+
+        c1 = Compartment(
+            name="engineering-europe-services-prod-0123456789abcdef0123456789abcd",
+            policy="ai-cli-strict-long-policy-name",
+            color="blue",
+            description="",
+        )
+        c2 = Compartment(
+            name="engineering-europe-services-test-0123456789abcdef0123456789ef99",
+            policy="ai-cli-strict-long-policy-name",
+            color="blue",
+            description="",
+        )
+
+        def _rendered_text(app: CompartmentPickerApp) -> str:
+            # Inspect actual composed screen strips (what the user sees, after layout clipping)
+            lines = []
+            for y in range(app.size.height):
+                strip = app.screen.render_line(y)
+                lines.append(strip.text)
+            return "\n".join(lines)
+
+        async def _run():
+            app = CompartmentPickerApp(compartments=[c1, c2], running_names={c2.name})
+            async with app.run_test(size=(40, 22)) as pilot:
+                await pilot.pause()
+                opt_list = app.query_one("#picker-list", OptionList)
+                desc = app.query_one("#picker-desc", Static)
+                # List MUST have visible inner height (never 28x0!)
+                assert opt_list.content_size.height >= 2, f"list collapsed: {opt_list.content_size}"
+                assert desc.content_size.height >= 3, f"desc too short: {desc.content_size}"
+
+                # Navigate down to second compartment & verify rendered widget rows show full identity & policy
+                await pilot.press("down")
+                await pilot.pause()
+                vis_opt = "\n".join(
+                    opt_list.render_line(row).text for row in range(opt_list.content_size.height)
+                )
+                vis_desc = "".join(
+                    desc.render_line(row).text.strip() for row in range(desc.content_size.height)
+                )
+                assert c2.name in vis_desc, f"Full name clipped on 40x22 screen: {vis_desc!r}"
+                assert c2.policy in vis_desc, f"Full policy clipped on 40x22 screen: {vis_desc!r}"
+                assert "ef99" in vis_opt, f"Suffix missing in rendered option list: {vis_opt!r}"
+
+                # Filter & resize check
+                await pilot.press("t", "e", "s", "t")
+                await pilot.pause()
+                await pilot.resize_terminal(44, 22)
+                await pilot.pause()
+                assert opt_list.content_size.height >= 2
+
+                # Enter selects the exact visible target
+                await pilot.press("enter")
+                await pilot.pause()
+            return app.return_value
+
+        assert asyncio.run(_run()) == c2.name
+
+
+class TestShellCwdModesAndValidation:
+    """Regressions (#293): `bui shell` automatic/--bind-cwd/--no-bind-cwd and pre-side-effect rejection."""
+
+    def test_bui_shell_cwd_modes_automatic_enabled_and_disabled(self, tmp_path, monkeypatch):
+        """bui shell honors automatic (default), --bind-cwd, and --no-bind-cwd end-to-end."""
+        profiles_dir = tmp_path / "profiles"
+        ensure_profiles_initialized(profiles_dir)
+        comp_root = tmp_path / "compartments"
+        create_compartment("coder", policy="ai-cli", base_dir=comp_root)
+        create_compartment("strict", policy="untrusted", base_dir=comp_root)
+
+        proj = tmp_path / "workspace"
+        proj.mkdir()
+        monkeypatch.chdir(proj)
+
+        def _fake_load_profile(name, cmd):
+            cfg, _ = Profile(profiles_dir / f"{name}.json").load(cmd)
+            return cfg
+
+        cases = [
+            (["coder"], True),  # automatic with ai-cli binds safe project CWD RW
+            (["coder", "--no-bind-cwd"], False),  # explicit disable suppresses auto-bind
+            (["strict"], False),  # automatic with untrusted keeps CWD unbound
+            (["strict", "--bind-cwd"], True),  # explicit enable binds CWD RW
+        ]
+        for shell_argv, expect_bound in cases:
+            captured = []
+            with (
+                patch("bui.core.launch.load_profile", side_effect=_fake_load_profile),
+                patch("bui.core.launch.validate_network_filter", return_value=True),
+                patch("bui.core.launch.execute_sandbox", side_effect=lambda *a, **kw: captured.append(a[0]) or 0),
+                pytest.raises(SystemExit) as exc,
+            ):
+                cli.handle_shell_command(shell_argv, ["/bin/true"], base_dir=comp_root)
+            assert exc.value.code == 0
+            has_proj_rw = any(
+                bd.path.resolve() == proj.resolve() and not bd.readonly for bd in captured[0].bound_dirs
+            )
+            assert has_proj_rw is expect_bound, f"Unexpected CWD state for bui shell {shell_argv}"
+
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["--no-secrets", "--secret", "API_KEY"],
+            ["coder", "--no-secrets", "--secret", "API_KEY"],
+            ["coder", "--bind-cwd", "--no-bind-cwd"],
+            ["coder", "--compact-header", "--verbose-header"],
+            ["coder", "--bind-env", "BAD_SPEC"],
+            ["coder", "--detach"],
+        ],
+    )
+    def test_bui_shell_rejects_unsupported_combinations_before_picker_or_launch(
+        self, tmp_path, capsys, argv
+    ):
+        """Regression (#293): invalid `bui shell` option combinations fail before opening picker or launching."""
+        comp_root = tmp_path / "compartments"
+        create_compartment("coder", policy="ai-cli", base_dir=comp_root)
+
+        with (
+            patch("bui.manager.picker.pick_compartment", side_effect=AssertionError("picker must not open")),
+            patch("bui.cli.run_compartment_command", side_effect=AssertionError("launcher must not run")),
+            pytest.raises(SystemExit) as exc,
+        ):
+            cli.handle_shell_command(argv, ["/bin/true"], base_dir=comp_root)
+
+        assert exc.value.code == 2
+        assert capsys.readouterr().err.strip()

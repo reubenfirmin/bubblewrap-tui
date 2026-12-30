@@ -25,9 +25,7 @@ from bui.core.runtime import (
     format_bytes,
     format_cpu_percent,
     format_cpu_usec,
-    inspect_all_running,
     kill_instance,
-    kill_pid_in_instance,
 )
 from bui.manager.inspector_modals import (
     AddMountModal,
@@ -45,11 +43,13 @@ from bui.manager.models import (
     highest_risk_display_mode,
     summarize_media_mode,
 )
+from bui.manager.services import ManagerContext
 from bui.manager.tabs import (
     AppsTab,
     CompartmentUpdated,
     InspectorStatus,
     LivePollRequested,
+    LiveStateMutated,
     MediaTab,
     NetworkPollData,
     NetworkTab,
@@ -64,6 +64,7 @@ from bui.manager.tabs import (
     flatten_process_tree as _flatten_process_tree,
     poll_network_data,
 )
+from bui.tui.ui.responsive import COMPACT_UI_WIDTH
 
 if TYPE_CHECKING:
     from bui.manager.app import CompartmentManagerApp
@@ -78,7 +79,6 @@ __all__ = [
     "SetSecretModal",
     "_dir_usage",
     "_flatten_process_tree",
-    "kill_pid_in_instance",
 ]
 
 
@@ -110,15 +110,38 @@ class CompartmentInspectorScreen(Screen):
 
     def __init__(self, compartment_name: str, *, initial_tab: str = "tab-processes") -> None:
         super().__init__()
-        self.compartment_name = compartment_name
+        self._poll_generation: int = 0
+        self._poll_in_flight: bool = False
+        self._compartment_name: str = compartment_name
         self._compartment: Compartment | None = None
         self._snapshots: list[InstanceSnapshot] = []
         self._restart_required: bool = False
         self.active_tab = initial_tab
 
     @property
+    def compartment_name(self) -> str:
+        return self._compartment_name
+
+    @compartment_name.setter
+    def compartment_name(self, value: str) -> None:
+        prev = getattr(self, "_compartment_name", None)
+        self._compartment_name = value
+        if prev is not None and prev != value:
+            self._invalidate_live_polls()
+
+    def _invalidate_live_polls(self) -> int:
+        """Advance and return the poll generation token, discarding older in-flight reads (#291)."""
+        self._poll_generation += 1
+        self._poll_in_flight = False
+        return self._poll_generation
+
+    @property
     def manager_app(self) -> CompartmentManagerApp:
         return self.app  # type: ignore[return-value]
+
+    @property
+    def ctx(self) -> ManagerContext:
+        return ManagerContext.from_app(self.manager_app)
 
     @property
     def _proc_rows(self) -> list[tuple[InstanceSnapshot, ProcessInfo]]:
@@ -162,16 +185,19 @@ class CompartmentInspectorScreen(Screen):
         yield Footer()
 
     def on_mount(self) -> None:
-        self.set_class(self.size.width < 105, "narrow")
-        self.set_class(self.size.width < 105, "compact")
+        self.set_class(self.size.width < COMPACT_UI_WIDTH, "narrow")
+        self.set_class(self.size.width < COMPACT_UI_WIDTH, "compact")
         self.refresh_all(reload_form=True)
         if self.manager_app.refresh_interval > 0:
-            self.set_interval(self.manager_app.refresh_interval, self._poll_live_views_bg)
+            self.set_interval(self.manager_app.refresh_interval, self._poll_live_views)
+
+    def on_unmount(self) -> None:
+        self._invalidate_live_polls()
 
     @on(events.Resize)
     def _on_resize(self, event: events.Resize) -> None:
-        self.set_class(event.size.width < 105, "narrow")
-        self.set_class(event.size.width < 105, "compact")
+        self.set_class(event.size.width < COMPACT_UI_WIDTH, "narrow")
+        self.set_class(event.size.width < COMPACT_UI_WIDTH, "compact")
         if self._compartment is not None:
             self._render_header()
 
@@ -209,9 +235,14 @@ class CompartmentInspectorScreen(Screen):
         bar = self.query_one("#inspector-status", Static)
         if not message.strip():
             bar.update("")
+            bar.remove_class("status-error")
             bar.add_class("hidden")
             return
         bar.update(format_status_text(message))
+        if message.startswith(("Error", "Blocked")):
+            bar.add_class("status-error")
+        else:
+            bar.remove_class("status-error")
         bar.remove_class("hidden")
 
     def _update_restart_banner(self) -> None:
@@ -248,15 +279,9 @@ class CompartmentInspectorScreen(Screen):
             )
 
     def _reload_snapshots(self) -> None:
-        all_snaps = inspect_all_running(
-            prune_stale=True,
-            running_dir=self.manager_app.running_dir,
-            proc_root=self.manager_app.proc_root,
-            cgroup_root=self.manager_app.cgroup_root,
+        self._snapshots = self.manager_app._sampler.sample_compartment_snapshots(
+            self.ctx, self.compartment_name
         )
-        self.manager_app._cpu_tracker.apply_to_snapshots(all_snaps)
-        self.manager_app._net_tracker.apply_to_snapshots(all_snaps)
-        self._snapshots = [s for s in all_snaps if s.instance.compartment == self.compartment_name]
         if not self._snapshots:
             self._restart_required = False
 
@@ -281,7 +306,7 @@ class CompartmentInspectorScreen(Screen):
         total_mem = sum(s.memory_bytes for s in self._snapshots)
         cpu_vals = [s.cpu_usage_usec for s in self._snapshots if s.cpu_usage_usec is not None]
         pct_vals = [s.cpu_percent for s in self._snapshots if s.cpu_percent is not None]
-        is_compact = self.size.width > 0 and self.size.width < 105
+        is_compact = self.size.width > 0 and self.size.width < COMPACT_UI_WIDTH
         rx_vals = [s.net_rx_bytes for s in self._snapshots if s.net_rx_bytes is not None]
         tx_vals = [s.net_tx_bytes for s in self._snapshots if s.net_tx_bytes is not None]
 
@@ -343,38 +368,72 @@ class CompartmentInspectorScreen(Screen):
             self.query_one(MediaTab).render_state(self._compartment, snapshot, self._media_mode)
 
     def _poll_live_views(self) -> None:
-        self._reload_snapshots()
-        self._render_header()
-        self._render_media(read_media_snapshot())
-        self.query_one("#processes-tab-widget", ProcessesTab).render_snapshots(self._snapshots)
-        self.query_one("#network-tab-widget", NetworkTab).render_state(self._compartment, self._snapshots)
-        self._update_restart_banner()
+        """Schedule a periodic live refresh, coalescing while a poll is already in flight (#291, #301)."""
+        self._request_live_poll(coalesce=True)
+
+    def _request_live_poll(self, *, coalesce: bool = False) -> None:
+        if coalesce and self._poll_in_flight:
+            return
+        gen = self._invalidate_live_polls()
+        self._poll_in_flight = True
+        self._poll_live_views_bg(generation=gen, compartment_name=self.compartment_name)
+
+    def _mark_poll_finished(self, generation: int) -> None:
+        if generation == self._poll_generation:
+            self._poll_in_flight = False
 
     @work(thread=True, exclusive=True, group="inspector-poll")
-    def _poll_live_views_bg(self) -> None:
-        all_snaps = inspect_all_running(
-            prune_stale=True,
-            running_dir=self.manager_app.running_dir,
-            proc_root=self.manager_app.proc_root,
-            cgroup_root=self.manager_app.cgroup_root,
-        )
-        self.manager_app._cpu_tracker.apply_to_snapshots(all_snaps)
-        self.manager_app._net_tracker.apply_to_snapshots(all_snaps)
-        snaps = [s for s in all_snaps if s.instance.compartment == self.compartment_name]
-        net_data = poll_network_data(
-            snaps,
-            proc_root=self.manager_app.proc_root,
-            running_dir=self.manager_app.running_dir,
-        )
-        self.app.call_from_thread(self._apply_live_poll, snaps, net_data, read_media_snapshot())
+    def _poll_live_views_bg(
+        self,
+        *,
+        generation: int | None = None,
+        compartment_name: str | None = None,
+    ) -> None:
+        gen = generation if generation is not None else self._invalidate_live_polls()
+        target_comp = compartment_name if compartment_name is not None else self.compartment_name
+        try:
+            snaps = self.manager_app._sampler.sample_compartment_snapshots(
+                self.ctx, target_comp
+            )
+            net_data = poll_network_data(
+                snaps,
+                proc_root=self.ctx.proc_root,
+                running_dir=self.ctx.running_dir,
+            )
+            media = read_media_snapshot()
+            try:
+                self.app.call_from_thread(
+                    self._apply_live_poll,
+                    snaps,
+                    net_data,
+                    media,
+                    generation=gen,
+                    compartment_name=target_comp,
+                )
+            except RuntimeError:
+                pass
+        finally:
+            try:
+                self.app.call_from_thread(self._mark_poll_finished, gen)
+            except RuntimeError:
+                pass
 
     def _apply_live_poll(
         self,
         snaps: list[InstanceSnapshot],
         net_data: NetworkPollData,
         media: MediaSnapshot,
+        *,
+        generation: int | None = None,
+        compartment_name: str | None = None,
     ) -> None:
-        if not self.is_mounted:
+        if generation is None or generation == self._poll_generation:
+            self._poll_in_flight = False
+        if not self.is_mounted or self not in self.app.screen_stack:
+            return
+        if generation is not None and generation < self._poll_generation:
+            return
+        if compartment_name is not None and compartment_name != self.compartment_name:
             return
         self._snapshots = snaps
         if not self._snapshots:
@@ -390,7 +449,8 @@ class CompartmentInspectorScreen(Screen):
         self._update_restart_banner()
 
     def refresh_all(self, *, reload_form: bool = False, recalc_usage: bool = True) -> None:
-        """Reload compartment metadata, live snapshots, launchers, mounts, and policy."""
+        """Reload compartment metadata locally and schedule live views on the shared background worker (#301)."""
+        self._invalidate_live_polls()
         try:
             self._compartment = load_compartment(
                 self.compartment_name,
@@ -400,11 +460,12 @@ class CompartmentInspectorScreen(Screen):
             self._set_status(f"Error: {e}")
             return
 
-        self._reload_snapshots()
         self._render_header()
-        self._render_media(read_media_snapshot())
         self.query_one("#processes-tab-widget", ProcessesTab).render_snapshots(self._snapshots)
-        self.query_one("#network-tab-widget", NetworkTab).render_state(self._compartment, self._snapshots)
+        self.query_one("#network-tab-widget", NetworkTab).render_state(
+            self._compartment,
+            self._snapshots,
+        )
         self.query_one("#apps-tab-widget", AppsTab).render_launchers()
         self.query_one("#storage-tab-widget", StorageTab).render_storage(
             self._compartment,
@@ -416,6 +477,7 @@ class CompartmentInspectorScreen(Screen):
         if reload_form:
             self.query_one("#policy-tab-widget", PolicyTab).populate(self._compartment)
         self._update_restart_banner()
+        self._request_live_poll()
 
     # ------------------------------------------------------------------
     # Tab Messages & Screen Actions
@@ -436,10 +498,17 @@ class CompartmentInspectorScreen(Screen):
 
     @on(LivePollRequested)
     def _on_tab_live_poll(self, _event: LivePollRequested) -> None:
-        self._poll_live_views()
+        self._request_live_poll()
+
+    @on(LiveStateMutated)
+    def _on_tab_live_state_mutated(self, event: LiveStateMutated) -> None:
+        if event.updated_compartment is not None:
+            self._compartment = event.updated_compartment
+        self._request_live_poll()
 
     @on(CompartmentUpdated)
     def _on_tab_compartment_updated(self, event: CompartmentUpdated) -> None:
+        self._invalidate_live_polls()
         try:
             self._compartment = load_compartment(
                 self.compartment_name,
@@ -454,6 +523,7 @@ class CompartmentInspectorScreen(Screen):
         )
 
     def action_back(self) -> None:
+        self._invalidate_live_polls()
         self.manager_app.refresh_compartments(refresh_disk=True)
         self.app.pop_screen()
 

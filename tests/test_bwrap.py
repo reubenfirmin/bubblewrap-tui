@@ -17,70 +17,10 @@ from bui.core.model import (
 )
 
 
-def make_config(
-    command=None,
-    filesystem=None,
-    network=None,
-    user=None,
-    namespace=None,
-    hostname=None,
-    process=None,
-    environment=None,
-    desktop=None,
-    bound_dirs=None,
-    overlays=None,
-    drop_caps=None,
-):
-    """Helper to create SandboxConfig with the new group-based architecture."""
-    config = SandboxConfig(
-        command=command or ["bash"],
-        bound_dirs=bound_dirs or [],
-        overlays=overlays or [],
-        drop_caps=drop_caps or set(),
-    )
-
-    # Apply VFS / system_paths settings
-    if filesystem:
-        for key, value in filesystem.items():
-            target = config.vfs if key in ("dev_mode", "mount_proc", "mount_tmp", "mount_shm", "tmpfs_size") else config.system_paths
-            setattr(target, key, value)
-
-    # Apply network settings
-    if network:
-        for key, value in network.items():
-            setattr(config.network, key, value)
-
-    # Apply user settings (unshare_user, uid, gid, username)
-    if user:
-        for key, value in user.items():
-            setattr(config.user, key, value)
-
-    # Apply namespace settings (pid, ipc, cgroup)
-    if namespace:
-        for key, value in namespace.items():
-            setattr(config.namespace, key, value)
-
-    # Apply hostname settings (uts namespace + custom hostname)
-    if hostname:
-        for key, value in hostname.items():
-            setattr(config.hostname, key, value)
-
-    # Apply process settings
-    if process:
-        for key, value in process.items():
-            setattr(config.process, key, value)
-
-    # Apply environment settings
-    if environment:
-        for key, value in environment.items():
-            setattr(config.environment, key, value)
-
-    # Apply desktop settings
-    if desktop:
-        for key, value in desktop.items():
-            setattr(config.desktop, key, value)
-
-    return config
+from helpers.config import make_config
+from rich.markup import render as render_markup
+from bui.core.bwrap import BubblewrapSerializer, BubblewrapSummarizer
+from bui.core.model import BoundDirectory, OverlayConfig, SandboxConfig
 
 
 class TestBasicSandbox:
@@ -202,7 +142,7 @@ class TestNetworkIsolation:
         # Should bind the DNS paths
         assert "/etc/resolv.conf" in args or "/run/systemd/resolve" in args
 
-    @patch("bui.core.detection.find_ssl_cert_paths")
+    @patch("bui.core.ssl_certs.find_ssl_cert_paths")
     def test_bind_ssl_certs(self, mock_certs):
         """bind_ssl_certs binds SSL cert paths."""
         mock_certs.return_value = ["/etc/ssl/certs"]
@@ -822,3 +762,93 @@ class TestArgumentOrdering:
             f"Overlay ({overlay_src_idx}) must come after bound dir ({ro_bind_usr_idx}) "
             "so it can override the read-only bind"
         )
+
+    def test_serialize_colored_matches_serialize_across_overlays_and_mediated_sockets(self):
+        """Regression (#265): serialize() and serialize_colored() share one canonical plan."""
+        import shlex
+        from rich.text import Text
+        from bui.core.runtime_bindings import RuntimeBindings
+
+        cfg = make_config(
+            command=["/usr/bin/app", "--flag", "a b"],
+            desktop={"allow_display": True, "allow_dbus": True, "dbus_raw": False},
+            bound_dirs=[
+                BoundDirectory(path=Path("/home/user/repo"), readonly=False),
+                BoundDirectory(path=Path("//home/user/repo/.env"), readonly=True),
+                BoundDirectory(path=Path("/home/user/repo/secret"), empty_tmpfs=True),
+            ],
+            overlays=[
+                OverlayConfig(
+                    source="/home/user/repo",
+                    dest="/home/user/repo",
+                    mode="overlay",
+                )
+            ],
+        )
+        cfg.runtime_bindings = RuntimeBindings(
+            dbus_proxy_socket="/run/user/1000/bui/dbus-abc/bus",
+            dbus_sandbox_path="/run/user/1000/bus",
+            wayland_security_socket="/run/user/1000/bui/wayland/wl-sec.sock",
+            wayland_sandbox_path="/run/user/1000/wayland-0",
+            wayland_display_name="wayland-0",
+        )
+
+        serializer = BubblewrapSerializer(cfg)
+        plain = serializer.serialize()
+        colored = serializer.serialize_colored()
+        rendered_tokens = shlex.split(Text.from_markup(colored).plain)
+        assert rendered_tokens == plain
+
+        # Both RO .env and empty_tmpfs secret must be promoted after the overlay,
+        # and mediated desktop sockets must also layer after the overlay.
+        ov_idx = plain.index("--tmp-overlay")
+        env_idx = plain.index("/home/user/repo/.env")
+        sec_idx = plain.index("/home/user/repo/secret")
+        wl_idx = plain.index("/run/user/1000/bui/wayland/wl-sec.sock")
+        dbus_idx = plain.index("/run/user/1000/bui/dbus-abc/bus")
+        assert ov_idx < env_idx
+        assert ov_idx < sec_idx
+        assert ov_idx < wl_idx
+        assert ov_idx < dbus_idx
+
+    def test_bwrap_module_does_not_import_rich(self):
+        """Regression (#265): importing bui.core.bwrap must not pull in rich."""
+        import subprocess
+        import sys
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys, bui.core.bwrap; assert 'rich' not in sys.modules",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+
+
+# ---------------------------------------------------------------------------
+# Rich markup escaping in BubblewrapSerializer/Summarizer
+# ---------------------------------------------------------------------------
+
+
+class TestBwrapMarkupEscaping:
+    """Colored bwrap output escapes untrusted Rich markup."""
+
+    def test_bwrap_colored_output_escapes_rich_markup(self):
+        evil = "/tmp/[red]evil[/red][/bold]"
+        cfg = SandboxConfig(command=["echo", "[bold]hi[/bold]"])
+        cfg.bound_dirs.append(BoundDirectory(path=Path(evil), readonly=True))
+        cfg.overlays.append(OverlayConfig(source=evil, dest=evil, mode="persistent", write_dir=evil))
+
+        colored = BubblewrapSerializer(cfg).serialize_colored()
+        rendered_cmd = render_markup(colored)
+        assert "[red]evil[/red]" in rendered_cmd.plain
+        assert "[bold]hi[/bold]" in rendered_cmd.plain
+
+        summary_colored = BubblewrapSummarizer(cfg).summarize_colored()
+        rendered_sum = render_markup(summary_colored)
+        assert "[red]evil[/red]" in rendered_sum.plain
+        assert "[bold]hi[/bold]" in rendered_sum.plain

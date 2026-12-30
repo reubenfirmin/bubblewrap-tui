@@ -12,8 +12,10 @@ reducing kernel attack surface by blocking dangerous syscalls like:
 
 from __future__ import annotations
 
+from bui.core.model.errors import BuiError
 
-class SeccompError(Exception):
+
+class SeccompError(BuiError):
     """Raised when seccomp is enabled but libseccomp is unavailable or filter generation fails."""
 
 
@@ -222,7 +224,7 @@ def _get_install_hint() -> str:
     """Get distro-specific install command for seccomp Python bindings."""
     import shutil
 
-    from bui.core.net.utils import detect_distro
+    from bui.core.primitives.distro import detect_distro
 
     distro = detect_distro()
 

@@ -10,11 +10,8 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import Button, Input, Label, Static
 
-from bui.core.default_profiles import (
-    list_available_profile_names,
-    materialize_builtin_profile,
-)
-from bui.core.profiles import BUI_PROFILES_DIR
+from bui.core.default_profiles import list_available_profile_names
+from bui.core.profiles import BUI_PROFILES_DIR, resolve_policy_path
 
 
 class ProfileListItem(Static):
@@ -27,13 +24,14 @@ class ProfileListItem(Static):
         self.add_class("profile-list-item")
 
     def on_click(self) -> None:
-        """Handle click - materialize built-in if needed and dismiss with profile path."""
-        path = self.profiles_dir / f"{self.profile_name}.json"
-        if not path.exists():
-            materialized = materialize_builtin_profile(self.profile_name, self.profiles_dir)
-            if materialized is not None:
-                path = materialized
-        self.screen.dismiss(path)
+        """Handle click - resolve saved/legacy/built-in policy path and dismiss."""
+        _stem, resolved_path, _is_bare, expected_path = resolve_policy_path(
+            self.profile_name,
+            profiles_dir=self.profiles_dir,
+            initialize=False,
+            materialize_builtin=True,
+        )
+        self.screen.dismiss(resolved_path if resolved_path is not None else expected_path)
 
 
 class LoadProfileModal(ModalScreen[Path | None]):

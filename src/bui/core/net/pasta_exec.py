@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Sequence
 
 if TYPE_CHECKING:
+    from bui.core.command_execution import DetachSpec, ExecutionOptions
     from bui.core.model.network_filter import NetworkFilter
     from bui.core.model.sandbox_config import SandboxConfig
 
@@ -105,52 +106,44 @@ def _wrap_scope_if_needed(
 def _run_pasta_detached(
     full_cmd: list[str],
     *,
+    detach_spec: Any,
     tmp_dir: str | None,
     bwrap_cmd: list[str] | None = None,
     extra_pass_fds: tuple[int, ...] = (),
     on_spawn: Callable[[int], None] | None = None,
-    log_path: Path | None = None,
-    log_header: str | None = None,
-    log_details: Sequence[str] | None = None,
-    crash_check_seconds: float = 0.0,
-    cleanup_paths: tuple[str, ...] = (),
-    terminate_pids: tuple[int | str, ...] = (),
-    git_snapshot_path: str | None = None,
-    on_cleanup_handoff: Callable[[], None] | None = None,
+    extra_log_details: Sequence[str] = (),
+    extra_cleanup_paths: tuple[str, ...] = (),
+    extra_terminate_pids: tuple[int | str, ...] = (),
     preexec_fn: Callable[[], None] | None = None,
 ) -> int:
-    """Launch a pasta command detached, wiring redacted logs and temp-dir cleanup."""
-    run_kwargs: dict[str, Any] = {}
+    """Launch a pasta command detached via typed :class:`DetachSpec` (#273)."""
+    run_kwargs: dict[str, Any] = detach_spec.to_runner_kwargs()
     if preexec_fn is not None:
         run_kwargs["preexec_fn"] = preexec_fn
     if extra_pass_fds:
         run_kwargs["extra_pass_fds"] = extra_pass_fds
     if on_spawn is not None:
         run_kwargs["on_spawn"] = on_spawn
-    if log_path is not None:
+    if detach_spec.log_path is not None:
         from bui.core.process_runner import redact_command_for_log
 
-        run_kwargs["log_path"] = log_path
-        details = list(log_details or ())
+        details = list(detach_spec.log_details) + list(extra_log_details)
         if bwrap_cmd is not None:
             details.append(f"[bui] bwrap: {shlex.join(redact_command_for_log(bwrap_cmd))}")
         details.append(f"[bui] pasta: {shlex.join(redact_command_for_log(full_cmd))}")
         run_kwargs["log_details"] = details
-    if log_header is not None:
-        run_kwargs["log_header"] = log_header
-    if crash_check_seconds > 0:
-        run_kwargs["crash_check_seconds"] = crash_check_seconds
     all_cleanup = tuple(
-        dict.fromkeys([*cleanup_paths, *([tmp_dir] if tmp_dir is not None else [])])
+        dict.fromkeys([
+            *detach_spec.cleanup_paths,
+            *extra_cleanup_paths,
+            *([tmp_dir] if tmp_dir is not None else []),
+        ])
     )
     if all_cleanup:
         run_kwargs["cleanup_paths"] = all_cleanup
-    if terminate_pids:
-        run_kwargs["terminate_pids"] = terminate_pids
-    if git_snapshot_path:
-        run_kwargs["git_snapshot_path"] = git_snapshot_path
-    if on_cleanup_handoff is not None:
-        run_kwargs["on_cleanup_handoff"] = on_cleanup_handoff
+    all_terminate = tuple(detach_spec.terminate_pids) + tuple(extra_terminate_pids)
+    if all_terminate:
+        run_kwargs["terminate_pids"] = all_terminate
     return _run_detached(full_cmd, **run_kwargs)
 
 
@@ -161,7 +154,9 @@ def execute_with_pasta(
     sandbox_name: str | None = None,
     overlay_dirs: list[str] | list[Path] | None = None,
     *,
+    options: "ExecutionOptions | None" = None,
     detach: bool = False,
+    detach_spec: "DetachSpec | None" = None,
     use_pty: bool = True,
     quiet: bool = False,
     extra_pass_fds: tuple[int, ...] = (),
@@ -170,21 +165,31 @@ def execute_with_pasta(
     secret_keys: list[str] | None = None,
     on_spawn: Callable[[int], None] | None = None,
     net_control_socket: Path | None = None,
-    log_path: Path | None = None,
-    log_header: str | None = None,
-    log_details: Sequence[str] | None = None,
-    crash_check_seconds: float = 0.0,
-    cleanup_paths: tuple[str, ...] = (),
-    terminate_pids: tuple[int | str, ...] = (),
-    git_snapshot_path: str | None = None,
-    on_cleanup_handoff: Callable[[], None] | None = None,
     compact_header: bool = False,
+    **legacy_detach_kwargs: Any,
 ) -> int:
     """Execute bwrap with network filtering via pasta spawn mode.
 
     pasta creates a new user+network namespace and runs a wrapper script inside.
     The wrapper applies iptables rules, starts DNS proxy if needed, then execs bwrap.
+    Raises typed :class:`BuiError` subclasses on setup failure instead of calling ``sys.exit()`` (#273).
     """
+    from bui.core.command_execution import DetachSpec
+
+    if options is not None:
+        detach = options.detach
+        use_pty = options.use_pty
+        quiet = options.quiet
+        if secret_keys is None and options.secret_keys:
+            secret_keys = list(options.secret_keys)
+        compact_header = options.compact_header
+
+    eff_detach = DetachSpec.coerce(
+        detach=detach,
+        detach_spec=detach_spec,
+        legacy_kwargs=legacy_detach_kwargs,
+    )
+    is_detached = eff_detach is not None
     nf = config.network_filter
     effective_nf = nf
     dynamic_host_lan_cidrs: list[str] = []
@@ -229,46 +234,24 @@ def execute_with_pasta(
     if not effective_nf.dns_server and (
         config.network.bind_resolv_conf or needs_dns_proxy(effective_nf.hostname_filter)
     ):
-        try:
-            dns_forwarding = read_dns_forwarding()
-            if ip6tables_path is None and any(":" in addr for addr, _ in dns_forwarding.servers):
-                raise DNSConfigurationError("IPv6 DNS forwarding requires ip6tables.")
-        except DNSConfigurationError as exc:
-            print(f"Error: {exc}", file=sys.stderr)
-            sys.exit(1)
+        dns_forwarding = read_dns_forwarding()
+        if ip6tables_path is None and any(":" in addr for addr, _ in dns_forwarding.servers):
+            raise DNSConfigurationError("IPv6 DNS forwarding requires ip6tables.")
 
     bwrap_cmd = build_command_fn(config, file_map)
     tmp_dir = tempfile.mkdtemp(prefix="bui-net-")
     tmp_path = Path(tmp_dir)
     seccomp_filter_path = file_map.get("/seccomp.bpf") if file_map else None
 
-    secrets_handoff_proc = None
-    secrets_handoff_socket: Path | None = None
+    from bui.core.net.secrets_handoff import SecretsHandoffContext
+
     bindings = getattr(config, "runtime_bindings", None)
     secrets_payload = getattr(bindings, "secrets_payload", None) if bindings else None
-
-    def _stop_secrets_handoff() -> None:
-        if secrets_handoff_proc is not None:
-            if secrets_handoff_proc.poll() is None:
-                try:
-                    secrets_handoff_proc.terminate()
-                    secrets_handoff_proc.wait(timeout=1.0)
-                except (OSError, subprocess.SubprocessError):
-                    try:
-                        secrets_handoff_proc.kill()
-                        secrets_handoff_proc.wait(timeout=1.0)
-                    except (OSError, subprocess.SubprocessError):
-                        pass
-            else:
-                try:
-                    secrets_handoff_proc.wait(timeout=0.1)
-                except (OSError, subprocess.SubprocessError):
-                    pass
-        if secrets_handoff_socket is not None:
-            try:
-                secrets_handoff_socket.unlink(missing_ok=True)
-            except OSError:
-                pass
+    secrets_handoff = SecretsHandoffContext(
+        tmp_path,
+        secrets_payload,
+        expected_cgroup_unit=scope_unit,
+    )
 
     use_auto_expose = pasta_supports_scoped_auto()
     try:
@@ -288,26 +271,16 @@ def execute_with_pasta(
     ]
 
     try:
-        if secrets_payload is not None:
-            from bui.core.compartments.secrets import create_secrets_memfd
-            from bui.core.net.secrets_handoff import spawn_secrets_handoff_server
-
-            secrets_handoff_socket = tmp_path / "secrets.sock"
-            memfd = create_secrets_memfd(secrets_payload)
-            try:
-                secrets_handoff_proc = spawn_secrets_handoff_server(secrets_handoff_socket, memfd)
-            finally:
-                try:
-                    os.close(memfd)
-                except OSError:
-                    pass
+        secrets_handoff.start()
         wrapper_kwargs: dict[str, Any] = {
             "seccomp_filter_path": seccomp_filter_path,
             "dns_forwarding": dns_forwarding,
             "active_expose_ports": active_expose_ports,
         }
-        if secrets_handoff_socket is not None:
-            wrapper_kwargs["secrets_handoff_socket"] = secrets_handoff_socket
+        if secrets_handoff.socket_path is not None:
+            wrapper_kwargs["secrets_handoff_socket"] = secrets_handoff.socket_path
+        if secrets_handoff.token_path is not None:
+            wrapper_kwargs["secrets_handoff_token_file"] = secrets_handoff.token_path
         if net_control_socket is not None:
             wrapper_kwargs["control_socket_path"] = net_control_socket
         if dynamic_host_lan_cidrs:
@@ -316,26 +289,18 @@ def execute_with_pasta(
             effective_nf, bwrap_cmd, iptables_path, ip6tables_path, is_multicall, tmp_path,
             **wrapper_kwargs,
         )
-    except HostnameResolutionError as e:
-        _stop_secrets_handoff()
+    except HostnameResolutionError:
+        secrets_handoff.stop()
         shutil.rmtree(tmp_dir, ignore_errors=True)
-        print("=" * 60, file=sys.stderr)
-        print("Error: Hostname resolution failed", file=sys.stderr)
-        print("", file=sys.stderr)
-        print(str(e), file=sys.stderr)
-        print("", file=sys.stderr)
-        print("Network filtering requires all hostnames to resolve.", file=sys.stderr)
-        print("Check your spelling and network connectivity.", file=sys.stderr)
-        print("=" * 60, file=sys.stderr)
-        sys.exit(1)
+        raise
     except BaseException:
-        _stop_secrets_handoff()
+        secrets_handoff.stop()
         shutil.rmtree(tmp_dir, ignore_errors=True)
         raise
 
     try:
         bwrap_cmd = prepare_bwrap_command(bwrap_cmd, tmp_dir)
-        if not quiet and not detach:
+        if not quiet and not is_detached:
             from bui.core.commandoutput import print_execution_header
 
             hdr_kwargs: dict[str, Any] = {
@@ -367,37 +332,23 @@ def execute_with_pasta(
             delegate=True,
         )
     except BaseException:
-        _stop_secrets_handoff()
+        secrets_handoff.stop()
         shutil.rmtree(tmp_dir, ignore_errors=True)
         raise
 
     sys.stdout.flush()
     sys.stderr.flush()
-    if detach:
-        from bui.core.runtime.detach_holder import format_terminate_target
-        from bui.core.runtime.registry import read_pid_starttime
-
-        effective_log_details = list(log_details or ()) + discovery_warning_lines
-        handoff_term: tuple[str, ...] = ()
-        if secrets_handoff_proc is not None:
-            st = read_pid_starttime(secrets_handoff_proc.pid)
-            if st is not None:
-                handoff_term = (format_terminate_target(secrets_handoff_proc.pid, st),)
-        effective_terminate = tuple(terminate_pids) + handoff_term
+    if eff_detach is not None:
         return _run_pasta_detached(
             full_cmd,
+            detach_spec=eff_detach,
             tmp_dir=tmp_dir,
             bwrap_cmd=bwrap_cmd,
             extra_pass_fds=extra_pass_fds,
             on_spawn=on_spawn,
-            log_path=log_path,
-            log_header=log_header,
-            log_details=effective_log_details,
-            crash_check_seconds=crash_check_seconds,
-            cleanup_paths=cleanup_paths,
-            terminate_pids=effective_terminate,
-            git_snapshot_path=git_snapshot_path,
-            on_cleanup_handoff=on_cleanup_handoff,
+            extra_log_details=discovery_warning_lines,
+            extra_cleanup_paths=secrets_handoff.cleanup_paths(),
+            extra_terminate_pids=secrets_handoff.terminate_targets(),
         )
 
     run_kwargs: dict[str, Any] = {}
@@ -411,7 +362,7 @@ def execute_with_pasta(
         # PTY mode avoids terminal corruption when bwrap --new-session gets SIGINT (#369)
         return _run_with_pty(full_cmd, **run_kwargs)
     finally:
-        _stop_secrets_handoff()
+        secrets_handoff.stop()
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
@@ -451,45 +402,31 @@ def _prepare_audit_child_cmd(
     restore_umask: int | None = None,
     restore_fsize_soft: int | None = None,
     secrets_handoff_socket: Path | None = None,
+    secrets_handoff_token_file: Path | None = None,
 ) -> tuple[list[str], list[str]]:
     """Build audit-mode bwrap command and wrapper script for baseline firewall, DNS proxy, FDs & limits.
 
     Returns ``(display_bwrap_cmd, audit_child_cmd)``.
     """
-    from bui.core.compartments.secrets import (
-        SANDBOX_SECRETS_MEMFD_SENTINEL,
-        SANDBOX_SECRETS_PATH,
-    )
+    from bui.core.net.filtering import wrap_bwrap_fds_for_shell
 
     seccomp_filter_path = file_map.get("/seccomp.bpf") if file_map else None
-    host_secrets_path: str | None = None
-    use_memfd_handoff = False
-    sep = cmd.index("--") if "--" in cmd else len(cmd)
-    for i in range(sep - 2):
-        if cmd[i] == "--ro-bind" and cmd[i + 2] == SANDBOX_SECRETS_PATH:
-            if cmd[i + 1] == SANDBOX_SECRETS_MEMFD_SENTINEL:
-                if secrets_handoff_socket is None:
-                    raise ValueError("Missing secrets handoff socket for memfd secrets sentinel")
-                use_memfd_handoff = True
-            else:
-                host_secrets_path = cmd[i + 1]
-            cmd = [
-                *cmd[:i],
-                "--perms",
-                "0600",
-                "--file",
-                "9",
-                SANDBOX_SECRETS_PATH,
-                *cmd[i + 3 :],
-            ]
-            break
+    wrapped_fds = wrap_bwrap_fds_for_shell(
+        cmd,
+        seccomp_filter_path,
+        secrets_handoff_socket=secrets_handoff_socket,
+        secrets_handoff_token_file=secrets_handoff_token_file,
+    )
+    has_fd_rewrites = bool(
+        wrapped_fds.seccomp_setup
+        or wrapped_fds.secrets_setup
+        or wrapped_fds.use_memfd_handoff
+    )
 
     if (
         not iptables_script
         and not dns_proxy_setup
-        and not seccomp_filter_path
-        and not host_secrets_path
-        and not use_memfd_handoff
+        and not has_fd_rewrites
         and restore_umask is None
         and restore_fsize_soft is None
     ):
@@ -497,7 +434,6 @@ def _prepare_audit_child_cmd(
 
     from bui.core.fileutils import write_file_atomic
 
-    wrapped_bwrap = list(cmd)
     fd_lines = ["#!/bin/sh", "set -e"]
     if iptables_script:
         fd_lines.append("# Baseline host/LAN/metadata blocking during audit (#195)")
@@ -505,12 +441,10 @@ def _prepare_audit_child_cmd(
     if dns_proxy_setup:
         fd_lines.append("# DNS proxy for .local/.arpa blocking and custom dns_server (#201)")
         fd_lines.append(dns_proxy_setup)
-    if seccomp_filter_path:
-        # Single-digit FDs (0-9) for POSIX /bin/sh (dash) compatibility
-        fd_lines.append(f"exec 8<{shlex.quote(seccomp_filter_path)}")
-        wrapped_bwrap = [wrapped_bwrap[0], "--seccomp", "8", *wrapped_bwrap[1:]]
-    if host_secrets_path:
-        fd_lines.append(f"exec 9<{shlex.quote(host_secrets_path)}")
+    if wrapped_fds.seccomp_setup:
+        fd_lines.append(wrapped_fds.seccomp_setup)
+    if wrapped_fds.secrets_setup:
+        fd_lines.append(wrapped_fds.secrets_setup.rstrip("\n"))
     if restore_umask is not None:
         fd_lines.append(f"umask {restore_umask:04o}")
     if restore_fsize_soft is not None:
@@ -520,25 +454,10 @@ def _prepare_audit_child_cmd(
         else:
             blocks = max(1, (restore_fsize_soft + 511) // 512)
             fd_lines.append(f"ulimit -S -f {blocks} 2>/dev/null || true")
-    if use_memfd_handoff and secrets_handoff_socket is not None:
-        from bui.core.net.secrets_handoff import SECRETS_HANDOFF_SCRIPT
-
-        exec_target = [
-            sys.executable,
-            "-I",
-            str(SECRETS_HANDOFF_SCRIPT),
-            "--recv-exec",
-            str(secrets_handoff_socket),
-            "9",
-            "--",
-            *wrapped_bwrap,
-        ]
-        fd_lines.append(f"exec {shlex.join(exec_target)}")
-    else:
-        fd_lines.append(f"exec {shlex.join(wrapped_bwrap)}")
+    fd_lines.append(f"exec {shlex.join(wrapped_fds.exec_cmd)}")
     wrapper_path = tmp_path / "audit-wrapper.sh"
     write_file_atomic(wrapper_path, "\n".join(fd_lines) + "\n", 0o700)
-    return cmd, ["/bin/sh", str(wrapper_path)]
+    return wrapped_fds.bwrap_cmd, ["/bin/sh", str(wrapper_path)]
 
 
 def _build_audit_baseline_filter(
@@ -640,32 +559,40 @@ def execute_with_audit(
     sandbox_name: str | None = None,
     overlay_dirs: list[str] | list[Path] | None = None,
     *,
+    options: "ExecutionOptions | None" = None,
     detach: bool = False,
+    detach_spec: "DetachSpec | None" = None,
     quiet: bool = False,
     extra_pass_fds: tuple[int, ...] = (),
     scope_unit: str | None = None,
     resource_limits: dict[str, str] | None = None,
     on_spawn: Callable[[int], None] | None = None,
     net_control_socket: Path | None = None,
-    log_path: Path | None = None,
-    log_header: str | None = None,
-    log_details: Sequence[str] | None = None,
-    crash_check_seconds: float = 0.0,
-    cleanup_paths: tuple[str, ...] = (),
-    terminate_pids: tuple[int | str, ...] = (),
-    git_snapshot_path: str | None = None,
-    on_cleanup_handoff: Callable[[], None] | None = None,
     max_pcap_bytes: int | None = None,
     compact_header: bool = False,
+    **legacy_detach_kwargs: Any,
 ) -> int:
     """Execute bwrap with network auditing via pasta (keeping baseline host/LAN blocking) and summarize pcap."""
+    from bui.core.command_execution import DetachSpec
     from bui.core.fileutils import write_file_atomic
+
+    if options is not None:
+        detach = options.detach
+        quiet = options.quiet
+        compact_header = options.compact_header
+
+    eff_detach = DetachSpec.coerce(
+        detach=detach,
+        detach_spec=detach_spec,
+        legacy_kwargs=legacy_detach_kwargs,
+    )
+    is_detached = eff_detach is not None
     from bui.core.net.audit import (
         DEFAULT_MAX_PCAP_BYTES,
-        _format_bytes,
         parse_pcap,
         print_audit_summary,
     )
+    from bui.core.primitives.formatting import format_bytes
     from bui.core.net.filtering import _setup_dns_proxy_files, _validate_bwrap_isolation
     from bui.core.net.iptables import generate_init_script
 
@@ -720,36 +647,18 @@ def execute_with_audit(
         "secrets.sock",
     )
 
-    audit_handoff_proc = None
-    audit_handoff_sock: Path | None = None
+    from bui.core.net.secrets_handoff import SecretsHandoffContext
+
     audit_bindings = getattr(config, "runtime_bindings", None)
     audit_secrets_payload = getattr(audit_bindings, "secrets_payload", None) if audit_bindings else None
-
-    def _stop_audit_handoff() -> None:
-        if audit_handoff_proc is not None:
-            if audit_handoff_proc.poll() is None:
-                try:
-                    audit_handoff_proc.terminate()
-                    audit_handoff_proc.wait(timeout=1.0)
-                except (OSError, subprocess.SubprocessError):
-                    try:
-                        audit_handoff_proc.kill()
-                        audit_handoff_proc.wait(timeout=1.0)
-                    except (OSError, subprocess.SubprocessError):
-                        pass
-            else:
-                try:
-                    audit_handoff_proc.wait(timeout=0.1)
-                except (OSError, subprocess.SubprocessError):
-                    pass
-        if audit_handoff_sock is not None:
-            try:
-                audit_handoff_sock.unlink(missing_ok=True)
-            except OSError:
-                pass
+    audit_handoff = SecretsHandoffContext(
+        tmp_path,
+        audit_secrets_payload,
+        expected_cgroup_unit=scope_unit,
+    )
 
     def _cleanup_audit_setup_helpers() -> None:
-        _stop_audit_handoff()
+        audit_handoff.stop()
         try:
             in_tmp = pcap_path.resolve().is_relative_to(tmp_path.resolve())
         except OSError:
@@ -764,19 +673,7 @@ def execute_with_audit(
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
     try:
-        if audit_secrets_payload is not None:
-            from bui.core.compartments.secrets import create_secrets_memfd
-            from bui.core.net.secrets_handoff import spawn_secrets_handoff_server
-
-            audit_handoff_sock = tmp_path / "secrets.sock"
-            memfd = create_secrets_memfd(audit_secrets_payload)
-            try:
-                audit_handoff_proc = spawn_secrets_handoff_server(audit_handoff_sock, memfd)
-            finally:
-                try:
-                    os.close(memfd)
-                except OSError:
-                    pass
+        audit_handoff.start()
 
         enable_dns_proxy = bool(custom_dns) or (dns_forwarding is not None)
         dns_files = _setup_dns_proxy_files(
@@ -809,10 +706,11 @@ def execute_with_audit(
             dns_proxy_setup=dns_files.setup_commands,
             restore_umask=orig_umask,
             restore_fsize_soft=orig_fsize_soft,
-            secrets_handoff_socket=audit_handoff_sock,
+            secrets_handoff_socket=audit_handoff.socket_path,
+            secrets_handoff_token_file=audit_handoff.token_path,
         )
 
-        if not quiet and not detach:
+        if not quiet and not is_detached:
             from bui.core.commandoutput import print_audit_header
 
             audit_hdr_kw: dict[str, Any] = {
@@ -835,51 +733,35 @@ def execute_with_audit(
         _cleanup_audit_setup_helpers()
         raise
 
-    if detach:
-        effective_log_details = list(log_details or ()) + discovery_warning_lines
+    if eff_detach is not None:
         audit_notice_lines = [
             f"[bui] Audit capture file (retained on exit, mode 0600): {pcap_path}",
-            f"[bui] Audit recording byte cap: {_format_bytes(effective_max_pcap_bytes)} (partial capture if exceeded)",
+            f"[bui] Audit recording byte cap: {format_bytes(effective_max_pcap_bytes, iec=False)} (partial capture if exceeded)",
             "[bui] Cleanup: bui --clean skips retained audit captures; delete manually when done.",
             "[bui] Summary: foreground/interrupted runs print a summary; detached runs retain the capture without an automatic exit summary.",
         ]
-        effective_log_details.extend(audit_notice_lines)
-        if log_path is None and not quiet:
+        extra_details = [*discovery_warning_lines, *audit_notice_lines]
+        if eff_detach.log_path is None and not quiet:
             for line in audit_notice_lines:
                 print(line, file=sys.stderr)
         try:
             pcap_in_tmp = pcap_path.resolve().is_relative_to(tmp_path.resolve())
         except OSError:
             pcap_in_tmp = True
-        helper_cleanups = tuple(str(tmp_path / name) for name in _audit_helper_names)
-        if pcap_in_tmp:
-            detached_tmp_dir: str | None = None
-            detached_cleanup = (*cleanup_paths, *helper_cleanups)
-        else:
-            detached_tmp_dir = tmp_dir
-            detached_cleanup = (*cleanup_paths, *helper_cleanups)
-        from bui.core.runtime.detach_holder import format_terminate_target
-        from bui.core.runtime.registry import read_pid_starttime
-
-        audit_handoff_term: tuple[str, ...] = ()
-        if audit_handoff_proc is not None:
-            st = read_pid_starttime(audit_handoff_proc.pid)
-            if st is not None:
-                audit_handoff_term = (format_terminate_target(audit_handoff_proc.pid, st),)
-        effective_terminate = tuple(terminate_pids) + audit_handoff_term
+        helper_cleanups = (
+            *(str(tmp_path / name) for name in _audit_helper_names),
+            *audit_handoff.cleanup_paths(),
+        )
+        detached_tmp_dir: str | None = None if pcap_in_tmp else tmp_dir
         return _run_pasta_detached(
             full_cmd,
+            detach_spec=eff_detach,
             tmp_dir=detached_tmp_dir,
             extra_pass_fds=extra_pass_fds,
             on_spawn=on_spawn,
-            log_path=log_path,
-            log_header=log_header,
-            log_details=effective_log_details,
-            crash_check_seconds=crash_check_seconds,
-            cleanup_paths=detached_cleanup,
-            terminate_pids=effective_terminate,
-            git_snapshot_path=git_snapshot_path,
-            on_cleanup_handoff=on_cleanup_handoff,
+            extra_log_details=extra_details,
+            extra_cleanup_paths=helper_cleanups,
+            extra_terminate_pids=audit_handoff.terminate_targets(),
             preexec_fn=audit_preexec,
         )
 
@@ -922,10 +804,14 @@ def execute_with_audit(
             print(f"Error: Command not found: {e}", file=sys.stderr)
             exit_code = 127
         except OSError as e:
+            from bui.core.runtime.registry import RuntimeRegistrationError
+
+            if isinstance(e, RuntimeRegistrationError):
+                raise
             print(f"Error: Failed to run command: {e}", file=sys.stderr)
             exit_code = 1
     finally:
-        _stop_audit_handoff()
+        audit_handoff.stop()
         # Always clean up temporary helper scripts/configs (including secrets.sock & dns ready, #204, #232, #236)
         for helper_name in _audit_helper_names:
             try:

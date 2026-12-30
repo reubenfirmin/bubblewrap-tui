@@ -7,7 +7,7 @@ scripts always execute under ``python3 -I`` isolated mode per #217):
     ``control_server.py``, ``port_forwarder.py``, and ``detach_holder.py``.
     Their observable behavior (ready-file, SIGHUP reload/ack, SIGTERM exit,
     listener teardown, socket unlink, FD closure) is verified externally in
-    ``tests/test_proxy_lifecycle.py``.
+    the split ``tests/test_*_lifecycle.py`` suites.
   - Post-``pty.fork()`` child branch in ``process_runner._run_with_pty()``
     (execvp / stray-FD closing). Verified externally by checking ``EBADF`` on
     an unwhitelisted pipe FD and non-zero/127 exit codes in the child.
@@ -45,7 +45,10 @@ UNMEASURED_NOTES: tuple[str, ...] = (
 )
 
 STANDALONE_TEST_FILES: tuple[str, ...] = (
-    "tests/test_proxy_lifecycle.py",
+    "tests/test_dns_proxy_lifecycle.py",
+    "tests/test_dbus_proxy_lifecycle.py",
+    "tests/test_port_forwarder_lifecycle.py",
+    "tests/test_process_runner_lifecycle.py",
     "tests/test_port_forwarder.py",
     "tests/test_dns_proxy.py",
     "tests/test_net_control.py",
@@ -56,8 +59,8 @@ STANDALONE_TEST_FILES: tuple[str, ...] = (
     "tests/test_batch5_security.py",
     "tests/test_batch6_security.py",
     "tests/test_final_audit_cleanup.py",
-    "tests/test_alpha2_batch2.py",
-    "tests/test_alpha2_batch3.py",
+    "tests/test_audit.py",
+    "tests/test_desktop.py",
 )
 
 
