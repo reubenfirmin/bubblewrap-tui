@@ -892,10 +892,14 @@ class TestSecretsHandoffHardening320:
             "assert not os.path.exists('/run/bui-secrets.env')"
         )
 
+        # Use system /usr/bin/python3 (mounted via /usr) rather than sys.executable, which on
+        # GitHub Actions points into /opt/hostedtoolcache and needs libpython outside /usr.
+        sandbox_py = "/usr/bin/python3" if os.path.exists("/usr/bin/python3") else sys.executable
+
         # 1. Filter mode: --secret delivers key; --no-secrets & default explicit withholding omit it
         rc_f_sec = run_compartment_command(
             "livefilter",
-            [sys.executable, "-c", check_present_py, "synth_live_ok_320"],
+            [sandbox_py, "-c", check_present_py, "synth_live_ok_320"],
             bind_cwd=False,
             use_pty=False,
             quiet=True,
@@ -906,7 +910,7 @@ class TestSecretsHandoffHardening320:
 
         rc_f_nosec = run_compartment_command(
             "livefilter",
-            [sys.executable, "-c", check_absent_py],
+            [sandbox_py, "-c", check_absent_py],
             bind_cwd=False,
             use_pty=False,
             quiet=True,
@@ -917,7 +921,7 @@ class TestSecretsHandoffHardening320:
 
         rc_f_withheld = run_compartment_command(
             "livefilter",
-            [sys.executable, "-c", check_absent_py],
+            [sandbox_py, "-c", check_absent_py],
             bind_cwd=False,
             use_pty=False,
             quiet=True,
@@ -928,7 +932,7 @@ class TestSecretsHandoffHardening320:
         # 2. Audit mode: --secret delivers key; --no-secrets omits it
         rc_a_sec = run_compartment_command(
             "liveaudit",
-            [sys.executable, "-c", check_present_py, "synth_audit_ok_320"],
+            [sandbox_py, "-c", check_present_py, "synth_audit_ok_320"],
             bind_cwd=False,
             use_pty=False,
             quiet=True,
@@ -939,7 +943,7 @@ class TestSecretsHandoffHardening320:
 
         rc_a_nosec = run_compartment_command(
             "liveaudit",
-            [sys.executable, "-c", check_absent_py],
+            [sandbox_py, "-c", check_absent_py],
             bind_cwd=False,
             use_pty=False,
             quiet=True,
