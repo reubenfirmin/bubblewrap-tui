@@ -24,6 +24,13 @@ from bui.core.net.dns_proxy import build_dns_proxy_config
 from bui.core.net.dns_proxy_script import DnsProxy
 from bui.core.net.filtering import create_wrapper_script
 from bui.core.runtime import RunningInstance, register_running_instance
+import shutil
+from bui.core.model.network_filter import AuditConfig, HostnameFilter, NetworkFilter, NetworkMode
+from bui.core.net.control import NetControlClient
+from bui.core.net.control_server import LiveNetController
+from bui.core.net.dns_forward import read_dns_forwarding
+from bui.core.net.filtering import create_wrapper_script, validate_filtering_requirements
+from bui.core.net.pasta_args import generate_pasta_args
 
 
 class TestLiveNetController:
@@ -964,3 +971,366 @@ class TestUnixControlSocketAndSecurity:
             second = ctrl.handle_request({"cmd": "firewall.reload", "ip_mode": "blacklist", "ip_cidrs": ["10.0.0.0/8"]})
             assert second["ok"] is True
             assert second["policy_unresolved"] is False
+
+    def test_dns_reload_invalid_host_or_deny_host_keeps_live_policy_intact(self, tmp_path):
+        """Regression (#266): malformed hosts or deny_hosts in dns.reload must not partially mutate state."""
+        rules_file = tmp_path / "dns_rules.json"
+        ctrl = LiveNetController(
+            iptables_path="/sbin/iptables",
+            ip6tables_path="/sbin/ip6tables",
+            dns_rules_file=rules_file,
+            initial_state={
+                "dns_mode": "whitelist",
+                "dns_hosts": ["allowed.example"],
+                "dns_deny_hosts": ["blocked.example"],
+            },
+            dry_run=True,
+        )
+
+        # Invalid host inside hosts list must leave mode, hosts, and deny_hosts unchanged
+        resp_bad_hosts = ctrl.handle_request({
+            "cmd": "dns.reload",
+            "mode": "blacklist",
+            "hosts": ["valid.example", "bad host!"],
+            "deny_hosts": [],
+        })
+        assert resp_bad_hosts["ok"] is False
+        assert ctrl.dns_mode == "whitelist"
+        assert ctrl.dns_hosts == ["allowed.example"]
+        assert ctrl.dns_deny_hosts == ["blocked.example"]
+        assert not rules_file.exists()
+
+        # Invalid host inside deny_hosts must ALSO leave mode and hosts unchanged
+        resp_bad_deny = ctrl.handle_request({
+            "cmd": "dns.reload",
+            "mode": "blacklist",
+            "hosts": ["new.example"],
+            "deny_hosts": ["also bad!"],
+        })
+        assert resp_bad_deny["ok"] is False
+        assert ctrl.dns_mode == "whitelist"
+        assert ctrl.dns_hosts == ["allowed.example"]
+        assert ctrl.dns_deny_hosts == ["blocked.example"]
+        assert not rules_file.exists()
+
+    def test_dns_reload_rejects_non_string_entries_and_leaves_rules_byte_identical(self, tmp_path):
+        """Regression (#266, #269): non-string hosts/deny_hosts/cidrs rejected; live state only mutates on commit."""
+        rules_file = tmp_path / "dns_rules.json"
+        ctrl = LiveNetController(
+            iptables_path="/sbin/iptables",
+            ip6tables_path="/sbin/ip6tables",
+            dns_rules_file=rules_file,
+            initial_state={
+                "ip_mode": "blacklist",
+                "ip_cidrs": ["10.0.0.0/8"],
+                "dns_mode": "whitelist",
+                "dns_hosts": ["allowed.example"],
+                "dns_deny_hosts": ["blocked.example"],
+            },
+            dry_run=True,
+        )
+        # Seed an existing rules file on disk so we can assert byte-for-byte preservation
+        ok_seed = ctrl.handle_request({
+            "cmd": "dns.reload",
+            "mode": "whitelist",
+            "hosts": ["allowed.example"],
+            "deny_hosts": ["blocked.example"],
+        })
+        assert ok_seed["ok"] is True
+        before_status = ctrl.status_dict()
+        before_bytes = rules_file.read_bytes()
+
+        malformed_requests = [
+            {"cmd": "dns.reload", "mode": "whitelist", "hosts": [None, True, 42], "deny_hosts": []},
+            {"cmd": "dns.reload", "mode": "whitelist", "hosts": ["ok.example"], "deny_hosts": [None]},
+            {"cmd": "dns.reload", "mode": None, "hosts": ["ok.example"], "deny_hosts": []},
+            {"cmd": "dns.allow", "host": None},
+            {"cmd": "dns.block", "host": 42},
+            {"cmd": "firewall.reload", "ip_mode": "blacklist", "ip_cidrs": [None, 42]},
+        ]
+        for req in malformed_requests:
+            resp = ctrl.handle_request(req)
+            assert resp["ok"] is False, f"Expected failure for {req!r}"
+            assert ctrl.status_dict() == before_status
+            assert rules_file.read_bytes() == before_bytes
+
+        # Live controller fields must stay at previous committed values while transaction is in flight
+        mid_tx_hosts: list[list[str]] = []
+        orig_write = ctrl._write_dns_rules_and_reload
+
+        def _spy_write():
+            mid_tx_hosts.append(list(ctrl.dns_hosts))
+            raise RuntimeError("simulated ack timeout")
+
+        with patch.object(ctrl, "_write_dns_rules_and_reload", side_effect=_spy_write):
+            failed = ctrl.handle_request({"cmd": "dns.allow", "host": "new.example"})
+        assert failed["ok"] is False
+        assert mid_tx_hosts == [["allowed.example"]]  # never speculatively mutated!
+        assert ctrl.status_dict() == before_status
+        _ = orig_write
+
+    @pytest.mark.parametrize("ip_mode", ["off", "blacklist", "whitelist"])
+    @pytest.mark.parametrize("dns_mode", ["off", "blacklist", "whitelist"])
+    @pytest.mark.parametrize("allow_loopback", [None, True, False])
+    @pytest.mark.parametrize("with_aliases", [False, True])
+    def test_dual_stack_rule_order_parity_with_iptables_py(
+        self, tmp_path, ip_mode, dns_mode, allow_loopback, with_aliases
+    ):
+        """Regression (#269): LiveNetController dual-stack rules match iptables.py across modes/aliases/loopback."""
+        from bui.core.model.network_filter import FilterMode, NetworkFilter
+        from bui.core.net.dns_forward import DNSForwarding
+        from bui.core.net.iptables import generate_iptables_rules
+
+        mode_map = {
+            "off": FilterMode.OFF,
+            "blacklist": FilterMode.BLACKLIST,
+            "whitelist": FilterMode.WHITELIST,
+        }
+        cidrs = (
+            ["10.0.0.0/8", "127.0.0.0/8", "fc00::/7", "::1/128"]
+            if ip_mode == "blacklist"
+            else (["1.1.1.1/32", "2606:4700::/32"] if ip_mode == "whitelist" else [])
+        )
+        nf = NetworkFilter()
+        nf.ip_filter.mode = mode_map[ip_mode]
+        nf.ip_filter.cidrs = list(cidrs)
+        nf.hostname_filter.mode = mode_map[dns_mode]
+        nf.hostname_filter.hosts = ["example.com"] if dns_mode != "off" else []
+        nf.port_forwarding.host_ports = [8080]
+        nf.allow_loopback = allow_loopback
+
+        dns_fwd = (
+            DNSForwarding(servers=[("169.254.1.1", "127.0.0.53"), ("fd00::1", "::1")])
+            if with_aliases
+            else None
+        )
+        v4_static, v6_static = generate_iptables_rules(nf, dns_fwd, force_dns_proxy=True)
+
+        ctrl = LiveNetController(
+            iptables_path="/sbin/iptables",
+            ip6tables_path="/sbin/ip6tables",
+            dns_rules_file=tmp_path / "rules.json",
+            dns_aliases=["169.254.1.1", "fd00::1"] if with_aliases else [],
+            initial_state={
+                "ip_mode": ip_mode,
+                "ip_cidrs": cidrs,
+                "dns_mode": dns_mode,
+                "dns_hosts": ["example.com"] if dns_mode != "off" else [],
+                "host_ports": [8080],
+                "allow_loopback": allow_loopback,
+            },
+            dry_run=True,
+        )
+
+        v4_live = ctrl._build_family_rules(ipv6=False)
+        v6_live = ctrl._build_family_rules(ipv6=True)
+        assert [r.split()[1:] for r in v4_static] == v4_live
+        assert [r.split()[1:] for r in v6_static] == v6_live
+
+
+# ---------------------------------------------------------------------------
+# Live block-host whitelist coverage and control-server proxy ack (#257)
+# ---------------------------------------------------------------------------
+
+
+class TestLiveBlockHostWhitelistCoverage:
+    """#257: Blocking a parent domain in whitelist mode removes covered wildcards/subdomains."""
+
+    def test_initial_dns_hosts_and_deny_hosts_normalized(self):
+        ctrl = LiveNetController(
+            initial_state={
+                "dns_mode": "whitelist",
+                "dns_hosts": ["  GitHub.COM. ", "*.Bücher.EXAMPLE."],
+                "dns_deny_hosts": ["API.GitHub.COM."],
+            },
+            dry_run=True,
+        )
+        assert ctrl.dns_hosts == ["github.com", "*.xn--bcher-kva.example"]
+        assert ctrl.dns_deny_hosts == ["api.github.com"]
+
+    def test_block_parent_removes_wildcard_and_subdomains_in_whitelist(self, tmp_path):
+        rules_file = tmp_path / "dns_rules.json"
+        ctrl = LiveNetController(
+            dns_rules_file=rules_file,
+            initial_state={
+                "dns_mode": "whitelist",
+                "dns_hosts": ["*.github.com", "api.github.com", "raw.github.com", "example.com"],
+            },
+            dry_run=True,
+        )
+        res = ctrl.handle_request({"cmd": "dns.block", "host": "github.com"})
+        assert res["ok"] is True
+        assert ctrl.dns_hosts == ["example.com"]
+        assert ctrl.dns_deny_hosts == []
+
+        proxy = DnsProxy(upstream_dns="127.0.0.1", rules_file=str(rules_file))
+        proxy.reload_rules()
+        assert proxy.should_block("github.com") is True
+        assert proxy.should_block("api.github.com") is True
+        assert proxy.should_block("raw.github.com") is True
+        assert proxy.should_block("example.com") is False
+
+    def test_block_subdomain_or_wildcard_adds_deny_override_under_broader_whitelist(self, tmp_path):
+        rules_file = tmp_path / "dns_rules.json"
+        ctrl = LiveNetController(
+            dns_rules_file=rules_file,
+            initial_state={
+                "dns_mode": "whitelist",
+                "dns_hosts": ["*.github.com", "example.com"],
+            },
+            dry_run=True,
+        )
+        # Blocking subdomain under *.github.com adds explicit deny override
+        res1 = ctrl.handle_request({"cmd": "dns.block", "host": "api.github.com"})
+        assert res1["ok"] is True
+        assert "*.github.com" in ctrl.dns_hosts
+        assert "api.github.com" in ctrl.dns_deny_hosts
+
+        # Blocking wildcard under bare parent domain keeps bare parent and denies subdomains
+        res2 = ctrl.handle_request({"cmd": "dns.block", "host": "*.example.com"})
+        assert res2["ok"] is True
+        assert "example.com" in ctrl.dns_hosts
+        assert "*.example.com" in ctrl.dns_deny_hosts
+
+        proxy = DnsProxy(upstream_dns="127.0.0.1", rules_file=str(rules_file))
+        proxy.reload_rules()
+        assert proxy.should_block("api.github.com") is True
+        assert proxy.should_block("v2.api.github.com") is True
+        assert proxy.should_block("raw.github.com") is False
+        assert proxy.should_block("sub.example.com") is True
+        assert proxy.should_block("example.com") is False
+
+
+class TestLiveControlServerBlockHostWhitelist:
+    """#257: Live pasta control socket block_host removes covered wildcards & acks proxy reload."""
+
+    @pytest.mark.skipif(
+        os.environ.get("BUI_TEST_NETWORK") != "1"
+        or not shutil.which("pasta")
+        or not shutil.which("bwrap"),
+        reason="Set BUI_TEST_NETWORK=1 with pasta and bwrap to run live #257 test",
+    )
+    def test_live_pasta_block_host_removes_wildcard_and_subdomains_with_proxy_ack(
+        self, untrusted_config, tmp_path
+    ):
+        host_resolv = tmp_path / "host-resolv.conf"
+        host_resolv.write_text("nameserver 127.0.0.53\n", encoding="utf-8")
+        dns = read_dns_forwarding(host_resolv)
+
+        untrusted_config.overlays = []
+        untrusted_config.network.ip_mode = "blacklist"
+        untrusted_config.network.ip_cidrs = ["10.0.0.0/8"]
+        untrusted_config.network.hostname_mode = "whitelist"
+        untrusted_config.network.hostname_hosts = [
+            "*.example.com",
+            "api.example.com",
+            "allowed.example.org",
+        ]
+        untrusted_config.command = ["python3", "-c", "import time; print('READY', flush=True); time.sleep(30)"]
+
+        nf = untrusted_config.network_filter
+        iptables, ip6tables, multicall = validate_filtering_requirements(nf)
+        work_dir = tmp_path / "work257"
+        work_dir.mkdir()
+        ctrl_sock = tmp_path / "ctrl257.sock"
+        wrapper = create_wrapper_script(
+            nf,
+            untrusted_config.build_command(),
+            iptables,
+            ip6tables,
+            multicall,
+            work_dir,
+            dns_forwarding=dns,
+            control_socket_path=ctrl_sock,
+        )
+        cmd = generate_pasta_args(nf, dns_forwarding=dns) + ["--", "/bin/sh", str(wrapper)]
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            deadline = time.monotonic() + 15.0
+            while not ctrl_sock.exists() and time.monotonic() < deadline:
+                assert proc.poll() is None, proc.stderr.read() if proc.stderr else ""
+                time.sleep(0.05)
+            assert ctrl_sock.exists()
+            assert proc.stdout is not None
+            assert "READY" in proc.stdout.readline()
+
+            client = NetControlClient(ctrl_sock, timeout=3.0)
+            resp = client.block_host("Example.COM.")
+            assert resp["ok"] is True
+            assert resp["dns"]["hosts"] == ["allowed.example.org"]
+            assert resp["dns"]["deny_hosts"] == []
+
+            rules_path = work_dir / "dns_rules.json"
+            ack_path = work_dir / "dns_rules.json.ack"
+            rules = json.loads(rules_path.read_text(encoding="utf-8"))
+            assert rules["hosts"] == ["allowed.example.org"]
+            assert ack_path.exists()
+            assert ack_path.read_text(encoding="utf-8").strip() == str(rules["generation"])
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=3.0)
+
+
+class TestNoFirewallTransactionRollback:
+    """Regression (#266, #269): single _PolicyTransaction handles rollback for both mode-change and same-mode reloads without firewall binaries."""
+
+    @pytest.mark.parametrize(
+        "new_mode,new_hosts",
+        [
+            ("whitelist", ["new.test"]),  # mode-change route (update_firewall=True, no active families)
+            ("blacklist", ["new.test"]),  # same-mode route (update_firewall=False)
+        ],
+    )
+    def test_failed_reload_without_firewall_restores_rules_file_and_marks_unresolved(
+        self, tmp_path, new_mode, new_hosts
+    ):
+        from bui.core.net.control_server import LiveNetController
+
+        rules_file = tmp_path / "dns_rules.json"
+        missing_pid = tmp_path / "dns_proxy.pid"  # missing PID -> reload & rollback ack both fail
+        initial_rules = {
+            "generation": 1,
+            "mode": "blacklist",
+            "ip_mode": "off",
+            "hosts": ["old.test"],
+            "deny_hosts": [],
+            "blocked_cidrs": [],
+            "allowed_cidrs": [],
+        }
+        rules_file.write_text(json.dumps(initial_rules), encoding="utf-8")
+
+        ctrl = LiveNetController(
+            iptables_path=None,
+            ip6tables_path=None,
+            dns_rules_file=rules_file,
+            dns_pid_file=missing_pid,
+            dry_run=False,
+            initial_state={
+                "ip_mode": "off",
+                "dns_mode": "blacklist",
+                "dns_hosts": ["old.test"],
+                "dns_deny_hosts": [],
+            },
+        )
+        resp = ctrl.handle_request({
+            "cmd": "dns.reload",
+            "mode": new_mode,
+            "hosts": new_hosts,
+            "deny_hosts": [],
+        })
+        assert resp["ok"] is False
+
+        # Status and on-disk rules file MUST agree on the old policy AND policy_unresolved must be True
+        status = ctrl.status_dict()
+        assert status["dns"]["mode"] == "blacklist"
+        assert status["dns"]["hosts"] == ["old.test"]
+        assert status["policy_unresolved"] is True
+        assert status["cut"] is True
+
+        disk_rules = json.loads(rules_file.read_text(encoding="utf-8"))
+        assert disk_rules["mode"] == "blacklist"
+        assert disk_rules["hosts"] == ["old.test"]

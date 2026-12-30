@@ -11,6 +11,8 @@ from bui.core.profiles import (
     Profile,
     ProfileError,
     ProfileValidationError,
+    resolve_policy,
+    validate_config,
     validate_profile_name,
 )
 
@@ -51,45 +53,62 @@ class ProfileManager:
         self._on_config_loaded = on_config_loaded
         self.profiles_dir = profiles_dir
 
-    def load_profile(self, profile_path: Path) -> None:
-        """Load a profile from file."""
+    def load_profile(self, profile_path: Path | str) -> None:
+        """Load a policy by path or bare name via canonical single-read ``resolve_policy()`` (#275)."""
         try:
             config = self._get_config()
-            profile = Profile(profile_path)
-            new_config, warnings = profile.load(config.command)
-            self._set_config(new_config)
+            resolved = resolve_policy(
+                str(profile_path),
+                command=config.command,
+                profiles_dir=self.profiles_dir,
+                initialize=False,
+                repair_permissions=False,
+                materialize_builtin=False,
+                validate=True,
+            )
+            self._set_config(resolved.config)
             self._on_config_loaded()
-            # Show warnings if any, otherwise success message
-            if warnings:
-                self._on_status(f"Loaded {profile.name} ({len(warnings)} warning(s))")
+            if resolved.warnings:
+                self._on_status(f"Loaded {resolved.stem} ({len(resolved.warnings)} warning(s))")
             else:
-                self._on_status(f"Loaded policy: {profile.name}")
+                self._on_status(f"Loaded policy: {resolved.stem}")
         except ProfileValidationError as e:
             self._on_status(f"Policy invalid: {e}")
         except (ProfileError, OSError) as e:
             self._on_status(f"Error loading policy: {e}")
 
-    def save_profile(self, name: str, sync_config: Callable[[], None]) -> None:
-        """Save current config as a policy.
+    def save_profile(self, name: str, sync_config: Callable[[], None]) -> bool:
+        """Save current config as a policy after validating it.
 
         Args:
             name: Policy name
             sync_config: Callback to sync config from UI before saving
+
+        Returns:
+            True if saved successfully, False if validation or persistence failed.
         """
         if not name:
             self._on_status("Enter a policy name")
-            return
+            return False
         try:
             safe_name = validate_profile_name(name)
         except ProfileValidationError as e:
             self._on_status(f"Invalid policy name: {e}")
-            return
+            return False
         # Sync config from UI first
         sync_config()
+        config = self._get_config()
+        try:
+            validate_config(config, profile_name=safe_name)
+        except ProfileValidationError as e:
+            self._on_status(f"Cannot save invalid policy: {e}")
+            return False
         # Save to file
         try:
             profile = Profile(self.profiles_dir / f"{safe_name}.json")
-            profile.save(self._get_config())
+            profile.save(config)
             self._on_status(f"Saved policy: {safe_name}")
+            return True
         except ProfileError as e:
             self._on_status(f"Error saving policy: {e}")
+            return False

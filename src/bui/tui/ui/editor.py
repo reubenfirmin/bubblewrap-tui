@@ -23,8 +23,10 @@ from bui.tui.ui.tabs import (
 if TYPE_CHECKING:
     from bui.core.model import SandboxConfig
 
-NARROW_EDITOR_WIDTH = 105
-COMPACT_SHORTCUTS_HEIGHT = 40
+from bui.tui.ui.responsive import (
+    COMPACT_SHORTCUTS_HEIGHT,
+    COMPACT_UI_WIDTH as NARROW_EDITOR_WIDTH,
+)
 
 
 class ProfileEditorTabs(Vertical):
@@ -142,6 +144,7 @@ class ProfileEditorTabs(Vertical):
     def validate_config(self, *, for_save: bool = False) -> str | None:
         """Validate ``SandboxConfig`` before executing or saving a profile."""
         from bui.core.detection import detect_dbus_session
+        from bui.core.profiles import ProfileValidationError, validate_config as validate_policy_config
 
         user = self._config.user
         if user.synthetic_passwd and user.username:
@@ -149,6 +152,11 @@ class ProfileEditorTabs(Vertical):
                 return "Synthetic user enabled but UID not set. Configure UID in User Identity."
             if user.gid is None:
                 return "Synthetic user enabled but GID not set. Configure GID in User Identity."
+
+        try:
+            validate_policy_config(self._config)
+        except ProfileValidationError as e:
+            return str(e)
 
         if not for_save and self._config.desktop.allow_dbus:
             if not detect_dbus_session():

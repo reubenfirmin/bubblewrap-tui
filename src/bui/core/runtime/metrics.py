@@ -6,6 +6,7 @@ import time
 from typing import TYPE_CHECKING
 
 from bui.core.fileutils import sanitize_terminal_text
+from bui.core.primitives.formatting import format_byte_rate, format_bytes
 
 if TYPE_CHECKING:
     from bui.core.runtime.inspector import InstanceSnapshot, ProcessInfo
@@ -120,28 +121,6 @@ class NetRateTracker:
             for k in list(self._samples):
                 if k not in active:
                     del self._samples[k]
-
-
-def format_bytes(num_bytes: int) -> str:
-    """Format a byte count into human-readable units."""
-    val = float(max(0, num_bytes))
-    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
-        if val < 1024.0 or unit == "TiB":
-            return f"{val:.1f} {unit}" if unit != "B" else f"{int(val)} B"
-        val /= 1024.0
-    return f"{num_bytes} B"
-
-
-def format_byte_rate(bytes_per_sec: float | None, *, pending: str = "-") -> str:
-    """Format a live network byte rate (e.g. ``0 B/s``, ``45.2 KiB/s``, ``1.4 MiB/s``)."""
-    if bytes_per_sec is None:
-        return pending
-    val = float(max(0.0, bytes_per_sec))
-    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
-        if val < 1024.0 or unit == "TiB":
-            return f"{val:.1f} {unit}/s" if unit != "B" else f"{int(round(val))} B/s"
-        val /= 1024.0
-    return f"{int(round(bytes_per_sec))} B/s"
 
 
 def format_cpu_usec(usec: int | None) -> str:

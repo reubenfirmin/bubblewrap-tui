@@ -30,11 +30,17 @@ class TestVirtualFileManager:
     """Tests for VirtualFileManager class."""
 
     def test_creates_temp_directory(self):
-        """Manager creates a temp directory on init."""
+        """Manager allocates its temp directory lazily on first write (#267)."""
         manager = VirtualFileManager()
-        assert manager.tmp_dir
-        assert os.path.isdir(manager.tmp_dir)
-        assert "bui-vfiles-" in manager.tmp_dir
+        assert manager.tmp_dir is None
+        path = manager.add_file("data", "/etc/passwd", "Passwd")
+        try:
+            assert manager.tmp_dir is not None
+            assert os.path.isdir(manager.tmp_dir)
+            assert "bui-vfiles-" in manager.tmp_dir
+            assert Path(path).parent == Path(manager.tmp_dir)
+        finally:
+            manager.cleanup()
 
     def test_add_file_creates_file(self):
         """add_file creates a temp file with correct content."""
@@ -252,18 +258,25 @@ class TestVirtualFileManagerCleanup:
     def test_add_file_cleans_up_on_write_failure(self):
         """Temp directory is cleaned up if file write fails."""
         manager = VirtualFileManager()
-        tmp_dir = manager.tmp_dir
+        created_dirs: list[str] = []
+        orig_ensure = manager._ensure_tmp_dir
 
-        # Verify temp dir exists
-        assert os.path.isdir(tmp_dir)
+        def _track_ensure() -> str:
+            d = orig_ensure()
+            created_dirs.append(d)
+            return d
+
+        manager._ensure_tmp_dir = _track_ensure  # type: ignore[method-assign]
 
         # Mock write_file_atomic to raise OSError
         with patch("bui.core.virtual_files.write_file_atomic", side_effect=OSError("Disk full")):
             with pytest.raises(OSError):
                 manager.add_file("content", "/etc/passwd", "Test")
 
-        # Temp directory should be cleaned up
-        assert not os.path.exists(tmp_dir)
+        # Temp directory was created on write attempt and cleaned up on failure
+        assert len(created_dirs) == 1
+        assert not os.path.exists(created_dirs[0])
+        assert manager.tmp_dir is None
 
     def test_add_file_reraises_exception(self):
         """OSError is re-raised after cleanup."""
@@ -278,11 +291,101 @@ class TestVirtualFileManagerCleanup:
         manager = VirtualFileManager()
         try:
             path = Path(manager.add_binary_file(b"\x01\x02\x03", "/seccomp.bpf", "BPF"))
+            created_dir = manager.tmp_dir
+            assert created_dir is not None
             assert path.read_bytes() == b"\x01\x02\x03"
             assert (path.stat().st_mode & 0o777) == 0o444
 
             with pytest.raises(FileExistsError):
                 manager.add_binary_file(b"\x04", "/seccomp.bpf", "Duplicate")
-            assert not os.path.exists(manager.tmp_dir)
+            assert not os.path.exists(created_dir)
+            assert manager.tmp_dir is None
         finally:
             manager.cleanup()
+
+    def test_create_virtual_files_cleans_up_tmpdir_on_seccomp_error(self, tmp_path, monkeypatch):
+        """Regression (#267): create_virtual_files cleans up bui-vfiles-* when filter generation fails."""
+        from bui.core.seccomp_filter import SeccompError
+
+        monkeypatch.setenv("TMPDIR", str(tmp_path))
+        cfg = SandboxConfig(command=["/bin/true"])
+        cfg.namespace.enable_seccomp = True
+
+        with (
+            patch("bui.core.seccomp_filter.check_seccomp", return_value=True),
+            patch("bui.core.seccomp_filter.generate_seccomp_filter", side_effect=SeccompError("boom")),
+        ):
+            with pytest.raises(SeccompError, match="boom"):
+                create_virtual_files(cfg)
+
+        assert list(tmp_path.glob("bui-vfiles-*")) == []
+
+    def test_summarize_describes_virtual_files_without_creating_tmpdirs(self, tmp_path, monkeypatch):
+        """Regression (#267): BubblewrapSummarizer.summarize() never touches the filesystem or tempfiles."""
+        import tempfile
+
+        from bui.core.bwrap_display import BubblewrapSummarizer
+        from bui.core.seccomp_filter import SeccompError
+
+        monkeypatch.setenv("TMPDIR", str(tmp_path))
+        cfg = SandboxConfig(command=["/bin/true"])
+        cfg.namespace.enable_seccomp = True
+        cfg.user.unshare_user = True
+        cfg.user.synthetic_passwd = True
+        cfg.user.username = "sandbox"
+        cfg.user.uid = 1000
+        cfg.user.gid = 1000
+
+        def _forbid_fs(*_args, **_kwargs):
+            raise AssertionError("summarize/describe_virtual_files must never create temp files or dirs")
+
+        # Seccomp build failure reports UNAVAILABLE and creates zero temp files/dirs
+        with (
+            patch.object(tempfile, "mkdtemp", side_effect=_forbid_fs),
+            patch.object(tempfile, "NamedTemporaryFile", side_effect=_forbid_fs),
+            patch("bui.core.seccomp_filter.check_seccomp", return_value=True),
+            patch("bui.core.seccomp_filter.build_seccomp_filter", side_effect=SeccompError("boom")),
+        ):
+            summary_err = BubblewrapSummarizer(cfg).summarize()
+        assert "/seccomp.bpf: UNAVAILABLE — boom" in summary_err
+        assert "/etc/passwd: Synthetic user identity" in summary_err
+        assert list(tmp_path.iterdir()) == []
+
+        # Real in-memory seccomp build success (no NamedTemporaryFile, no mkdtemp)
+        with (
+            patch.object(tempfile, "mkdtemp", side_effect=_forbid_fs),
+            patch.object(tempfile, "NamedTemporaryFile", side_effect=_forbid_fs),
+            patch("bui.core.seccomp_filter.check_seccomp", return_value=True),
+            patch("bui.core.seccomp_filter.build_seccomp_filter", return_value=object()),
+        ):
+            summary_ok = BubblewrapSummarizer(cfg).summarize()
+        assert "/seccomp.bpf: Seccomp syscall filter" in summary_ok
+        assert list(tmp_path.iterdir()) == []
+
+    def test_launch_with_no_virtual_files_leaves_zero_tmpdirs(self, tmp_path, monkeypatch):
+        """Regression (#267): launch with synthetic identity and seccomp disabled creates zero bui-vfiles-* dirs."""
+        from bui.core.launch import run_profile_command
+        from bui.core.profiles import Profile
+
+        monkeypatch.setenv("TMPDIR", str(tmp_path))
+        cfg = SandboxConfig(command=["/bin/true"])
+        cfg.namespace.enable_seccomp = False
+        cfg.namespace.seccomp_strict = False
+        cfg.user.synthetic_passwd = False
+        cfg.user.unshare_user = False
+
+        prof_path = tmp_path / "minimal.json"
+        Profile(prof_path).save(cfg)
+
+        captured_maps: list[object] = []
+
+        def _fake_exec(_c, file_map, _build_fn, _name, _ov, **_kw):
+            captured_maps.append(file_map)
+
+        run_profile_command(
+            profile_path=str(prof_path),
+            command=["/bin/true"],
+            execute_fn=_fake_exec,
+        )
+        assert captured_maps == [None]
+        assert list(tmp_path.glob("bui-vfiles-*")) == []

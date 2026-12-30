@@ -64,7 +64,22 @@ uv tool install --force bubblewrap-tui==2.0.0
 
 `bui` checks GitHub Releases at most once every 24 hours (cached in `$XDG_CACHE_HOME/bui/update_check.json`) and prints an upgrade banner on `stderr` when a newer release is available. Set `BUI_NO_UPDATE_CHECK=1` to disable update checks (headless `bui-launch`, `--json`, and `--quiet` skip it automatically).
 
-Starter policies are seeded automatically on first run into `~/.config/bui/policies/` (existing `~/.config/bui/profiles/` directories are migrated automatically). On upgrades, `bui` silently 3-way merges updated defaults into untouched fields of starter policies while preserving all user edits and respecting deleted starter policies.
+Starter policies are seeded automatically on first run into `~/.config/bui/policies/` (existing `~/.config/bui/profiles/` directories are migrated automatically). On your first interactive launch, `bui` lists the exact host directories and desktop launcher it will create and asks `Proceed? [Y/n]` before writing anything. On upgrades, `bui` silently 3-way merges updated defaults into untouched fields of starter policies while preserving all user edits and respecting deleted starter policies.
+
+### Uninstall
+
+Run `bui --uninstall` to preview and cleanly remove all `bui`-managed host files (starter policies, desktop launchers, `~/.local/bin` shims, WirePlumber policy files, cache/runtime files, compartment state/secrets, and the `uv tool` package if installed via `uv`):
+
+```bash
+# Preview what will be removed without deleting anything
+bui --uninstall --dry-run
+
+# Remove everything managed by bui (prompts for confirmation)
+bui --uninstall
+
+# Remove bui config, desktop entries, shims, and package while preserving ~/.local/state/bui/
+bui --uninstall --keep-data
+```
 
 ### Verify the PyPI wheel
 

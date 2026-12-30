@@ -29,6 +29,14 @@ def _disable_update_check_by_default(monkeypatch, tmp_path):
 
 
 @pytest.fixture
+def fake_keyring(monkeypatch):
+    """In-memory stand-in for host D-Bus Secret Service + ``secret-tool``."""
+    from helpers.secrets import install_fake_keyring
+
+    return install_fake_keyring(monkeypatch)
+
+
+@pytest.fixture
 def untrusted_config(tmp_path):
     """Load the real seeded default profile, not a hand-written profile fixture."""
     from bui.core.default_profiles import ensure_profiles_initialized

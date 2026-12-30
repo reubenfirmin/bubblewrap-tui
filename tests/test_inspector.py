@@ -33,34 +33,7 @@ from bui.core.runtime import (
 )
 
 
-def _write_fake_proc(
-    proc_root: Path,
-    *,
-    pid: int,
-    ppid: int,
-    name: str,
-    cmdline: list[str],
-    ns_pid: int | None = None,
-    state: str = "S",
-    rss_kb: int = 1024,
-    utime: int = 10,
-    stime: int = 5,
-) -> None:
-    pdir = proc_root / str(pid)
-    pdir.mkdir(parents=True, exist_ok=True)
-    nspid_line = f"NSpid:\t{pid}\t{ns_pid}\n" if ns_pid is not None else f"NSpid:\t{pid}\n"
-    (pdir / "status").write_text(
-        f"Name:\t{name}\n"
-        f"State:\t{state} (sleeping)\n"
-        f"PPid:\t{ppid}\n"
-        f"{nspid_line}"
-        f"VmRSS:\t{rss_kb} kB\n"
-    )
-    (pdir / "cmdline").write_bytes(b"\x00".join(c.encode() for c in cmdline) + b"\x00")
-    # /proc/<pid>/stat: pid (comm) state ppid pgrp session tty_nr tpgid flags minflt cminflt majflt cmajflt utime stime
-    (pdir / "stat").write_text(
-        f"{pid} ({name}) {state} {ppid} 1 1 0 -1 0 0 0 0 0 {utime} {stime} 0 0 20 0 1 0 0 0 0\n"
-    )
+from helpers.procfs import write_fake_proc as _write_fake_proc
 
 
 class TestProcessInspectionAndTree:

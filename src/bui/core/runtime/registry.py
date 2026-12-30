@@ -17,6 +17,10 @@ from bui.core.fileutils import (
     get_private_runtime_fallback_dir,
     utc_now_iso,
 )
+from bui.core.primitives.proc import (
+    is_pid_alive as _primitives_is_pid_alive,
+    read_pid_starttime,
+)
 
 _now_iso = utc_now_iso
 _atomic_write_json = atomic_write_json
@@ -25,11 +29,14 @@ _INSTANCE_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 _SCOPE_UNIT_RE = re.compile(r"^bui-[a-zA-Z0-9_-]+\.scope$")
 
 
-class RegistryStateError(OSError):
+from bui.core.model.errors import BuiError
+
+
+class RegistryStateError(BuiError, OSError):
     """Raised when runtime registry state cannot be read or verified safely (#191)."""
 
 
-class RuntimeRegistrationError(OSError):
+class RuntimeRegistrationError(BuiError, OSError):
     """Raised when registering a newly spawned sandbox instance fails (#191)."""
 
 
@@ -93,25 +100,6 @@ def validate_cgroup_dir(
         return resolved
     except (OSError, ValueError):
         return None
-
-
-def read_pid_starttime(pid: int, *, proc_root: Path = Path("/proc")) -> int | None:
-    """Read Linux ``/proc/<pid>/stat`` field 22 (``starttime`` in clock ticks)."""
-    if pid <= 0:
-        return None
-    stat_path = proc_root / str(pid) / "stat"
-    try:
-        stat_text = stat_path.read_text()
-    except OSError:
-        return None
-    rparen = stat_text.rfind(")")
-    if rparen == -1:
-        return None
-    fields = stat_text[rparen + 2 :].split()
-    # After comm: fields[0] = state (field 3), so field 22 (starttime) is index 19.
-    if len(fields) > 19 and fields[19].isdigit():
-        return int(fields[19])
-    return None
 
 
 def _validate_private_registry_subdir(path: Path) -> None:
@@ -191,17 +179,6 @@ def _candidate_running_dirs(
     _add(state_dir / "runtime" / "running")
     _add(state_dir / "running")
     return candidates
-
-
-def _find_existing_running_dir(running_dir: Path | None = None) -> Path | None:
-    """Locate an existing runtime registry directory without creating dirs on read-only queries."""
-    for candidate in _candidate_running_dirs(running_dir):
-        try:
-            if candidate.exists():
-                return candidate
-        except OSError:
-            continue
-    return None
 
 
 def get_running_dir(running_dir: Path | None = None) -> Path:
@@ -388,42 +365,18 @@ def _is_pid_alive(
     strict: bool = False,
 ) -> bool:
     """Return True if ``pid`` exists, is not a zombie, and matches ``expected_starttime``."""
-    if pid <= 0:
-        return False
     try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        # Process exists, owned by another user (cannot be ours if starttime expected)
-        if expected_starttime is not None:
-            return False
-        return True
-
-    stat_path = proc_root / str(pid) / "stat"
-    try:
-        stat_text = stat_path.read_text()
-        rparen = stat_text.rfind(")")
-        if rparen != -1:
-            fields = stat_text[rparen + 2 :].split()
-            if fields and fields[0] == "Z":
-                return False
-            if expected_starttime is not None:
-                if len(fields) <= 19 or not fields[19].isdigit():
-                    return False
-                if int(fields[19]) != expected_starttime:
-                    return False
-    except (FileNotFoundError, ProcessLookupError):
-        return False
+        return _primitives_is_pid_alive(
+            pid,
+            proc_root,
+            expected_starttime=expected_starttime,
+            strict=strict,
+        )
     except OSError as e:
-        if strict:
-            raise RegistryStateError(
-                f"Cannot verify liveness of PID {pid} ({stat_path}): {e}"
-            ) from e
-        # Non-ENOENT read error on a live PID: conservatively treat as alive/uncertain (#191)
-        return True
-
-    return True
+        stat_path = proc_root / str(pid) / "stat"
+        raise RegistryStateError(
+            f"Cannot verify liveness of PID {pid} ({stat_path}): {e}"
+        ) from e
 
 
 def is_instance_alive(

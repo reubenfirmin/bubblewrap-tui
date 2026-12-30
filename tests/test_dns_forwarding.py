@@ -183,19 +183,17 @@ def test_no_dns_forwarding_when_dns_is_disabled(monkeypatch, untrusted_config, l
     assert "--dns-forward" not in run.call_args.args[0]
 
 
-def test_missing_dns_stops_before_launch(monkeypatch, untrusted_config, launch, capsys):
+def test_missing_dns_stops_before_launch(monkeypatch, untrusted_config, launch):
     monkeypatch.setattr("bui.core.net.pasta_exec.read_dns_forwarding", Mock(side_effect=DNSConfigurationError("No DNS nameservers configured on host.")))
-    with pytest.raises(SystemExit) as exc:
+    with pytest.raises(DNSConfigurationError, match="No DNS nameservers configured"):
         execute_with_pasta(untrusted_config, None, build_network_command)
-    assert exc.value.code == 1
     launch[1].assert_not_called()
-    assert "No DNS nameservers configured" in capsys.readouterr().err
 
 
 def test_ipv6_dns_requires_ipv6_firewall(tmp_path, monkeypatch, untrusted_config, launch):
     dns = forwarding_from_text(tmp_path, "nameserver ::1\n")
     monkeypatch.setattr("bui.core.net.pasta_exec.read_dns_forwarding", lambda: dns)
     monkeypatch.setattr("bui.core.net.pasta_exec.validate_filtering_requirements", lambda nf: ("/usr/bin/iptables", None, False))
-    with pytest.raises(SystemExit):
+    with pytest.raises(DNSConfigurationError, match="ip6tables"):
         execute_with_pasta(untrusted_config, None, build_network_command)
     launch[1].assert_not_called()

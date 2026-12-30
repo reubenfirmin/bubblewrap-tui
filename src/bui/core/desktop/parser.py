@@ -15,7 +15,10 @@ _STRIPPED_CODES = {"%i", "%c", "%k", "%d", "%D", "%n", "%N", "%v", "%m"}
 _SLUG_RE = re.compile(r"[^a-zA-Z0-9._-]+")
 
 
-class DesktopEntryError(Exception):
+from bui.core.model.errors import BuiError
+
+
+class DesktopEntryError(BuiError):
     """Raised when reading, transforming, or managing a ``.desktop`` entry fails."""
 
 

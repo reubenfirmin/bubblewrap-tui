@@ -46,6 +46,13 @@ from bui.manager.app import CompartmentManagerApp
 from bui.manager.inspector import CompartmentInspectorScreen
 from bui.manager.media_ui import MEDIA_ICONS, format_media_cell
 from bui.tui.app import BubblewrapTUI
+import asyncio
+from types import SimpleNamespace
+from bui.core.command_execution import _DesktopSessions
+from bui.core.compartments import Compartment
+from bui.core.runtime.detach_holder import spawn_detach_holder
+from bui.core.runtime.lifecycle import kill_instance, pause_instance
+from bui.core.runtime.registry import RunningInstance
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -405,8 +412,8 @@ class TestPipeWireSessionAndSandboxWiring:
             scope_unit=None,
             log_path=tmp_path / "launch.log",
         )
-        assert meta["terminate_pids"] == ("99999:123456",)
-        assert any("media=pipewire-sec" in line for line in meta["log_details"])
+        assert meta.terminate_pids == ("99999:123456",)
+        assert any("media=pipewire-sec" in line for line in meta.log_details)
 
         # Headless profile (allow_display=False, allow_audio=False) NEVER starts PipeWire session even when ready
         headless_cfg = SandboxConfig(command=["/bin/true"])
@@ -438,7 +445,7 @@ class TestPipeWireSessionAndSandboxWiring:
         try:
             st = read_pid_starttime(sleeper.pid)
             assert st is not None
-            with patch("bui.core.runtime.detach_holder.spawn_detach_holder", return_value=None):
+            with patch("bui.core.runtime.detach_launcher.spawn_detach_holder", return_value=None):
                 rc = _run_detached(
                     [sys.executable, "-c", "pass"],
                     terminate_pids=(f"{sleeper.pid}:{st}",),
@@ -1409,3 +1416,207 @@ wireplumber.profiles = {
                     pw_proc.wait(timeout=2)
                 except subprocess.TimeoutExpired:
                     pw_proc.kill()
+
+
+# ---------------------------------------------------------------------------
+# Media status consistency, PipeWire handoff verification, and dashboard state (#234, #259)
+# ---------------------------------------------------------------------------
+
+
+class TestMediaStatusConsistencyAndRecovery:
+    """#234: No contradictory ACTIVE/ready=True on second-read validation failure; restart/recovery & Unknown UI."""
+
+    def test_cli_status_contradiction_closed_and_restart_recovery_cycle(self, tmp_path, capsys):
+        from bui.cli.media import handle_media_command
+        from bui.core.desktop.pipewire_media import (
+            BUI_MEDIA_POLICY_VERSION,
+            MediaPermissions,
+            MediaPolicyStatus,
+            MediaReadError,
+            MediaState,
+        )
+
+        # 1. Second-read fallback raises MediaReadError -> text & JSON both report INACTIVE / ready=False
+        stale_status = MediaPolicyStatus(
+            pipewire_available=True,
+            pw_container_available=True,
+            pw_metadata_available=True,
+            wireplumber_version=(0, 5, 15),
+            policy_files_installed=True,
+            policy_active=True,
+            policy_version=BUI_MEDIA_POLICY_VERSION,
+            state=None,
+        )
+        with (
+            patch("bui.cli.media.check_media_policy_status", return_value=stale_status),
+            patch("bui.cli.media.read_media_state", side_effect=MediaReadError("policy version vanished during restart")),
+        ):
+            handle_media_command(["status"], base_dir=tmp_path)
+        out_text = capsys.readouterr().out
+        assert "INACTIVE (fail-closed)" in out_text
+        assert "ACTIVE" not in out_text.replace("INACTIVE", "")
+        assert "UNKNOWN" in out_text
+
+        stale_status_json = MediaPolicyStatus(
+            pipewire_available=True,
+            pw_container_available=True,
+            pw_metadata_available=True,
+            wireplumber_version=(0, 5, 15),
+            policy_files_installed=True,
+            policy_active=True,
+            policy_version=BUI_MEDIA_POLICY_VERSION,
+            state=None,
+        )
+        with (
+            patch("bui.cli.media.check_media_policy_status", return_value=stale_status_json),
+            patch("bui.cli.media.read_media_state", side_effect=MediaReadError("version mismatch")),
+        ):
+            handle_media_command(["status", "--json"], base_dir=tmp_path)
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["policy"]["ready"] is False
+        assert payload["policy"]["policy_active"] is False
+        assert payload["policy"]["read_error"] == "version mismatch"
+        assert payload["state"] is None
+        assert payload["read_error"] == "version mismatch"
+
+        # 2. Single-snapshot recovery to valid all-off state makes zero extra read_media_state calls
+        recovered_state = MediaState(
+            global_perms=MediaPermissions(speaker=False, camera=False, mic=False),
+            compartments={},
+            policy_version=BUI_MEDIA_POLICY_VERSION,
+        )
+        recovered_status = MediaPolicyStatus(
+            pipewire_available=True,
+            pw_container_available=True,
+            pw_metadata_available=True,
+            wireplumber_version=(0, 5, 15),
+            policy_files_installed=True,
+            policy_active=True,
+            policy_version=BUI_MEDIA_POLICY_VERSION,
+            state=recovered_state,
+        )
+        with (
+            patch("bui.cli.media.check_media_policy_status", return_value=recovered_status),
+            patch("bui.cli.media.read_media_state") as mock_read,
+        ):
+            handle_media_command(["status", "--json"], base_dir=tmp_path)
+        mock_read.assert_not_called()
+        rec_payload = json.loads(capsys.readouterr().out)
+        assert rec_payload["policy"]["ready"] is True
+        assert rec_payload["state"]["global"] == {"speaker": False, "camera": False, "mic": False}
+
+    def test_dashboard_media_cell_and_unknown_state_render_question_mark(self):
+        from bui.core.desktop.pipewire_media import MediaPermissions
+        from bui.manager.media_ui import format_media_cell
+
+        cell = format_media_cell(MediaPermissions(), MediaPermissions(), ready=False, unknown=True)
+        assert "?" in cell.plain
+
+
+class TestPostOpenMembershipAndPipeWireHandoff:
+    """#259: Recheck instance membership before signaling & refuse unverified bare helper PIDs."""
+
+    def test_pause_and_kill_do_not_signal_when_membership_vanishes_before_signal(self, tmp_path):
+        proc_root = tmp_path / "proc"
+        (proc_root / "4321").mkdir(parents=True)
+        (proc_root / "4321" / "status").write_text("Name:\tapp\nState:\tS\nPPid:\t1\nNSpid:\t4321\t1\n")
+        (proc_root / "4321" / "cmdline").write_bytes(b"app\x00")
+        stat_fields = ["S"] + ["0"] * 18 + ["5555"] + ["0"] * 5
+        (proc_root / "4321" / "stat").write_text("4321 (app) " + " ".join(stat_fields) + "\n")
+
+        inst = RunningInstance(instance_id="m259", compartment="dev", command=["app"], root_pid=4321)
+        signaled: list[tuple[int, int]] = []
+
+        # Membership returns [4321] on initial enumeration, then [] when re-checked!
+        calls = {"n": 0}
+
+        def _vanishing_members(*_args, **_kwargs):
+            calls["n"] += 1
+            return [4321] if calls["n"] == 1 else []
+
+        with (
+            patch("bui.core.runtime.lifecycle.get_instance_pids", side_effect=_vanishing_members),
+            patch("bui.core.runtime.lifecycle.os.kill", side_effect=lambda p, s: signaled.append((p, s))),
+        ):
+            with pytest.raises(Exception):
+                pause_instance(inst, proc_root=proc_root, cgroup_root=tmp_path / "no-cg")
+        assert [sig for _, sig in signaled if sig != 0] == []
+
+        # Same check for kill_instance
+        calls["n"] = 0
+        signaled.clear()
+        with (
+            patch("bui.core.runtime.lifecycle.get_instance_pids", side_effect=_vanishing_members),
+            patch("bui.core.runtime.lifecycle.os.kill", side_effect=lambda p, s: signaled.append((p, s))),
+        ):
+            kill_instance(inst, running_dir=tmp_path / "r", proc_root=proc_root, cgroup_root=tmp_path / "no-cg", timeout=0.05)
+        assert [sig for _, sig in signaled if sig != 0] == []
+
+    def test_pipewire_handoff_and_detach_holder_refuse_missing_starttime(self):
+        fake_pw = SimpleNamespace(detach_handover=lambda: 98765, pid_starttime=None)
+        sessions = _DesktopSessions(pipewire_session=fake_pw)  # type: ignore[arg-type]
+        assert sessions.handover_terminate_pids() == ()
+
+        # spawn_detach_holder must NOT backfill starttime for a bare integer PID
+        assert spawn_detach_holder(os.getpid(), terminate_pids=(os.getpid(),)) is None
+
+
+class TestDashboardMediaUnknownOnInconsistentMetadata:
+    """#234: Actual status calculation renders '?' on empty/mismatched metadata and recovers to all-off."""
+
+    def test_dashboard_shows_question_mark_on_empty_and_mismatched_metadata_then_recovers(self, tmp_path):
+        from bui.core.desktop.pipewire_media import (
+            BUI_MEDIA_POLICY_VERSION,
+            MediaPermissions,
+            MediaState,
+            check_media_policy_status,
+        )
+        from bui.manager.media_ui import format_media_cell, read_media_snapshot
+
+        cfg_home = tmp_path / "cfg"
+        data_home = tmp_path / "data"
+        conf = cfg_home / "wireplumber/wireplumber.conf.d/50-bui-media.conf"
+        lua = data_home / "wireplumber/scripts/client/bui-media-access.lua"
+        conf.parent.mkdir(parents=True)
+        lua.parent.mkdir(parents=True)
+        conf.write_text("# conf", encoding="utf-8")
+        lua.write_text("-- lua", encoding="utf-8")
+
+        real_check = check_media_policy_status
+
+        def _run_case(returned_state: MediaState):
+            with (
+                patch("bui.core.desktop.pipewire_media.detect_pipewire_socket", return_value=tmp_path / "pipewire-0"),
+                patch("bui.core.desktop.pipewire_media.find_pw_container", return_value="/usr/bin/pw-container"),
+                patch("bui.core.desktop.pipewire_media.find_pw_metadata", return_value="/usr/bin/pw-metadata"),
+                patch("bui.core.desktop.pipewire_media.detect_wireplumber_version", return_value=(0, 5, 15)),
+                patch("bui.core.desktop.pipewire_media.check_wireplumber_access_scripts", return_value=True),
+                patch("bui.core.desktop.pipewire_media.read_media_state", return_value=returned_state),
+                patch("bui.manager.media_ui.check_media_policy_status", side_effect=lambda: real_check(config_home=cfg_home, data_home=data_home)),
+            ):
+                snap = read_media_snapshot()
+            cell = format_media_cell(
+                MediaPermissions(),
+                MediaPermissions(),
+                ready=snap.status.ready,
+                unknown=snap.error is not None,
+            )
+            return snap, cell.plain
+
+        # 1. Empty metadata (missing policy_version) -> unknown (?) and not ready
+        snap_empty, cell_empty = _run_case(MediaState(policy_version=None))
+        assert snap_empty.status.ready is False
+        assert snap_empty.error is not None
+        assert cell_empty == "?"
+
+        # 2. Mismatched version -> unknown (?) and not ready
+        snap_bad, cell_bad = _run_case(MediaState(policy_version="999"))
+        assert snap_bad.status.ready is False
+        assert snap_bad.error is not None
+        assert cell_bad == "?"
+
+        # 3. Valid all-off metadata -> ready, no error, S C M
+        snap_ok, cell_ok = _run_case(MediaState(policy_version=BUI_MEDIA_POLICY_VERSION))
+        assert snap_ok.status.ready is True
+        assert snap_ok.error is None
+        assert "S" in cell_ok and "C" in cell_ok and "M" in cell_ok and "?" not in cell_ok

@@ -9,24 +9,22 @@ import os
 import re
 import stat
 import types
-from dataclasses import fields, is_dataclass
+from dataclasses import dataclass, fields, is_dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Any, Union, get_args, get_origin, get_type_hints
 
 from bui.core.constants import MAX_UID_GID
 from bui.core.model import SandboxConfig, SectionBase
+from bui.core.model.errors import (
+    BuiError,
+    ProfileError,
+    ProfileNotFoundError,
+    ProfileValidationError,
+)
 from bui.core.paths import get_policies_dir
 
 log = logging.getLogger(__name__)
-
-
-class ProfileValidationError(Exception):
-    """Raised when profile validation fails."""
-
-
-class ProfileError(Exception):
-    """Raised when policy loading or saving fails."""
 
 
 class LegacyPolicyMigrationError(ProfileError):
@@ -359,6 +357,166 @@ def resolve_legacy_policy_path(policies_dir: Path, stem: str) -> Path | None:
         return None
     return candidate
 
+
+@dataclass(frozen=True)
+class ResolvedPolicy:
+    """Resolved policy lookup result (from disk, legacy ``profiles/``, or built-in starter)."""
+
+    stem: str
+    path: Path | None
+    is_bare_name: bool
+    is_builtin: bool
+    config: SandboxConfig
+    raw_data: dict[str, Any]
+    warnings: list[str]
+    repaired_notices: list[str]
+    repair_errors: list[str]
+
+
+def resolve_policy_path(
+    policy_ref: str,
+    *,
+    profiles_dir: Path | None = None,
+    initialize: bool = False,
+    validate_bare_name: bool = False,
+    materialize_builtin: bool = False,
+) -> tuple[str, Path | None, bool, Path]:
+    """Locate a policy file path without loading it.
+
+    Handles bare names vs explicit paths, optional starter initialization,
+    sibling legacy ``profiles/`` fallback, and optional built-in materialization.
+
+    Returns:
+        ``(stem, existing_path_or_none, is_bare_name, expected_path)``
+    """
+    from bui.core.default_profiles import (
+        ensure_profiles_initialized,
+        materialize_builtin_profile,
+    )
+
+    target_dir = profiles_dir if profiles_dir is not None else BUI_PROFILES_DIR
+    is_bare = "/" not in policy_ref and "\\" not in policy_ref
+    if is_bare:
+        if validate_bare_name:
+            stem = validate_profile_name(policy_ref)
+        else:
+            stem = policy_ref[:-5] if policy_ref.endswith(".json") else policy_ref
+        if initialize:
+            ensure_profiles_initialized(target_dir)
+        expected = target_dir / f"{stem}.json"
+    else:
+        expected = Path(policy_ref).expanduser().resolve()
+        stem = expected.stem
+
+    path: Path | None = expected if expected.exists() else None
+    if path is None and is_bare:
+        legacy = resolve_legacy_policy_path(target_dir, stem)
+        if legacy is not None:
+            path = legacy
+
+    if path is None and is_bare and materialize_builtin:
+        materialized = materialize_builtin_profile(stem, target_dir)
+        if materialized is not None and materialized.exists():
+            path = materialized
+
+    return stem, path, is_bare, expected
+
+
+def resolve_policy(
+    policy_ref: str,
+    *,
+    command: list[str] | None = None,
+    profiles_dir: Path | None = None,
+    initialize: bool = True,
+    validate_bare_name: bool = False,
+    repair_permissions: bool = False,
+    materialize_builtin: bool = False,
+    validate: bool = True,
+) -> ResolvedPolicy:
+    """Single canonical policy resolver across CLI, launcher, TUI, and Manager (#275).
+
+    Resolves bare names (with starter seeding, sibling legacy ``profiles/``
+    fallback, and non-deleted built-in starter fallback) as well as explicit
+    filesystem paths, optionally repairing managed file permissions before
+    loading and validating the resulting ``SandboxConfig``.
+    """
+    from bui.core.default_profiles import get_builtin_profile_data
+
+    target_dir = profiles_dir if profiles_dir is not None else BUI_PROFILES_DIR
+    effective_cmd = list(command) if command is not None else ["/bin/bash"]
+
+    stem, existing_path, is_bare, expected_path = resolve_policy_path(
+        policy_ref,
+        profiles_dir=target_dir,
+        initialize=initialize,
+        validate_bare_name=validate_bare_name,
+        materialize_builtin=materialize_builtin,
+    )
+
+    if existing_path is None:
+        if is_bare and not (target_dir / ".defaults" / f"{stem}.json").exists():
+            builtin_data = get_builtin_profile_data(stem)
+            if builtin_data is not None:
+                config = deserialize(SandboxConfig, builtin_data, command=effective_cmd)
+                warnings = (
+                    validate_config(config, profile_name=stem) if validate else []
+                )
+                return ResolvedPolicy(
+                    stem=stem,
+                    path=None,
+                    is_bare_name=True,
+                    is_builtin=True,
+                    config=config,
+                    raw_data=builtin_data,
+                    warnings=warnings,
+                    repaired_notices=[],
+                    repair_errors=[],
+                )
+        raise ProfileNotFoundError(
+            f"Policy not found: {expected_path}",
+            path=expected_path,
+        )
+
+    repaired_notices: list[str] = []
+    repair_errors: list[str] = []
+    if repair_permissions and is_bare and os.path.lexists(existing_path):
+        managed_dir_for_repair = existing_path.parent
+        if managed_dir_for_repair == target_dir or (
+            target_dir.name == "policies"
+            and managed_dir_for_repair == target_dir.parent / "profiles"
+        ):
+            repaired_notices, repair_errors = repair_managed_profile_permissions(
+                existing_path,
+                managed_profiles_dir=managed_dir_for_repair,
+            )
+
+    try:
+        raw_data = json.loads(existing_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as e:
+        raise ProfileError(f"Corrupted policy {existing_path}: {e}") from e
+    except OSError as e:
+        raise ProfileError(f"Failed to read policy {existing_path}: {e}") from e
+
+    # Deserialize and validate strictly from the single JSON read above so a concurrent
+    # save can never leave raw_data and config describing different versions (#275).
+    profile = Profile(existing_path)
+    config, warnings = profile.load_from_data(raw_data, effective_cmd, validate=validate)
+
+    if repair_errors:
+        warnings = [w for w in warnings if "overly permissive mode" not in w]
+
+    return ResolvedPolicy(
+        stem=stem,
+        path=existing_path,
+        is_bare_name=is_bare,
+        is_builtin=False,
+        config=config,
+        raw_data=raw_data if isinstance(raw_data, dict) else {},
+        warnings=warnings,
+        repaired_notices=repaired_notices,
+        repair_errors=repair_errors,
+    )
+
 # Fields excluded from profile JSON (system_paths is UI-only, derived from bound_dirs)
 EXCLUDE_FIELDS = {"command", "system_paths", "runtime_bindings"}
 
@@ -679,23 +837,17 @@ class Profile:
         except (OSError, PermissionError) as e:
             raise ProfileError(f"Failed to save policy to {self.path}: {e}") from e
 
-    def load(self, command: list[str]) -> tuple[SandboxConfig, list[str]]:
-        """Load profile and create config with given command.
-
-        Returns:
-            Tuple of (config, warnings) where warnings is a list of non-critical issues.
-
-        Raises:
-            ProfileError: For file read or JSON parse failures.
-            ProfileValidationError: For critical validation failures.
-        """
-        try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError as e:
-            raise ProfileError(f"Corrupted policy {self.path}: {e}") from e
-        except OSError as e:
-            raise ProfileError(f"Failed to read policy {self.path}: {e}") from e
+    def load_from_data(
+        self,
+        data: Any,
+        command: list[str],
+        *,
+        validate: bool = True,
+    ) -> tuple[SandboxConfig, list[str]]:
+        """Deserialize and optionally validate an already-read JSON payload (#275)."""
         config = deserialize(SandboxConfig, data, command=command)
+        if not validate:
+            return config, []
         warnings = validate_config(config, profile_name=self.name)
         try:
             mode = stat.S_IMODE(os.stat(self.path).st_mode)
@@ -711,6 +863,24 @@ class Profile:
 
         warnings.extend(detect_legacy_starter_security_regressions(self.path, config))
         return config, warnings
+
+    def load(self, command: list[str]) -> tuple[SandboxConfig, list[str]]:
+        """Load profile and create config with given command from a single read.
+
+        Returns:
+            Tuple of (config, warnings) where warnings is a list of non-critical issues.
+
+        Raises:
+            ProfileError: For file read or JSON parse failures.
+            ProfileValidationError: For critical validation failures.
+        """
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as e:
+            raise ProfileError(f"Corrupted policy {self.path}: {e}") from e
+        except OSError as e:
+            raise ProfileError(f"Failed to read policy {self.path}: {e}") from e
+        return self.load_from_data(data, command, validate=True)
 
     def delete(self) -> None:
         """Delete the profile file."""

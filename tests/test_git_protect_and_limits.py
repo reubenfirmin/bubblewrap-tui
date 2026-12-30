@@ -34,6 +34,8 @@ from bui.core.validators import (
 from bui.tui.app import BubblewrapTUI
 from bui.tui.ui import ids
 from bui.tui.ui.ids import css
+from bui.core.bwrap import BubblewrapSerializer
+from helpers.procfs import can_run_live_bwrap as _can_run_live_bwrap
 
 
 class TestGitProtection:
@@ -594,16 +596,15 @@ class TestGitProtection:
              patch("bui.core.runtime.register_running_instance"), \
              patch("bui.core.runtime.unregister_running_instance"), \
              patch("bui.core.command_execution._execute_direct", side_effect=_fake_direct):
-            with pytest.raises(SystemExit) as exc:
-                execute_sandbox(
-                    cfg,
-                    None,
-                    lambda c, fm: ["bwrap", "--", *c.command],
-                    "dev",
-                    [],
-                    quiet=True,
-                )
-            assert exc.value.code == 0
+            rc = execute_sandbox(
+                cfg,
+                None,
+                lambda c, fm: ["bwrap", "--", *c.command],
+                "dev",
+                [],
+                quiet=True,
+            )
+            assert rc == 0
 
         assert not (ws / "planted" / ".git").exists()
         assert (ws / "planted" / ".git.bui-quarantined").is_dir()
@@ -617,7 +618,7 @@ class TestGitProtection:
         snap = tmp_path / "bui-git-snap-test.json"
         snap.write_text("{}")
         log_path = tmp_path / "launch.log"
-        with patch("bui.core.runtime.detach_holder.spawn_detach_holder", return_value=None):
+        with patch("bui.core.runtime.detach_launcher.spawn_detach_holder", return_value=None):
             rc = _run_detached(
                 ["/bin/true"],
                 log_path=log_path,
@@ -656,18 +657,17 @@ class TestGitProtection:
         with patch("bui.core.runtime.has_systemd_user_session", return_value=False), \
              patch("bui.core.runtime.register_running_instance"), \
              patch("bui.core.runtime.unregister_running_instance"):
-            with pytest.raises(SystemExit) as exc:
-                execute_sandbox(
-                    cfg,
-                    None,
-                    lambda c, fm: list(c.command),
-                    "dev",
-                    [],
-                    detach=True,
-                    quiet=True,
-                    log_path=log_path,
-                )
-            assert exc.value.code == 0
+            rc = execute_sandbox(
+                cfg,
+                None,
+                lambda c, fm: list(c.command),
+                "dev",
+                [],
+                detach=True,
+                quiet=True,
+                log_path=log_path,
+            )
+            assert rc == 0
 
         # Wait for the detached child to exit and detach_holder to run quarantine
         q_path = ws / "detached_planted" / ".git.bui-quarantined"
@@ -717,15 +717,16 @@ class TestGitProtection:
              patch("bui.core.runtime.register_running_instance"), \
              patch("bui.core.runtime.unregister_running_instance"), \
              patch("bui.core.net.execute_with_pasta", side_effect=_fake_pasta):
-            with pytest.raises(SystemExit) as exc:
-                execute_sandbox(
-                    cfg_filter, None, lambda c, fm: ["bwrap", "--", *c.command],
-                    "dev", [], detach=True, quiet=True,
-                )
-            assert exc.value.code == 0
+            rc = execute_sandbox(
+                cfg_filter, None, lambda c, fm: ["bwrap", "--", *c.command],
+                "dev", [], detach=True, quiet=True,
+            )
+            assert rc == 0
 
-        assert isinstance(captured_filter.get("git_snapshot_path"), str)
-        assert captured_filter["git_snapshot_path"].endswith(".json")
+        dspec_filter = captured_filter.get("detach_spec")
+        assert dspec_filter is not None
+        assert isinstance(dspec_filter.git_snapshot_path, str)
+        assert dspec_filter.git_snapshot_path.endswith(".json")
 
         # 2. Audit detached mode
         cfg_audit = SandboxConfig(command=["true"], bound_dirs=[BoundDirectory(path=ws, readonly=False)])
@@ -743,15 +744,16 @@ class TestGitProtection:
              patch("bui.core.runtime.register_running_instance"), \
              patch("bui.core.runtime.unregister_running_instance"), \
              patch("bui.core.net.execute_with_audit", side_effect=_fake_audit):
-            with pytest.raises(SystemExit) as exc:
-                execute_sandbox(
-                    cfg_audit, None, lambda c, fm: ["bwrap", "--", *c.command],
-                    "dev", [], detach=True, quiet=True,
-                )
-            assert exc.value.code == 0
+            rc2 = execute_sandbox(
+                cfg_audit, None, lambda c, fm: ["bwrap", "--", *c.command],
+                "dev", [], detach=True, quiet=True,
+            )
+            assert rc2 == 0
 
-        assert isinstance(captured_audit.get("git_snapshot_path"), str)
-        assert captured_audit["git_snapshot_path"].endswith(".json")
+        dspec_audit = captured_audit.get("detach_spec")
+        assert dspec_audit is not None
+        assert isinstance(dspec_audit.git_snapshot_path, str)
+        assert dspec_audit.git_snapshot_path.endswith(".json")
 
 
 def _can_run_real_bwrap() -> bool:
@@ -981,15 +983,14 @@ class TestResourceLimits:
              patch("bui.core.runtime.unregister_running_instance"), \
              patch("bui.core.command_execution._run_with_pty", return_value=0) as mock_pty, \
              patch("bui.core.commandoutput.print_execution_header") as mock_hdr:
-            with pytest.raises(SystemExit) as exc:
-                execute_sandbox(
-                    cfg,
-                    None,
-                    lambda c, fm: ["bwrap", "--", *c.command],
-                    "dev",
-                    [],
-                )
-            assert exc.value.code == 0
+            rc = execute_sandbox(
+                cfg,
+                None,
+                lambda c, fm: ["bwrap", "--", *c.command],
+                "dev",
+                [],
+            )
+            assert rc == 0
 
         cmd = mock_pty.call_args[0][0]
         pairs = list(zip(cmd, cmd[1:]))
@@ -1033,3 +1034,400 @@ class TestResourceLimits:
         assert cfg.process.tasks_max == "256"
         assert cfg.process.memory_max == "8G"
         assert cfg.process.cpu_quota == "200%"
+
+
+# ---------------------------------------------------------------------------
+# Git protection bypasses, symlinked ancestors & nested submodule regressions (#247)
+# ---------------------------------------------------------------------------
+
+
+class TestGitProtectionBypassesClosed:
+    """#247 (High): linked worktrees, submodules, hook symlinks, parent repos, external includes."""
+
+    def test_linked_worktree_external_gitdir_and_commondir_protect_in_worktree_hooks(
+        self, tmp_path
+    ):
+        # Main repo OUTSIDE RW mount
+        main_repo = tmp_path / "main-repo"
+        main_git = main_repo / ".git"
+        wt_git = main_git / "worktrees" / "wt1"
+        wt_git.mkdir(parents=True)
+        (main_git / "config").write_text(
+            "[core]\n\thooksPath = .githooks\n",
+            encoding="utf-8",
+        )
+        (wt_git / "commondir").write_text("../..\n", encoding="utf-8")
+        (wt_git / "config.worktree").write_text(
+            '[core]\n\tfsmonitor = sh -c "./scripts/fsmon.sh arg"\n',
+            encoding="utf-8",
+        )
+
+        # Linked worktree IS the RW mount
+        wt_dir = tmp_path / "wt1"
+        wt_hooks = wt_dir / ".githooks"
+        wt_scripts = wt_dir / "scripts"
+        wt_hooks.mkdir(parents=True)
+        wt_scripts.mkdir(parents=True)
+        fsmon = wt_scripts / "fsmon.sh"
+        fsmon.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+        (wt_dir / ".git").write_text(f"gitdir: {wt_git}\n", encoding="utf-8")
+
+        cfg = SandboxConfig(
+            command=["true"],
+            bound_dirs=[BoundDirectory(path=wt_dir, readonly=False)],
+        )
+        protected = apply_git_protection(cfg)
+        protected_set = {p.resolve() for p in protected}
+        assert (wt_dir / ".git").resolve() in protected_set
+        assert wt_hooks.resolve() in protected_set
+        assert fsmon.resolve() in protected_set
+
+    def test_in_workspace_worktree_and_submodule_resolved_per_own_root(self, tmp_path):
+        proj = tmp_path / "proj"
+        main_git = proj / ".git"
+        wt_git = main_git / "worktrees" / "sub-wt"
+        mod_git = main_git / "modules" / "submod"
+        wt_git.mkdir(parents=True)
+        mod_git.mkdir(parents=True)
+
+        wt_dir = proj / "wt-dir"
+        wt_hooks = wt_dir / ".wt-hooks"
+        wt_hooks.mkdir(parents=True)
+        (wt_dir / ".git").write_text(f"gitdir: {wt_git}\n", encoding="utf-8")
+        (wt_git / "gitdir").write_text(f"{wt_dir / '.git'}\n", encoding="utf-8")
+        (wt_git / "commondir").write_text("../..\n", encoding="utf-8")
+        (wt_git / "config.worktree").write_text(
+            "[core]\n\thooksPath = .wt-hooks\n",
+            encoding="utf-8",
+        )
+
+        submod = proj / "submod"
+        submod_hooks = submod / ".sub-hooks"
+        submod_hooks.mkdir(parents=True)
+        (submod / ".git").write_text(f"gitdir: {mod_git}\n", encoding="utf-8")
+        (mod_git / "config").write_text(
+            "[core]\n\thooksPath = .sub-hooks\n",
+            encoding="utf-8",
+        )
+
+        # Shared hooksPath in main repo config must protect BOTH proj and wt_dir
+        (proj / ".shared-hooks").mkdir()
+        (wt_dir / ".shared-hooks").mkdir()
+        (main_git / "config").write_text(
+            "[core]\n\thooksPath = .shared-hooks\n",
+            encoding="utf-8",
+        )
+
+        cfg = SandboxConfig(
+            command=["true"],
+            bound_dirs=[BoundDirectory(path=proj, readonly=False)],
+        )
+        protected = {p.resolve() for p in apply_git_protection(cfg)}
+        assert wt_hooks.resolve() in protected
+        assert submod_hooks.resolve() in protected
+        assert (proj / ".shared-hooks").resolve() in protected
+        assert (wt_dir / ".shared-hooks").resolve() in protected
+
+    def test_symlinked_hook_scripts_inside_hooks_dir_are_protected_ro(self, tmp_path):
+        repo = tmp_path / "repo"
+        hooks = repo / ".git" / "hooks"
+        scripts = repo / "scripts"
+        hooks.mkdir(parents=True)
+        scripts.mkdir(parents=True)
+
+        hook_target = scripts / "pre-commit.sh"
+        hook_target.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (hooks / "pre-commit").symlink_to("../../scripts/pre-commit.sh")
+
+        cfg = SandboxConfig(
+            command=["true"],
+            bound_dirs=[BoundDirectory(path=repo, readonly=False)],
+        )
+        protected = {p.resolve() for p in apply_git_protection(cfg)}
+        assert hook_target.resolve() in protected
+
+        # Dangling hook symlink pointing into RW workspace must fail closed
+        (hooks / "post-checkout").symlink_to("../../scripts/missing-hook.sh")
+        cfg2 = SandboxConfig(
+            command=["true"],
+            bound_dirs=[BoundDirectory(path=repo, readonly=False)],
+        )
+        with pytest.raises(GitProtectionError, match="non-existent in-workspace"):
+            apply_git_protection(cfg2)
+
+    def test_external_include_and_mounted_subdirectory_protect_in_workspace_targets(
+        self, tmp_path
+    ):
+        ext_cfg = tmp_path / "external.gitconfig"
+        repo = tmp_path / "repo"
+        frontend = repo / "frontend"
+        frontend_hooks = frontend / ".husky"
+        frontend_hooks.mkdir(parents=True)
+
+        ext_cfg.write_text(
+            "[core]\n\thooksPath = frontend/.husky\n",
+            encoding="utf-8",
+        )
+        (repo / ".git").mkdir()
+        (repo / ".git" / "config").write_text(
+            f"[include]\n\tpath = {ext_cfg}\n",
+            encoding="utf-8",
+        )
+
+        # Mount ONLY the subdirectory repo/frontend RW
+        cfg = SandboxConfig(
+            command=["true"],
+            bound_dirs=[BoundDirectory(path=frontend, readonly=False)],
+        )
+        protected = {p.resolve() for p in apply_git_protection(cfg)}
+        assert frontend_hooks.resolve() in protected
+
+    def test_external_symlink_target_resolving_into_rw_mount_is_protected(self, tmp_path):
+        repo = tmp_path / "repo"
+        in_ws_hooks = repo / "ws-hooks"
+        in_ws_hooks.mkdir(parents=True)
+        ext_link = tmp_path / "ext-hooks-link"
+        ext_link.symlink_to(in_ws_hooks)
+
+        (repo / ".git").mkdir()
+        (repo / ".git" / "config").write_text(
+            f"[core]\n\thooksPath = {ext_link}\n",
+            encoding="utf-8",
+        )
+        cfg = SandboxConfig(
+            command=["true"],
+            bound_dirs=[BoundDirectory(path=repo, readonly=False)],
+        )
+        protected = {p.resolve() for p in apply_git_protection(cfg)}
+        assert in_ws_hooks.resolve() in protected
+
+
+class TestLiveGitProtectionBypasses:
+    @pytest.mark.skipif(not _can_run_live_bwrap(), reason="requires BUI_TEST_NETWORK=1 and bwrap")
+    def test_live_bwrap_blocks_tampering_in_worktree_hook_symlink_and_subdir(self, tmp_path):
+        # Main repo outside RW mount with external include + symlinked hook + worktree
+        ext_cfg = tmp_path / "ext.gitconfig"
+        main_repo = tmp_path / "main"
+        main_git = main_repo / ".git"
+        wt_git = main_git / "worktrees" / "wt"
+        (main_git / "hooks").mkdir(parents=True)
+        wt_git.mkdir(parents=True)
+
+        wt_dir = tmp_path / "wt"
+        (wt_dir / ".githooks").mkdir(parents=True)
+        (wt_dir / ".githooks" / "pre-commit").write_text("#!/bin/sh\necho safe\n", encoding="utf-8")
+        (wt_dir / "scripts").mkdir()
+        hook_script = wt_dir / "scripts" / "hook.sh"
+        hook_script.write_text("#!/bin/sh\necho safe\n", encoding="utf-8")
+        (wt_dir / "src").mkdir()
+        (wt_dir / "src" / "app.py").write_text("print('hi')\n", encoding="utf-8")
+
+        (main_git / "hooks" / "pre-push").symlink_to(hook_script)
+        ext_cfg.write_text("[core]\n\thooksPath = .githooks\n", encoding="utf-8")
+        (main_git / "config").write_text(f"[include]\n\tpath = {ext_cfg}\n", encoding="utf-8")
+        (wt_git / "commondir").write_text("../..\n", encoding="utf-8")
+        (wt_dir / ".git").write_text(f"gitdir: {wt_git}\n", encoding="utf-8")
+
+        py_bin = "/usr/bin/python3" if Path("/usr/bin/python3").exists() else shutil.which("python3")
+        assert py_bin
+
+        probe = (
+            "from pathlib import Path\n"
+            f"for p in ('{wt_dir}/.git', '{wt_dir}/.githooks/pre-commit', '{hook_script}'):\n"
+            "    try:\n"
+            "        Path(p).write_text('PWNED')\n"
+            "        raise SystemExit(f'writable protected target: {p}')\n"
+            "    except OSError:\n"
+            "        pass\n"
+            # Normal code editing still works
+            f"Path('{wt_dir}/src/app.py').write_text('print(42)\\n')\n"
+        )
+        sys_binds = [
+            BoundDirectory(path=Path(p), readonly=True)
+            for p in ("/usr", "/bin", "/lib", "/lib64")
+            if Path(p).exists()
+        ]
+        cfg = SandboxConfig(
+            command=[py_bin, "-c", probe],
+            bound_dirs=[*sys_binds, BoundDirectory(path=wt_dir, readonly=False)],
+        )
+        cfg.network.share_net = False
+        apply_git_protection(cfg)
+
+        cmd = BubblewrapSerializer(cfg).serialize()
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+        assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
+        assert (wt_dir / "src" / "app.py").read_text(encoding="utf-8") == "print(42)\n"
+        assert hook_script.read_text(encoding="utf-8") == "#!/bin/sh\necho safe\n"
+
+
+class TestGitProtectionSymlinkedAncestor:
+    """#247: Writable mounts addressed through symlinked ancestors still receive enclosing repo guards."""
+
+    def test_symlinked_ancestor_and_worktree_subdir_receive_ro_guards(self, tmp_path):
+        # 1. Enclosing repo with core.hooksPath inside dir/sub/hooks, mounted as link/sub
+        repo = tmp_path / "repo"
+        (repo / ".git").mkdir(parents=True)
+        hooks_dir = repo / "dir" / "sub" / "hooks"
+        hooks_dir.mkdir(parents=True)
+        (hooks_dir / "pre-commit").write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+        (repo / ".git" / "config").write_text("[core]\n\thooksPath = dir/sub/hooks\n", encoding="utf-8")
+
+        link = tmp_path / "link"
+        link.symlink_to(repo / "dir")
+        mount_via_link = link / "sub"
+
+        cfg = SandboxConfig(
+            command=["/bin/true"],
+            bound_dirs=[BoundDirectory(path=mount_via_link, dest=Path("/work/sub"), readonly=False)],
+        )
+        apply_git_protection(cfg)
+        ro_dests = {bd.dest or bd.path for bd in cfg.bound_dirs if bd.readonly}
+        assert Path("/work/sub/hooks") in ro_dests
+
+        # 2. Linked worktree with hooks inside subdir reached via symlinked ancestor
+        wt_common = tmp_path / "main_git"
+        (wt_common / "worktrees" / "wt1").mkdir(parents=True)
+        wt_root = tmp_path / "wt1_root"
+        wt_sub = wt_root / "pkg" / "app"
+        wt_hooks = wt_sub / "myhooks"
+        wt_hooks.mkdir(parents=True)
+        (wt_hooks / "post-checkout").write_text("#!/bin/sh\n", encoding="utf-8")
+        (wt_root / ".git").write_text(f"gitdir: {wt_common / 'worktrees' / 'wt1'}\n", encoding="utf-8")
+        (wt_common / "worktrees" / "wt1" / "commondir").write_text("../..\n", encoding="utf-8")
+        (wt_common / "config").write_text("[core]\n\thooksPath = pkg/app/myhooks\n", encoding="utf-8")
+
+        wt_link = tmp_path / "wt_link"
+        wt_link.symlink_to(wt_root / "pkg")
+        cfg_wt = SandboxConfig(
+            command=["/bin/true"],
+            bound_dirs=[BoundDirectory(path=wt_link / "app", dest=Path("/wt/app"), readonly=False)],
+        )
+        apply_git_protection(cfg_wt)
+        wt_ro_dests = {bd.dest or bd.path for bd in cfg_wt.bound_dirs if bd.readonly}
+        assert Path("/wt/app/myhooks") in wt_ro_dests
+
+    @pytest.mark.skipif(
+        os.environ.get("BUI_TEST_NETWORK") != "1" or not shutil.which("bwrap"),
+        reason="Set BUI_TEST_NETWORK=1 with bwrap to run live #247 symlinked-ancestor test",
+    )
+    def test_live_bwrap_blocks_hook_tampering_through_symlinked_ancestor(self, tmp_path):
+        repo = tmp_path / "repo"
+        (repo / ".git").mkdir(parents=True)
+        hooks_dir = repo / "dir" / "sub" / "hooks"
+        hooks_dir.mkdir(parents=True)
+        (hooks_dir / "pre-commit").write_text("#!/bin/sh\necho safe\n", encoding="utf-8")
+        (repo / ".git" / "config").write_text("[core]\n\thooksPath = dir/sub/hooks\n", encoding="utf-8")
+
+        link = tmp_path / "link"
+        link.symlink_to(repo / "dir")
+
+        script = (
+            "from pathlib import Path\n"
+            "try:\n"
+            "    Path('/work/sub/hooks/pre-commit').write_text('pwned')\n"
+            "    raise SystemExit(2)\n"
+            "except OSError:\n"
+            "    pass\n"
+            "Path('/work/sub/normal.txt').write_text('ok')\n"
+        )
+        cfg = SandboxConfig(
+            command=["/usr/bin/python3", "-c", script],
+            bound_dirs=[
+                *[BoundDirectory(path=Path(p), readonly=True) for p in ("/usr", "/bin", "/lib", "/lib64", "/sbin") if Path(p).exists()],
+                BoundDirectory(path=link / "sub", dest=Path("/work/sub"), readonly=False),
+            ],
+        )
+        cfg.network.share_net = False
+        cfg.namespace.unshare_net = True
+        cfg.namespace.unshare_user = True
+        cfg.process.bind_cwd = False
+        apply_git_protection(cfg)
+        res = subprocess.run(cfg.build_command(), text=True, capture_output=True, timeout=20)
+        assert res.returncode == 0, res.stdout + res.stderr
+        assert (hooks_dir / "pre-commit").read_text(encoding="utf-8") == "#!/bin/sh\necho safe\n"
+        assert (repo / "dir" / "sub" / "normal.txt").read_text(encoding="utf-8") == "ok"
+
+
+class TestNestedRepoOuterHookProtection:
+    """#247: Outer enclosing repo hooksPath still protects nested submodule/repo writable mounts."""
+
+    @pytest.mark.parametrize("via_symlink", [False, True])
+    def test_nested_submodule_keeps_outer_repo_hook_guard(self, tmp_path, via_symlink):
+        parent = tmp_path / "parent"
+        (parent / ".git" / "modules" / "pkg").mkdir(parents=True)
+        (parent / ".git" / "config").write_text(
+            "[core]\n\thooksPath = pkg/src/hooks\n", encoding="utf-8"
+        )
+        (parent / ".git" / "modules" / "pkg" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        (parent / ".git" / "modules" / "pkg" / "config").write_text("[core]\n\tbare = false\n", encoding="utf-8")
+
+        pkg_src = parent / "pkg" / "src"
+        hooks = pkg_src / "hooks"
+        hooks.mkdir(parents=True)
+        (hooks / "pre-commit").write_text("#!/bin/sh\necho safe\n", encoding="utf-8")
+        (parent / "pkg" / ".git").write_text("gitdir: ../.git/modules/pkg\n", encoding="utf-8")
+
+        if via_symlink:
+            link = tmp_path / "pkg_link"
+            link.symlink_to(parent / "pkg")
+            mount_path = link / "src"
+        else:
+            mount_path = pkg_src
+
+        cfg = SandboxConfig(
+            command=["/bin/true"],
+            bound_dirs=[BoundDirectory(path=mount_path, dest=Path("/work"), readonly=False)],
+        )
+        apply_git_protection(cfg)
+        ro_dests = {bd.dest or bd.path for bd in cfg.bound_dirs if bd.readonly}
+        assert Path("/work/hooks") in ro_dests
+
+    @pytest.mark.skipif(
+        os.environ.get("BUI_TEST_NETWORK") != "1" or not shutil.which("bwrap"),
+        reason="Set BUI_TEST_NETWORK=1 with bwrap to run live #247 nested-repo test",
+    )
+    def test_live_bwrap_nested_submodule_preserves_outer_repo_hook_guard(self, tmp_path):
+        parent = tmp_path / "parent"
+        (parent / ".git" / "modules" / "pkg").mkdir(parents=True)
+        (parent / ".git" / "config").write_text(
+            "[core]\n\thooksPath = pkg/src/hooks\n", encoding="utf-8"
+        )
+        (parent / ".git" / "modules" / "pkg" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        (parent / ".git" / "modules" / "pkg" / "config").write_text("[core]\n\tbare = false\n", encoding="utf-8")
+
+        pkg_src = parent / "pkg" / "src"
+        hooks = pkg_src / "hooks"
+        hooks.mkdir(parents=True)
+        (hooks / "pre-commit").write_text("#!/bin/sh\necho safe\n", encoding="utf-8")
+        (parent / "pkg" / ".git").write_text("gitdir: ../.git/modules/pkg\n", encoding="utf-8")
+
+        link = tmp_path / "pkg_link"
+        link.symlink_to(parent / "pkg")
+
+        script = (
+            "from pathlib import Path\n"
+            "try:\n"
+            "    Path('/work/hooks/pre-commit').write_text('pwned')\n"
+            "    raise SystemExit(2)\n"
+            "except OSError:\n"
+            "    pass\n"
+            "Path('/work/normal.txt').write_text('workspace-write-ok')\n"
+        )
+        cfg = SandboxConfig(
+            command=["/usr/bin/python3", "-c", script],
+            bound_dirs=[BoundDirectory(path=link / "src", dest=Path("/work"), readonly=False)],
+        )
+        for sys_dir in ("/usr", "/bin", "/lib", "/lib64", "/sbin"):
+            if Path(sys_dir).exists():
+                cfg.bound_dirs.append(BoundDirectory(path=Path(sys_dir), readonly=True))
+        cfg.network.share_net = False
+        cfg.desktop.allow_dbus = False
+        cfg.desktop.allow_display = False
+        cfg.desktop.allow_audio = False
+        apply_git_protection(cfg)
+
+        res = subprocess.run(cfg.build_command(), text=True, capture_output=True, timeout=20)
+        assert res.returncode == 0, res.stdout + res.stderr
+        assert (hooks / "pre-commit").read_text(encoding="utf-8") == "#!/bin/sh\necho safe\n"
+        assert (pkg_src / "normal.txt").read_text(encoding="utf-8") == "workspace-write-ok"

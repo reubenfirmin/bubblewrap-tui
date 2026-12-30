@@ -225,9 +225,8 @@ class TestBoundedLogsLimitsAndAuditCleanup:
              patch("bui.core.runtime.register_running_instance"), \
              patch("bui.core.runtime.unregister_running_instance"), \
              patch("bui.core.command_execution._execute_direct", return_value=0):
-            with pytest.raises(SystemExit) as exc:
-                execute_sandbox(cfg, None, lambda c, fm: ["bwrap", "--", *c.command], "dev", [])
-            assert exc.value.code == 0
+            rc = execute_sandbox(cfg, None, lambda c, fm: ["bwrap", "--", *c.command], "dev", [])
+            assert rc == 0
 
         err = capsys.readouterr().err
         assert "NOT enforced" in err

@@ -216,6 +216,84 @@ def spawn_secrets_handoff_server(
                     pass
 
 
+class SecretsHandoffContext:
+    """Parent-side lifecycle manager for one-shot pasta/audit secrets memfd handoff (#273).
+
+    Centralizes memfd creation, isolated ``python3 -I`` server startup,
+    detached ``<pid>:<starttime>`` termination token formatting, and teardown
+    so ``execute_with_pasta`` and ``execute_with_audit`` share one path.
+    """
+
+    def __init__(self, tmp_dir: Path, secrets_payload: str | None) -> None:
+        self._tmp_dir = tmp_dir
+        self._secrets_payload = secrets_payload
+        self.socket_path: Path | None = None
+        self.process: subprocess.Popen[bytes] | None = None
+
+    def start(self) -> SecretsHandoffContext:
+        if self._secrets_payload is None:
+            return self
+        from bui.core.compartments.secrets import create_secrets_memfd
+
+        sock_path = self._tmp_dir / "secrets.sock"
+        memfd = create_secrets_memfd(self._secrets_payload)
+        try:
+            self.process = spawn_secrets_handoff_server(sock_path, memfd)
+            self.socket_path = sock_path
+        finally:
+            try:
+                os.close(memfd)
+            except OSError:
+                pass
+        return self
+
+    def terminate_targets(self) -> tuple[str, ...]:
+        """Return verified ``<pid>:<starttime>`` target(s) for detached holder cleanup."""
+        if self.process is None:
+            return ()
+        from bui.core.runtime.detach_launcher import format_terminate_target
+        from bui.core.primitives.proc import read_pid_starttime
+
+        st = read_pid_starttime(self.process.pid)
+        if st is None:
+            return ()
+        return (format_terminate_target(self.process.pid, st),)
+
+    def stop(self) -> None:
+        """Terminate the handoff helper (if still running) and remove its socket."""
+        proc = self.process
+        self.process = None
+        if proc is not None:
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=1.0)
+                except (OSError, subprocess.SubprocessError):
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=1.0)
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+            else:
+                try:
+                    proc.wait(timeout=0.1)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+        sock = self.socket_path
+        self.socket_path = None
+        if sock is not None:
+            try:
+                sock.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def __enter__(self) -> SecretsHandoffContext:
+        return self.start()
+
+    def __exit__(self, *_exc: object) -> None:
+        self.stop()
+
+
 def _recv_secrets_fd(socket_path: str, *, timeout: float = 10.0, connect_retries: float = 2.0) -> int:
     deadline = time.monotonic() + connect_retries
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)

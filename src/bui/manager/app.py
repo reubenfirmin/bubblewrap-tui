@@ -20,31 +20,20 @@ from bui import BUI_VERSION
 from bui.core.compartments import (
     CompartmentError,
     create_compartment,
-    destroy_compartment,
-    list_compartments,
 )
-from bui.core.desktop.pipewire_media import MediaPermissions
 from bui.core.model.bound_directory import BoundDirectory
-from bui.core.net import NetControlError, connect_instance_net_control
+from bui.core.net import connect_instance_net_control
 from bui.core.default_profiles import list_available_profile_names
-from bui.core.fileutils import dir_usage
 from bui.core.profiles import BUI_PROFILES_DIR
 from bui.core.update_check import format_update_status_line
 from bui.core.runtime import (
-    CpuRateTracker,
-    InstanceSnapshot,
-    NetRateTracker,
-    RuntimeControlError,
     format_byte_rate,
     format_bytes,
     format_cpu_percent,
-    inspect_all_running,
     kill_instance,
-    pause_instance,
-    resume_instance,
 )
 from bui.manager.inspector import CompartmentInspectorScreen
-from bui.manager.media_ui import format_media_cell, read_media_snapshot
+from bui.manager.media_ui import format_media_cell
 from bui.manager.modals import (
     ConfirmActionModal,
     LaunchCommandModal,
@@ -57,14 +46,24 @@ from bui.manager.models import (
     spawn_compartment_launcher,
     status_badge as _status_badge,
 )
+from bui.manager.services import (
+    DashboardSampler,
+    ManagerContext,
+    destroy_compartment_with_instances,
+    stop_compartment_instances,
+    toggle_compartment_pause,
+    toggle_network_cut,
+)
 
 from bui.tui.app import APP_CSS as EDITOR_CSS
+from bui.tui.ui.responsive import (
+    COMPACT_UI_WIDTH as COMPACT_TABLE_WIDTH,
+    NARROW_DASHBOARD_WIDTH,
+    CompactScreenMixin,
+)
 
 MANAGER_CSS = (Path(__file__).parent / "styles.css").read_text(encoding="utf-8")
 
-# Responsive breakpoints (#17)
-COMPACT_TABLE_WIDTH = 105
-NARROW_DASHBOARD_WIDTH = 90
 DISK_REFRESH_INTERVAL = 30.0
 
 WIDE_COLUMNS: tuple[str, ...] = (
@@ -113,6 +112,10 @@ def _format_compact_rate(rate: float | None) -> str:
 
 def _format_combined_net_cell(row: CompartmentRowData) -> str | Text:
     """Render compact combined ``↓<rx> ↑<tx>`` throughput cell for narrow mode."""
+    if row.live_state == "pending":
+        return Text("…", style="dim")
+    if row.live_state == "error":
+        return Text("?", style="bold #F59E0B")
     if not (row.snapshots and row.net_rx_bytes is not None):
         return "-"
     if row.net_rx_rate is None and row.net_tx_rate is None:
@@ -164,7 +167,7 @@ class CompartmentTable(DataTable):
             self.post_message(self.MediaSelected(name))
 
 
-class CompartmentManagerApp(App):
+class CompartmentManagerApp(CompactScreenMixin, App):
     """Qubes-style Host Admin TUI for inspecting and controlling bui compartments."""
 
     TITLE = f"bui Compartment Manager v{BUI_VERSION}"
@@ -202,24 +205,50 @@ class CompartmentManagerApp(App):
         update_available: str | None = None,
     ) -> None:
         super().__init__()
-        self.base_dir = base_dir
-        self.running_dir = running_dir
-        self.proc_root = proc_root
-        self.cgroup_root = cgroup_root
-        self.profiles_dir = profiles_dir if profiles_dir is not None else BUI_PROFILES_DIR
-        self.applications_dir = applications_dir
-        self.bin_dir = bin_dir
-        self.icons_dir = icons_dir
-        self.host_desktop_dirs = host_desktop_dirs
-        self.refresh_interval = refresh_interval
+        self.ctx = ManagerContext(
+            base_dir=base_dir,
+            running_dir=running_dir,
+            proc_root=proc_root,
+            cgroup_root=cgroup_root,
+            profiles_dir=profiles_dir if profiles_dir is not None else BUI_PROFILES_DIR,
+            applications_dir=applications_dir,
+            bin_dir=bin_dir,
+            icons_dir=icons_dir,
+            host_desktop_dirs=host_desktop_dirs,
+            refresh_interval=refresh_interval,
+        )
+        self.base_dir = self.ctx.base_dir
+        self.running_dir = self.ctx.running_dir
+        self.proc_root = self.ctx.proc_root
+        self.cgroup_root = self.ctx.cgroup_root
+        self.profiles_dir = self.ctx.profiles_dir
+        self.applications_dir = self.ctx.applications_dir
+        self.bin_dir = self.ctx.bin_dir
+        self.icons_dir = self.ctx.icons_dir
+        self.host_desktop_dirs = self.ctx.host_desktop_dirs
+        self.refresh_interval = self.ctx.refresh_interval
         self._update_available = update_available
 
         self._rows: dict[str, CompartmentRowData] = {}
         self._row_order: list[str] = []
-        self._disk_cache: dict[str, int] = {}
-        self._cpu_tracker = CpuRateTracker()
-        self._net_tracker = NetRateTracker()
+        self._sampler = DashboardSampler()
         self._compact_table: bool = False
+        self._poll_generation: int = 0
+        self._poll_in_flight: bool = False
+        self._poll_dispatch_scheduled: bool = False
+        self._poll_pending_disk: bool = False
+        self._poll_coalesced_followup: bool = False
+        self._poll_coalesced_disk: bool = False
+        self._has_confirmed_sample: bool = False
+        self._poll_error: str | None = None
+
+    @property
+    def _cpu_tracker(self):
+        return self._sampler._cpu_tracker
+
+    @property
+    def _net_tracker(self):
+        return self._sampler._net_tracker
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -265,15 +294,8 @@ class CompartmentManagerApp(App):
         except NoMatches:
             pass
 
-    def _sync_compact_class(self, width: int | None = None) -> None:
-        w = width if width is not None else self.size.width
-        is_compact = w < COMPACT_TABLE_WIDTH
-        for scr in self.screen_stack:
-            scr.set_class(is_compact, "compact")
-
     def push_screen(self, screen, callback=None, wait_for_dismiss=False):
-        if isinstance(screen, Screen):
-            screen.set_class(self.size.width < COMPACT_TABLE_WIDTH, "compact")
+        self._apply_compact_to_screen(screen)
         if wait_for_dismiss:
             return super().push_screen(screen, callback=callback, wait_for_dismiss=wait_for_dismiss)
 
@@ -344,11 +366,13 @@ class CompartmentManagerApp(App):
         if self.size.width < COMPACT_TABLE_WIDTH:
             self.screen.add_class("narrow")
         self._sync_compact_class()
-        self.refresh_compartments(refresh_disk=True)
-        self._focus_table()
+        rows, order = self._sampler.seed_local_rows(self.ctx)
+        self._apply_rows_data(rows, order, confirmed=False)
+        self._request_poll(include_disk=True)
         if self.refresh_interval > 0:
-            self.set_interval(self.refresh_interval, self._poll_compartments_bg)
+            self.set_interval(self.refresh_interval, self._on_poll_timer)
             self.set_interval(DISK_REFRESH_INTERVAL, self._poll_disk_usage_bg)
+        self._focus_table()
 
     @on(events.ScreenResume)
     def _on_screen_resume(self) -> None:
@@ -383,24 +407,21 @@ class CompartmentManagerApp(App):
 
     def _collect_disk_usage(self) -> dict[str, int]:
         """Compute persistent home directory byte usage per compartment (thread-safe)."""
-        usage: dict[str, int] = {}
-        for comp in list_compartments(base_dir=self.base_dir):
-            if comp.disposable:
-                continue
-            total_bytes, _file_count = dir_usage(comp.get_home_dir(self.base_dir))
-            usage[comp.name] = total_bytes
-        return usage
+        return self._sampler.collect_disk_usage(self.ctx)
 
     @work(thread=True, exclusive=True, group="dashboard-disk")
     def _poll_disk_usage_bg(self) -> None:
         """Background worker computing persistent home disk usage off the UI loop."""
         usage = self._collect_disk_usage()
-        self.call_from_thread(self._apply_disk_usage, usage)
+        try:
+            self.call_from_thread(self._apply_disk_usage, usage)
+        except RuntimeError:
+            pass
 
     def _apply_disk_usage(self, usage: dict[str, int]) -> None:
         if not self.is_mounted:
             return
-        self._disk_cache = usage
+        self._sampler.set_disk_cache(usage)
         for name, row in self._rows.items():
             row.disk_bytes = None if row.compartment.disposable else usage.get(name)
         self._render_table_rows()
@@ -410,90 +431,31 @@ class CompartmentManagerApp(App):
         self,
         *,
         include_disk: bool = False,
-    ) -> tuple[dict[str, CompartmentRowData], list[str]]:
+        generation: int | None = None,
+    ) -> tuple[dict[str, CompartmentRowData], list[str]] | None:
         """Collect compartments, live snapshots, network cut state, and media mixer state (thread-safe)."""
-        compartments = list_compartments(base_dir=self.base_dir)
-        media_status, media_state, media_error = read_media_snapshot()
-        snapshots = inspect_all_running(
-            prune_stale=True,
-            running_dir=self.running_dir,
-            proc_root=self.proc_root,
-            cgroup_root=self.cgroup_root,
+        return self._sampler.collect_rows(
+            self.ctx,
+            include_disk=include_disk,
+            connect_fn=connect_instance_net_control,
+            generation=generation,
         )
-        self._cpu_tracker.apply_to_snapshots(snapshots)
-        self._net_tracker.apply_to_snapshots(snapshots)
-
-        by_comp: dict[str, list[InstanceSnapshot]] = {}
-        for snap in snapshots:
-            key = snap.instance.compartment
-            if key:
-                by_comp.setdefault(key, []).append(snap)
-
-        disk_cache = dict(self._disk_cache)
-        if include_disk:
-            disk_cache = {
-                c.name: dir_usage(c.get_home_dir(self.base_dir))[0]
-                for c in compartments
-                if not c.disposable
-            }
-
-        rows: dict[str, CompartmentRowData] = {}
-        for c in compartments:
-            snaps = by_comp.get(c.name, [])
-            online_snaps = [
-                s for s in snaps if getattr(s.instance, "network_mode", "filter") != "offline"
-            ]
-            net_cut_count = 0
-            net_partial_count = 0
-            net_policy_unresolved = False
-            has_net_ctrl = False
-            from bui.core.net.control import is_status_partially_cut
-
-            for snap in online_snaps:
-                if snap.instance.net_control_socket:
-                    try:
-                        client = connect_instance_net_control(snap.instance)
-                        client.timeout = 0.25 if snap.status == "paused" else 0.35
-                        st = client.status()
-                        has_net_ctrl = True
-                        if st.get("cut"):
-                            net_cut_count += 1
-                        elif is_status_partially_cut(st):
-                            net_partial_count += 1
-                        if st.get("policy_unresolved"):
-                            net_policy_unresolved = True
-                    except NetControlError:
-                        pass
-            net_total = len(online_snaps)
-            net_cut = net_total > 0 and net_cut_count == net_total
-            rows[c.name] = CompartmentRowData(
-                compartment=c,
-                snapshots=snaps,
-                net_cut=net_cut,
-                net_cut_count=net_cut_count,
-                net_partial_count=net_partial_count,
-                net_total_count=net_total,
-                net_policy_unresolved=net_policy_unresolved,
-                has_net_control=has_net_ctrl,
-                disk_bytes=None if c.disposable else disk_cache.get(c.name),
-                media_ready=media_status.ready,
-                media_unknown=media_error is not None,
-                media_perms=(
-                    media_state.compartment_perms(c.media_id)
-                    if media_state is not None
-                    else MediaPermissions()
-                ),
-                media_effective=(
-                    media_state.effective(c.media_id)
-                    if media_state is not None
-                    else MediaPermissions()
-                ),
-            )
-        return rows, [c.name for c in compartments]
 
     def _apply_rows_data(
-        self, rows: dict[str, CompartmentRowData], row_order: list[str]
+        self,
+        rows: dict[str, CompartmentRowData],
+        row_order: list[str],
+        *,
+        generation: int | None = None,
+        confirmed: bool = True,
     ) -> None:
+        if not self.is_mounted:
+            return
+        if generation is not None and generation < self._poll_generation:
+            return
+        if confirmed:
+            self._has_confirmed_sample = True
+            self._poll_error = None
         prev_selected = self._get_selected_name()
         self._rows = rows
         self._row_order = row_order
@@ -520,9 +482,18 @@ class CompartmentManagerApp(App):
             row = self._rows[name]
             comp = row.compartment
             mode = "disposable" if comp.disposable else "persistent"
-            mem = format_bytes(row.memory_bytes) if row.snapshots else "-"
-            cpu = format_cpu_percent(row.cpu_percent, pending="…") if row.snapshots else "-"
-            procs = str(row.process_count) if row.snapshots else "-"
+            if row.live_state == "pending":
+                mem: str | Text = Text("…", style="dim")
+                cpu: str | Text = Text("…", style="dim")
+                procs: str | Text = Text("…", style="dim")
+            elif row.live_state == "error":
+                mem = Text("?", style="bold #F59E0B")
+                cpu = Text("?", style="bold #F59E0B")
+                procs = Text("?", style="bold #F59E0B")
+            else:
+                mem = format_bytes(row.memory_bytes) if row.snapshots else "-"
+                cpu = format_cpu_percent(row.cpu_percent, pending="…") if row.snapshots else "-"
+                procs = str(row.process_count) if row.snapshots else "-"
             if row.net_cut:
                 net_cell: str | Text = Text("⛔ CUT", style="bold #EF4444")
             elif row.net_partial_cut:
@@ -535,15 +506,21 @@ class CompartmentManagerApp(App):
                 net_cell = Text("⚠ UNRESOLVED", style="bold #F59E0B")
             else:
                 net_cell = row.network_mode
-            if row.snapshots and row.net_rx_bytes is not None:
+            if row.live_state == "pending":
+                net_down: str | Text = Text("…", style="dim")
+                net_up: str | Text = Text("…", style="dim")
+            elif row.live_state == "error":
+                net_down = Text("?", style="bold #F59E0B")
+                net_up = Text("?", style="bold #F59E0B")
+            elif row.snapshots and row.net_rx_bytes is not None:
                 rx_str = format_byte_rate(row.net_rx_rate, pending="…")
                 tx_str = format_byte_rate(row.net_tx_rate, pending="…")
-                net_down: str | Text = (
+                net_down = (
                     Text(rx_str, style="#22C55E")
                     if (row.net_rx_rate is not None and row.net_rx_rate > 0)
                     else Text(rx_str, style="dim")
                 )
-                net_up: str | Text = (
+                net_up = (
                     Text(tx_str, style="#38BDF8")
                     if (row.net_tx_rate is not None and row.net_tx_rate > 0)
                     else Text(tx_str, style="dim")
@@ -613,25 +590,88 @@ class CompartmentManagerApp(App):
             target_idx = self._row_order.index(prev_selected)
         table.move_cursor(row=target_idx)
 
+    def _on_poll_timer(self) -> None:
+        self._request_poll(include_disk=False, from_timer=True)
+
+    def _request_poll(self, *, include_disk: bool = False, from_timer: bool = False) -> None:
+        """Coalesce refresh requests and run collection on the background worker (#281)."""
+        if from_timer and (self._poll_in_flight or self._poll_dispatch_scheduled):
+            self._poll_coalesced_followup = True
+            self._poll_coalesced_disk = self._poll_coalesced_disk or include_disk
+            return
+
+        self._poll_pending_disk = self._poll_pending_disk or include_disk
+        self._poll_generation = self._sampler.begin_poll_generation()
+        if not self._poll_dispatch_scheduled:
+            self._poll_dispatch_scheduled = True
+            self.call_later(self._dispatch_coalesced_poll)
+
+    def _dispatch_coalesced_poll(self) -> None:
+        if not self.is_mounted:
+            self._poll_dispatch_scheduled = False
+            self._poll_pending_disk = False
+            return
+        self._poll_dispatch_scheduled = False
+        include_disk = self._poll_pending_disk
+        self._poll_pending_disk = False
+        gen = self._poll_generation
+        self._poll_in_flight = True
+        self._poll_compartments_bg(include_disk=include_disk, generation=gen)
+
     @work(thread=True, exclusive=True, group="dashboard-poll")
-    def _poll_compartments_bg(self) -> None:
-        """Background worker polling compartments + sockets off the Textual event loop."""
-        rows, order = self._collect_rows_data()
-        self.call_from_thread(self._apply_rows_data, rows, order)
+    def _poll_compartments_bg(
+        self,
+        *,
+        include_disk: bool = False,
+        generation: int | None = None,
+    ) -> None:
+        """Single exclusive background sampler polling compartments + sockets off the UI loop (#281)."""
+        gen = generation if generation is not None else self._sampler.begin_poll_generation()
+        error: str | None = None
+        result: tuple[dict[str, CompartmentRowData], list[str]] | None = None
+        try:
+            result = self._collect_rows_data(include_disk=include_disk, generation=gen)
+        except Exception as exc:
+            error = str(exc) or type(exc).__name__
+        try:
+            self.call_from_thread(self._finish_poll, result, gen, error)
+        except RuntimeError:
+            pass
+
+    def _finish_poll(
+        self,
+        result: tuple[dict[str, CompartmentRowData], list[str]] | None,
+        generation: int,
+        error: str | None = None,
+    ) -> None:
+        if generation >= self._poll_generation:
+            self._poll_in_flight = False
+        if not self.is_mounted or generation < self._poll_generation:
+            return
+        if error is not None:
+            self._poll_error = error
+            if not self._has_confirmed_sample:
+                for row in self._rows.values():
+                    row.live_state = "error"
+                self._render_table_rows()
+                self._update_summary_bar()
+                self._update_action_bar()
+                self._set_status(f"Live status unavailable: {error}")
+            else:
+                # Preserve last confirmed state across failed subsequent refreshes (#288).
+                self._set_status(f"Refresh failed (showing last known state): {error}")
+        elif result is not None:
+            rows, order = result
+            self._apply_rows_data(rows, order, generation=generation, confirmed=True)
+        if self._poll_coalesced_followup and not self._poll_dispatch_scheduled:
+            followup_disk = self._poll_coalesced_disk
+            self._poll_coalesced_followup = False
+            self._poll_coalesced_disk = False
+            self._request_poll(include_disk=followup_disk)
 
     def refresh_compartments(self, *, refresh_disk: bool = False) -> None:
-        """Reload compartments and live cgroup/proc snapshots, preserving row selection."""
-        sync_disk = self.refresh_interval <= 0
-        rows, order = self._collect_rows_data(include_disk=sync_disk)
-        if sync_disk:
-            self._disk_cache = {
-                name: row.disk_bytes
-                for name, row in rows.items()
-                if row.disk_bytes is not None
-            }
-        self._apply_rows_data(rows, order)
-        if refresh_disk and self.refresh_interval > 0:
-            self._poll_disk_usage_bg()
+        """Reload compartments and live cgroup/proc snapshots via the background sampler (#281)."""
+        self._request_poll(include_disk=refresh_disk)
 
     def _update_summary_bar(self) -> None:
         total = len(self._rows)
@@ -678,21 +718,33 @@ class CompartmentManagerApp(App):
                 txt.append_text(media_badge)
             return txt
 
+        if not self._has_confirmed_sample:
+            placeholder = "?" if self._poll_error is not None else "…"
+            running_str = placeholder
+            paused_str = placeholder
+            procs_str = placeholder
+            mem_str = placeholder
+        else:
+            running_str = str(running)
+            paused_str = str(paused)
+            procs_str = str(procs)
+            mem_str = format_bytes(mem)
+
         if not is_compact:
             summary = _build_summary(
-                f"Compartments: {total}{sep}Running: {running}{sep}Paused: {paused}{sep}"
-                f"Processes: {procs}{sep}Memory: {format_bytes(mem)}{sep}Disk: {disk_str}"
+                f"Compartments: {total}{sep}Running: {running_str}{sep}Paused: {paused_str}{sep}"
+                f"Processes: {procs_str}{sep}Memory: {mem_str}{sep}Disk: {disk_str}"
             )
         else:
-            paused_seg = f"{sep}Paused: {paused}" if paused else ""
+            paused_seg = f"{sep}Paused: {paused_str}" if (paused or not self._has_confirmed_sample) else ""
             summary = _build_summary(
-                f"Compartments: {total}{sep}Running: {running}{paused_seg}{sep}"
-                f"Procs: {procs}{sep}Mem: {format_bytes(mem)}{sep}Disk: {disk_str}"
+                f"Compartments: {total}{sep}Running: {running_str}{paused_seg}{sep}"
+                f"Procs: {procs_str}{sep}Mem: {mem_str}{sep}Disk: {disk_str}"
             )
             if summary.cell_len > avail:
                 summary = _build_summary(
-                    f"Comps: {total}{sep}Run: {running}{paused_seg}{sep}"
-                    f"{format_bytes(mem)}{sep}{disk_str}"
+                    f"Comps: {total}{sep}Run: {running_str}{paused_seg}{sep}"
+                    f"{mem_str}{sep}{disk_str}"
                 )
         self.query_one("#summary-bar", Static).update(summary)
 
@@ -724,6 +776,21 @@ class CompartmentManagerApp(App):
 
         inspect_btn.disabled = False
         launch_btn.disabled = False
+
+        if row.live_state != "confirmed":
+            # Keep live-state-dependent controls disabled until the first sample succeeds (#288).
+            pause_btn.label = "Pause"
+            pause_btn.variant = "warning"
+            pause_btn.disabled = True
+            pause_btn.refresh(layout=True)
+            net_btn.label = "Cut Net"
+            net_btn.variant = "error"
+            net_btn.disabled = True
+            net_btn.refresh(layout=True)
+            stop_btn.disabled = True
+            destroy_btn.disabled = True
+            return
+
         destroy_btn.disabled = False
 
         # Dynamic Pause / Resume state
@@ -826,6 +893,13 @@ class CompartmentManagerApp(App):
         self.push_screen(CompartmentInspectorScreen(row.compartment.name))
 
     def action_refresh(self) -> None:
+        if not self._has_confirmed_sample and self._poll_error is not None:
+            self._poll_error = None
+            for row in self._rows.values():
+                row.live_state = "pending"
+            self._render_table_rows()
+            self._update_summary_bar()
+            self._update_action_bar()
         self.refresh_compartments(refresh_disk=True)
         self._set_status("Refreshed")
 
@@ -856,97 +930,58 @@ class CompartmentManagerApp(App):
 
         self.push_screen(NewCompartmentModal(available), _handle_result)
 
+    def _guard_live_state_ready(self, row: CompartmentRowData) -> bool:
+        """Return False and show a status hint if live state is still pending or failed (#288)."""
+        if row.live_state == "pending":
+            self._set_status(f"Checking live status for '{row.compartment.name}'…")
+            return False
+        if row.live_state == "error":
+            self._set_status(
+                f"Live status unavailable for '{row.compartment.name}'; press 'r' to retry"
+            )
+            return False
+        return True
+
     def action_toggle_pause(self) -> None:
         row = self._get_selected_row()
         if row is None:
             self._set_status("No compartment selected")
             return
-        if not row.snapshots:
-            self._set_status(f"'{row.compartment.name}' is not running")
+        if not self._guard_live_state_ready(row):
             return
-
-        name = row.compartment.name
-        try:
-            if row.status == "paused":
-                for snap in row.snapshots:
-                    resume_instance(
-                        snap.instance,
-                        running_dir=self.running_dir,
-                        proc_root=self.proc_root,
-                        cgroup_root=self.cgroup_root,
-                    )
-                self._set_status(f"Resumed '{name}'")
-            else:
-                for snap in row.snapshots:
-                    pause_instance(
-                        snap.instance,
-                        running_dir=self.running_dir,
-                        proc_root=self.proc_root,
-                        cgroup_root=self.cgroup_root,
-                    )
-                self._set_status(f"Paused '{name}'")
-        except RuntimeControlError as e:
-            self._set_status(f"Error: {e}")
-        self.refresh_compartments()
+        res = toggle_compartment_pause(
+            row.compartment.name,
+            row.snapshots,
+            currently_paused=(row.status == "paused"),
+            ctx=self.ctx,
+        )
+        self._set_status(res.status_message)
+        if row.snapshots:
+            self.refresh_compartments()
 
     def action_toggle_network_cut(self) -> None:
         row = self._get_selected_row()
         if row is None:
             self._set_status("No compartment selected")
             return
-        online_snaps = [
-            s for s in row.snapshots if getattr(s.instance, "network_mode", "filter") != "offline"
-        ]
-        controllable = [s for s in online_snaps if s.instance.net_control_socket]
-        unmanaged = len(online_snaps) - len(controllable)
-        if not controllable:
-            self._set_status(
-                f"No live network controller for '{row.compartment.name}' (requires running pasta filter)"
-            )
+        if not self._guard_live_state_ready(row):
             return
-
-        name = row.compartment.name
-        # On partial cut (row.net_cut is False), target_cut=True cuts all remaining online instances (#192).
-        target_cut = not row.net_cut
-        applied = 0
-        failed = 0
-        last_err = ""
-        for snap in controllable:
-            try:
-                client = connect_instance_net_control(snap.instance)
-                if snap.status == "paused":
-                    client.timeout = 0.5
-                if target_cut:
-                    client.cut_network()
-                else:
-                    client.restore_network()
-                applied += 1
-            except NetControlError as e:
-                failed += 1
-                last_err = str(e)
-
+        res = toggle_network_cut(
+            row.compartment.name,
+            row.snapshots,
+            currently_cut=row.net_cut,
+            connect_fn=connect_instance_net_control,
+            noun="network",
+        )
         self.refresh_compartments()
-        total = len(online_snaps)
-        verb = "Cut" if target_cut else "Restored"
-        if applied == 0:
-            self._set_status(f"Error: {last_err or 'Failed to toggle network'}")
-        elif applied == total and failed == 0 and unmanaged == 0:
-            self._set_status(f"{verb} network for '{name}' (all {total} running instance(s))")
-        else:
-            details: list[str] = []
-            if unmanaged:
-                details.append(f"{unmanaged} unmanaged")
-            if failed:
-                details.append(f"{failed} failed")
-            detail_str = ", ".join(details)
-            self._set_status(
-                f"Partial: {verb.lower()} {applied}/{total} running instance(s) in '{name}' ({detail_str})"
-            )
+        self._set_status(res.status_message)
 
     def action_stop_compartment(self) -> None:
         row = self._get_selected_row()
         if row is None:
             self._set_status("No compartment selected")
+            return
+        if not self._guard_live_state_ready(row):
             return
         if not row.snapshots:
             self._set_status(f"'{row.compartment.name}' is not running")
@@ -958,26 +993,14 @@ class CompartmentManagerApp(App):
         def _on_confirm(confirmed: bool) -> None:
             if not confirmed:
                 return
-            stopped = 0
-            failures: list[str] = []
-            for snap in snapshots:
-                try:
-                    kill_instance(
-                        snap.instance,
-                        running_dir=self.running_dir,
-                        proc_root=self.proc_root,
-                        cgroup_root=self.cgroup_root,
-                    )
-                    stopped += 1
-                except (RuntimeControlError, OSError) as e:
-                    failures.append(f"{snap.instance.instance_id}: {e}")
+            res = stop_compartment_instances(
+                name,
+                snapshots,
+                ctx=self.ctx,
+                kill_fn=kill_instance,
+            )
             self.refresh_compartments()
-            if failures:
-                self._set_status(
-                    f"Error stopping '{name}' ({stopped}/{len(snapshots)} stopped): {failures[0]}"
-                )
-            else:
-                self._set_status(f"Stopped '{name}' ({len(snapshots)} instance(s))")
+            self._set_status(res.status_message)
 
         self.push_screen(
             ConfirmActionModal(
@@ -994,39 +1017,22 @@ class CompartmentManagerApp(App):
         if row is None:
             self._set_status("No compartment selected")
             return
+        if not self._guard_live_state_ready(row):
+            return
         name = row.compartment.name
         snapshots = list(row.snapshots)
 
         def _on_confirm(confirmed: bool) -> None:
             if not confirmed:
                 return
-            for snap in snapshots:
-                try:
-                    kill_instance(
-                        snap.instance,
-                        running_dir=self.running_dir,
-                        proc_root=self.proc_root,
-                        cgroup_root=self.cgroup_root,
-                    )
-                except (RuntimeControlError, OSError) as e:
-                    self.refresh_compartments()
-                    self._set_status(
-                        f"Refused to destroy '{name}': failed to stop {snap.instance.instance_id}: {e}"
-                    )
-                    return
-            try:
-                destroy_compartment(
-                    name,
-                    base_dir=self.base_dir,
-                    bin_dir=self.bin_dir,
-                    applications_dir=self.applications_dir,
-                    icons_dir=self.icons_dir,
-                    running_dir=self.running_dir,
-                )
-                self.refresh_compartments(refresh_disk=True)
-                self._set_status(f"Destroyed compartment '{name}'")
-            except CompartmentError as e:
-                self._set_status(f"Error: {e}")
+            res = destroy_compartment_with_instances(
+                name,
+                snapshots,
+                ctx=self.ctx,
+                kill_fn=kill_instance,
+            )
+            self.refresh_compartments(refresh_disk=res.ok)
+            self._set_status(res.status_message)
 
         extra = (
             f" It currently has {len(snapshots)} running instance(s) which will be killed first."

@@ -111,18 +111,6 @@ class AddEnvDialog(ModalScreen[list[tuple[str, str]]]):
         margin-left: 1;
     }
 
-    .compact Input {
-        height: 1;
-        min-height: 1;
-        border: none;
-        background: $boost;
-        padding: 0 1;
-    }
-
-    .compact Input:focus {
-        background: $primary-darken-2;
-    }
-
     .compact EnvVarRow {
         margin-bottom: 0;
     }

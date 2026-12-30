@@ -91,6 +91,11 @@ class TestExecutionModeDispatch:
         passwd_file.write_text("user:x:1000:1000::/home/sandbox:/bin/sh\n")
 
         captured_cmds: list[list[str]] = []
+        seen_die_with_parent: list[bool] = []
+
+        def fake_build(cfg, files):
+            seen_die_with_parent.append(cfg.process.die_with_parent)
+            return cfg.build_command(files)
 
         def fake_detached(cmd, seccomp_fd=None, **kwargs):
             captured_cmds.append(cmd)
@@ -101,20 +106,20 @@ class TestExecutionModeDispatch:
 
         with patch("bui.core.command_execution._run_detached", side_effect=fake_detached) as mock_det, \
              patch("bui.core.commandoutput.print_execution_header") as mock_hdr:
-            with pytest.raises(SystemExit) as exc:
-                execute_sandbox(
-                    minimal_config,
-                    {"/etc/passwd": str(passwd_file)},
-                    lambda cfg, files: cfg.build_command(files),
-                    "test",
-                    [],
-                    detach=True,
-                )
+            rc = execute_sandbox(
+                minimal_config,
+                {"/etc/passwd": str(passwd_file)},
+                fake_build,
+                "test",
+                [],
+                detach=True,
+            )
 
-        assert exc.value.code == 0
+        assert rc == 0
         mock_det.assert_called_once()
         mock_hdr.assert_not_called()
-        assert minimal_config.process.die_with_parent is False
+        assert seen_die_with_parent == [False]
+        assert minimal_config.process.die_with_parent is True
         assert "--die-with-parent" not in captured_cmds[0]
         # Must not delete virtual-files dir while detached sandbox runs
         assert vdir.exists()
@@ -327,3 +332,81 @@ assert not bad, f"Unexpected UI imports: {bad}"
         for fd in opened_fds:
             with pytest.raises(OSError):
                 os.fstat(fd)
+
+    def test_bui_launch_cli_wires_compact_and_verbose_header(self):
+        """Regression (#270): bui-launch forwards --compact-header and --verbose-header."""
+        from bui.cli import launch_cli
+
+        with patch("bui.core.launch.run_compartment_command") as mock_run:
+            launch_cli.main(["dev", "--compact-header", "--", "/bin/true"])
+        assert mock_run.call_args.kwargs["compact_header"] is True
+
+        with patch("bui.core.launch.run_compartment_command") as mock_run2:
+            launch_cli.main(["dev", "--verbose-header", "--", "/bin/true"])
+        assert mock_run2.call_args.kwargs["compact_header"] is False
+
+    def test_run_sandbox_returns_int_and_honors_explicit_lock_option(self):
+        """Regression (#273): run_sandbox() returns int exit code and respects acquire_registration_lock."""
+        from bui.core.command_execution import ExecutionOptions, run_sandbox
+        from bui.core.model import SandboxConfig
+
+        cfg = SandboxConfig(command=["/bin/true"])
+        cfg.network.share_net = False
+
+        with (
+            patch("bui.core.compartments.storage.compartment_lock") as mock_lock,
+            patch("bui.core.runtime.has_systemd_user_session", return_value=False),
+            patch("bui.core.runtime.register_running_instance"),
+            patch("bui.core.runtime.unregister_running_instance"),
+            patch("bui.core.command_execution._execute_direct", return_value=42),
+        ):
+            rc = run_sandbox(
+                cfg,
+                None,
+                lambda c, f: c.build_command(f),
+                "box",
+                [],
+                options=ExecutionOptions(
+                    quiet=True,
+                    use_pty=False,
+                    acquire_registration_lock=False,
+                ),
+            )
+        assert rc == 42
+        mock_lock.assert_not_called()
+
+    def test_wrap_bwrap_fds_for_shell_and_secrets_handoff_context(self, tmp_path):
+        """Regression (#273): wrap_bwrap_fds_for_shell handles seccomp FD 8 + secrets FD 9; SecretsHandoffContext cleans up."""
+        from bui.core.compartments.secrets import SANDBOX_SECRETS_MEMFD_SENTINEL, SANDBOX_SECRETS_PATH
+        from bui.core.net.filtering import wrap_bwrap_fds_for_shell
+        from bui.core.net.secrets_handoff import SecretsHandoffContext
+
+        base_cmd = [
+            "bwrap",
+            "--unshare-user",
+            "--cap-drop",
+            "ALL",
+            "--ro-bind",
+            SANDBOX_SECRETS_MEMFD_SENTINEL,
+            SANDBOX_SECRETS_PATH,
+            "--",
+            "/bin/true",
+        ]
+        sock_path = tmp_path / "secrets.sock"
+        wrapped = wrap_bwrap_fds_for_shell(
+            base_cmd,
+            str(tmp_path / "seccomp.bpf"),
+            secrets_handoff_socket=sock_path,
+        )
+        assert wrapped.use_memfd_handoff is True
+        assert "--seccomp" in wrapped.bwrap_cmd and "8" in wrapped.bwrap_cmd
+        assert "--file" in wrapped.bwrap_cmd and "9" in wrapped.bwrap_cmd
+        assert "exec 8<" in wrapped.seccomp_setup
+        assert "--recv-exec" in wrapped.exec_cmd and str(sock_path) in wrapped.exec_cmd
+
+        # SecretsHandoffContext starts and stops cleanly (no leftover socket or child)
+        with SecretsHandoffContext(tmp_path, "KEY='val'\n") as ctx:
+            assert ctx.socket_path is not None and ctx.socket_path.exists()
+            assert ctx.process is not None and ctx.process.poll() is None
+            assert len(ctx.terminate_targets()) == 1
+        assert not (tmp_path / "secrets.sock").exists()

@@ -20,10 +20,13 @@ from bui.core.net import (
     parse_expose_port_spec,
     unexpose_instance_port,
 )
-from bui.core.net.port_forwarder import (
+from bui.core.net.port_forward_client import (
     PortForwardClient,
     PortForwardNotFoundError,
+    PortForwardResult,
+    extract_incomplete_drain_details,
     get_port_forward_socket_path,
+    unexpose_instance_port_result,
 )
 from bui.core.runtime import (
     RunningInstance,
@@ -465,23 +468,35 @@ def _cmd_unexpose(
     unverified_controllers: list[tuple[RunningInstance, str]] = []
     unverified_forwarders: list[tuple[RunningInstance, str]] = []
 
-    def _record_incomplete_removals(inst: RunningInstance, removed_list: list[dict]) -> None:
-        for entry in removed_list:
-            if entry.get("incomplete") or entry.get("drain_error"):
-                detail = str(entry.get("drain_error") or "active connections still draining")
-                incomplete_drains.append((inst, detail))
+    def _record_incomplete_removals(
+        inst: RunningInstance,
+        outcome: PortForwardResult | list[dict],
+    ) -> int:
+        for detail in extract_incomplete_drain_details(outcome):
+            incomplete_drains.append((inst, detail))
+        return len(outcome.removed) if isinstance(outcome, PortForwardResult) else len(outcome)
+
+    from bui.core.net.port_forward_client import unexpose_instance_port as _orig_unexpose
+
+    use_typed = unexpose_instance_port is _orig_unexpose
 
     for inst in matches:
         try:
-            removed = unexpose_instance_port(inst, sandbox_port=args.port, running_dir=running_dir)
-            removed_total += len(removed)
-            _record_incomplete_removals(inst, removed)
+            outcome = (
+                unexpose_instance_port_result(inst, sandbox_port=args.port, running_dir=running_dir)
+                if use_typed
+                else unexpose_instance_port(inst, sandbox_port=args.port, running_dir=running_dir)
+            )
+            removed_total += _record_incomplete_removals(inst, outcome)
         except PortForwardNotFoundError as e:
             last_err = str(e)
             try:
-                removed = unexpose_instance_port(inst, host_port=args.port, running_dir=running_dir)
-                removed_total += len(removed)
-                _record_incomplete_removals(inst, removed)
+                outcome = (
+                    unexpose_instance_port_result(inst, host_port=args.port, running_dir=running_dir)
+                    if use_typed
+                    else unexpose_instance_port(inst, host_port=args.port, running_dir=running_dir)
+                )
+                removed_total += _record_incomplete_removals(inst, outcome)
             except PortForwardNotFoundError as e2:
                 last_err = str(e2)
             except PortForwardError as e2:

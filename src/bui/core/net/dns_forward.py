@@ -6,8 +6,10 @@ import ipaddress
 from dataclasses import dataclass
 from pathlib import Path
 
+from bui.core.model.errors import BuiError
 
-class DNSConfigurationError(ValueError):
+
+class DNSConfigurationError(BuiError, ValueError):
     """The host resolver cannot be used for sandbox DNS."""
 
 

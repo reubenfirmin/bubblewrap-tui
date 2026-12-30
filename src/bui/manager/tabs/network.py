@@ -9,18 +9,20 @@ from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical
 from textual.widgets import Button, Checkbox, Static
 
-from bui.core.compartments import Compartment, CompartmentError, update_compartment
+from bui.core.compartments import Compartment
 from bui.core.net import (
     ExposePortSpec,
-    NetControlError,
-    PortForwardError,
     connect_instance_net_control,
-    expose_instance_port,
-    parse_expose_port_spec,
-    unexpose_instance_port,
 )
 from bui.core.runtime import InstanceSnapshot, ListeningPort
 from bui.manager.inspector_modals import ExposePortModal
+from bui.manager.services import (
+    ManagerContext,
+    apply_dns_rule,
+    expose_compartment_port,
+    toggle_network_cut,
+    unexpose_compartment_port,
+)
 from bui.manager.tabs.messages import InspectorStatus, LivePollRequested, RestartRequired
 from bui.manager.tabs.network_models import (
     NetworkPollData,
@@ -66,6 +68,10 @@ class NetworkTab(Vertical):
     def manager_app(self) -> CompartmentManagerApp:
         return self.app  # type: ignore[return-value]
 
+    @property
+    def ctx(self) -> ManagerContext:
+        return ManagerContext.from_app(self.manager_app)
+
     def compose(self) -> ComposeResult:
         yield Static("", id="net-summary")
         yield ListeningPortsPanel(id="ports-panel")
@@ -106,8 +112,8 @@ class NetworkTab(Vertical):
             if prefetched is not None
             else poll_network_data(
                 snapshots,
-                proc_root=self.manager_app.proc_root,
-                running_dir=self.manager_app.running_dir,
+                proc_root=self.ctx.proc_root,
+                running_dir=self.ctx.running_dir,
             )
         )
 
@@ -157,79 +163,6 @@ class NetworkTab(Vertical):
             self.dns_log_rows,
             has_net_statuses=bool(self.net_statuses),
         )
-
-    def _persist_dns_state(self, dns_state: dict[str, Any]) -> None:
-        if self._compartment is None:
-            return
-
-        def _mutate(fresh: Compartment) -> None:
-            fresh.network.hostname_mode = str(dns_state.get("mode", "off"))
-            fresh.network.extra_hosts = [str(h) for h in dns_state.get("hosts", [])]
-            fresh.network.deny_hosts = [str(h) for h in dns_state.get("deny_hosts", [])]
-            fresh.network.replace_hosts = True
-
-        self._compartment = update_compartment(
-            self._compartment.name,
-            _mutate,
-            base_dir=self.manager_app.base_dir,
-            expected_media_id=self._compartment.media_id,
-        )
-
-    def _persist_expose_spec(self, spec: ExposePortSpec) -> None:
-        if self._compartment is None:
-            return
-
-        def _mutate(fresh: Compartment) -> None:
-            cleaned: list[int | str] = []
-            for existing in fresh.network.expose_ports:
-                try:
-                    ex = parse_expose_port_spec(existing)
-                    if (ex.bind_addr == spec.bind_addr and ex.host_port == spec.host_port) or (
-                        ex.sandbox_port == spec.sandbox_port and ex.bind_addr == spec.bind_addr
-                    ):
-                        continue
-                except ValueError:
-                    pass
-                cleaned.append(existing)
-            cleaned.append(spec.to_config_value())
-            fresh.network.expose_ports = cleaned
-
-        self._compartment = update_compartment(
-            self._compartment.name,
-            _mutate,
-            base_dir=self.manager_app.base_dir,
-            expected_media_id=self._compartment.media_id,
-        )
-
-    def _unpersist_port(self, sandbox_port: int, *, host_port: int | None = None) -> bool:
-        if self._compartment is None:
-            return False
-        removed = False
-
-        def _mutate(fresh: Compartment) -> None:
-            nonlocal removed
-            kept: list[int | str] = []
-            for existing in fresh.network.expose_ports:
-                try:
-                    ex = parse_expose_port_spec(existing)
-                    if ex.sandbox_port == sandbox_port or (
-                        host_port is not None and ex.host_port == host_port
-                    ):
-                        removed = True
-                        continue
-                except ValueError:
-                    pass
-                kept.append(existing)
-            if removed:
-                fresh.network.expose_ports = kept
-
-        self._compartment = update_compartment(
-            self._compartment.name,
-            _mutate,
-            base_dir=self.manager_app.base_dir,
-            expected_media_id=self._compartment.media_id,
-        )
-        return removed
 
     def open_expose_port_modal(self) -> None:
         """Open the Expose Port dialog pre-filled from the selected listening port."""
@@ -297,57 +230,22 @@ class NetworkTab(Vertical):
             host_port=int(result["host_port"]),
             bind_addr=str(result["host_addr"]),
         )
-        persist = bool(result["persist"])
-        sandbox_addr = str(result.get("sandbox_addr", "auto"))
-
-        live_applied = False
-        if target_snap is not None and target_snap.instance.net_control_socket and target_snap.status != "paused":
-            try:
-                fwd = expose_instance_port(
-                    target_snap.instance,
-                    spec.sandbox_port,
-                    host_port=spec.host_port,
-                    host_addr=spec.bind_addr,
-                    sandbox_addr=sandbox_addr,
-                    running_dir=self.manager_app.running_dir,
-                )
-                live_applied = True
-                host_label = str(fwd.get("host_label", spec.host_label()))
-            except PortForwardError as e:
-                self.post_message(InspectorStatus(f"Error: {e}"))
-                return
-        else:
-            host_label = spec.host_label()
-            if not persist:
-                self.post_message(
-                    InspectorStatus(
-                        "No active pasta network controller — check 'Persist to compartment' to configure for next launch"
-                    )
-                )
-                return
-
-        persisted = False
-        if persist:
-            try:
-                self._persist_expose_spec(spec)
-                persisted = True
-            except CompartmentError as e:
-                self.post_message(InspectorStatus(f"Port exposed live, but failed to persist: {e}"))
-                self.render_state(self._compartment, self._snapshots)
-                return
-
-        self.render_state(self._compartment, self._snapshots)
-        if live_applied:
-            suffix = " (persisted)" if persisted else " (live)"
-            self.post_message(
-                InspectorStatus(f"Exposed sandbox:{spec.sandbox_port} -> {host_label}{suffix}")
-            )
-        else:
-            if self._snapshots:
-                self.post_message(RestartRequired())
-            self.post_message(
-                InspectorStatus(f"Saved port exposure sandbox:{spec.sandbox_port} -> {host_label} to compartment")
-            )
+        res = expose_compartment_port(
+            self._compartment,
+            self._snapshots,
+            spec,
+            sandbox_addr=str(result.get("sandbox_addr", "auto")),
+            persist=bool(result["persist"]),
+            target_snap=target_snap,
+            ctx=self.ctx,
+        )
+        if res.updated_compartment is not None:
+            self._compartment = res.updated_compartment
+        if res.ok or "Port exposed live" in res.status_message:
+            self.render_state(self._compartment, self._snapshots)
+        if res.restart_required:
+            self.post_message(RestartRequired())
+        self.post_message(InspectorStatus(res.status_message))
 
     def unexpose_selected_port(self) -> None:
         """Stop forwarding (and optionally unpersist) the selected port row."""
@@ -357,206 +255,50 @@ class NetworkTab(Vertical):
             return
 
         persist_checked = bool(self.query_one("#net-persist-checkbox", Checkbox).value)
-
-        if row.live_forward is not None:
-            snap = self._snapshot_for_instance(row.instance_id)
-            if snap is None:
-                self.post_message(InspectorStatus("Instance is no longer running"))
-                return
-            try:
-                unexpose_instance_port(
-                    snap.instance,
-                    host_port=int(row.live_forward["host_port"]),
-                    host_addr=str(row.live_forward["host_addr"]),
-                    running_dir=self.manager_app.running_dir,
-                )
-            except PortForwardError as e:
-                self.post_message(InspectorStatus(f"Error: {e}"))
-                return
-
-            removed_persisted = False
-            if persist_checked:
-                try:
-                    removed_persisted = self._unpersist_port(
-                        row.sandbox_port,
-                        host_port=int(row.live_forward["host_port"]),
-                    )
-                except CompartmentError as e:
-                    self.post_message(InspectorStatus(f"Stopped live forward, but failed to update compartment: {e}"))
-                    self.render_state(self._compartment, self._snapshots)
-                    return
-
+        res = unexpose_compartment_port(
+            self._compartment,
+            self._snapshots,
+            row=row,
+            persist=persist_checked,
+            ctx=self.ctx,
+        )
+        if res.updated_compartment is not None:
+            self._compartment = res.updated_compartment
+        if res.ok or "Stopped live forward" in res.status_message:
             self.render_state(self._compartment, self._snapshots)
-            suffix = " (removed from compartment)" if removed_persisted else " (live)"
-            self.post_message(InspectorStatus(f"Unexposed port {row.sandbox_port}{suffix}"))
-            return
-
-        if row.static_spec is not None:
-            if persist_checked:
-                try:
-                    self._unpersist_port(row.sandbox_port, host_port=row.static_spec.host_port)
-                except CompartmentError as e:
-                    self.post_message(InspectorStatus(f"Error: {e}"))
-                    return
-                self.render_state(self._compartment, self._snapshots)
-                self.post_message(RestartRequired())
-                self.post_message(
-                    InspectorStatus(
-                        f"Removed auto-forward port {row.sandbox_port} from compartment — restart required to stop pasta auto-forwarding"
-                    )
-                )
-            else:
-                self.post_message(
-                    InspectorStatus(
-                        f"Port {row.sandbox_port} is auto-forwarded by pasta from launch config — check 'Persist to compartment' and restart to remove"
-                    )
-                )
-            return
-
-        if row.persisted_spec is not None:
-            try:
-                self._unpersist_port(row.sandbox_port, host_port=row.persisted_spec.host_port)
-            except CompartmentError as e:
-                self.post_message(InspectorStatus(f"Error: {e}"))
-                return
-            self.render_state(self._compartment, self._snapshots)
-            self.post_message(
-                InspectorStatus(f"Removed configured port {row.sandbox_port} from compartment")
-            )
-            return
-
-        self.post_message(InspectorStatus(f"Port {row.sandbox_port} is not currently exposed to the host"))
+        if res.restart_required:
+            self.post_message(RestartRequired())
+        self.post_message(InspectorStatus(res.status_message))
 
     def apply_dns_action(self, action: str) -> None:
-        online_snaps = [
-            s for s in self._snapshots if getattr(s.instance, "network_mode", "filter") != "offline"
-        ]
-        controllable = self._controllable_snapshots()
-        unmanaged = max(0, len(online_snaps) - len(controllable))
-        if not controllable:
-            self.post_message(InspectorStatus("No active live network controller for this compartment"))
-            return
-        hostname = self.query_one("#dns-log-panel", DnsLogPanel).selected_hostname()
-        if not hostname:
-            self.post_message(InspectorStatus("No DNS query selected"))
-            return
-
-        last_status: dict[str, Any] | None = None
-        seen_dns_states: set[tuple[str, tuple[str, ...], tuple[str, ...]]] = set()
-        applied = 0
-        errors: list[str] = []
-        for snap in controllable:
-            try:
-                client = connect_instance_net_control(snap.instance)
-                last_status = client.allow_host(hostname) if action == "allow" else client.block_host(hostname)
-                dns_info = last_status.get("dns", {}) if isinstance(last_status, dict) else {}
-                seen_dns_states.add((
-                    str(dns_info.get("mode", "off")),
-                    tuple(sorted(str(h) for h in dns_info.get("hosts", []))),
-                    tuple(sorted(str(h) for h in dns_info.get("deny_hosts", []))),
-                ))
-                applied += 1
-            except NetControlError as e:
-                errors.append(str(e))
-
-        total = len(online_snaps) or len(controllable)
-        full_success = last_status is not None and applied == total and not errors and unmanaged == 0
-        if last_status is None:
-            self.post_message(InspectorStatus(f"Error: {errors[0] if errors else 'Network control failed'}"))
-            return
-
-        persisted = False
-        persist_note = ""
-        dns_disagree = len(seen_dns_states) > 1
-        if self.query_one("#net-persist-checkbox", Checkbox).value:
-            if full_success and not dns_disagree:
-                try:
-                    self._persist_dns_state(last_status.get("dns", {}))
-                    persisted = True
-                except CompartmentError as e:
-                    self.post_message(InspectorStatus(f"Live rule applied, but failed to persist: {e}"))
-                    self.render_state(self._compartment, self._snapshots)
-                    return
-            elif dns_disagree:
-                persist_note = "; NOT persisted (running instances have differing DNS rules)"
-            else:
-                persist_note = "; NOT persisted (partial update)"
-
-        verb = "Allowed" if action == "allow" else "Blocked"
-        self.render_state(self._compartment, self._snapshots)
-        if full_success and not dns_disagree:
-            suffix = " (persisted)" if persisted else " (live)"
-            self.post_message(InspectorStatus(f"{verb} '{hostname}'{suffix}"))
-        elif full_success and dns_disagree:
-            self.post_message(
-                InspectorStatus(
-                    f"{verb} '{hostname}' on all {total} running instance(s){persist_note}"
-                )
-            )
-        else:
-            details: list[str] = []
-            if unmanaged:
-                details.append(f"{unmanaged} unmanaged")
-            if errors:
-                details.append(f"{len(errors)} failed")
-            self.post_message(
-                InspectorStatus(
-                    f"Partial: {verb.lower()} '{hostname}' on {applied}/{total} running instance(s) "
-                    f"({', '.join(details)}{persist_note})"
-                )
-            )
+        hostname = self.query_one("#dns-log-panel", DnsLogPanel).selected_hostname() or ""
+        res = apply_dns_rule(
+            self._compartment,
+            self._snapshots,
+            hostname,
+            action,
+            persist=bool(self.query_one("#net-persist-checkbox", Checkbox).value),
+            ctx=self.ctx,
+            connect_fn=connect_instance_net_control,
+        )
+        if res.updated_compartment is not None:
+            self._compartment = res.updated_compartment
+        if res.ok or "Live rule applied" in res.status_message:
+            self.render_state(self._compartment, self._snapshots)
+        self.post_message(InspectorStatus(res.status_message))
 
     def toggle_cut(self) -> None:
-        online_snaps = [
-            s for s in self._snapshots if getattr(s.instance, "network_mode", "filter") != "offline"
-        ]
-        controllable = self._controllable_snapshots()
-        unmanaged = max(0, len(online_snaps) - len(controllable))
-        if not controllable:
-            self.post_message(InspectorStatus("No active live network controller for this compartment"))
-            return
-
-        target_cut = not self.net_cut
-        applied = 0
-        failed = 0
-        last_err = ""
-        for snap in controllable:
-            try:
-                client = connect_instance_net_control(snap.instance)
-                if snap.status == "paused":
-                    client.timeout = 0.5
-                if target_cut:
-                    client.cut_network()
-                else:
-                    client.restore_network()
-                applied += 1
-            except NetControlError as e:
-                failed += 1
-                last_err = str(e)
-
-        self.render_state(self._compartment, self._snapshots)
-        total = len(online_snaps) or len(controllable)
-        verb = "Cut" if target_cut else "Restored"
-        if applied == 0:
-            self.post_message(InspectorStatus(f"Error: {last_err or 'Failed to toggle network'}"))
-        elif applied == total and failed == 0 and unmanaged == 0:
-            self.post_message(
-                InspectorStatus(
-                    f"{verb} network egress for '{self.compartment_name}' (all {total} running instance(s))"
-                )
-            )
-        else:
-            details: list[str] = []
-            if unmanaged:
-                details.append(f"{unmanaged} unmanaged")
-            if failed:
-                details.append(f"{failed} failed")
-            self.post_message(
-                InspectorStatus(
-                    f"Partial: {verb.lower()} {applied}/{total} running instance(s) "
-                    f"in '{self.compartment_name}' ({', '.join(details)})"
-                )
-            )
+        res = toggle_network_cut(
+            self.compartment_name,
+            self._snapshots,
+            currently_cut=self.net_cut,
+            connect_fn=connect_instance_net_control,
+            no_controller_msg="No active live network controller for this compartment",
+            noun="network egress",
+        )
+        if res.ok or res.status_message.startswith("Error:"):
+            self.render_state(self._compartment, self._snapshots)
+        self.post_message(InspectorStatus(res.status_message))
 
     @on(Button.Pressed, "#btn-port-expose")
     def _on_port_expose(self) -> None:

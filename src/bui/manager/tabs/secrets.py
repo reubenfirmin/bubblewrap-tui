@@ -23,6 +23,7 @@ from bui.core.compartments import (
 )
 from bui.manager.inspector_modals import SetSecretModal
 from bui.manager.modals import ConfirmActionModal
+from bui.manager.services import ManagerContext
 from bui.manager.tabs.messages import InspectorStatus, RestartRequired
 
 if TYPE_CHECKING:
@@ -43,6 +44,10 @@ class SecretsTab(Vertical):
     @property
     def manager_app(self) -> CompartmentManagerApp:
         return self.app  # type: ignore[return-value]
+
+    @property
+    def ctx(self) -> ManagerContext:
+        return ManagerContext.from_app(self.manager_app)
 
     def compose(self) -> ComposeResult:
         yield Static(
@@ -66,7 +71,7 @@ class SecretsTab(Vertical):
         if expected_media_id is not None:
             self._media_id = expected_media_id
         try:
-            comp = load_compartment(self.compartment_name, base_dir=self.manager_app.base_dir)
+            comp = load_compartment(self.compartment_name, base_dir=self.ctx.base_dir)
             if self._media_id is None:
                 self._media_id = comp.media_id
             elif comp.media_id != self._media_id:
@@ -106,7 +111,7 @@ class SecretsTab(Vertical):
         try:
             self._keys = list_compartment_secret_keys(
                 self.compartment_name,
-                base_dir=self.manager_app.base_dir,
+                base_dir=self.ctx.base_dir,
             )
         except CompartmentError as e:
             self._keys = []
@@ -120,7 +125,7 @@ class SecretsTab(Vertical):
             try:
                 values = load_compartment_secrets(
                     self.compartment_name,
-                    base_dir=self.manager_app.base_dir,
+                    base_dir=self.ctx.base_dir,
                     keys=sorted(self._revealed),
                 )
             except CompartmentError as e:
@@ -177,7 +182,7 @@ class SecretsTab(Vertical):
                     self.compartment_name,
                     key,
                     value,
-                    base_dir=self.manager_app.base_dir,
+                    base_dir=self.ctx.base_dir,
                     expected_media_id=self._media_id,
                 )
             except CompartmentError as e:
@@ -210,7 +215,7 @@ class SecretsTab(Vertical):
                 keys = migrate_compartment_secrets(
                     self.compartment_name,
                     target,
-                    base_dir=self.manager_app.base_dir,
+                    base_dir=self.ctx.base_dir,
                     expected_media_id=self._media_id,
                 )
             except CompartmentError as e:
@@ -246,7 +251,7 @@ class SecretsTab(Vertical):
                 remove_compartment_secret(
                     self.compartment_name,
                     key,
-                    base_dir=self.manager_app.base_dir,
+                    base_dir=self.ctx.base_dir,
                     expected_media_id=self._media_id,
                 )
             except CompartmentError as e:

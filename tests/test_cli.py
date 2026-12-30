@@ -8,7 +8,7 @@ import pytest
 
 from bui.cli import create_parser, parse_args
 from bui.core.default_profiles import list_profiles
-from bui.core.fileutils import clean_temp_files
+from bui.core.runtime.cleanup import clean_temp_files
 
 
 class TestNoImplicitShellWrap:
@@ -191,7 +191,6 @@ class TestLegacySandboxRemoval:
         [
             ["bui", "--sandbox", "old", "--", "bash"],
             ["bui", "--install"],
-            ["bui", "--uninstall"],
             ["bui", "--list-sandboxes"],
             ["bui", "--list-overlays"],
         ],
@@ -219,6 +218,64 @@ class TestLegacySandboxRemoval:
             assert forbidden not in launch_help
         assert "ai-cli" in bui_help
         assert "browser" in bui_help
+
+    def test_installed_bui_launch_entrypoint_and_registry_completion_agreement(self):
+        """Regression (#270): package metadata points bui-launch at launch_cli:main and registry drives parser+completion."""
+        import importlib.metadata
+        import subprocess
+
+        from bui.cli.completion import complete_words
+        from bui.cli.registry import (
+            BUI_TOP_LEVEL_FLAGS,
+            CLI_SUBCOMMANDS,
+            LAUNCH_FLAGS,
+            SHELL_FLAGS,
+            SUBCOMMAND_DISPATCH,
+            TOP_LEVEL_SUBCOMMANDS,
+        )
+        from bui.cli.runtime import _create_shell_parser
+
+        eps = {
+            ep.name: ep.value
+            for ep in importlib.metadata.entry_points(group="console_scripts")
+            if ep.name in ("bui", "bui-launch")
+        }
+        assert eps["bui"] == "bui.cli:main"
+        assert eps["bui-launch"] == "bui.cli.launch_cli:main"
+
+        # Measuring the ACTUAL declared bui-launch entry point on --help stays lightweight (<15 bui.* modules)
+        probe = (
+            "import importlib, sys\n"
+            "mod_name, fn_name = 'bui.cli.launch_cli:main'.split(':')\n"
+            "fn = getattr(importlib.import_module(mod_name), fn_name)\n"
+            "sys.argv = ['bui-launch', '--help']\n"
+            "try:\n"
+            "    fn()\n"
+            "except SystemExit:\n"
+            "    pass\n"
+            "print(len([m for m in sys.modules if m == 'bui' or m.startswith('bui.')]))\n"
+        )
+        res = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=True)
+        loaded_count = int(res.stdout.strip().splitlines()[-1])
+        assert loaded_count <= 15, f"bui-launch --help loaded too many bui modules: {loaded_count}"
+
+        # Shared flag & dispatch registry agreement
+        assert frozenset(SUBCOMMAND_DISPATCH) == CLI_SUBCOMMANDS
+        assert set(TOP_LEVEL_SUBCOMMANDS).issubset(SUBCOMMAND_DISPATCH)
+        for flag in LAUNCH_FLAGS:
+            assert flag in BUI_TOP_LEVEL_FLAGS
+        expected_bind = {"--bind", "--bind-rw", "--bind-cwd", "--bind-env"}
+        assert expected_bind.issubset(set(complete_words(["bui", "--bind"], 1)))
+        # Completion works after a switch AND after an option with a value, stopping at `--` (#270)
+        assert expected_bind.issubset(set(complete_words(["bui", "--quiet", "--bind"], 2)))
+        assert expected_bind.issubset(set(complete_words(["bui", "--policy", "browser", "--bind"], 3)))
+        assert complete_words(["bui", "--quiet", "--", "--bind"], 3) == []
+        assert complete_words(["bui", "--policy", "browser", "--", "--bind"], 4) == []
+
+        shell_parser = _create_shell_parser()
+        shell_opts = {opt for action in shell_parser._actions for opt in action.option_strings}
+        for flag in SHELL_FLAGS:
+            assert flag in shell_opts
 
     def test_ad_hoc_profile_converts_unbacked_overlays_to_in_memory(self, tmp_path):
         from bui.core.launch import run_profile_command
@@ -259,8 +316,8 @@ class TestLegacySandboxRemoval:
         legacy_dir = fake_home / ".local" / "state" / "bui" / "sandboxes" / "old-claude"
         legacy_dir.mkdir(parents=True)
 
-        with patch("bui.core.fileutils.tempfile.gettempdir", return_value=str(fake_tmp)), \
-             patch("bui.core.fileutils.Path.home", return_value=fake_home):
+        with patch("bui.core.runtime.cleanup.tempfile.gettempdir", return_value=str(fake_tmp)), \
+             patch("bui.core.runtime.cleanup.Path.home", return_value=fake_home):
             clean_temp_files()
 
         out = capsys.readouterr().out
@@ -625,3 +682,391 @@ class TestManagerFlagsOnBui:
 
         mock_exec.assert_called_once()
         assert mock_exec.call_args.kwargs["overlay_dirs"] == [write_dir]
+
+    def test_cli_flag_registry_and_completion_stay_in_sync(self):
+        """Regression (#270): completion flags derive from registry and include --compact-header/--verbose-header."""
+        from bui.cli.completion import LAUNCH_FLAGS, SHELL_FLAGS, complete_words
+        from bui.cli.registry import BUI_TOP_LEVEL_FLAGS
+
+        for flag in ("--compact-header", "--verbose-header"):
+            assert flag in LAUNCH_FLAGS
+            assert flag in SHELL_FLAGS
+            assert flag in BUI_TOP_LEVEL_FLAGS
+            assert flag in complete_words(["bui", "--"], 1)
+            assert flag in complete_words(["bui-launch", "--"], 1)
+            assert flag in complete_words(["bui", "shell", "--"], 2)
+
+    def test_cli_and_launch_cli_cold_start_import_budget(self):
+        """Regression (#270): bui.cli and bui.cli.launch_cli stay lazy with zero heavy imports."""
+        import subprocess
+
+        for mod in ("bui.cli", "bui.cli.launch_cli"):
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    f"import sys, {mod}; "
+                    "bui_mods = [m for m in sys.modules if m == 'bui' or m.startswith('bui.')]; "
+                    "heavy = [m for m in ('asyncio', 'ssl', 'rich', 'textual', 'dpkt') if m in sys.modules]; "
+                    "assert len(bui_mods) <= 10, f'too many modules: {bui_mods}'; "
+                    "assert not heavy, f'heavy modules loaded: {heavy}'",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert res.returncode == 0, f"{mod} cold-start check failed: {res.stderr}"
+
+
+class TestAlpha4CliValidationDryRunAndYesRouting:
+    """Regressions for #284, #285, and #287: pre-validation, --clean --dry-run, and --yes subcommands."""
+
+    def _setup_disposable_home(self, tmp_path: Path, monkeypatch) -> dict[str, Path]:
+        import tempfile
+
+        home = tmp_path / "home"
+        (home / "Desktop").mkdir(parents=True)
+        cfg = home / ".config"
+        state = home / ".local" / "state"
+        data = home / ".local" / "share"
+        cache = home / ".cache"
+        runtime = tmp_path / "runtime"
+        runtime.mkdir(mode=0o700)
+        tmp_root = tmp_path / "tmp"
+        tmp_root.mkdir()
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(cfg))
+        monkeypatch.setenv("XDG_STATE_HOME", str(state))
+        monkeypatch.setenv("XDG_DATA_HOME", str(data))
+        monkeypatch.setenv("XDG_CACHE_HOME", str(cache))
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime))
+        monkeypatch.setenv("TMPDIR", str(tmp_root))
+        monkeypatch.setattr(tempfile, "tempdir", None)
+        monkeypatch.delenv("BUI_NO_UPDATE_CHECK", raising=False)
+        return {
+            "home": home,
+            "cfg": cfg,
+            "state": state,
+            "data": data,
+            "cache": cache,
+            "runtime": runtime,
+            "tmp": tmp_root,
+        }
+
+    def test_clean_dry_run_previews_without_deletion_setup_pruning_or_update_writes(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        """Regression (#284): --clean --dry-run is strictly read-only, ignores --yes override, and matches real cleanup."""
+        import os
+
+        import bui.cli as cli
+        from bui.core.fileutils import ensure_private_dir
+        from bui.core.runtime.registry import RunningInstance, register_running_instance
+
+        env_paths = self._setup_disposable_home(tmp_path, monkeypatch)
+        tmp_root = env_paths["tmp"]
+        ensure_private_dir(env_paths["runtime"] / "bui")
+        running_dir = ensure_private_dir(env_paths["runtime"] / "bui" / "running")
+
+        stale_net = tmp_root / "bui-net-stale1"
+        stale_net.mkdir(mode=0o700)
+        (stale_net / "dns_config.json").write_text("{}", encoding="utf-8")
+
+        active_net = tmp_root / "bui-net-active1"
+        active_net.mkdir(mode=0o700)
+        (active_net / "dns_config.json").write_text("{}", encoding="utf-8")
+
+        audit_dir = tmp_root / "bui-audit-retained1"
+        audit_dir.mkdir(mode=0o700)
+        (audit_dir / "audit.pcap").write_bytes(b"pcap")
+
+        register_running_instance(
+            RunningInstance(
+                instance_id="live1",
+                compartment="work",
+                command=["bash"],
+                root_pid=os.getpid(),
+                net_control_socket=str(active_net / "net_control.sock"),
+            ),
+            running_dir=running_dir,
+        )
+        stale_rec = register_running_instance(
+            RunningInstance(
+                instance_id="dead1",
+                compartment="old",
+                command=["bash"],
+                root_pid=99999999,
+            ),
+            running_dir=running_dir,
+        )
+
+        update_calls = 0
+
+        def _stub_fetch():
+            nonlocal update_calls
+            update_calls += 1
+            return "v99.0.0"
+
+        for argv in (
+            ["bui", "--clean", "--dry-run"],
+            ["bui", "--dry-run", "--clean"],
+            ["bui", "--clean", "--dry-run", "--yes"],
+            ["bui", "--yes", "--clean", "--dry-run"],
+        ):
+            with (
+                patch.object(sys, "argv", argv),
+                patch("bui.core.runtime.cleanup.safe_rmtree", side_effect=AssertionError("must not delete")),
+                patch("bui.core.update_check._fetch_latest_release_tag", side_effect=_stub_fetch),
+                pytest.raises(SystemExit) as exc,
+            ):
+                cli.main()
+            assert exc.value.code == 0
+            out = capsys.readouterr().out
+            assert f"Would remove: {stale_net}" in out
+            assert f"Retained (in use): {active_net}" in out
+            assert f"Retained (audit capture): {audit_dir}" in out
+            assert "no files were removed" in out.lower()
+
+        assert stale_net.is_dir()
+        assert active_net.is_dir()
+        assert audit_dir.is_dir()
+        assert stale_rec.is_file()  # Registry was NOT pruned during preview
+        assert update_calls == 0
+        assert not (env_paths["cache"] / "bui").exists()
+        assert not (env_paths["cfg"] / "bui").exists()
+        assert not (env_paths["state"] / "bui").exists()
+        assert not (env_paths["data"] / "applications" / "bui.desktop").exists()
+
+        # Subsequent ordinary cleanup selects and removes the exact same stale candidate
+        with (
+            patch.object(sys, "argv", ["bui", "--clean"]),
+            patch("bui.core.update_check._fetch_latest_release_tag", side_effect=_stub_fetch),
+            pytest.raises(SystemExit) as exc,
+        ):
+            cli.main()
+        assert exc.value.code == 0
+        real_out = capsys.readouterr().out
+        assert f"Removed: {stale_net}" in real_out
+        assert f"Skipped (in use): {active_net}" in real_out
+        assert f"Skipped (retained audit capture): {audit_dir}" in real_out
+        assert not stale_net.exists()
+        assert active_net.is_dir()
+        assert audit_dir.is_dir()
+
+        # Help text documents `--clean [--dry-run]`
+        assert "--clean [--dry-run]" in create_parser().format_help()
+
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["bui", "--clean", "--uninstall"],
+            ["bui", "--uninstall", "--clean"],
+            ["bui", "--uninstall", "--dry-run", "--clean"],
+            ["bui", "--clean", "--dry-run", "--uninstall"],
+            ["bui", "--yes", "--uninstall", "--dry-run", "--clean"],
+        ],
+    )
+    def test_conflicting_clean_and_uninstall_rejected_before_either_runs(
+        self, tmp_path, monkeypatch, capsys, argv
+    ):
+        """Regression (#284): conflicting --clean and --uninstall fail with usage error before either runs."""
+        import bui.cli as cli
+
+        env_paths = self._setup_disposable_home(tmp_path, monkeypatch)
+        stale_net = env_paths["tmp"] / "bui-net-conflict1"
+        stale_net.mkdir(mode=0o700)
+
+        with (
+            patch.object(sys, "argv", argv),
+            patch("bui.cli.clean_temp_files", side_effect=AssertionError("clean must not run")),
+            patch("bui.cli.run_uninstall", side_effect=AssertionError("uninstall must not run")),
+            patch("bui.core.update_check._fetch_latest_release_tag", side_effect=AssertionError("no update check")),
+            pytest.raises(SystemExit) as exc,
+        ):
+            cli.main()
+
+        assert exc.value.code == 2
+        assert "Conflicting actions" in capsys.readouterr().err
+        assert stale_net.is_dir()
+        assert not (env_paths["cfg"] / "bui").exists()
+        assert not (env_paths["cache"] / "bui").exists()
+
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["bui", "--dry-run"],
+            ["bui", "--yes", "--dry-run"],
+            ["bui", "--dry-run", "--yes"],
+            ["bui", "--dry-run", "--policy", "untrusted", "--", "/bin/true"],
+            ["bui", "--policy", "untrusted", "--dry-run", "--", "/bin/true"],
+            ["bui", "--yes", "--dry-run", "--policy", "untrusted", "--", "/bin/true"],
+            ["bui", "--dry-run", "--compartment", "sample", "--", "/bin/true"],
+            ["bui", "--compartment", "sample", "--dry-run", "--", "/bin/true"],
+            ["bui", "--dry-run", "--refresh", "1"],
+            ["bui", "--refresh", "1", "--dry-run"],
+            ["bui", "--yes", "--dry-run", "--refresh", "1"],
+            ["bui", "--dry-run", "ps"],
+            ["bui", "--yes", "--dry-run", "ps"],
+        ],
+    )
+    def test_unsupported_dry_run_rejected_with_zero_side_effects(
+        self, tmp_path, monkeypatch, capsys, argv
+    ):
+        """Regression (#285): unsupported --dry-run fails before setup, desktop install, update check, UI, or runners."""
+        import bui.cli as cli
+
+        env_paths = self._setup_disposable_home(tmp_path, monkeypatch)
+
+        with (
+            patch.object(sys, "argv", argv),
+            patch("bui.cli.run_profile_command", side_effect=AssertionError("must not run profile")),
+            patch("bui.cli.run_compartment_command", side_effect=AssertionError("must not run compartment")),
+            patch("bui.cli.handle_ps_command", side_effect=AssertionError("must not run ps")),
+            patch("bui.manager.app.CompartmentManagerApp", side_effect=AssertionError("must not open manager")),
+            patch("bui.tui.app.BubblewrapTUI", side_effect=AssertionError("must not open TUI")),
+            patch("bui.core.update_check._fetch_latest_release_tag", side_effect=AssertionError("must not fetch updates")),
+            pytest.raises(SystemExit) as exc,
+        ):
+            cli.main()
+
+        assert exc.value.code == 2
+        err = capsys.readouterr().err
+        assert "--dry-run" in err
+        assert not (env_paths["cfg"] / "bui").exists()
+        assert not (env_paths["state"] / "bui").exists()
+        assert not (env_paths["cache"] / "bui").exists()
+        assert not (env_paths["data"] / "applications" / "bui.desktop").exists()
+
+    def test_child_dry_run_after_separator_is_preserved_and_completion_aligned(self, tmp_path, monkeypatch):
+        """Regression (#285): child `--dry-run` after `--` passes through; completion aligns with supported combos."""
+        import bui.cli as cli
+        from bui.cli.completion import complete_words
+
+        self._setup_disposable_home(tmp_path, monkeypatch)
+        monkeypatch.setenv("BUI_NO_UPDATE_CHECK", "1")
+
+        captured: list[tuple[str, list[str]]] = []
+
+        def _fake_profile_cmd(**kwargs):
+            captured.append((kwargs["profile_path"], list(kwargs["command"])))
+
+        with (
+            patch.object(sys, "argv", ["bui", "--policy", "untrusted", "--", "program", "--dry-run"]),
+            patch.object(cli, "maybe_run_first_run_setup", return_value=True),
+            patch("bui.core.desktop.ensure_manager_desktop_entry"),
+            patch.object(cli, "run_profile_command", side_effect=_fake_profile_cmd),
+        ):
+            cli.main()
+
+        assert captured == [("untrusted", ["program", "--dry-run"])]
+
+        # Completion aligns with supported combinations
+        assert "--dry-run" not in complete_words(["bui", "--"], 1)
+        assert "--keep-data" not in complete_words(["bui", "--"], 1)
+        assert "--dry-run" not in complete_words(["bui", "--policy", "browser", "--"], 3)
+        assert "--dry-run" in complete_words(["bui", "--clean", "--"], 2)
+        assert "--uninstall" not in complete_words(["bui", "--clean", "--"], 2)
+        assert "--keep-data" not in complete_words(["bui", "--clean", "--"], 2)
+        assert "--dry-run" in complete_words(["bui", "--uninstall", "--"], 2)
+        assert "--keep-data" in complete_words(["bui", "--uninstall", "--"], 2)
+        assert "--clean" not in complete_words(["bui", "--uninstall", "--"], 2)
+
+    def test_global_yes_routes_subcommands_without_opening_editor_and_keeps_separator(
+        self, tmp_path, monkeypatch
+    ):
+        """Regression (#287): leading --yes/-y preserves subcommand dispatch, exit codes, and `--` separator."""
+        import bui.cli as cli
+        from bui.cli.completion import complete_words
+
+        self._setup_disposable_home(tmp_path, monkeypatch)
+        monkeypatch.setenv("BUI_NO_UPDATE_CHECK", "1")
+
+        cases = [
+            (["bui", "--yes", "ps"], "handle_ps_command", ([],)),
+            (["bui", "-y", "policy", "list"], "handle_profile_command", (["list"],)),
+            (["bui", "--yes", "compartment", "list"], "handle_compartment_command", (["list"],)),
+            (
+                ["bui", "--yes", "shell", "demo", "--", "program", "--yes"],
+                "handle_shell_command",
+                (["demo"], ["program", "--yes"]),
+            ),
+        ]
+
+        for argv, handler_attr, expected_args in cases:
+            setup_yes: list[bool] = []
+            handler_calls: list[tuple] = []
+
+            def _fake_setup(*, assume_yes: bool = False):
+                setup_yes.append(assume_yes)
+                return True
+
+            def _fake_handler(*hargs):
+                handler_calls.append(hargs)
+
+            with (
+                patch.object(sys, "argv", argv),
+                patch.object(cli, "maybe_run_first_run_setup", side_effect=_fake_setup),
+                patch("bui.core.desktop.ensure_manager_desktop_entry"),
+                patch.object(cli, handler_attr, side_effect=_fake_handler),
+                patch("bui.tui.app.BubblewrapTUI", side_effect=AssertionError("editor must not open")),
+                pytest.raises(SystemExit) as exc,
+            ):
+                cli.main()
+
+            assert exc.value.code == 0
+            assert setup_yes == [True], f"{argv} should pass assume_yes=True"
+            assert handler_calls == [expected_args], f"{argv} dispatched {handler_calls}"
+            assert cli._is_tui_invocation(argv[1:]) is False
+
+        # Subcommand non-zero exit code is preserved
+        with (
+            patch.object(sys, "argv", ["bui", "--yes", "ps"]),
+            patch.object(cli, "maybe_run_first_run_setup", return_value=True),
+            patch("bui.core.desktop.ensure_manager_desktop_entry"),
+            patch.object(cli, "handle_ps_command", side_effect=SystemExit(7)),
+            pytest.raises(SystemExit) as exc,
+        ):
+            cli.main()
+        assert exc.value.code == 7
+
+        # Child --yes after `--` NEVER authorizes setup
+        child_yes: list[bool] = []
+        with (
+            patch.object(sys, "argv", ["bui", "--", "example", "--yes"]),
+            patch.object(
+                cli,
+                "maybe_run_first_run_setup",
+                side_effect=lambda *, assume_yes=False: child_yes.append(assume_yes) or False,
+            ),
+            pytest.raises(SystemExit) as exc,
+        ):
+            cli.main()
+        assert exc.value.code == 0
+        assert child_yes == [False]
+
+        # Setup exemptions preserved for help and completion even with leading --yes
+        for exempt_argv in (
+            ["bui", "--yes", "--help"],
+            ["bui", "--yes", "completion", "bash"],
+            ["bui", "--yes", "__complete", "1", "bui", ""],
+        ):
+            with (
+                patch.object(sys, "argv", exempt_argv),
+                patch.object(
+                    cli,
+                    "maybe_run_first_run_setup",
+                    side_effect=AssertionError(f"setup must be skipped for {exempt_argv}"),
+                ),
+                patch("bui.core.desktop.ensure_manager_desktop_entry", side_effect=AssertionError("no desktop")),
+                patch("bui.core.update_check._fetch_latest_release_tag", side_effect=AssertionError("no update")),
+                pytest.raises(SystemExit) as exc,
+            ):
+                cli.main()
+            assert exc.value.code == 0
+
+        # TUI classification and completion stay aligned after leading --yes/-y
+        assert cli._is_tui_invocation(["-y", "policy", "browser"]) is True
+        assert cli._is_tui_invocation(["--yes"]) is True
+        assert "policy" in complete_words(["bui", "--yes", "po"], 2)
+        assert "add" in complete_words(["bui", "--yes", "desktop", ""], 3)
+        assert "bash" in complete_words(["bui", "-y", "completion", ""], 3)

@@ -25,9 +25,7 @@ from bui.core.runtime import (
     format_bytes,
     format_cpu_percent,
     format_cpu_usec,
-    inspect_all_running,
     kill_instance,
-    kill_pid_in_instance,
 )
 from bui.manager.inspector_modals import (
     AddMountModal,
@@ -45,6 +43,7 @@ from bui.manager.models import (
     highest_risk_display_mode,
     summarize_media_mode,
 )
+from bui.manager.services import ManagerContext
 from bui.manager.tabs import (
     AppsTab,
     CompartmentUpdated,
@@ -64,6 +63,7 @@ from bui.manager.tabs import (
     flatten_process_tree as _flatten_process_tree,
     poll_network_data,
 )
+from bui.tui.ui.responsive import COMPACT_UI_WIDTH
 
 if TYPE_CHECKING:
     from bui.manager.app import CompartmentManagerApp
@@ -78,7 +78,6 @@ __all__ = [
     "SetSecretModal",
     "_dir_usage",
     "_flatten_process_tree",
-    "kill_pid_in_instance",
 ]
 
 
@@ -119,6 +118,10 @@ class CompartmentInspectorScreen(Screen):
     @property
     def manager_app(self) -> CompartmentManagerApp:
         return self.app  # type: ignore[return-value]
+
+    @property
+    def ctx(self) -> ManagerContext:
+        return ManagerContext.from_app(self.manager_app)
 
     @property
     def _proc_rows(self) -> list[tuple[InstanceSnapshot, ProcessInfo]]:
@@ -162,16 +165,16 @@ class CompartmentInspectorScreen(Screen):
         yield Footer()
 
     def on_mount(self) -> None:
-        self.set_class(self.size.width < 105, "narrow")
-        self.set_class(self.size.width < 105, "compact")
+        self.set_class(self.size.width < COMPACT_UI_WIDTH, "narrow")
+        self.set_class(self.size.width < COMPACT_UI_WIDTH, "compact")
         self.refresh_all(reload_form=True)
         if self.manager_app.refresh_interval > 0:
             self.set_interval(self.manager_app.refresh_interval, self._poll_live_views_bg)
 
     @on(events.Resize)
     def _on_resize(self, event: events.Resize) -> None:
-        self.set_class(event.size.width < 105, "narrow")
-        self.set_class(event.size.width < 105, "compact")
+        self.set_class(event.size.width < COMPACT_UI_WIDTH, "narrow")
+        self.set_class(event.size.width < COMPACT_UI_WIDTH, "compact")
         if self._compartment is not None:
             self._render_header()
 
@@ -248,15 +251,9 @@ class CompartmentInspectorScreen(Screen):
             )
 
     def _reload_snapshots(self) -> None:
-        all_snaps = inspect_all_running(
-            prune_stale=True,
-            running_dir=self.manager_app.running_dir,
-            proc_root=self.manager_app.proc_root,
-            cgroup_root=self.manager_app.cgroup_root,
+        self._snapshots = self.manager_app._sampler.sample_compartment_snapshots(
+            self.ctx, self.compartment_name
         )
-        self.manager_app._cpu_tracker.apply_to_snapshots(all_snaps)
-        self.manager_app._net_tracker.apply_to_snapshots(all_snaps)
-        self._snapshots = [s for s in all_snaps if s.instance.compartment == self.compartment_name]
         if not self._snapshots:
             self._restart_required = False
 
@@ -281,7 +278,7 @@ class CompartmentInspectorScreen(Screen):
         total_mem = sum(s.memory_bytes for s in self._snapshots)
         cpu_vals = [s.cpu_usage_usec for s in self._snapshots if s.cpu_usage_usec is not None]
         pct_vals = [s.cpu_percent for s in self._snapshots if s.cpu_percent is not None]
-        is_compact = self.size.width > 0 and self.size.width < 105
+        is_compact = self.size.width > 0 and self.size.width < COMPACT_UI_WIDTH
         rx_vals = [s.net_rx_bytes for s in self._snapshots if s.net_rx_bytes is not None]
         tx_vals = [s.net_tx_bytes for s in self._snapshots if s.net_tx_bytes is not None]
 
@@ -352,19 +349,13 @@ class CompartmentInspectorScreen(Screen):
 
     @work(thread=True, exclusive=True, group="inspector-poll")
     def _poll_live_views_bg(self) -> None:
-        all_snaps = inspect_all_running(
-            prune_stale=True,
-            running_dir=self.manager_app.running_dir,
-            proc_root=self.manager_app.proc_root,
-            cgroup_root=self.manager_app.cgroup_root,
+        snaps = self.manager_app._sampler.sample_compartment_snapshots(
+            self.ctx, self.compartment_name
         )
-        self.manager_app._cpu_tracker.apply_to_snapshots(all_snaps)
-        self.manager_app._net_tracker.apply_to_snapshots(all_snaps)
-        snaps = [s for s in all_snaps if s.instance.compartment == self.compartment_name]
         net_data = poll_network_data(
             snaps,
-            proc_root=self.manager_app.proc_root,
-            running_dir=self.manager_app.running_dir,
+            proc_root=self.ctx.proc_root,
+            running_dir=self.ctx.running_dir,
         )
         self.app.call_from_thread(self._apply_live_poll, snaps, net_data, read_media_snapshot())
 

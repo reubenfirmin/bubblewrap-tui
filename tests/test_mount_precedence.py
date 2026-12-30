@@ -1,9 +1,8 @@
-"""Regression and live tests for alpha3 security batch (#242, #243, #245, #248, #249, #256)."""
+"""Mount precedence, overlay canonicalization, and seccomp allowlist tests (#243, #245, #248)."""
 
 from __future__ import annotations
 
 import os
-import shlex
 import shutil
 import subprocess
 from pathlib import Path
@@ -13,23 +12,6 @@ import pytest
 
 from bui.core.bwrap import BubblewrapSerializer
 from bui.core.compartments import create_compartment, destroy_compartment
-from bui.core.desktop.entries import add_desktop_entry, parse_desktop_file
-from bui.core.desktop.parser import (
-    DesktopEntryError,
-    quote_desktop_exec_arg,
-    rewrite_desktop_exec,
-)
-from bui.core.desktop.shims import (
-    SHIM_MARKER_PREFIX,
-    ShimError,
-    _parse_shim_metadata,
-    add_shim,
-    list_shims,
-    render_shim_script,
-    resolve_launcher_bin,
-    resolve_target_binary,
-)
-from bui.core.detection import detect_display_server
 from bui.core.model import BoundDirectory, OverlayConfig, SandboxConfig
 from bui.core.profiles import ProfileValidationError, validate_config
 from bui.core.runtime_bindings import RuntimeBindings
@@ -39,173 +21,7 @@ from bui.core.seccomp_filter import (
     check_seccomp,
     generate_seccomp_filter,
 )
-
-
-def _can_run_live_bwrap() -> bool:
-    if os.environ.get("BUI_TEST_NETWORK") != "1":
-        return False
-    if not shutil.which("bwrap"):
-        return False
-    try:
-        res = subprocess.run(
-            ["bwrap", "--ro-bind", "/", "/", "--unshare-user", "--", "/bin/true"],
-            capture_output=True,
-            timeout=5,
-        )
-        return res.returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        return False
-
-
-class TestShimCommandInjectionAndLauncherPath:
-    """#242 (Critical): CLI shim newline command injection + #256 absolute launcher."""
-
-    def test_render_shim_script_rejects_newlines_and_control_chars(self, tmp_path):
-        with pytest.raises(ShimError, match="control characters"):
-            render_shim_script("dev", "/tmp/a\nid > /tmp/pwned\n#/tool")
-        with pytest.raises(ShimError, match="control characters"):
-            render_shim_script("dev", "/usr/bin/true", extra_binds=[Path("/tmp/a\nb")])
-        with pytest.raises(ShimError, match="control characters"):
-            render_shim_script("dev", "/usr/bin/true", extra_env=["FOO=bar\nbaz"])
-        with pytest.raises(ShimError, match="control characters"):
-            render_shim_script("dev", "/usr/bin/true", launcher_bin="/usr/bin/bui-launch\nid")
-
-    def test_symlink_to_newline_target_is_rejected(self, tmp_path):
-        comp_root = tmp_path / "compartments"
-        bin_dir = tmp_path / "bin"
-        create_compartment("work", policy="ai-cli", base_dir=comp_root)
-
-        evil_dir = tmp_path / "dir\nid > pwned\n#"
-        evil_dir.mkdir()
-        evil_target = evil_dir / "tool"
-        evil_target.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-        evil_target.chmod(0o755)
-
-        benign_link = tmp_path / "tool"
-        benign_link.symlink_to(evil_target)
-
-        with pytest.raises(ShimError, match="control characters"):
-            resolve_target_binary(str(benign_link))
-
-        with pytest.raises(ShimError, match="control characters"):
-            add_shim("work", str(benign_link), base_dir=comp_root, bin_dir=bin_dir)
-
-    def test_malformed_shim_metadata_does_not_crash_listing_or_destroy(self, tmp_path):
-        comp_root = tmp_path / "compartments"
-        bin_dir = tmp_path / "bin"
-        bin_dir.mkdir()
-        create_compartment("work", policy="ai-cli", base_dir=comp_root)
-
-        malformed = bin_dir / "broken"
-        malformed.write_text(
-            f"#!/bin/sh\n{SHIM_MARKER_PREFIX} compartment=work target='unclosed\nid\n",
-            encoding="utf-8",
-        )
-        malformed.chmod(0o755)
-
-        assert _parse_shim_metadata(malformed) is None
-        assert list_shims(bin_dir=bin_dir) == []
-        destroy_compartment("work", base_dir=comp_root, bin_dir=bin_dir)
-
-    def test_add_shim_embeds_resolved_absolute_launcher_path(self, tmp_path):
-        comp_root = tmp_path / "compartments"
-        bin_dir = tmp_path / "bin"
-        fake_launcher = tmp_path / "opt" / "bui-launch"
-        fake_launcher.parent.mkdir()
-        fake_launcher.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-        fake_launcher.chmod(0o755)
-
-        target_bin = tmp_path / "mytool"
-        target_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-        target_bin.chmod(0o755)
-
-        create_compartment("work", policy="ai-cli", base_dir=comp_root)
-        with patch("bui.core.desktop.shims.shutil.which", return_value=str(fake_launcher)):
-            assert resolve_launcher_bin("bui-launch") == str(fake_launcher.resolve())
-            shim = add_shim("work", str(target_bin), base_dir=comp_root, bin_dir=bin_dir)
-
-        script = shim.path.read_text(encoding="utf-8")
-        assert f"exec {shlex.quote(str(fake_launcher.resolve()))} work --" in script
-
-
-class TestDesktopIniNewlineInjectionAndX11Scope:
-    """#249 (Medium): .desktop INI newline injection + #256 X11 socket scoping."""
-
-    def test_quote_and_rewrite_reject_newlines(self):
-        with pytest.raises(DesktopEntryError, match="control/newline"):
-            quote_desktop_exec_arg("ok\nExec=/bin/evil")
-        with pytest.raises(DesktopEntryError, match="control/newline"):
-            quote_desktop_exec_arg("ok\rExec=/bin/evil")
-        with pytest.raises(DesktopEntryError, match="control/newline"):
-            rewrite_desktop_exec(
-                "/usr/bin/app",
-                "work",
-                extra_binds=[Path("/tmp/safe\nDBusActivatable=true")],
-            )
-
-    def test_add_desktop_entry_rejects_newline_in_source_path_and_binds(self, tmp_path):
-        comp_root = tmp_path / "compartments"
-        apps_dir = tmp_path / "apps"
-        icons_dir = tmp_path / "icons"
-        sys_apps = tmp_path / "sys-apps"
-        sys_apps.mkdir()
-
-        create_compartment("work", policy="browser", base_dir=comp_root)
-
-        bad_desktop = sys_apps / "evil\nExec=id.desktop"
-        bad_desktop.write_text(
-            "[Desktop Entry]\nType=Application\nName=Evil\nExec=/usr/bin/true\n",
-            encoding="utf-8",
-        )
-        with pytest.raises(DesktopEntryError, match="control/newline"):
-            add_desktop_entry(
-                "work",
-                str(bad_desktop),
-                base_dir=comp_root,
-                applications_dir=apps_dir,
-                icons_dir=icons_dir,
-            )
-
-        good_desktop = sys_apps / "good.desktop"
-        good_desktop.write_text(
-            "[Desktop Entry]\nType=Application\nName=Good\nExec=/usr/bin/true\n",
-            encoding="utf-8",
-        )
-        with pytest.raises(DesktopEntryError, match="control/newline"):
-            add_desktop_entry(
-                "work",
-                str(good_desktop),
-                extra_binds=[Path("/tmp/a\nExec=/bin/evil")],
-                base_dir=comp_root,
-                applications_dir=apps_dir,
-                icons_dir=icons_dir,
-            )
-
-        fake_launcher = tmp_path / "bui-launch"
-        fake_launcher.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-        fake_launcher.chmod(0o755)
-        with patch("bui.core.desktop.shims.shutil.which", return_value=str(fake_launcher)):
-            created = add_desktop_entry(
-                "work",
-                str(good_desktop),
-                base_dir=comp_root,
-                applications_dir=apps_dir,
-                icons_dir=icons_dir,
-            )
-        sections = parse_desktop_file(created.path)
-        main = dict(sections[0][1])
-        assert shlex.split(main["Exec"])[0] == str(fake_launcher.resolve())
-
-    def test_detect_display_server_binds_only_single_x11_socket(self):
-        with (
-            patch.dict("os.environ", {"DISPLAY": ":2.0"}, clear=True),
-            patch("bui.core.detection.get_runtime_dir", return_value=Path("/run/user/1000")),
-            patch("bui.core.detection.Path.exists", return_value=True),
-        ):
-            info = detect_display_server()
-        assert info.type == "x11"
-        assert "/tmp/.X11-unix/X2" in info.paths
-        assert "/tmp/.X11-unix" not in info.paths
+from helpers.procfs import can_run_live_bwrap as _can_run_live_bwrap
 
 
 class TestOverlayTraversalAndMountShadowing:
@@ -429,3 +245,142 @@ class TestLiveMountPrecedenceAndSeccompAllowlist:
                 timeout=15,
             )
         assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
+
+
+class TestMountValidationAndCanonicalOverlays:
+    """#248 & #243: Reject post-overlay /run binds with mediation and non-canonical overlay paths."""
+
+    def test_post_overlay_and_remapped_runtime_dir_binds_rejected_with_mediation(self, tmp_path):
+        # BoundDirectory.from_dict() with layer_after_overlays=True MUST still be rejected on /run
+        bd_post = BoundDirectory.from_dict({
+            "path": "/run",
+            "readonly": True,
+            "layer_after_overlays": True,
+        })
+        assert bd_post.internal_system is False
+        cfg = SandboxConfig(command=["/bin/true"], bound_dirs=[bd_post])
+        cfg.desktop.allow_dbus = True
+        cfg.desktop.dbus_raw = False
+        with pytest.raises(ProfileValidationError, match="mediated desktop"):
+            validate_config(cfg)
+
+        # Remapped destination targeting /run/user/<uid> also rejected even with layer_after_overlays=True
+        src_dir = tmp_path / "host_rt"
+        src_dir.mkdir()
+        bd_remap = BoundDirectory.from_dict({
+            "path": str(src_dir),
+            "dest": f"/run/user/{os.getuid()}",
+            "readonly": True,
+            "layer_after_overlays": True,
+        })
+        cfg2 = SandboxConfig(command=["/bin/true"], bound_dirs=[bd_remap])
+        cfg2.desktop.allow_dbus = True
+        cfg2.desktop.dbus_raw = False
+        with pytest.raises(ProfileValidationError, match="mediated desktop"):
+            validate_config(cfg2)
+
+        # Even if saved JSON tries to sneak internal_system=True, from_dict ignores it
+        bd_sneaky = BoundDirectory.from_dict({
+            "path": "/run",
+            "readonly": True,
+            "layer_after_overlays": True,
+            "internal_system": True,
+        })
+        assert bd_sneaky.internal_system is False
+
+    @pytest.mark.parametrize("bad_dest", ["/alpha//beta", "/alpha/", "//alpha", "///alpha/beta/"])
+    def test_non_canonical_overlay_dest_rejected(self, bad_dest):
+        cfg = SandboxConfig(
+            command=["/bin/true"],
+            overlays=[OverlayConfig(source="", dest=bad_dest, mode="persistent")],
+        )
+        with pytest.raises(ProfileValidationError, match="non-canonical"):
+            validate_config(cfg)
+
+    def test_root_and_canonical_overlay_dest_accepted(self):
+        cfg = SandboxConfig(
+            command=["/bin/true"],
+            overlays=[
+                OverlayConfig(source="", dest="/", mode="persistent"),
+                OverlayConfig(source="", dest="/alpha/beta", mode="persistent"),
+            ],
+        )
+        validate_config(cfg)
+
+
+class TestCanonicalBindDestMountOrder:
+    """#248: Non-canonical bind destinations rejected by validate_config & normalized in bwrap ordering."""
+
+    @pytest.mark.parametrize("bad_dest", ["//home/sandbox/ro", "/home/sandbox/../ro"])
+    @pytest.mark.parametrize("empty_tmpfs", [False, True])
+    def test_validate_config_rejects_noncanonical_bind_dest(self, tmp_path, bad_dest, empty_tmpfs):
+        src = tmp_path / "src"
+        src.mkdir()
+        cfg = SandboxConfig(
+            command=["/bin/true"],
+            overlays=[OverlayConfig(source="", dest="/home/sandbox", mode="tmpfs")],
+            bound_dirs=[
+                BoundDirectory(
+                    path=src,
+                    dest=Path(bad_dest),
+                    readonly=True,
+                    empty_tmpfs=empty_tmpfs,
+                )
+            ],
+        )
+        with pytest.raises(ProfileValidationError, match="dest"):
+            validate_config(cfg)
+
+    @pytest.mark.parametrize("bad_dest", ["//home/sandbox/ro", "/home/sandbox//ro", "/home/sandbox/ro/"])
+    def test_from_dict_rejects_noncanonical_bind_dest(self, tmp_path, bad_dest):
+        with pytest.raises(ValueError, match="non-canonical dest"):
+            BoundDirectory.from_dict({"path": str(tmp_path), "dest": bad_dest, "readonly": True})
+
+    @pytest.mark.skipif(
+        os.environ.get("BUI_TEST_NETWORK") != "1" or not shutil.which("bwrap"),
+        reason="Set BUI_TEST_NETWORK=1 with bwrap to run live #248 double-slash mount order test",
+    )
+    def test_live_bwrap_double_slash_ro_and_empty_tmpfs_survive_overlay(self, tmp_path):
+        ro_src = tmp_path / "ro_src"
+        ro_src.mkdir()
+        (ro_src / "marker.txt").write_text("VISIBLE_RO\n", encoding="utf-8")
+
+        script = (
+            "from pathlib import Path\n"
+            "assert Path('/home/sandbox/ro/marker.txt').read_text() == 'VISIBLE_RO\\n'\n"
+            "try:\n"
+            "    Path('/home/sandbox/ro/escape.txt').write_text('x')\n"
+            "    raise SystemExit(2)\n"
+            "except OSError:\n"
+            "    pass\n"
+            "assert list(Path('/home/sandbox/secret').iterdir()) == []\n"
+            "try:\n"
+            "    Path('/home/sandbox/secret/nope.txt').write_text('x')\n"
+            "    raise SystemExit(3)\n"
+            "except OSError:\n"
+            "    pass\n"
+            "Path('/home/sandbox/ok.txt').write_text('ok')\n"
+        )
+        cfg = SandboxConfig(
+            command=["/usr/bin/python3", "-c", script],
+            overlays=[OverlayConfig(source="", dest="/home/sandbox", mode="tmpfs")],
+            bound_dirs=[
+                BoundDirectory(path=ro_src, dest=Path("//home/sandbox/ro"), readonly=True),
+                BoundDirectory(
+                    path=Path("/home/sandbox/secret"),
+                    dest=Path("//home/sandbox/secret"),
+                    readonly=True,
+                    empty_tmpfs=True,
+                ),
+            ],
+        )
+        for sys_dir in ("/usr", "/bin", "/lib", "/lib64", "/sbin"):
+            if Path(sys_dir).exists():
+                cfg.bound_dirs.append(BoundDirectory(path=Path(sys_dir), readonly=True))
+        cfg.network.share_net = False
+        cfg.desktop.allow_dbus = False
+        cfg.desktop.allow_display = False
+        cfg.desktop.allow_audio = False
+
+        res = subprocess.run(cfg.build_command(), text=True, capture_output=True, timeout=20)
+        assert res.returncode == 0, res.stdout + res.stderr

@@ -123,30 +123,16 @@ def parse_expose_port_spec(raw: int | str | ExposePortSpec) -> ExposePortSpec:
     raise ValueError(f"Invalid port spec: {raw!r}")
 
 
-class HostnameResolutionError(Exception):
+from bui.core.model.errors import BuiError
+
+
+class HostnameResolutionError(BuiError):
     """Raised when hostname resolution fails."""
 
     pass
 
 
-def detect_distro() -> str | None:
-    """Detect Linux distribution from /etc/os-release.
-
-    Returns:
-        Distribution ID (e.g., 'fedora', 'ubuntu', 'arch') or None if not detected.
-    """
-    os_release = Path("/etc/os-release")
-    if not os_release.exists():
-        return None
-
-    try:
-        content = os_release.read_text()
-        for line in content.splitlines():
-            if line.startswith("ID="):
-                return line.split("=", 1)[1].strip().strip('"').lower()
-    except OSError:
-        pass
-    return None
+from bui.core.primitives.distro import detect_distro  # noqa: F401 — re-exported for callers
 
 
 def resolve_hostname(host: str) -> tuple[list[str], list[str]]:
@@ -412,17 +398,6 @@ def discover_host_and_lan_cidrs_with_status() -> tuple[list[str], list[str]]:
     collapsed_v4 = [str(n) for n in ipaddress.collapse_addresses(v4_nets)] if v4_nets else []
     collapsed_v6 = [str(n) for n in ipaddress.collapse_addresses(v6_nets)] if v6_nets else []
     return collapsed_v4 + collapsed_v6, warnings
-
-
-def discover_host_and_lan_cidrs() -> list[str]:
-    """Dynamically discover active host interface IPs and on-link IPv4/IPv6 LAN prefixes (#195).
-
-    Covers global unicast IPv6 (``2000::/3``) LAN ``/64`` subnets, VPN/static
-    on-link prefixes, and public/multi-homed host IPs that cannot be expressed
-    in static RFC1918/ULA blocklists. Never includes default routes.
-    """
-    cidrs, _warnings = discover_host_and_lan_cidrs_with_status()
-    return cidrs
 
 
 def should_auto_block_host_lan(nf: "NetworkFilter") -> bool:

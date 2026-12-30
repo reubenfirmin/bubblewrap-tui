@@ -18,6 +18,7 @@ from bui.core.environment import (
 )
 from bui.tui.ui.ids import css
 from bui.tui.ui.messages import ConfigChanged, EditorStatus
+from bui.tui.ui.responsive import COMPACT_UI_WIDTH
 from bui.tui.ui.widgets import AddEnvDialog, EnvVarItem
 import bui.tui.ui.ids as ids
 
@@ -31,7 +32,7 @@ def env_column_count_for_width(width: int) -> int:
     """Choose responsive column count for the environment variable grid."""
     if width < 72:
         return 1
-    if width < 105:
+    if width < COMPACT_UI_WIDTH:
         return 2
     if width < 150:
         return 3

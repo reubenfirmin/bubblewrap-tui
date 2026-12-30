@@ -48,7 +48,7 @@ class SummaryTab(Vertical):
             return f"[dim](Command preview unavailable: {exc})[/dim]"
 
     def _format_explanation_colored(self) -> str:
-        from bui.core.bwrap import BubblewrapSummarizer
+        from bui.core.bwrap_display import BubblewrapSummarizer
 
         try:
             return BubblewrapSummarizer(self._config).summarize_colored()

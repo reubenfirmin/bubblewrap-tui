@@ -19,6 +19,22 @@ from bui.core.net.audit import (
     _parse_basic,
     parse_pcap,
 )
+import os
+import stat
+import subprocess
+from types import SimpleNamespace
+from bui.core.model import SandboxConfig
+from bui.core.model.network_filter import AuditConfig, NetworkFilter, NetworkMode
+from bui.core.net import audit as audit_mod
+from bui.core.net import pasta_exec
+import shutil
+import sys
+import threading
+import time
+from bui.core.compartments import create_compartment, load_compartment
+from bui.core.net.audit import _is_private_ip, _is_private_ipv6, _parse_basic, parse_pcap, print_audit_summary
+from helpers.dns import build_dns_query, build_dns_response as _build_dns_response
+from helpers.procfs import can_run_live_bwrap as _can_run_real_bwrap
 
 
 class TestAuditResult:
@@ -511,3 +527,799 @@ def _create_pcap_with_multiple_packets(
             data += packet_header + packet
 
     return data
+
+
+# ---------------------------------------------------------------------------
+# Audit PCAP hardening and pre-recording mode enforcement (#254)
+# ---------------------------------------------------------------------------
+
+
+def _pcap_global_header(*, big_endian: bool = False) -> bytes:
+    magic = 0xD4C3B2A1 if big_endian else 0xA1B2C3D4
+    endian = ">" if big_endian else "<"
+    return struct.pack(endian + "IHHiIII", magic, 2, 4, 0, 0, 65535, 1)
+
+
+def _pcap_packet(payload: bytes, *, incl_len: int | None = None) -> bytes:
+    length = len(payload) if incl_len is None else incl_len
+    return struct.pack("<IIII", 1700000000, 0, length, length) + payload
+
+
+class TestAuditPcapHardening:
+    """#254: Reject oversized caplen, bound pending_queries per key, and block symlink/FIFO PCAP opens."""
+
+    def test_parse_pcap_dpkt_rejects_oversized_caplen_before_allocation(self, tmp_path):
+        pcap_file = tmp_path / "malicious.pcap"
+        pcap_file.write_bytes(
+            _pcap_global_header() + struct.pack("<IIII", 1700000000, 0, 0xFFFFFFFF, 0xFFFFFFFF)
+        )
+        res = audit_mod.parse_pcap(pcap_file)
+        assert res.truncated is True
+        assert "oversized" in res.truncation_reason.lower()
+        assert res.packets_processed == 0
+
+        res_basic = audit_mod._parse_basic(pcap_file)
+        assert res_basic.truncated is True
+        assert "oversized" in res_basic.truncation_reason.lower()
+
+    def test_pending_queries_per_key_is_bounded(self):
+        dpkt = pytest.importorskip("dpkt")
+        result = audit_mod.AuditResult()
+        pending: dict[tuple[str, str, int, int], set[str]] = {}
+        for i in range(50):
+            dns_q = dpkt.dns.DNS(
+                id=0x1337,
+                qr=dpkt.dns.DNS_Q,
+                opcode=dpkt.dns.DNS_QUERY,
+                qd=[dpkt.dns.DNS.Q(name=f"host-{i}.example.com", type=dpkt.dns.DNS_A, cls=dpkt.dns.DNS_IN)],
+            )
+            udp = dpkt.udp.UDP(sport=54321, dport=53, data=bytes(dns_q))
+            audit_mod._extract_dns_from_transport(
+                udp,
+                dpkt,
+                result,
+                src_ip="127.0.0.1",
+                dst_ip="127.0.0.1",
+                pending_queries=pending,
+            )
+        key = ("127.0.0.1", "127.0.0.1", 54321, 0x1337)
+        assert len(pending[key]) == audit_mod.MAX_PENDING_QNAMES_PER_KEY
+
+    def test_parse_pcap_refuses_symlink_and_fifo(self, tmp_path):
+        real_file = tmp_path / "real.pcap"
+        real_file.write_bytes(_pcap_global_header())
+        symlink_file = tmp_path / "link.pcap"
+        symlink_file.symlink_to(real_file)
+
+        with pytest.raises(OSError):
+            audit_mod.parse_pcap(symlink_file)
+        with pytest.raises(OSError):
+            audit_mod._parse_basic(symlink_file)
+
+        fifo_file = tmp_path / "pipe.pcap"
+        os.mkfifo(fifo_file)
+        with pytest.raises(ValueError, match="non-regular"):
+            audit_mod.parse_pcap(fifo_file)
+        with pytest.raises(ValueError, match="non-regular"):
+            audit_mod._parse_basic(fifo_file)
+
+    def test_execute_with_audit_rejects_symlink_and_hardens_custom_pcap_mode(self, tmp_path):
+        from bui.core.model.sandbox_config import SandboxConfig
+        from bui.core.net import pasta_exec
+
+        target = tmp_path / "target.pcap"
+        target.write_bytes(_pcap_global_header())
+        sym = tmp_path / "sym.pcap"
+        sym.symlink_to(target)
+
+        cfg = SimpleNamespace(
+            network=SimpleNamespace(bind_resolv_conf=False),
+            network_filter=NetworkFilter(
+                mode=NetworkMode.AUDIT,
+                audit=AuditConfig(pcap_path=sym),
+            ),
+            runtime_bindings=None,
+        )
+
+        with pytest.raises(ValueError, match="symlink"):
+            pasta_exec.execute_with_audit(
+                cfg,
+                None,
+                lambda _c, _f: ["bwrap", "--unshare-user", "--cap-drop", "ALL", "--", "/bin/true"],
+                quiet=True,
+            )
+
+        # Custom regular pcap_path outside tmp_dir gets chmod 0o600 after pasta exits
+        custom_pcap = tmp_path / "custom.pcap"
+        cfg.network_filter.audit.pcap_path = custom_pcap
+
+        def _fake_run(cmd, **_kwargs):
+            if cmd and cmd[0] == "pasta":
+                custom_pcap.write_bytes(_pcap_global_header())
+                os.chmod(custom_pcap, 0o644)
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with (
+            patch("bui.core.net.utils.discover_host_and_lan_cidrs_with_status", return_value=([], [])),
+            patch("bui.core.net.pasta_exec.validate_filtering_requirements", return_value=("/sbin/iptables", "/sbin/ip6tables", False)),
+            patch("bui.core.net.pasta_exec.read_dns_forwarding", return_value=None),
+            patch("bui.core.net.pasta_exec.subprocess.run", side_effect=_fake_run),
+            patch("bui.core.net.audit.print_audit_summary"),
+        ):
+            rc = pasta_exec.execute_with_audit(
+                cfg,
+                None,
+                lambda _c, _f: ["bwrap", "--unshare-user", "--cap-drop", "ALL", "--", "/bin/true"],
+                quiet=True,
+            )
+        assert rc == 0
+        assert stat.S_IMODE(custom_pcap.stat().st_mode) == 0o600
+
+
+class TestCustomAuditPcapPreRecordingMode:
+    """#254: Pre-existing permissive custom PCAP hardened to 0600 before recording in fg & detached modes."""
+
+    @pytest.mark.parametrize("detach", [False, True])
+    def test_preexisting_0644_custom_pcap_hardened_before_pasta_runs(self, tmp_path, detach):
+        pcap_file = tmp_path / "existing.pcap"
+        pcap_file.write_bytes(b"")
+        os.chmod(pcap_file, 0o644)
+
+        cfg = SimpleNamespace(
+            network=SimpleNamespace(bind_resolv_conf=False),
+            network_filter=NetworkFilter(mode=NetworkMode.AUDIT, audit=AuditConfig(pcap_path=pcap_file)),
+            runtime_bindings=None,
+        )
+        mode_seen_at_launch: list[int] = []
+
+        def _fake_runner(*_args, **_kwargs):
+            mode_seen_at_launch.append(stat.S_IMODE(pcap_file.stat().st_mode))
+            return 0
+
+        def _fake_subproc_run(cmd, *_args, **_kwargs):
+            if cmd and "--pcap" in cmd:
+                mode_seen_at_launch.append(stat.S_IMODE(pcap_file.stat().st_mode))
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with (
+            patch("bui.core.net.utils.discover_host_and_lan_cidrs_with_status", return_value=([], [])),
+            patch("bui.core.net.pasta_exec.validate_filtering_requirements", return_value=("/sbin/iptables", "/sbin/ip6tables", False)),
+            patch("bui.core.net.pasta_exec.read_dns_forwarding", return_value=None),
+            patch("bui.core.net.pasta_exec.pasta_supports_scoped_auto", return_value=True),
+            patch("bui.core.net.pasta_exec._run_pasta_detached", side_effect=_fake_runner),
+            patch("bui.core.net.pasta_exec.subprocess.run", side_effect=_fake_subproc_run),
+            patch("bui.core.net.audit.parse_pcap", return_value=MagicMock()),
+            patch("bui.core.net.audit.print_audit_summary"),
+        ):
+            rc = pasta_exec.execute_with_audit(
+                cfg,
+                None,
+                lambda _c, _f: ["bwrap", "--unshare-user", "--cap-drop", "ALL", "--", "/bin/true"],
+                detach=detach,
+                quiet=True,
+            )
+        assert rc == 0
+        assert mode_seen_at_launch == [0o600]
+        assert stat.S_IMODE(pcap_file.stat().st_mode) == 0o600
+
+    def test_fchmod_failure_on_permissive_custom_pcap_fails_closed(self, tmp_path):
+        pcap_file = tmp_path / "perm.pcap"
+        pcap_file.write_bytes(b"")
+        os.chmod(pcap_file, 0o644)
+
+        cfg = SimpleNamespace(
+            network=SimpleNamespace(bind_resolv_conf=False),
+            network_filter=NetworkFilter(mode=NetworkMode.AUDIT, audit=AuditConfig(pcap_path=pcap_file)),
+            runtime_bindings=None,
+        )
+        with patch("bui.core.net.pasta_exec.os.fchmod", side_effect=PermissionError("EPERM")):
+            with pytest.raises(ValueError, match="Cannot restrict existing audit capture path"):
+                pasta_exec.execute_with_audit(
+                    cfg,
+                    None,
+                    lambda _c, _f: ["bwrap", "--unshare-user", "--cap-drop", "ALL", "--", "/bin/true"],
+                    detach=True,
+                    quiet=True,
+                )
+
+
+# ---------------------------------------------------------------------------
+# #219: Audit hardening & loopback audit regressions
+# ---------------------------------------------------------------------------
+
+
+def _pcap_global_header() -> bytes:
+    return struct.pack("<IHHiIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 1)
+
+
+def _pcap_record(packet: bytes) -> bytes:
+    return struct.pack("<IIII", 0, 0, len(packet), len(packet)) + packet
+
+
+def _eth_ipv4_udp(src_ip: str, dst_ip: str, sport: int, dport: int, payload: bytes) -> bytes:
+    eth = b"\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x02\x08\x00"
+    udp_len = 8 + len(payload)
+    udp = struct.pack(">HHHH", sport, dport, udp_len, 0) + payload
+    ip_len = 20 + len(udp)
+    ip = (
+        struct.pack(
+            ">BBHHHBBH",
+            0x45,
+            0,
+            ip_len,
+            0,
+            0x4000,
+            64,
+            17,
+            0,
+        )
+        + socket.inet_aton(src_ip)
+        + socket.inet_aton(dst_ip)
+    )
+    return eth + ip + udp
+
+
+def _eth_ipv4_tcp(dst_ip: str, src_ip: str = "192.168.1.100") -> bytes:
+    eth = b"\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x02\x08\x00"
+    ip = (
+        struct.pack(">BBHHHBBH", 0x45, 0, 40, 0, 0x4000, 64, 6, 0)
+        + socket.inet_aton(src_ip)
+        + socket.inet_aton(dst_ip)
+    )
+    return eth + ip + b"\x00" * 20
+
+
+def _build_dns_query(txid: int, name: str) -> bytes:
+    return build_dns_query(name, txid=txid)
+
+
+class TestAuditHardening:
+    @pytest.mark.parametrize(
+        "ip",
+        ["100.64.0.1", "255.255.255.255", "0.0.0.0", "224.0.0.1", "240.0.0.1"],
+    )
+    def test_ipv4_non_public_classification(self, ip):
+        assert _is_private_ip(ip) is True
+
+    @pytest.mark.parametrize(
+        "ip",
+        [
+            "fe90::1",
+            "febf::1",
+            "fec0::1",
+            "::",
+            "2001:db8::1",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
+            "::ffff:169.254.169.254",
+            "::ffff:100.64.0.1",
+        ],
+    )
+    def test_ipv6_non_public_classification(self, ip):
+        assert _is_private_ipv6(ip) is True
+
+    @pytest.mark.parametrize("ip", ["::ffff:8.8.8.8", "2606:4700:4700::1111"])
+    def test_ipv6_public_classification(self, ip):
+        assert _is_private_ipv6(ip) is False
+
+    def test_dns_spoofing_rejected_and_trusted_query_response_accepted(self, tmp_path):
+        pytest.importorskip("dpkt")
+        pcap = tmp_path / "dns.pcap"
+        # 1. Forged unsolicited response from untrusted IP 203.0.113.5
+        forged_untrusted = _eth_ipv4_udp(
+            "203.0.113.5",
+            "192.168.1.100",
+            53,
+            40001,
+            _build_dns_response(0x1111, "evil.example", "1.2.3.4"),
+        )
+        # 2. Unmatched response even from trusted resolver (no preceding query)
+        forged_unmatched = _eth_ipv4_udp(
+            "127.0.0.1",
+            "192.168.1.100",
+            53,
+            40002,
+            _build_dns_response(0x2222, "spoof.example", "5.6.7.8"),
+        )
+        # 3. Legitimate query + response from trusted resolver 127.0.0.1
+        legit_q = _eth_ipv4_udp(
+            "192.168.1.100",
+            "127.0.0.1",
+            40003,
+            53,
+            _build_dns_query(0x3333, "good.example"),
+        )
+        legit_r = _eth_ipv4_udp(
+            "127.0.0.1",
+            "192.168.1.100",
+            53,
+            40003,
+            _build_dns_response(0x3333, "good.example", "93.184.216.34"),
+        )
+
+        pcap.write_bytes(
+            _pcap_global_header()
+            + _pcap_record(forged_untrusted)
+            + _pcap_record(forged_unmatched)
+            + _pcap_record(legit_q)
+            + _pcap_record(legit_r)
+        )
+
+        result = parse_pcap(pcap, trusted_dns_ips=frozenset({"127.0.0.1"}))
+        assert result.untrusted_dns_responses_ignored == 2
+        assert "1.2.3.4" not in result.ip_to_hostname
+        assert "5.6.7.8" not in result.ip_to_hostname
+        assert result.ip_to_hostname.get("93.184.216.34") == "good.example"
+        assert result.dns_queries.get("good.example") == ["93.184.216.34"]
+
+    def test_empty_trusted_dns_allowlist_fails_closed(self, tmp_path):
+        pytest.importorskip("dpkt")
+        pcap = tmp_path / "empty-allowlist.pcap"
+        legit_q = _eth_ipv4_udp(
+            "192.168.1.100",
+            "127.0.0.1",
+            40003,
+            53,
+            _build_dns_query(0x3333, "good.example"),
+        )
+        legit_r = _eth_ipv4_udp(
+            "127.0.0.1",
+            "192.168.1.100",
+            53,
+            40003,
+            _build_dns_response(0x3333, "good.example", "93.184.216.34"),
+        )
+        pcap.write_bytes(_pcap_global_header() + _pcap_record(legit_q) + _pcap_record(legit_r))
+        result = parse_pcap(pcap, trusted_dns_ips=frozenset())
+        assert result.untrusted_dns_responses_ignored == 1
+        assert result.ip_to_hostname == {}
+
+    def test_pending_queries_fifo_eviction_preserves_recent_attribution(self, tmp_path):
+        pytest.importorskip("dpkt")
+        pcap = tmp_path / "fifo.pcap"
+        records = b""
+        for idx in range(3):
+            records += _pcap_record(
+                _eth_ipv4_udp(
+                    "192.168.1.100",
+                    "127.0.0.1",
+                    41000 + idx,
+                    53,
+                    _build_dns_query(0x1000 + idx, f"dummy{idx}.example"),
+                )
+            )
+        records += _pcap_record(
+            _eth_ipv4_udp(
+                "192.168.1.100",
+                "127.0.0.1",
+                42000,
+                53,
+                _build_dns_query(0x4444, "recent.example"),
+            )
+        )
+        records += _pcap_record(
+            _eth_ipv4_udp(
+                "127.0.0.1",
+                "192.168.1.100",
+                53,
+                42000,
+                _build_dns_response(0x4444, "recent.example", "93.184.216.34"),
+            )
+        )
+        pcap.write_bytes(_pcap_global_header() + records)
+        result = parse_pcap(pcap, trusted_dns_ips=frozenset({"127.0.0.1"}), max_entries=2)
+        assert result.ip_to_hostname.get("93.184.216.34") == "recent.example"
+        assert result.untrusted_dns_responses_ignored == 0
+
+    def test_pcap_bounds_truncate_and_warn(self, tmp_path, capsys):
+        pcap = tmp_path / "many.pcap"
+        pkts = b"".join(_pcap_record(_eth_ipv4_tcp(f"8.8.{i}.1")) for i in range(1, 10))
+        pcap.write_bytes(_pcap_global_header() + pkts)
+
+        # max_packets bound (dpkt path)
+        res_pkts = parse_pcap(pcap, max_packets=3)
+        assert res_pkts.truncated is True
+        assert "packet limit" in res_pkts.truncation_reason
+        assert res_pkts.packets_processed == 3
+
+        # max_entries bound (dpkt path)
+        res_entries = parse_pcap(pcap, max_entries=2)
+        assert res_entries.truncated is True
+        assert "unique IP" in res_entries.truncation_reason
+        assert len(res_entries.dest_ips) == 2
+
+        # max_pcap_bytes bound (_parse_basic path)
+        res_bytes = _parse_basic(pcap, max_pcap_bytes=120)
+        assert res_bytes.truncated is True
+        assert "byte limit" in res_bytes.truncation_reason
+
+        res_pkts.untrusted_dns_responses_ignored = 2
+        print_audit_summary(res_pkts, pcap)
+        out = capsys.readouterr().out
+        assert "WARNING: Audit analysis truncated" in out
+        assert "Ignored 2 untrusted/unmatched DNS response" in out
+
+    def test_detached_audit_retains_default_pcap_and_cleans_helpers(self, tmp_path, monkeypatch):
+        from bui.core.net import pasta_exec
+
+        cfg = SandboxConfig(command=["true"])
+        cfg.network.network_mode = "audit"
+        cfg.network.bind_resolv_conf = False
+
+        audit_tmp = tmp_path / "bui-audit-fake"
+        audit_tmp.mkdir()
+        captured: dict = {}
+
+        def _fake_detached(cmd, **kwargs):
+            captured["cmd"] = cmd
+            captured.update(kwargs)
+            return 0
+
+        monkeypatch.setattr(pasta_exec.tempfile, "mkdtemp", lambda prefix="": str(audit_tmp))
+        monkeypatch.setattr(
+            pasta_exec,
+            "validate_filtering_requirements",
+            lambda _f: ("/sbin/iptables", "/sbin/ip6tables", False),
+        )
+        monkeypatch.setattr(pasta_exec, "generate_pasta_args", lambda *_a, **_k: ["pasta"])
+        monkeypatch.setattr(pasta_exec, "_run_detached", _fake_detached)
+
+        rc = pasta_exec.execute_with_audit(
+            cfg, None, lambda *_: ["bwrap", "--", "true"], detach=True, quiet=True, log_path=tmp_path / "launch.log"
+        )
+        assert rc == 0
+        cleanup = captured.get("cleanup_paths", ())
+        assert str(audit_tmp) not in cleanup
+        assert str(audit_tmp / "audit-wrapper.sh") in cleanup
+        assert str(audit_tmp / "audit.pcap") not in cleanup
+        details = "\n".join(captured.get("log_details", ()))
+        assert "retained on exit" in details
+        assert str(audit_tmp / "audit.pcap") in details
+
+    def test_detached_audit_with_explicit_pcap_cleans_tmp_dir(self, tmp_path, monkeypatch):
+        from bui.core.net import pasta_exec
+
+        from unittest.mock import PropertyMock
+
+        explicit_pcap = tmp_path / "custom.pcap"
+        cfg = SandboxConfig(command=["true"])
+        cfg.network.network_mode = "audit"
+        cfg.network.bind_resolv_conf = False
+        nf = cfg.network_filter
+        nf.audit.pcap_path = explicit_pcap
+
+        audit_tmp = tmp_path / "bui-audit-explicit"
+        audit_tmp.mkdir()
+        captured: dict = {}
+
+        def _fake_detached(cmd, **kwargs):
+            captured.update(kwargs)
+            return 0
+
+        monkeypatch.setattr(pasta_exec.tempfile, "mkdtemp", lambda prefix="": str(audit_tmp))
+        monkeypatch.setattr(
+            pasta_exec,
+            "validate_filtering_requirements",
+            lambda _f: ("/sbin/iptables", "/sbin/ip6tables", False),
+        )
+        monkeypatch.setattr(pasta_exec, "generate_pasta_args", lambda *_a, **_k: ["pasta"])
+        monkeypatch.setattr(pasta_exec, "_run_detached", _fake_detached)
+
+        with patch.object(SandboxConfig, "network_filter", new_callable=PropertyMock, return_value=nf):
+            rc = pasta_exec.execute_with_audit(
+                cfg, None, lambda *_: ["bwrap", "--", "true"], detach=True, quiet=True
+            )
+        assert rc == 0
+        assert str(audit_tmp) in captured.get("cleanup_paths", ())
+
+    def test_clean_temp_files_skips_retained_audit_captures(self, tmp_path, capsys):
+        from bui.core.runtime.cleanup import clean_temp_files
+
+        fake_tmp = tmp_path / "tmp"
+        fake_tmp.mkdir()
+        retained = fake_tmp / "bui-audit-keep"
+        retained.mkdir(mode=0o700)
+        (retained / "audit.pcap").write_bytes(b"pcap")
+        stale = fake_tmp / "bui-audit-empty"
+        stale.mkdir(mode=0o700)
+
+        clean_temp_files(tmp_dir=fake_tmp, running_dir=tmp_path / "run")
+        out = capsys.readouterr().out
+        assert retained.exists()
+        assert (retained / "audit.pcap").exists()
+        assert "retained audit capture" in out
+        assert not stale.exists()
+
+    def test_detached_audit_without_log_prints_notice_to_stderr(self, tmp_path, monkeypatch, capsys):
+        from bui.core.net import pasta_exec
+
+        cfg = SandboxConfig(command=["true"])
+        cfg.network.network_mode = "audit"
+        cfg.network.bind_resolv_conf = False
+        audit_tmp = tmp_path / "bui-audit-nolog"
+        audit_tmp.mkdir()
+
+        monkeypatch.setattr(pasta_exec.tempfile, "mkdtemp", lambda prefix="": str(audit_tmp))
+        monkeypatch.setattr(
+            pasta_exec,
+            "validate_filtering_requirements",
+            lambda _f: ("/sbin/iptables", "/sbin/ip6tables", False),
+        )
+        monkeypatch.setattr(pasta_exec, "generate_pasta_args", lambda *_a, **_k: ["pasta"])
+        monkeypatch.setattr(pasta_exec, "_run_detached", lambda *_a, **_k: 0)
+
+        rc = pasta_exec.execute_with_audit(
+            cfg, None, lambda *_: ["bwrap", "--", "true"], detach=True, quiet=False, log_path=None, max_pcap_bytes=4096
+        )
+        assert rc == 0
+        err = capsys.readouterr().err
+        assert str(audit_tmp / "audit.pcap") in err
+        assert "4.0 KB" in err
+        assert "without an automatic exit summary" in err
+
+    @pytest.mark.skipif(
+        os.environ.get("BUI_TEST_NETWORK") != "1" or not shutil.which("pasta"),
+        reason="requires BUI_TEST_NETWORK=1 and pasta",
+    )
+    def test_live_pasta_audit_enforces_recording_byte_cap_and_private_modes(self, tmp_path):
+        import stat
+        from bui.core.net.pasta_exec import _make_audit_pasta_preexec
+
+        cap_dir = tmp_path / "bui-audit-cap"
+        cap_dir.mkdir(mode=0o700)
+        pcap = cap_dir / "audit.pcap"
+        cap_bytes = 2048
+        py_bin = "/usr/bin/python3" if Path("/usr/bin/python3").exists() else shutil.which("python3")
+        assert py_bin
+
+        proc = subprocess.Popen(
+            [
+                "pasta",
+                "--config-net", "--foreground", "--quiet", "--no-splice",
+                "-a", "192.0.2.2", "-n", "24", "-g", "192.0.2.1",
+                "--pcap", str(pcap),
+                "-t", "none", "-u", "none", "-T", "none", "-U", "none",
+                "--",
+                py_bin, "-c",
+                "import socket, time\n"
+                "s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n"
+                "for _ in range(40):\n"
+                "    s.sendto(b'x' * 500, ('192.0.2.1', 9999))\n"
+                "    time.sleep(0.01)\n",
+            ],
+            preexec_fn=_make_audit_pasta_preexec(cap_bytes),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        max_seen = 0
+        while proc.poll() is None:
+            if pcap.exists():
+                max_seen = max(max_seen, pcap.stat().st_size)
+            time.sleep(0.02)
+        assert proc.returncode == 0
+        assert pcap.exists()
+        assert max_seen <= cap_bytes
+        assert pcap.stat().st_size <= cap_bytes
+        assert stat.S_IMODE(cap_dir.stat().st_mode) == 0o700
+        assert stat.S_IMODE(pcap.stat().st_mode) == 0o600
+
+        res = parse_pcap(pcap, max_pcap_bytes=cap_bytes)
+        assert res.truncated is True
+        assert "partial capture" in res.truncation_reason
+
+    def test_max_pcap_bytes_persists_validates_and_backs_network_filter(self, tmp_path):
+        """Regression (#219): max_pcap_bytes persists in profile JSON, validates strictly, and stays synced on network_filter."""
+        from bui.core.profiles import Profile, ProfileValidationError, validate_config
+
+        cfg = SandboxConfig(command=["/bin/true"])
+        cfg.network.network_mode = "audit"
+        cfg.network.share_net = True
+        cfg.network_filter.audit.max_pcap_bytes = 2048
+        # Fresh property access must retain the mutated value
+        assert cfg.network.max_pcap_bytes == 2048
+        assert cfg.network_filter.audit.max_pcap_bytes == 2048
+
+        profile_path = tmp_path / "audit-cap.json"
+        Profile(profile_path).save(cfg)
+        reloaded, _ = Profile(profile_path).load(["/bin/true"])
+        assert reloaded.network.max_pcap_bytes == 2048
+        assert reloaded.network_filter.audit.max_pcap_bytes == 2048
+
+        # Invalid values fail validation strictly
+        for bad in (0, -1, True, False, "128"):
+            bad_cfg = SandboxConfig(command=["/bin/true"])
+            bad_cfg.network.max_pcap_bytes = bad  # type: ignore[assignment]
+            with pytest.raises(ProfileValidationError, match="max_pcap_bytes"):
+                validate_config(bad_cfg)
+
+    @pytest.mark.skipif(
+        os.environ.get("BUI_TEST_NETWORK") != "1"
+        or not shutil.which("pasta")
+        or not shutil.which("bwrap"),
+        reason="requires BUI_TEST_NETWORK=1, pasta, and bwrap",
+    )
+    @pytest.mark.parametrize("compact_header", [False, True])
+    def test_live_shell_launch_carries_profile_max_pcap_bytes(
+        self, tmp_path, monkeypatch, capsys, compact_header
+    ):
+        """Regression (#219): normal shell launch announces, enforces, and analyzes saved profile max_pcap_bytes."""
+        import json as _json
+        from bui.core import launch
+        from bui.core.compartments import create_compartment
+        from bui.core.profiles import Profile
+
+        profiles_dir = tmp_path / "profiles"
+        profiles_dir.mkdir(mode=0o700)
+        comp_root = tmp_path / "compartments"
+        cap_bytes = 256
+
+        from bui.core.model import BoundDirectory
+
+        profile_path = profiles_dir / "audit-small.json"
+        cfg = SandboxConfig(command=["/usr/bin/true"])
+        for sys_dir in ("/usr", "/bin", "/lib", "/lib64", "/sbin"):
+            if Path(sys_dir).exists():
+                cfg.bound_dirs.append(BoundDirectory(path=Path(sys_dir), readonly=True))
+        cfg.network.share_net = True
+        cfg.network.network_mode = "audit"
+        cfg.network.bind_resolv_conf = False
+        cfg.network.max_pcap_bytes = cap_bytes
+        Profile(profile_path).save(cfg)
+        raw = _json.loads(profile_path.read_text(encoding="utf-8"))
+        assert raw["_network_group"]["_values"]["max_pcap_bytes"] == cap_bytes
+
+        create_compartment(
+            "audit-e2e",
+            policy="audit-small",
+            compact_header=compact_header,
+            base_dir=comp_root,
+        )
+
+        # Redirect temp audit captures into tmp_path so we can inspect the retained pcap cleanly
+        monkeypatch.setattr(launch, "BUI_PROFILES_DIR", profiles_dir)
+        monkeypatch.setattr("bui.core.profiles.BUI_PROFILES_DIR", profiles_dir)
+        orig_mkdtemp = tempfile.mkdtemp
+        created_dirs: list[Path] = []
+
+        def _tracked_mkdtemp(prefix="", suffix="", dir=None):
+            d = orig_mkdtemp(prefix=prefix, suffix=suffix, dir=str(tmp_path) if prefix == "bui-audit-" else dir)
+            if prefix == "bui-audit-":
+                created_dirs.append(Path(d))
+            return d
+
+        monkeypatch.setattr("bui.core.net.pasta_exec.tempfile.mkdtemp", _tracked_mkdtemp)
+        from bui.core.net import pasta_args as _pasta_args
+
+        orig_gen = _pasta_args.generate_pasta_args
+
+        def _dummy_route_pasta_args(*args, **kwargs):
+            return [*orig_gen(*args, **kwargs), "-a", "192.0.2.2", "-n", "24", "-g", "192.0.2.1"]
+
+        monkeypatch.setattr("bui.core.net.pasta_exec.generate_pasta_args", _dummy_route_pasta_args)
+
+        py_cmd = [
+            "/usr/bin/python3" if Path("/usr/bin/python3").exists() else shutil.which("python3"),
+            "-c",
+            "import socket, time\n"
+            "s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n"
+            "for _ in range(15):\n"
+            "    try: s.sendto(b'x' * 300, ('192.0.2.1', 9999))\n"
+            "    except OSError: pass\n"
+            "    time.sleep(0.01)\n",
+        ]
+        with pytest.raises(SystemExit) as exc:
+            launch.run_compartment_command(
+                "audit-e2e",
+                py_cmd,
+                bind_cwd=False,
+                use_pty=False,
+                quiet=False,
+                no_secrets=True,
+                base_dir=comp_root,
+            )
+        assert exc.value.code == 0
+        out = capsys.readouterr().out
+        assert "256 B" in out
+        assert "100.0 MB" not in out
+        assert created_dirs, "expected audit capture directory to be created"
+        pcap = created_dirs[0] / "audit.pcap"
+        assert pcap.exists()
+        assert pcap.stat().st_size <= cap_bytes
+
+
+class TestAuditLoopbackRegressions:
+    """Audit mode with allow_loopback=False still records and summarizes traffic."""
+
+    def test_audit_mode_preserved_with_allow_loopback_false(self, tmp_path):
+        """Regression (#219): --no-allow-loopback must not overwrite Audit mode with filter mode or drop baseline."""
+        from bui.core.compartments import apply_compartment_to_config, create_compartment
+        from bui.core.compartments.model import NetworkOverrides
+        from bui.core.net.pasta_exec import _build_audit_baseline_filter
+
+        cfg = SandboxConfig(command=["/usr/bin/true"])
+        cfg.network.share_net = True
+        cfg.network.network_mode = "audit"
+        cfg.network.ip_mode = "off"
+
+        comp = create_compartment(
+            "audit-nolo",
+            policy="audit-pol",
+            network=NetworkOverrides(allow_loopback=False),
+            base_dir=tmp_path,
+        )
+        apply_compartment_to_config(cfg, comp, base_dir=tmp_path)
+        assert cfg.network.network_mode == "audit"
+        assert cfg.network.allow_loopback is False
+
+        baseline = _build_audit_baseline_filter(allow_loopback=cfg.network.allow_loopback)
+        assert "127.0.0.0/8" in baseline.ip_filter.cidrs
+        assert "::1/128" in baseline.ip_filter.cidrs
+        assert "10.0.0.0/8" in baseline.ip_filter.cidrs
+        assert "169.254.0.0/16" in baseline.ip_filter.cidrs
+        assert "fc00::/7" in baseline.ip_filter.cidrs
+
+    @pytest.mark.skipif(
+        os.environ.get("BUI_TEST_NETWORK") != "1"
+        or not shutil.which("pasta")
+        or not shutil.which("bwrap"),
+        reason="requires BUI_TEST_NETWORK=1, pasta, and bwrap",
+    )
+    def test_live_audit_with_no_allow_loopback_still_records_and_summarizes(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        """Regression (#219): live launch on Audit profile + allow_loopback=False captures pcap and prints summary."""
+        from bui.core import launch
+        from bui.core.compartments import create_compartment
+        from bui.core.compartments.model import NetworkOverrides
+        from bui.core.model import BoundDirectory
+        from bui.core.profiles import Profile
+
+        profiles_dir = tmp_path / "policies"
+        profiles_dir.mkdir(mode=0o700)
+        comp_root = tmp_path / "compartments"
+
+        cfg = SandboxConfig(command=["/usr/bin/true"])
+        for sys_dir in ("/usr", "/bin", "/lib", "/lib64", "/sbin"):
+            if Path(sys_dir).exists():
+                cfg.bound_dirs.append(BoundDirectory(path=Path(sys_dir), readonly=True))
+        cfg.network.share_net = True
+        cfg.network.network_mode = "audit"
+        cfg.network.ip_mode = "off"
+        cfg.network.bind_resolv_conf = False
+        Profile(profiles_dir / "audit-base.json").save(cfg)
+
+        create_compartment(
+            "audit-nolo-live",
+            policy="audit-base",
+            network=NetworkOverrides(allow_loopback=False),
+            base_dir=comp_root,
+        )
+
+        monkeypatch.setattr(launch, "BUI_PROFILES_DIR", profiles_dir)
+        monkeypatch.setattr("bui.core.profiles.BUI_PROFILES_DIR", profiles_dir)
+        orig_mkdtemp = tempfile.mkdtemp
+        created_dirs: list[Path] = []
+
+        def _tracked_mkdtemp(prefix="", suffix="", dir=None):
+            d = orig_mkdtemp(prefix=prefix, suffix=suffix, dir=str(tmp_path) if prefix == "bui-audit-" else dir)
+            if prefix == "bui-audit-":
+                created_dirs.append(Path(d))
+            return d
+
+        monkeypatch.setattr("bui.core.net.pasta_exec.tempfile.mkdtemp", _tracked_mkdtemp)
+
+        with pytest.raises(SystemExit) as exc:
+            launch.run_compartment_command(
+                "audit-nolo-live",
+                ["/usr/bin/true"],
+                bind_cwd=False,
+                use_pty=False,
+                quiet=False,
+                no_secrets=True,
+                base_dir=comp_root,
+            )
+        assert exc.value.code == 0
+        out = capsys.readouterr().out
+        assert "Network auditing enabled" in out
+        assert "NETWORK AUDIT RESULTS" in out
+        assert created_dirs and (created_dirs[0] / "audit.pcap").exists()

@@ -263,17 +263,16 @@ class TestDetachedLaunchLogsAndCli:
              patch("bui.core.runtime.register_running_instance"), \
              patch("bui.core.runtime.unregister_running_instance"), \
              patch("bui.core.command_execution._run_detached", return_value=0) as mock_det:
-            with pytest.raises(SystemExit) as exc:
-                execute_sandbox(
-                    cfg,
-                    None,
-                    lambda c, fm: ["bwrap", "--", *c.command],
-                    "chrome",
-                    [],
-                    detach=True,
-                    log_path=log_path,
-                )
-        assert exc.value.code == 0
+            rc = execute_sandbox(
+                cfg,
+                None,
+                lambda c, fm: ["bwrap", "--", *c.command],
+                "chrome",
+                [],
+                detach=True,
+                log_path=log_path,
+            )
+        assert rc == 0
         details = mock_det.call_args.kwargs["log_details"]
         assert any("disable_userns=on" in line for line in details)
 
@@ -399,7 +398,7 @@ class TestOptAppBundleProfileToggle:
         # Opt-in (True): binds the /opt/google/chrome bundle RO
         cfg_on = SandboxConfig(command=[str(chrome_bin)])
         with patch(
-            "bui.core.detection.resolve_opt_app_bundle",
+            "bui.core.executable_bind.resolve_opt_app_bundle",
             side_effect=lambda p: resolve_opt_app_bundle(p, opt_root=fake_opt, require_root_owned=False),
         ):
             bind_command_executable(cfg_on, allow_opt_bundle=True)

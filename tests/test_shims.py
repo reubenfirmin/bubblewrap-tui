@@ -24,6 +24,17 @@ from bui.core.desktop import (
     resolve_target_binary,
     validate_shim_name,
 )
+import shlex
+from bui.core.desktop.shims import (
+    SHIM_MARKER_PREFIX,
+    ShimError,
+    _parse_shim_metadata,
+    add_shim,
+    list_shims,
+    render_shim_script,
+    resolve_launcher_bin,
+    resolve_target_binary,
+)
 
 
 class TestShimValidationAndResolution:
@@ -302,3 +313,79 @@ class TestShimCLI:
         assert victim.read_text() == "DO NOT OVERWRITE"
         assert not symlink_path.is_symlink()
         assert is_bui_shim(symlink_path)
+
+
+# ---------------------------------------------------------------------------
+# Shim command injection and launcher resolution hardening (#242)
+# ---------------------------------------------------------------------------
+
+
+class TestShimCommandInjectionAndLauncherPath:
+    """#242 (Critical): CLI shim newline command injection + #256 absolute launcher."""
+
+    def test_render_shim_script_rejects_newlines_and_control_chars(self, tmp_path):
+        with pytest.raises(ShimError, match="control characters"):
+            render_shim_script("dev", "/tmp/a\nid > /tmp/pwned\n#/tool")
+        with pytest.raises(ShimError, match="control characters"):
+            render_shim_script("dev", "/usr/bin/true", extra_binds=[Path("/tmp/a\nb")])
+        with pytest.raises(ShimError, match="control characters"):
+            render_shim_script("dev", "/usr/bin/true", extra_env=["FOO=bar\nbaz"])
+        with pytest.raises(ShimError, match="control characters"):
+            render_shim_script("dev", "/usr/bin/true", launcher_bin="/usr/bin/bui-launch\nid")
+
+    def test_symlink_to_newline_target_is_rejected(self, tmp_path):
+        comp_root = tmp_path / "compartments"
+        bin_dir = tmp_path / "bin"
+        create_compartment("work", policy="ai-cli", base_dir=comp_root)
+
+        evil_dir = tmp_path / "dir\nid > pwned\n#"
+        evil_dir.mkdir()
+        evil_target = evil_dir / "tool"
+        evil_target.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        evil_target.chmod(0o755)
+
+        benign_link = tmp_path / "tool"
+        benign_link.symlink_to(evil_target)
+
+        with pytest.raises(ShimError, match="control characters"):
+            resolve_target_binary(str(benign_link))
+
+        with pytest.raises(ShimError, match="control characters"):
+            add_shim("work", str(benign_link), base_dir=comp_root, bin_dir=bin_dir)
+
+    def test_malformed_shim_metadata_does_not_crash_listing_or_destroy(self, tmp_path):
+        comp_root = tmp_path / "compartments"
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        create_compartment("work", policy="ai-cli", base_dir=comp_root)
+
+        malformed = bin_dir / "broken"
+        malformed.write_text(
+            f"#!/bin/sh\n{SHIM_MARKER_PREFIX} compartment=work target='unclosed\nid\n",
+            encoding="utf-8",
+        )
+        malformed.chmod(0o755)
+
+        assert _parse_shim_metadata(malformed) is None
+        assert list_shims(bin_dir=bin_dir) == []
+        destroy_compartment("work", base_dir=comp_root, bin_dir=bin_dir)
+
+    def test_add_shim_embeds_resolved_absolute_launcher_path(self, tmp_path):
+        comp_root = tmp_path / "compartments"
+        bin_dir = tmp_path / "bin"
+        fake_launcher = tmp_path / "opt" / "bui-launch"
+        fake_launcher.parent.mkdir()
+        fake_launcher.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_launcher.chmod(0o755)
+
+        target_bin = tmp_path / "mytool"
+        target_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        target_bin.chmod(0o755)
+
+        create_compartment("work", policy="ai-cli", base_dir=comp_root)
+        with patch("bui.core.desktop.shims.shutil.which", return_value=str(fake_launcher)):
+            assert resolve_launcher_bin("bui-launch") == str(fake_launcher.resolve())
+            shim = add_shim("work", str(target_bin), base_dir=comp_root, bin_dir=bin_dir)
+
+        script = shim.path.read_text(encoding="utf-8")
+        assert f"exec {shlex.quote(str(fake_launcher.resolve()))} work --" in script

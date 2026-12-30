@@ -15,7 +15,12 @@ if TYPE_CHECKING:
     from bui.core.net.dns_forward import DNSForwarding
 
 from bui.core.fileutils import write_file_atomic
+from bui.core.model.errors import BuiError
 from bui.core.net.dns_proxy import build_dns_proxy_config, get_dns_proxy_init_commands, needs_dns_proxy
+
+
+class FilteringRequirementError(BuiError):
+    """Raised when required host firewall binaries (iptables/ip6tables) are missing (#273)."""
 
 
 @dataclass(frozen=True)
@@ -38,7 +43,7 @@ def validate_filtering_requirements(nf: "NetworkFilter") -> tuple[str, str | Non
         Tuple of (iptables_path, ip6tables_path, is_multicall)
 
     Raises:
-        SystemExit: If required tools are not found
+        FilteringRequirementError: If required iptables/ip6tables binaries are missing (#273)
     """
     from bui.core.model.network_filter import FilterMode
     from bui.core.net.iptables import find_iptables
@@ -46,13 +51,10 @@ def validate_filtering_requirements(nf: "NetworkFilter") -> tuple[str, str | Non
     # Check iptables availability
     iptables_path, ip6tables_path, is_multicall = find_iptables()
     if iptables_path is None:
-        print("=" * 60, file=sys.stderr)
-        print("Error: iptables not found", file=sys.stderr)
-        print("", file=sys.stderr)
-        print("Network filtering requires iptables.", file=sys.stderr)
-        print("Install with your package manager (e.g. iptables, nftables)", file=sys.stderr)
-        print("=" * 60, file=sys.stderr)
-        sys.exit(1)
+        raise FilteringRequirementError(
+            "iptables not found. Network filtering requires iptables; "
+            "install with your package manager (e.g. iptables, nftables)."
+        )
 
     # Check if IPv6 filtering is needed but ip6tables is unavailable.
     # Require ip6tables for ANY IP whitelist (even IPv4-only or empty, closing #120),
@@ -69,13 +71,10 @@ def validate_filtering_requirements(nf: "NetworkFilter") -> tuple[str, str | Non
         has_ipv6_filtering = has_ipv6_filtering or any(is_ipv6(cidr) for cidr in nf.ip_filter.cidrs)
 
     if has_ipv6_filtering and ip6tables_path is None:
-        print("=" * 60, file=sys.stderr)
-        print("Error: ip6tables not found", file=sys.stderr)
-        print("", file=sys.stderr)
-        print("IPv6 filtering rules cannot be applied.", file=sys.stderr)
-        print("Install ip6tables or disable IPv6 filtering.", file=sys.stderr)
-        print("=" * 60, file=sys.stderr)
-        sys.exit(1)
+        raise FilteringRequirementError(
+            "ip6tables not found. IPv6 filtering rules cannot be applied; "
+            "install ip6tables or disable IPv6 filtering."
+        )
 
     return iptables_path, ip6tables_path, is_multicall
 
@@ -249,51 +248,101 @@ def _validate_bwrap_isolation(bwrap_cmd: list[str]) -> None:
         )
 
 
-def _wrap_bwrap_fds(
+@dataclass(frozen=True)
+class WrappedBwrapFds:
+    """Result of attaching FD 8 (seccomp) and FD 9 (secrets) for POSIX ``/bin/sh`` wrappers (#273)."""
+
+    bwrap_cmd: list[str]
+    seccomp_setup: str
+    secrets_setup: str
+    use_memfd_handoff: bool
+    exec_cmd: list[str]
+
+
+def wrap_bwrap_fds_for_shell(
     bwrap_cmd: list[str],
     seccomp_filter_path: str | None,
     *,
     secrets_handoff_socket: Path | None = None,
-) -> tuple[list[str], str, str, bool]:
-    """Attach FD 8 (seccomp BPF) and FD 9 (one-shot secrets) to ``bwrap_cmd``.
+) -> WrappedBwrapFds:
+    """Attach FD 8 (seccomp BPF) and FD 9 (one-shot secrets) to ``bwrap_cmd`` (#273).
 
-    Uses single-digit FDs (0-9) for POSIX ``/bin/sh`` (``dash``) compatibility.
-    Returns ``(bwrap_cmd, seccomp_setup, secrets_setup, use_memfd_handoff)``.
+    Shared by both pasta filter wrappers (``create_wrapper_script``) and audit
+    wrappers (``_prepare_audit_child_cmd``). Uses single-digit FDs (0-9) for
+    POSIX ``/bin/sh`` (``dash``) compatibility.
     """
-    seccomp_setup = ""
-    if seccomp_filter_path:
-        seccomp_setup = f"exec 8<{shlex.quote(seccomp_filter_path)}"
-        bwrap_cmd = [bwrap_cmd[0], "--seccomp", "8"] + bwrap_cmd[1:]
-
     from bui.core.compartments.secrets import (
         SANDBOX_SECRETS_MEMFD_SENTINEL,
         SANDBOX_SECRETS_PATH,
     )
 
+    wrapped = list(bwrap_cmd)
+    seccomp_setup = ""
+    if seccomp_filter_path:
+        seccomp_setup = f"exec 8<{shlex.quote(seccomp_filter_path)}"
+        wrapped = [wrapped[0], "--seccomp", "8", *wrapped[1:]]
+
     secrets_setup = ""
     use_memfd_handoff = False
-    sep = bwrap_cmd.index("--") if "--" in bwrap_cmd else len(bwrap_cmd)
+    sep = wrapped.index("--") if "--" in wrapped else len(wrapped)
     for i in range(sep - 2):
-        if bwrap_cmd[i] == "--ro-bind" and bwrap_cmd[i + 2] == SANDBOX_SECRETS_PATH:
-            host_secrets_path = bwrap_cmd[i + 1]
+        if wrapped[i] == "--ro-bind" and wrapped[i + 2] == SANDBOX_SECRETS_PATH:
+            host_secrets_path = wrapped[i + 1]
             if host_secrets_path == SANDBOX_SECRETS_MEMFD_SENTINEL:
                 if secrets_handoff_socket is None:
                     raise ValueError("Missing secrets handoff socket for memfd secrets sentinel")
                 use_memfd_handoff = True
             else:
                 secrets_setup = f"exec 9<{shlex.quote(host_secrets_path)}\n"
-            bwrap_cmd = [
-                *bwrap_cmd[:i],
+            wrapped = [
+                *wrapped[:i],
                 "--perms",
                 "0600",
                 "--file",
                 "9",
                 SANDBOX_SECRETS_PATH,
-                *bwrap_cmd[i + 3 :],
+                *wrapped[i + 3 :],
             ]
             break
 
-    return bwrap_cmd, seccomp_setup, secrets_setup, use_memfd_handoff
+    if use_memfd_handoff and secrets_handoff_socket is not None:
+        from bui.core.net.secrets_handoff import SECRETS_HANDOFF_SCRIPT
+
+        exec_cmd = [
+            sys.executable,
+            "-I",
+            str(SECRETS_HANDOFF_SCRIPT),
+            "--recv-exec",
+            str(secrets_handoff_socket),
+            "9",
+            "--",
+            *wrapped,
+        ]
+    else:
+        exec_cmd = list(wrapped)
+
+    return WrappedBwrapFds(
+        bwrap_cmd=wrapped,
+        seccomp_setup=seccomp_setup,
+        secrets_setup=secrets_setup,
+        use_memfd_handoff=use_memfd_handoff,
+        exec_cmd=exec_cmd,
+    )
+
+
+def _wrap_bwrap_fds(
+    bwrap_cmd: list[str],
+    seccomp_filter_path: str | None,
+    *,
+    secrets_handoff_socket: Path | None = None,
+) -> tuple[list[str], str, str, bool]:
+    """Backwards-compatible tuple wrapper over :func:`wrap_bwrap_fds_for_shell`."""
+    res = wrap_bwrap_fds_for_shell(
+        bwrap_cmd,
+        seccomp_filter_path,
+        secrets_handoff_socket=secrets_handoff_socket,
+    )
+    return res.bwrap_cmd, res.seccomp_setup, res.secrets_setup, res.use_memfd_handoff
 
 
 def create_wrapper_script(
@@ -388,28 +437,14 @@ def create_wrapper_script(
     # The resolver file must exist before prepare_bwrap_command checks for it.
     bwrap_cmd = prepare_bwrap_command(bwrap_cmd, str(tmp_path))
     _validate_bwrap_isolation(bwrap_cmd)
-    bwrap_cmd, seccomp_setup, secrets_setup, use_memfd_handoff = _wrap_bwrap_fds(
+    wrapped_fds = wrap_bwrap_fds_for_shell(
         bwrap_cmd,
         seccomp_filter_path,
         secrets_handoff_socket=secrets_handoff_socket,
     )
-
-    if use_memfd_handoff and secrets_handoff_socket is not None:
-        from bui.core.net.secrets_handoff import SECRETS_HANDOFF_SCRIPT
-
-        exec_cmd = [
-            sys.executable,
-            "-I",
-            str(SECRETS_HANDOFF_SCRIPT),
-            "--recv-exec",
-            str(secrets_handoff_socket),
-            "9",
-            "--",
-            *bwrap_cmd,
-        ]
-        bwrap_cmd_str = " ".join(shlex.quote(arg) for arg in exec_cmd)
-    else:
-        bwrap_cmd_str = " ".join(shlex.quote(arg) for arg in bwrap_cmd)
+    seccomp_setup = wrapped_fds.seccomp_setup
+    secrets_setup = wrapped_fds.secrets_setup
+    bwrap_cmd_str = " ".join(shlex.quote(arg) for arg in wrapped_fds.exec_cmd)
     wrapper_script = f'''#!/bin/sh
 set -e
 _bui_stage="iptables"

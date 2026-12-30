@@ -28,8 +28,9 @@ import tempfile
 import threading
 import time
 from collections import deque
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 SO_MARK = 36  # Linux SOL_SOCKET SO_MARK (requires CAP_NET_ADMIN in netns)
 PORT_FORWARD_MARK = 0x54  # Kernel-enforced mark for trusted host port-forwarder dials
@@ -125,7 +126,9 @@ def _normalize_domain_pattern(raw: str) -> str:
     return f"*.{body}" if wildcard else body
 
 
-def _validate_host(host: str) -> str:
+def _validate_host(host: Any) -> str:
+    if not isinstance(host, str):
+        raise ValueError(f"Invalid hostname (expected string): {host!r}")
     raw = host.strip()
     if not raw or any(c.isspace() for c in raw) or "/" in raw:
         raise ValueError(f"Invalid hostname: {host!r}")
@@ -140,15 +143,26 @@ def _validate_host(host: str) -> str:
     return cleaned
 
 
-def _host_matches_pattern(hostname: str, pattern: str) -> bool:
-    norm_host = _normalize_domain_pattern(hostname)
-    norm_pat = _normalize_domain_pattern(pattern)
-    if not norm_host or not norm_pat:
-        return False
-    if norm_pat.startswith("*."):
-        suffix = norm_pat[1:]
-        return norm_host.endswith(suffix) and norm_host != suffix[1:]
-    return norm_host == norm_pat or norm_host.endswith("." + norm_pat)
+def _validate_string_list(
+    raw: Any,
+    field_name: str,
+    validator: Callable[[str], str],
+) -> tuple[str, ...]:
+    """Validate a JSON list of strings strictly before mutating or writing policy (#266)."""
+    if not isinstance(raw, list):
+        raise ValueError(f"{field_name} must be a list")
+    validated: list[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            raise ValueError(f"{field_name} entries must be strings (got {type(item).__name__}: {item!r})")
+        validated.append(validator(item))
+    return tuple(validated)
+
+
+def _validate_mode_str(raw: Any, field_name: str, allowed: tuple[str, ...]) -> str:
+    if not isinstance(raw, str) or raw not in allowed:
+        raise ValueError(f"Invalid {field_name}: {raw!r}")
+    return raw
 
 
 def _pattern_covered_by(candidate: str, blocker: str) -> bool:
@@ -198,8 +212,21 @@ def _is_local_netns_address(addr: str) -> bool:
         probe.close()
 
 
-class LiveNetController:
-    """Handles JSON-line control commands for a single pasta network namespace."""
+@dataclass(frozen=True)
+class _PolicySnapshot:
+    """Immutable snapshot of firewall and DNS policy for atomic rollback (#269)."""
+
+    ip_mode: str
+    ip_cidrs: tuple[str, ...]
+    dns_mode: str
+    dns_hosts: tuple[str, ...]
+    dns_deny_hosts: tuple[str, ...]
+
+
+class _FirewallExecutor:
+    """Compiles dual-stack rulesets, executes iptables/ip6tables, and tracks killswitch guards (#269)."""
+
+    MAX_LIVE_HISTORY = 256
 
     def __init__(
         self,
@@ -207,100 +234,61 @@ class LiveNetController:
         iptables_path: str | None = None,
         ip6tables_path: str | None = None,
         is_multicall: bool = False,
-        dns_rules_file: Path | None = None,
-        dns_pid_file: Path | None = None,
-        dns_log_file: Path | None = None,
-        dns_aliases: list[str] | None = None,
-        initial_state: dict[str, Any] | None = None,
         dry_run: bool = False,
-        dns_ack_timeout: float = 2.0,
+        init_cut: bool = False,
     ) -> None:
         self.iptables_path = iptables_path
         self.ip6tables_path = ip6tables_path
         self.is_multicall = is_multicall
-        self.dns_rules_file = dns_rules_file
-        self.dns_pid_file = dns_pid_file
-        self.dns_log_file = dns_log_file
-        self.dns_aliases = dns_aliases or []
         self.dry_run = dry_run
-        self.dns_ack_timeout = float(dns_ack_timeout)
         self.applied_commands: list[list[str]] = []
         self.applied_restore_rules: list[tuple[list[str], str]] = []
-        self._log_count_cache: tuple[int, int, int] | None = None  # (mtime_ns, size, count)
-        self._dns_generation: int = 0
+        self.user_cut: bool = init_cut
+        self.cut_fallback: bool = init_cut
+        self.cut_by_family: dict[bool, bool] = {f: init_cut for f in self.active_families()}
+        self.unknown_cut_families: set[bool] = set()
 
-        state = initial_state or {}
-        init_cut = bool(state.get("cut", False))
-        self._user_cut: bool = init_cut
-        self._cut_fallback: bool = init_cut
-        self._cut_by_family: dict[bool, bool] = {f: init_cut for f in self._active_families()}
-        self._unknown_cut_families: set[bool] = set()
-        self._policy_unresolved: bool = False
-        self._policy_unresolved_reason: str | None = None
-        self._unresolved_guard_active: bool = False
-        self.ip_mode: str = str(state.get("ip_mode", "off"))
-        self.ip_cidrs: list[str] = [str(c) for c in state.get("ip_cidrs", [])]
-        self.dynamic_host_lan_cidrs: list[str] = [
-            str(c) for c in state.get("dynamic_host_lan_cidrs", [])
-        ]
-        self.dns_mode: str = str(state.get("dns_mode", "off"))
-        self.dns_hosts: list[str] = [
-            h for h in (_normalize_domain_pattern(str(x)) for x in state.get("dns_hosts", [])) if h
-        ]
-        self.dns_deny_hosts: list[str] = [
-            h for h in (_normalize_domain_pattern(str(x)) for x in state.get("dns_deny_hosts", [])) if h
-        ]
-        self.host_ports: list[int] = [int(p) for p in state.get("host_ports", []) if 1 <= int(p) <= 65535]
-        self.static_expose_ports: list[int | str] = list(state.get("expose_ports", []))
-        raw_lo = state.get("allow_loopback")
-        self.allow_loopback: bool | None = raw_lo if isinstance(raw_lo, bool) else None
+    def active_families(self) -> list[bool]:
+        fams: list[bool] = []
+        if self.iptables_path:
+            fams.append(False)
+        if self.ip6tables_path:
+            fams.append(True)
+        return fams
 
-    def _ipt_cmd(self, ipv6: bool, args: list[str]) -> list[str] | None:
-        if ipv6:
-            if not self.ip6tables_path:
-                return None
-            base = [self.ip6tables_path, "ip6tables"] if self.is_multicall else [self.ip6tables_path]
-        else:
-            if not self.iptables_path:
-                return None
-            base = [self.iptables_path, "iptables"] if self.is_multicall else [self.iptables_path]
+    def ipt_cmd(self, ipv6: bool, args: list[str]) -> list[str] | None:
+        path = self.ip6tables_path if ipv6 else self.iptables_path
+        if not path:
+            return None
+        tool = "ip6tables" if ipv6 else "iptables"
+        base = [path, tool] if self.is_multicall else [path]
         return [*base, *args]
 
-    def _ipt_restore_cmd(self, ipv6: bool) -> list[str] | None:
-        if ipv6:
-            if not self.ip6tables_path:
-                return None
-            if self.is_multicall:
-                return [self.ip6tables_path, "ip6tables-restore"]
-            sibling = Path(self.ip6tables_path).with_name("ip6tables-restore")
-            if sibling.exists():
-                return [str(sibling)]
-            found = shutil.which("ip6tables-restore")
-            return [found] if found else None
-        if not self.iptables_path:
+    def ipt_restore_cmd(self, ipv6: bool) -> list[str] | None:
+        path = self.ip6tables_path if ipv6 else self.iptables_path
+        if not path:
             return None
+        restore_name = "ip6tables-restore" if ipv6 else "iptables-restore"
         if self.is_multicall:
-            return [self.iptables_path, "iptables-restore"]
-        sibling = Path(self.iptables_path).with_name("iptables-restore")
+            return [path, restore_name]
+        sibling = Path(path).with_name(restore_name)
         if sibling.exists():
             return [str(sibling)]
-        found = shutil.which("iptables-restore")
+        found = shutil.which(restore_name)
         return [found] if found else None
-
-    _MAX_LIVE_HISTORY = 256
 
     def _record_applied_command(self, cmd: list[str]) -> None:
         self.applied_commands.append(cmd)
-        if not self.dry_run and len(self.applied_commands) > self._MAX_LIVE_HISTORY:
-            del self.applied_commands[: len(self.applied_commands) - self._MAX_LIVE_HISTORY]
+        if not self.dry_run and len(self.applied_commands) > self.MAX_LIVE_HISTORY:
+            del self.applied_commands[: len(self.applied_commands) - self.MAX_LIVE_HISTORY]
 
     def _record_applied_restore(self, cmd: list[str], ruleset: str) -> None:
         self.applied_restore_rules.append((cmd, ruleset))
-        if not self.dry_run and len(self.applied_restore_rules) > self._MAX_LIVE_HISTORY:
-            del self.applied_restore_rules[: len(self.applied_restore_rules) - self._MAX_LIVE_HISTORY]
+        if not self.dry_run and len(self.applied_restore_rules) > self.MAX_LIVE_HISTORY:
+            del self.applied_restore_rules[: len(self.applied_restore_rules) - self.MAX_LIVE_HISTORY]
 
-    def _run_ipt(self, ipv6: bool, args: list[str], *, check: bool = True) -> None:
-        cmd = self._ipt_cmd(ipv6, args)
+    def run_ipt(self, ipv6: bool, args: list[str], *, check: bool = True) -> None:
+        cmd = self.ipt_cmd(ipv6, args)
         if cmd is None:
             return
         self._record_applied_command(cmd)
@@ -308,8 +296,7 @@ class LiveNetController:
             return
         subprocess.run(cmd, check=check, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 
-    def _run_ipt_restore(self, ipv6: bool, ruleset: str) -> bool:
-        cmd = self._ipt_restore_cmd(ipv6)
+    def run_ipt_restore_cmd(self, cmd: list[str] | None, ruleset: str) -> bool:
         if cmd is None:
             return False
         self._record_applied_restore(cmd, ruleset)
@@ -325,21 +312,281 @@ class LiveNetController:
         )
         return True
 
-    def _effective_ip_cidrs(self) -> list[str]:
-        """Return ``self.ip_cidrs`` plus preserved ``dynamic_host_lan_cidrs`` on private blacklists (#195)."""
-        cidrs = list(self.ip_cidrs)
-        if self.ip_mode == "blacklist" and self.dynamic_host_lan_cidrs and any(
-            str(c).strip().lower() in _PRIVATE_LAN_MARKER_CIDRS for c in cidrs
-        ):
-            existing_set = {str(c).strip() for c in cidrs}
-            for dyn in self.dynamic_host_lan_cidrs:
-                dyn_s = str(dyn).strip()
-                if dyn_s and dyn_s not in existing_set:
-                    cidrs.append(dyn_s)
-                    existing_set.add(dyn_s)
-        return cidrs
+    def run_ipt_restore(self, ipv6: bool, ruleset: str) -> bool:
+        return self.run_ipt_restore_cmd(self.ipt_restore_cmd(ipv6), ruleset)
 
-    def _signal_dns_proxy(self, sig: int, *, best_effort: bool = False) -> None:
+    @property
+    def cut(self) -> bool:
+        families = self.active_families()
+        if not families:
+            return self.cut_fallback
+        return all(
+            self.cut_by_family.get(f, False) and f not in self.unknown_cut_families
+            for f in families
+        )
+
+    @cut.setter
+    def cut(self, value: bool) -> None:
+        val = bool(value)
+        self.user_cut = val
+        self.cut_fallback = val
+        self.unknown_cut_families.clear()
+        for f in self.active_families():
+            self.cut_by_family[f] = val
+
+    def is_any_family_cut(self) -> bool:
+        families = self.active_families()
+        if not families:
+            return self.cut_fallback
+        return (
+            any(self.cut_by_family.get(f, False) for f in families)
+            or bool(self.unknown_cut_families)
+        )
+
+    @property
+    def partial_cut(self) -> bool:
+        return self.is_any_family_cut() and not self.cut
+
+    def cut_families_dict(self) -> dict[str, str]:
+        result: dict[str, str] = {}
+        for ipv6 in self.active_families():
+            key = "ipv6" if ipv6 else "ipv4"
+            if ipv6 in self.unknown_cut_families:
+                result[key] = "unknown"
+            elif self.cut_by_family.get(ipv6, False):
+                result[key] = "cut"
+            else:
+                result[key] = "open"
+        return result
+
+    def has_killswitch_drop_rule(self, ipv6: bool) -> bool:
+        """Check whether ``BUI_KILLSWITCH`` currently holds ``-j DROP`` for ``ipv6`` (#196)."""
+        if self.dry_run:
+            return self.cut_by_family.get(ipv6, False) and ipv6 not in self.unknown_cut_families
+        cmd = self.ipt_cmd(ipv6, ["-C", KILLSWITCH_CHAIN, "-j", "DROP"])
+        if cmd is None:
+            return False
+        res = subprocess.run(cmd, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        rc = getattr(res, "returncode", 0)
+        if rc == 0:
+            return True
+        if rc == 1:
+            return False
+        raise subprocess.CalledProcessError(rc, cmd, stderr=getattr(res, "stderr", b""))
+
+    def ensure_family_killswitch_guard(self, ipv6: bool) -> bool:
+        """Ensure ``BUI_KILLSWITCH DROP`` exists for ``ipv6`` without flushing first (#196)."""
+        try:
+            if not self.has_killswitch_drop_rule(ipv6):
+                self.run_ipt(ipv6, ["-A", KILLSWITCH_CHAIN, "-j", "DROP"])
+            self.cut_by_family[ipv6] = True
+            self.unknown_cut_families.discard(ipv6)
+            return True
+        except Exception:
+            self.cut_by_family[ipv6] = False
+            self.unknown_cut_families.add(ipv6)
+            return False
+
+    def engage_killswitch_guard(self, families: list[bool]) -> bool:
+        """Engage ``BUI_KILLSWITCH DROP`` per family with zero gap (#196)."""
+        all_ok = True
+        for ipv6 in families:
+            if not self.ensure_family_killswitch_guard(ipv6):
+                all_ok = False
+        return all_ok
+
+    def release_killswitch_guard(self, families: list[bool]) -> bool:
+        """Flush ``BUI_KILLSWITCH`` per family, recording confirmed/unknown state (#196)."""
+        all_ok = True
+        for ipv6 in families:
+            try:
+                self.run_ipt(ipv6, ["-F", KILLSWITCH_CHAIN], check=True)
+                self.cut_by_family[ipv6] = False
+                self.unknown_cut_families.discard(ipv6)
+            except Exception:
+                all_ok = False
+        return all_ok
+
+    def build_family_rules(
+        self,
+        ipv6: bool,
+        *,
+        ip_mode: str,
+        effective_ip_cidrs: list[str],
+        dns_mode: str,
+        dns_proxy_active: bool,
+        dns_aliases: list[str],
+        host_ports: list[int],
+        allow_loopback: bool | None,
+        cut_family: bool | None = None,
+    ) -> list[list[str]]:
+        """Build ordered filter-table rule argument lists matching ``iptables.py``."""
+        rules: list[list[str]] = []
+        rules.append(["-A", "INPUT", "-j", KILLSWITCH_CHAIN])
+        rules.append(["-A", "INPUT", "-i", "lo", "-j", "ACCEPT"])
+        if cut_family is None:
+            families = self.active_families()
+            family_is_cut = (
+                (self.cut_by_family.get(ipv6, False) or ipv6 in self.unknown_cut_families)
+                if families
+                else self.cut_fallback
+            )
+        else:
+            family_is_cut = bool(cut_family)
+        if family_is_cut:
+            rules.append(["-A", KILLSWITCH_CHAIN, "-j", "DROP"])
+        rules.append(["-A", "OUTPUT", "-j", KILLSWITCH_CHAIN])
+        if ipv6:
+            rules.append(["-A", "OUTPUT", "-p", "icmpv6", "--icmpv6-type", "neighbor-solicitation", "-j", "ACCEPT"])
+            rules.append(["-A", "OUTPUT", "-p", "icmpv6", "--icmpv6-type", "neighbor-advertisement", "-j", "ACCEPT"])
+
+        allow_upstream_dns = not (ip_mode == "whitelist" and dns_mode == "off")
+        mark_args = ["-m", "mark", "--mark", "0x53"] if dns_proxy_active else []
+        for addr in dns_aliases:
+            if _is_ipv6(addr) != ipv6:
+                continue
+            if allow_upstream_dns:
+                for proto in ("udp", "tcp"):
+                    rules.append(
+                        ["-A", "OUTPUT", "-d", addr, "-p", proto, "--dport", "53", *mark_args, "-j", "ACCEPT"]
+                    )
+            rules.append(["-A", "OUTPUT", "-d", addr, "-j", "DROP"])
+
+        rules.append(["-A", "OUTPUT", "-m", "mark", "--mark", "0x54", "-j", "ACCEPT"])
+
+        if dns_proxy_active:
+            for proto in ("udp", "tcp"):
+                rules.append(["-A", "OUTPUT", "-o", "lo", "-p", proto, "--dport", "53", "-j", "ACCEPT"])
+            for proto in ("udp", "tcp"):
+                rules.append([
+                    "-A", "OUTPUT", "-o", "lo", "-p", proto, "--sport", "53",
+                    "-m", "conntrack", "--ctstate", "ESTABLISHED", "-j", "ACCEPT",
+                ])
+            if allow_upstream_dns:
+                for proto in ("udp", "tcp"):
+                    rules.append(["-A", "OUTPUT", "-p", proto, "--dport", "53", "-m", "mark", "--mark", "0x53", "-j", "ACCEPT"])
+
+        # Block direct external DNS (:53 without SO_MARK 0x53) and DoT/DoQ (:853)
+        # whenever a local DNS proxy, pasta DNS alias, or hostname filter is active.
+        if dns_proxy_active or bool(dns_aliases) or dns_mode != "off":
+            for proto in ("udp", "tcp"):
+                rules.append(["-A", "OUTPUT", "-p", proto, "--dport", "53", "-m", "mark", "!", "--mark", "0x53", "-j", "DROP"])
+            for proto in ("tcp", "udp"):
+                rules.append(["-A", "OUTPUT", "-p", proto, "--dport", "853", "-j", "DROP"])
+
+        for hport in host_ports:
+            rules.append(["-A", "OUTPUT", "-o", "lo", "-p", "tcp", "--dport", str(hport), "-j", "ACCEPT"])
+
+        family_cidrs = [c for c in effective_ip_cidrs if _is_ipv6(c) == ipv6]
+        blocks_loopback = ip_mode == "blacklist" and any(
+            _overlaps_loopback(c, ipv6) for c in family_cidrs
+        )
+
+        loopback_blocks: list[str] = []
+        if ip_mode == "blacklist":
+            for cidr in family_cidrs:
+                if _overlaps_loopback(cidr, ipv6):
+                    loopback_blocks.append(cidr)
+                else:
+                    rules.append(["-A", "OUTPUT", "-d", cidr, "-j", "DROP"])
+
+        lo_dst = "::1/128" if ipv6 else "127.0.0.0/8"
+        lo_net = _LOOPBACK_V6 if ipv6 else _LOOPBACK_V4
+        rules.append(["-A", "OUTPUT", "-d", lo_dst, "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"])
+
+        if allow_loopback is True:
+            rules.append(["-A", "OUTPUT", "-o", "lo", "-j", "ACCEPT"])
+        elif allow_loopback is False:
+            has_pure_lo = False
+            for c in loopback_blocks:
+                try:
+                    if ipaddress.ip_network(c, strict=False).subnet_of(lo_net):
+                        has_pure_lo = True
+                        break
+                except ValueError:
+                    pass
+            if not has_pure_lo:
+                rules.append(["-A", "OUTPUT", "-d", lo_dst, "-j", "DROP"])
+
+        for cidr in loopback_blocks:
+            rules.append(["-A", "OUTPUT", "-d", cidr, "-j", "DROP"])
+
+        if allow_loopback is None and not blocks_loopback:
+            rules.append(["-A", "OUTPUT", "-o", "lo", "-j", "ACCEPT"])
+
+        if ip_mode == "whitelist":
+            for cidr in family_cidrs:
+                rules.append(["-A", "OUTPUT", "-d", cidr, "-j", "ACCEPT"])
+
+        if dns_mode == "whitelist" and dns_proxy_active:
+            rules.append(["-A", "OUTPUT", "-j", DNS_ALLOW_CHAIN])
+
+        if ip_mode == "whitelist" or dns_mode == "whitelist":
+            rules.append(["-A", "OUTPUT", "-j", "DROP"])
+
+        return rules
+
+    def build_restore_ruleset(self, family_rules: list[list[str]]) -> str:
+        """Render an atomic ``iptables-restore`` / ``ip6tables-restore`` payload."""
+        lines = [
+            "*filter",
+            ":INPUT ACCEPT [0:0]",
+            ":FORWARD ACCEPT [0:0]",
+            ":OUTPUT ACCEPT [0:0]",
+            f":{KILLSWITCH_CHAIN} - [0:0]",
+            f":{DNS_ALLOW_CHAIN} - [0:0]",
+        ]
+        for rule_args in family_rules:
+            lines.append(" ".join(rule_args))
+        lines.append("COMMIT")
+        return "\n".join(lines) + "\n"
+
+    def apply_family_rules(
+        self,
+        ipv6: bool,
+        family_rules: list[list[str]],
+        *,
+        restore_fn: Callable[[bool, str], bool],
+        run_ipt_fn: Callable[..., None] | None = None,
+    ) -> None:
+        ruleset = self.build_restore_ruleset(family_rules)
+        if restore_fn(ipv6, ruleset):
+            return
+
+        run_ipt = self.run_ipt if run_ipt_fn is None else run_ipt_fn
+        # Fail-closed fallback when iptables-restore is unavailable:
+        # set OUTPUT policy to DROP and flush OUTPUT BEFORE flushing
+        # BUI_KILLSWITCH so no prior ACCEPT rules stay reachable mid-reload (#196).
+        run_ipt(ipv6, ["-P", "OUTPUT", "DROP"])
+        run_ipt(ipv6, ["-N", KILLSWITCH_CHAIN], check=False)
+        run_ipt(ipv6, ["-N", DNS_ALLOW_CHAIN], check=False)
+        run_ipt(ipv6, ["-F", "INPUT"])
+        run_ipt(ipv6, ["-F", "OUTPUT"])
+        run_ipt(ipv6, ["-F", KILLSWITCH_CHAIN])
+        run_ipt(ipv6, ["-F", DNS_ALLOW_CHAIN])
+        for rule_args in family_rules:
+            run_ipt(ipv6, rule_args)
+        run_ipt(ipv6, ["-P", "OUTPUT", "ACCEPT"])
+
+
+class _DnsRulesPublisher:
+    """Publishes atomic DNS rules files, signals the DNS proxy, and verifies reload acks (#269)."""
+
+    def __init__(
+        self,
+        *,
+        dns_rules_file: Path | None = None,
+        dns_pid_file: Path | None = None,
+        dry_run: bool = False,
+        dns_ack_timeout: float = 2.0,
+    ) -> None:
+        self.dns_rules_file = dns_rules_file
+        self.dns_pid_file = dns_pid_file
+        self.dry_run = dry_run
+        self.dns_ack_timeout = float(dns_ack_timeout)
+        self.generation: int = 0
+
+    def signal_proxy(self, sig: int, *, best_effort: bool = False) -> None:
         """Signal the DNS proxy after verifying its ``<pid>:<starttime>`` identity (#191)."""
         if self.dns_pid_file is None or not self.dns_pid_file.exists():
             if self.dry_run or best_effort:
@@ -404,10 +651,10 @@ class LiveNetController:
                 return
             raise RuntimeError(f"Failed to signal DNS proxy (pid={pid}): {e}") from e
 
-    def _signal_dns_proxy_reload(self, expected_generation: int | None = None) -> None:
+    def signal_reload(self, expected_generation: int | None = None) -> None:
         if self.dns_rules_file is None:
             return
-        self._signal_dns_proxy(signal.SIGHUP)
+        self.signal_proxy(signal.SIGHUP)
 
         if self.dry_run or expected_generation is None:
             return
@@ -430,31 +677,40 @@ class LiveNetController:
             f"(last acknowledged: {last_seen or 'none'})"
         )
 
-    def _write_dns_rules_file(self) -> int | None:
+    def write_rules_file(
+        self,
+        *,
+        dns_mode: str,
+        ip_mode: str,
+        dns_hosts: list[str],
+        dns_deny_hosts: list[str],
+        effective_cidrs: list[str],
+        ip_cidrs: list[str],
+        dynamic_host_lan_cidrs: list[str],
+    ) -> int | None:
         if self.dns_rules_file is None:
             return None
-        self._dns_generation += 1
-        gen = self._dns_generation
+        self.generation += 1
+        gen = self.generation
         self.dns_rules_file.parent.mkdir(parents=True, exist_ok=True)
-        effective_cidrs = self._effective_ip_cidrs()
-        blocked_cidrs = list(effective_cidrs) if self.ip_mode == "blacklist" else []
-        if self.dns_mode == "whitelist" and self.dynamic_host_lan_cidrs:
+        blocked_cidrs = list(effective_cidrs) if ip_mode == "blacklist" else []
+        if dns_mode == "whitelist" and dynamic_host_lan_cidrs:
             existing_blocked = set(blocked_cidrs)
-            for dyn in self.dynamic_host_lan_cidrs:
+            for dyn in dynamic_host_lan_cidrs:
                 dyn_s = str(dyn).strip()
                 if dyn_s and dyn_s not in existing_blocked:
                     blocked_cidrs.append(dyn_s)
                     existing_blocked.add(dyn_s)
-        allowed_cidrs = list(self.ip_cidrs) if self.ip_mode == "whitelist" else []
+        allowed_cidrs = list(ip_cidrs) if ip_mode == "whitelist" else []
         fd, tmp = tempfile.mkstemp(dir=str(self.dns_rules_file.parent), prefix=".dns-rules-")
         try:
             os.fchmod(fd, 0o600)
             payload = json.dumps({
                 "generation": gen,
-                "mode": self.dns_mode,
-                "ip_mode": self.ip_mode,
-                "hosts": self.dns_hosts,
-                "deny_hosts": self.dns_deny_hosts,
+                "mode": dns_mode,
+                "ip_mode": ip_mode,
+                "hosts": dns_hosts,
+                "deny_hosts": dns_deny_hosts,
                 "blocked_cidrs": blocked_cidrs,
                 "allowed_cidrs": allowed_cidrs,
             }).encode()
@@ -470,410 +726,15 @@ class LiveNetController:
             raise
         return gen
 
-    def _write_dns_rules_and_reload(self) -> None:
-        gen = self._write_dns_rules_file()
-        self._signal_dns_proxy_reload(expected_generation=gen)
 
-    @property
-    def cut(self) -> bool:
-        families = self._active_families()
-        if not families:
-            return self._cut_fallback
-        return all(
-            self._cut_by_family.get(f, False) and f not in self._unknown_cut_families
-            for f in families
-        )
+class _DnsLogReader:
+    """Reads and caches bounded line counts for the DNS proxy JSONL log (#269)."""
 
-    @cut.setter
-    def cut(self, value: bool) -> None:
-        val = bool(value)
-        self._user_cut = val
-        self._cut_fallback = val
-        self._unknown_cut_families.clear()
-        for f in self._active_families():
-            self._cut_by_family[f] = val
+    def __init__(self, dns_log_file: Path | None = None) -> None:
+        self.dns_log_file = dns_log_file
+        self._log_count_cache: tuple[int, int, int] | None = None  # (mtime_ns, size, count)
 
-    def is_any_family_cut(self) -> bool:
-        families = self._active_families()
-        if not families:
-            return self._cut_fallback
-        return (
-            any(self._cut_by_family.get(f, False) for f in families)
-            or bool(self._unknown_cut_families)
-        )
-
-    @property
-    def partial_cut(self) -> bool:
-        return self.is_any_family_cut() and not self.cut
-
-    def cut_families_dict(self) -> dict[str, str]:
-        result: dict[str, str] = {}
-        for ipv6 in self._active_families():
-            key = "ipv6" if ipv6 else "ipv4"
-            if ipv6 in self._unknown_cut_families:
-                result[key] = "unknown"
-            elif self._cut_by_family.get(ipv6, False):
-                result[key] = "cut"
-            else:
-                result[key] = "open"
-        return result
-
-    def _rollback_dns_rules_verified(self) -> bool:
-        """Restore DNS rules file and require proxy ack (if non-dry-run) (#193, #196)."""
-        if self.dns_rules_file is None:
-            return True
-        try:
-            gen = self._write_dns_rules_file()
-        except Exception:
-            return False
-        if self.dry_run or gen is None:
-            return True
-        try:
-            self._signal_dns_proxy_reload(expected_generation=gen)
-            return True
-        except Exception:
-            return False
-
-    def _rollback_dns_rules_best_effort(self) -> None:
-        self._rollback_dns_rules_verified()
-
-    def _build_family_rules(self, ipv6: bool, *, cut_family: bool | None = None) -> list[list[str]]:
-        """Build ordered filter-table rule argument lists matching ``iptables.py``."""
-        rules: list[list[str]] = []
-        rules.append(["-A", "INPUT", "-j", KILLSWITCH_CHAIN])
-        rules.append(["-A", "INPUT", "-i", "lo", "-j", "ACCEPT"])
-        if cut_family is None:
-            families = self._active_families()
-            family_is_cut = (
-                (self._cut_by_family.get(ipv6, False) or ipv6 in self._unknown_cut_families)
-                if families
-                else self._cut_fallback
-            )
-        else:
-            family_is_cut = bool(cut_family)
-        if family_is_cut:
-            rules.append(["-A", KILLSWITCH_CHAIN, "-j", "DROP"])
-        rules.append(["-A", "OUTPUT", "-j", KILLSWITCH_CHAIN])
-        if ipv6:
-            rules.append(["-A", "OUTPUT", "-p", "icmpv6", "--icmpv6-type", "neighbor-solicitation", "-j", "ACCEPT"])
-            rules.append(["-A", "OUTPUT", "-p", "icmpv6", "--icmpv6-type", "neighbor-advertisement", "-j", "ACCEPT"])
-
-        dns_proxy_active = self.dns_rules_file is not None
-        allow_upstream_dns = not (self.ip_mode == "whitelist" and self.dns_mode == "off")
-        mark_args = ["-m", "mark", "--mark", "0x53"] if dns_proxy_active else []
-        for addr in self.dns_aliases:
-            if _is_ipv6(addr) != ipv6:
-                continue
-            if allow_upstream_dns:
-                for proto in ("udp", "tcp"):
-                    rules.append(
-                        ["-A", "OUTPUT", "-d", addr, "-p", proto, "--dport", "53", *mark_args, "-j", "ACCEPT"]
-                    )
-            rules.append(["-A", "OUTPUT", "-d", addr, "-j", "DROP"])
-
-        rules.append(["-A", "OUTPUT", "-m", "mark", "--mark", "0x54", "-j", "ACCEPT"])
-
-        if dns_proxy_active:
-            for proto in ("udp", "tcp"):
-                rules.append(["-A", "OUTPUT", "-o", "lo", "-p", proto, "--dport", "53", "-j", "ACCEPT"])
-                rules.append([
-                    "-A", "OUTPUT", "-o", "lo", "-p", proto, "--sport", "53",
-                    "-m", "conntrack", "--ctstate", "ESTABLISHED", "-j", "ACCEPT",
-                ])
-            if allow_upstream_dns:
-                for proto in ("udp", "tcp"):
-                    rules.append(["-A", "OUTPUT", "-p", proto, "--dport", "53", "-m", "mark", "--mark", "0x53", "-j", "ACCEPT"])
-
-        # Block direct external DNS (:53 without SO_MARK 0x53) and DoT/DoQ (:853)
-        # whenever a local DNS proxy, pasta DNS alias, or hostname filter is active.
-        if dns_proxy_active or bool(self.dns_aliases) or self.dns_mode != "off":
-            for proto in ("udp", "tcp"):
-                rules.append(["-A", "OUTPUT", "-p", proto, "--dport", "53", "-m", "mark", "!", "--mark", "0x53", "-j", "DROP"])
-            for proto in ("tcp", "udp"):
-                rules.append(["-A", "OUTPUT", "-p", proto, "--dport", "853", "-j", "DROP"])
-
-        for hport in self.host_ports:
-            rules.append(["-A", "OUTPUT", "-o", "lo", "-p", "tcp", "--dport", str(hport), "-j", "ACCEPT"])
-
-        family_cidrs = [c for c in self._effective_ip_cidrs() if _is_ipv6(c) == ipv6]
-        blocks_loopback = self.ip_mode == "blacklist" and any(
-            _overlaps_loopback(c, ipv6) for c in family_cidrs
-        )
-
-        loopback_blocks: list[str] = []
-        if self.ip_mode == "blacklist":
-            for cidr in family_cidrs:
-                if _overlaps_loopback(cidr, ipv6):
-                    loopback_blocks.append(cidr)
-                else:
-                    rules.append(["-A", "OUTPUT", "-d", cidr, "-j", "DROP"])
-
-        lo_dst = "::1/128" if ipv6 else "127.0.0.0/8"
-        lo_net = _LOOPBACK_V6 if ipv6 else _LOOPBACK_V4
-        rules.append(["-A", "OUTPUT", "-d", lo_dst, "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"])
-
-        if self.allow_loopback is True:
-            rules.append(["-A", "OUTPUT", "-o", "lo", "-j", "ACCEPT"])
-        elif self.allow_loopback is False:
-            has_pure_lo = False
-            for c in loopback_blocks:
-                try:
-                    if ipaddress.ip_network(c, strict=False).subnet_of(lo_net):
-                        has_pure_lo = True
-                        break
-                except ValueError:
-                    pass
-            if not has_pure_lo:
-                rules.append(["-A", "OUTPUT", "-d", lo_dst, "-j", "DROP"])
-
-        for cidr in loopback_blocks:
-            rules.append(["-A", "OUTPUT", "-d", cidr, "-j", "DROP"])
-
-        if self.allow_loopback is None and not blocks_loopback:
-            rules.append(["-A", "OUTPUT", "-o", "lo", "-j", "ACCEPT"])
-
-        if self.ip_mode == "whitelist":
-            for cidr in family_cidrs:
-                rules.append(["-A", "OUTPUT", "-d", cidr, "-j", "ACCEPT"])
-
-        if self.dns_mode == "whitelist" and dns_proxy_active:
-            rules.append(["-A", "OUTPUT", "-j", DNS_ALLOW_CHAIN])
-
-        if self.ip_mode == "whitelist" or self.dns_mode == "whitelist":
-            rules.append(["-A", "OUTPUT", "-j", "DROP"])
-
-        return rules
-
-    def _build_restore_ruleset(self, ipv6: bool, *, cut_family: bool | None = None) -> str:
-        """Render an atomic ``iptables-restore`` / ``ip6tables-restore`` payload."""
-        lines = [
-            "*filter",
-            ":INPUT ACCEPT [0:0]",
-            ":FORWARD ACCEPT [0:0]",
-            ":OUTPUT ACCEPT [0:0]",
-            f":{KILLSWITCH_CHAIN} - [0:0]",
-            f":{DNS_ALLOW_CHAIN} - [0:0]",
-        ]
-        for rule_args in self._build_family_rules(ipv6, cut_family=cut_family):
-            lines.append(" ".join(rule_args))
-        lines.append("COMMIT")
-        return "\n".join(lines) + "\n"
-
-    def _active_families(self) -> list[bool]:
-        fams: list[bool] = []
-        if self.iptables_path:
-            fams.append(False)
-        if self.ip6tables_path:
-            fams.append(True)
-        return fams
-
-    def _has_killswitch_drop_rule(self, ipv6: bool) -> bool:
-        """Check whether ``BUI_KILLSWITCH`` currently holds ``-j DROP`` for ``ipv6`` (#196)."""
-        if self.dry_run:
-            return self._cut_by_family.get(ipv6, False) and ipv6 not in self._unknown_cut_families
-        cmd = self._ipt_cmd(ipv6, ["-C", KILLSWITCH_CHAIN, "-j", "DROP"])
-        if cmd is None:
-            return False
-        res = subprocess.run(cmd, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-        rc = getattr(res, "returncode", 0)
-        if rc == 0:
-            return True
-        if rc == 1:
-            return False
-        raise subprocess.CalledProcessError(rc, cmd, stderr=getattr(res, "stderr", b""))
-
-    def _ensure_family_killswitch_guard(self, ipv6: bool) -> bool:
-        """Ensure ``BUI_KILLSWITCH DROP`` exists for ``ipv6`` without flushing first (#196)."""
-        try:
-            if not self._has_killswitch_drop_rule(ipv6):
-                self._run_ipt(ipv6, ["-A", KILLSWITCH_CHAIN, "-j", "DROP"])
-            self._cut_by_family[ipv6] = True
-            self._unknown_cut_families.discard(ipv6)
-            return True
-        except Exception:
-            self._cut_by_family[ipv6] = False
-            self._unknown_cut_families.add(ipv6)
-            return False
-
-    def _engage_killswitch_guard(self, families: list[bool]) -> bool:
-        """Engage ``BUI_KILLSWITCH DROP`` per family with zero gap, tracking confirmed/unknown state (#196)."""
-        all_ok = True
-        for ipv6 in families:
-            if not self._ensure_family_killswitch_guard(ipv6):
-                all_ok = False
-        return all_ok
-
-    def _mark_policy_unresolved(self, reason: str) -> None:
-        """Record unresolved policy state and engage guards until verified reconciliation (#193, #196)."""
-        self._policy_unresolved = True
-        self._policy_unresolved_reason = reason
-        self._unresolved_guard_active = True
-        families = self._active_families()
-        if not families:
-            self._cut_fallback = True
-        elif not self.dry_run:
-            self._engage_killswitch_guard(families)
-        else:
-            for f in families:
-                self._cut_by_family[f] = True
-                self._unknown_cut_families.discard(f)
-
-    def _release_killswitch_guard(self, families: list[bool]) -> bool:
-        """Flush ``BUI_KILLSWITCH`` per family, recording confirmed/unknown state (#196)."""
-        all_ok = True
-        for ipv6 in families:
-            try:
-                self._run_ipt(ipv6, ["-F", KILLSWITCH_CHAIN], check=True)
-                self._cut_by_family[ipv6] = False
-                self._unknown_cut_families.discard(ipv6)
-            except Exception:
-                all_ok = False
-        return all_ok
-
-    def _apply_family_rules(self, ipv6: bool, *, keep_cut: bool) -> None:
-        ruleset = self._build_restore_ruleset(ipv6, cut_family=keep_cut)
-        if self._run_ipt_restore(ipv6, ruleset):
-            return
-
-        # Fail-closed fallback when iptables-restore is unavailable:
-        # set OUTPUT policy to DROP and flush OUTPUT BEFORE flushing
-        # BUI_KILLSWITCH so no prior ACCEPT rules stay reachable mid-reload (#196).
-        self._run_ipt(ipv6, ["-P", "OUTPUT", "DROP"])
-        self._run_ipt(ipv6, ["-N", KILLSWITCH_CHAIN], check=False)
-        self._run_ipt(ipv6, ["-N", DNS_ALLOW_CHAIN], check=False)
-        self._run_ipt(ipv6, ["-F", "INPUT"])
-        self._run_ipt(ipv6, ["-F", "OUTPUT"])
-        self._run_ipt(ipv6, ["-F", KILLSWITCH_CHAIN])
-        self._run_ipt(ipv6, ["-F", DNS_ALLOW_CHAIN])
-        for rule_args in self._build_family_rules(ipv6, cut_family=keep_cut):
-            self._run_ipt(ipv6, rule_args)
-        self._run_ipt(ipv6, ["-P", "OUTPUT", "ACCEPT"])
-
-    def _apply_firewall(self, *, prev_state: dict[str, Any] | None = None) -> None:
-        """Atomically replace filter-table rules across both families with fail-closed guard (#196).
-
-        Preserves each family's existing cut guard independently (never collapsing
-        per-family state into an aggregate flag), engages ``BUI_KILLSWITCH DROP``
-        on open/unknown families before committing changes, waits for verified DNS
-        proxy reload/ack, and releases the guard only on families that were
-        previously confirmed open. On rollback failure or unacknowledged DNS
-        rollback, marks policy unresolved and keeps guards engaged until reconciled.
-        """
-        families = self._active_families()
-        if not families:
-            if self.dns_rules_file is not None:
-                self._write_dns_rules_and_reload()
-            return
-
-        orig_cut_map = dict(self._cut_by_family)
-        orig_unknown = set(self._unknown_cut_families)
-        orig_policy_unresolved = self._policy_unresolved
-        orig_unresolved_reason = self._policy_unresolved_reason
-        orig_unresolved_guard = self._unresolved_guard_active
-        open_families = [
-            f for f in families
-            if not orig_cut_map.get(f, False) and f not in orig_unknown
-        ]
-        if not self.dry_run and open_families:
-            if not self._engage_killswitch_guard(open_families):
-                raise RuntimeError("Failed to engage killswitch guard on all address families")
-
-        try:
-            for ipv6 in families:
-                fam_keep_cut = (
-                    orig_cut_map.get(ipv6, False)
-                    or ipv6 in orig_unknown
-                    or not self.dry_run
-                )
-                self._apply_family_rules(ipv6, keep_cut=fam_keep_cut)
-                if fam_keep_cut:
-                    self._cut_by_family[ipv6] = True
-                    self._unknown_cut_families.discard(ipv6)
-            if self.dns_rules_file is not None:
-                self._write_dns_rules_and_reload()
-            if not self.dry_run and open_families:
-                if not self._release_killswitch_guard(open_families):
-                    if prev_state is None:
-                        self._mark_policy_unresolved(
-                            "Failed to release killswitch guard on all previously open families"
-                        )
-                    raise RuntimeError("Failed to release killswitch guard on all address families")
-        except Exception as apply_err:
-            if prev_state is not None:
-                self.ip_mode = prev_state["ip_mode"]
-                self.ip_cidrs = list(prev_state["ip_cidrs"])
-                self.dns_mode = prev_state["dns_mode"]
-                self.dns_hosts = list(prev_state["dns_hosts"])
-                self.dns_deny_hosts = list(prev_state["dns_deny_hosts"])
-                fw_rollback_ok = True
-                for ipv6 in families:
-                    try:
-                        self._apply_family_rules(ipv6, keep_cut=True)
-                        self._cut_by_family[ipv6] = True
-                        self._unknown_cut_families.discard(ipv6)
-                    except Exception:
-                        fw_rollback_ok = False
-                        self._cut_by_family[ipv6] = False
-                        self._unknown_cut_families.add(ipv6)
-                dns_rollback_ok = (
-                    self._rollback_dns_rules_verified()
-                    if self.dns_rules_file is not None
-                    else True
-                )
-                if fw_rollback_ok and dns_rollback_ok:
-                    if open_families and not self.dry_run:
-                        if not self._release_killswitch_guard(open_families):
-                            self._mark_policy_unresolved(
-                                "Rollback succeeded but releasing killswitch guard failed"
-                            )
-                            raise RuntimeError(
-                                f"Firewall update failed ({apply_err}); rollback guard kept active"
-                            ) from apply_err
-                    for f in families:
-                        if f not in open_families:
-                            self._cut_by_family[f] = True
-                            self._unknown_cut_families.discard(f)
-                    # Rollback and guard release succeeded cleanly — do not leave
-                    # stale unresolved state from a transient release error (#196).
-                    self._policy_unresolved = orig_policy_unresolved
-                    self._policy_unresolved_reason = orig_unresolved_reason
-                    self._unresolved_guard_active = orig_unresolved_guard
-                else:
-                    reason = (
-                        "firewall rollback failed"
-                        if not fw_rollback_ok
-                        else "DNS proxy rollback unacknowledged"
-                    )
-                    self._mark_policy_unresolved(reason)
-                    raise RuntimeError(
-                        f"Firewall update failed ({apply_err}); {reason}, keeping killswitch guard active"
-                    ) from apply_err
-            else:
-                self._mark_policy_unresolved(f"Firewall update failed: {apply_err}")
-            raise
-
-    def _reconcile_policy(self) -> None:
-        """Re-apply current firewall + DNS policy and require verified ack before releasing unresolved guard."""
-        families = self._active_families()
-        try:
-            for ipv6 in families:
-                self._apply_family_rules(ipv6, keep_cut=True)
-                self._cut_by_family[ipv6] = True
-                self._unknown_cut_families.discard(ipv6)
-            if self.dns_rules_file is not None:
-                self._write_dns_rules_and_reload()
-        except Exception as e:
-            self._mark_policy_unresolved(f"Policy reconciliation failed: {e}")
-            raise RuntimeError(f"Policy reconciliation failed: {e}") from e
-
-        self._policy_unresolved = False
-        self._policy_unresolved_reason = None
-        self._unresolved_guard_active = False
-        if not self._user_cut and not self.dry_run and families:
-            if not self._release_killswitch_guard(families):
-                raise RuntimeError("Policy reconciled, but failed to release killswitch guard on all families")
-
-    def _read_dns_log(self, *, limit: int = 100, since_ts: float = 0.0) -> list[dict[str, Any]]:
+    def read(self, *, limit: int = 100, since_ts: float = 0.0) -> list[dict[str, Any]]:
         if self.dns_log_file is None or not self.dns_log_file.exists():
             return []
         buf: deque[dict[str, Any]] = deque(maxlen=max(1, min(limit, 2000)))
@@ -893,7 +754,7 @@ class LiveNetController:
             return []
         return list(buf)
 
-    def _count_dns_log_lines(self) -> int:
+    def count_lines(self) -> int:
         """Fast cached line count of ``dns_log_file`` without JSON-parsing every entry."""
         if self.dns_log_file is None:
             return 0
@@ -919,286 +780,12 @@ class LiveNetController:
         except OSError:
             return 0
 
-    def status_dict(self) -> dict[str, Any]:
-        return {
-            "ok": True,
-            "cut": self.cut,
-            "partial_cut": self.partial_cut,
-            "cut_families": self.cut_families_dict(),
-            "policy_unresolved": self._policy_unresolved,
-            "policy_unresolved_reason": self._policy_unresolved_reason,
-            "guard_reason": (
-                "policy_unresolved"
-                if self._unresolved_guard_active
-                else ("user_cut" if self.is_any_family_cut() else "none")
-            ),
-            "firewall": {
-                "ip_mode": self.ip_mode,
-                "ip_cidrs": list(self.ip_cidrs),
-                "dynamic_host_lan_cidrs": list(self.dynamic_host_lan_cidrs),
-            },
-            "dns": {
-                "mode": self.dns_mode,
-                "hosts": list(self.dns_hosts),
-                "deny_hosts": list(self.dns_deny_hosts),
-                "has_proxy": self.dns_rules_file is not None,
-            },
-            "ports": {
-                "static_expose_ports": list(self.static_expose_ports),
-                "host_ports": list(self.host_ports),
-            },
-            "log_count": self._count_dns_log_lines(),
-        }
 
-    def handle_request(self, req: dict[str, Any]) -> dict[str, Any]:
-        cmd = req.get("cmd")
-        try:
-            if cmd == "status":
-                resp = self.status_dict()
-                if req.get("include_log"):
-                    limit = int(req.get("limit", 100))
-                    since_ts = float(req.get("since_ts", 0.0))
-                    resp["entries"] = self._read_dns_log(limit=limit, since_ts=since_ts)
-                return resp
+class _NetnsDialer:
+    """Opens ``SO_MARK 0x54``-tagged local TCP connections inside this netns (#269)."""
 
-            if cmd == "policy.reconcile":
-                self._reconcile_policy()
-                return self.status_dict()
-
-            if cmd == "network.cut":
-                self._user_cut = True
-                families = self._active_families()
-                if not families:
-                    self._cut_fallback = True
-                    return self.status_dict()
-                errors: list[str] = []
-                for ipv6 in families:
-                    if not self._ensure_family_killswitch_guard(ipv6):
-                        errors.append(f"{'ipv6' if ipv6 else 'ipv4'}: failed to install killswitch guard")
-                resp = self.status_dict()
-                if errors:
-                    resp.update({"ok": False, "error": "; ".join(errors)})
-                return resp
-
-            if cmd == "network.restore":
-                if self._policy_unresolved or self._unresolved_guard_active:
-                    try:
-                        self._reconcile_policy()
-                    except Exception as e:
-                        resp = self.status_dict()
-                        resp.update({
-                            "ok": False,
-                            "error": f"Cannot restore network while policy rollback is unresolved: {e}",
-                        })
-                        return resp
-                self._user_cut = False
-                if self.is_any_family_cut():
-                    # Only flush BUI_KILLSWITCH — never touch OUTPUT directly so a
-                    # whitelist's catch-all `-A OUTPUT -j DROP` can never be removed.
-                    # Require every active family flush to succeed before clearing cut (#196).
-                    families = self._active_families()
-                    if not families:
-                        self._cut_fallback = False
-                        return self.status_dict()
-                    errors = []
-                    flushed_families: list[bool] = []
-                    for ipv6 in families:
-                        try:
-                            self._run_ipt(ipv6, ["-F", KILLSWITCH_CHAIN], check=True)
-                            self._cut_by_family[ipv6] = False
-                            self._unknown_cut_families.discard(ipv6)
-                            flushed_families.append(ipv6)
-                        except Exception as e:
-                            errors.append(f"{'ipv6' if ipv6 else 'ipv4'}: {e}")
-                    if errors:
-                        # Re-engage guard only on families we just flushed; families whose
-                        # flush failed keep their prior guard state (#196).
-                        if flushed_families:
-                            self._engage_killswitch_guard(flushed_families)
-                        resp = self.status_dict()
-                        resp.update({
-                            "ok": False,
-                            "error": f"Failed to restore network: {'; '.join(errors)}",
-                        })
-                        return resp
-                return self.status_dict()
-
-            if cmd in ("firewall.reload", "dns.reload", "dns.allow", "dns.block") and self._policy_unresolved:
-                return {
-                    "ok": False,
-                    "error": (
-                        f"Policy is unresolved ({self._policy_unresolved_reason}); "
-                        "reconcile via policy.reconcile or network.restore before making edits"
-                    ),
-                }
-
-            if cmd == "firewall.reload":
-                mode = str(req.get("ip_mode", "off"))
-                if mode not in ("off", "whitelist", "blacklist"):
-                    return {"ok": False, "error": f"Invalid ip_mode: {mode!r}"}
-                raw_cidrs = req.get("ip_cidrs", [])
-                if not isinstance(raw_cidrs, list):
-                    return {"ok": False, "error": "ip_cidrs must be a list"}
-                validated = [_validate_cidr(str(c)) for c in raw_cidrs]
-                prev_state = {
-                    "ip_mode": self.ip_mode,
-                    "ip_cidrs": list(self.ip_cidrs),
-                    "dns_mode": self.dns_mode,
-                    "dns_hosts": list(self.dns_hosts),
-                    "dns_deny_hosts": list(self.dns_deny_hosts),
-                }
-                self.ip_mode = mode
-                self.ip_cidrs = validated
-                try:
-                    self._apply_firewall(prev_state=prev_state)
-                except Exception:
-                    self.ip_mode = prev_state["ip_mode"]
-                    self.ip_cidrs = prev_state["ip_cidrs"]
-                    raise
-                return self.status_dict()
-
-            if cmd == "dns.reload":
-                if self.dns_rules_file is None:
-                    return {"ok": False, "error": "DNS proxy is not active for this instance"}
-                mode = str(req.get("mode", "off"))
-                if mode not in ("off", "whitelist", "blacklist"):
-                    return {"ok": False, "error": f"Invalid dns mode: {mode!r}"}
-                raw_hosts = req.get("hosts", [])
-                if not isinstance(raw_hosts, list):
-                    return {"ok": False, "error": "hosts must be a list"}
-                raw_deny = req.get("deny_hosts", [])
-                if not isinstance(raw_deny, list):
-                    return {"ok": False, "error": "deny_hosts must be a list"}
-                prev_state = {
-                    "ip_mode": self.ip_mode,
-                    "ip_cidrs": list(self.ip_cidrs),
-                    "dns_mode": self.dns_mode,
-                    "dns_hosts": list(self.dns_hosts),
-                    "dns_deny_hosts": list(self.dns_deny_hosts),
-                }
-                self.dns_mode = mode
-                self.dns_hosts = [_validate_host(str(h)) for h in raw_hosts]
-                self.dns_deny_hosts = [_validate_host(str(h)) for h in raw_deny]
-                prev_dns_suppressed = (self.ip_mode == "whitelist" and prev_state["dns_mode"] == "off")
-                new_dns_suppressed = (self.ip_mode == "whitelist" and self.dns_mode == "off")
-                if (
-                    (prev_state["dns_mode"] == "whitelist") != (self.dns_mode == "whitelist")
-                    or prev_dns_suppressed != new_dns_suppressed
-                ):
-                    try:
-                        self._apply_firewall(prev_state=prev_state)
-                    except Exception:
-                        self.dns_mode = prev_state["dns_mode"]
-                        self.dns_hosts = prev_state["dns_hosts"]
-                        self.dns_deny_hosts = prev_state["dns_deny_hosts"]
-                        raise
-                else:
-                    try:
-                        self._write_dns_rules_and_reload()
-                    except Exception as apply_err:
-                        self.dns_mode = prev_state["dns_mode"]
-                        self.dns_hosts = prev_state["dns_hosts"]
-                        self.dns_deny_hosts = prev_state["dns_deny_hosts"]
-                        if not self._rollback_dns_rules_verified():
-                            self._mark_policy_unresolved(
-                                "DNS policy rollback unacknowledged after failed dns.reload"
-                            )
-                            raise RuntimeError(
-                                f"{apply_err}; DNS rollback unacknowledged — policy unresolved, killswitch guard engaged"
-                            ) from apply_err
-                        raise
-                return self.status_dict()
-
-            if cmd == "dns.allow":
-                if self.dns_rules_file is None:
-                    return {"ok": False, "error": "DNS proxy is not active for this instance"}
-                host = _validate_host(str(req.get("host", "")))
-                prev_mode = self.dns_mode
-                prev_hosts = list(self.dns_hosts)
-                prev_deny = list(self.dns_deny_hosts)
-                self.dns_deny_hosts = [h for h in self.dns_deny_hosts if not _pattern_covered_by(h, host)]
-                if self.dns_mode == "whitelist":
-                    if host not in self.dns_hosts:
-                        self.dns_hosts.append(host)
-                elif self.dns_mode == "blacklist":
-                    self.dns_hosts = [h for h in self.dns_hosts if not _pattern_covered_by(h, host)]
-                try:
-                    self._write_dns_rules_and_reload()
-                except Exception as apply_err:
-                    self.dns_mode = prev_mode
-                    self.dns_hosts = prev_hosts
-                    self.dns_deny_hosts = prev_deny
-                    if not self._rollback_dns_rules_verified():
-                        self._mark_policy_unresolved(
-                            "DNS policy rollback unacknowledged after failed dns.allow"
-                        )
-                        raise RuntimeError(
-                            f"{apply_err}; DNS rollback unacknowledged — policy unresolved, killswitch guard engaged"
-                        ) from apply_err
-                    raise
-                return self.status_dict()
-
-            if cmd == "dns.block":
-                if self.dns_rules_file is None:
-                    return {"ok": False, "error": "DNS proxy is not active for this instance"}
-                host = _validate_host(str(req.get("host", "")))
-                prev_mode = self.dns_mode
-                prev_hosts = list(self.dns_hosts)
-                prev_deny = list(self.dns_deny_hosts)
-                if self.dns_mode == "off":
-                    if self.ip_mode == "whitelist":
-                        # In IP-whitelist-only mode all recursive DNS is already blocked;
-                        # never switch to blacklist mode (which would open other domains).
-                        if host not in self.dns_deny_hosts:
-                            self.dns_deny_hosts.append(host)
-                    else:
-                        self.dns_mode = "blacklist"
-                        self.dns_hosts = [host]
-                elif self.dns_mode == "blacklist":
-                    if host not in self.dns_hosts:
-                        self.dns_hosts.append(host)
-                elif self.dns_mode == "whitelist":
-                    # Remove any whitelisted entries completely covered by the blocked host/pattern (#257)
-                    self.dns_hosts = [h for h in self.dns_hosts if not _pattern_covered_by(h, host)]
-                    # If any remaining broader/overlapping pattern still matches `host` or its subdomains,
-                    # add an explicit deny override so blocking takes effect immediately.
-                    if any(_patterns_overlap(host, p) for p in self.dns_hosts):
-                        if host not in self.dns_deny_hosts:
-                            self.dns_deny_hosts.append(host)
-                try:
-                    self._write_dns_rules_and_reload()
-                except Exception as apply_err:
-                    self.dns_mode = prev_mode
-                    self.dns_hosts = prev_hosts
-                    self.dns_deny_hosts = prev_deny
-                    if not self._rollback_dns_rules_verified():
-                        self._mark_policy_unresolved(
-                            "DNS policy rollback unacknowledged after failed dns.block"
-                        )
-                        raise RuntimeError(
-                            f"{apply_err}; DNS rollback unacknowledged — policy unresolved, killswitch guard engaged"
-                        ) from apply_err
-                    raise
-                return self.status_dict()
-
-            if cmd == "dns.log":
-                limit = int(req.get("limit", 100))
-                since_ts = float(req.get("since_ts", 0.0))
-                entries = self._read_dns_log(limit=limit, since_ts=since_ts)
-                return {"ok": True, "entries": entries}
-
-            return {"ok": False, "error": f"Unknown command: {cmd!r}"}
-        except Exception as e:
-            return {"ok": False, "error": str(e)}
-
-    def dial_local_port(self, req: dict[str, Any]) -> socket.socket:
-        """Open a TCP connection to a local sandbox listener inside this netns.
-
-        Tags the socket with ``SO_MARK 0x54`` (allowed by iptables before any
-        loopback/LAN blacklist, unforgeable by sandboxed processes) so live
-        host port forwarding works even when loopback egress is blacklisted.
-        """
-        if self.is_any_family_cut():
+    def dial_local_port(self, req: dict[str, Any], *, is_cut: bool) -> socket.socket:
+        if is_cut:
             raise PermissionError("Sandbox network is cut; refusing port forward dial")
 
         proto = str(req.get("proto", "tcp")).lower()
@@ -1241,6 +828,604 @@ class LiveNetController:
                 last_err = e
 
         raise OSError(f"Failed to connect to sandbox port {port}: {last_err}")
+
+
+class _PolicyTransaction:
+    """Single transaction owner for candidate policy apply, ack, commit, and verified rollback (#266, #269).
+
+    Handles BOTH firewall-backed routes and no-firewall/DNS-only routes through one
+    unified apply -> DNS publication + ack -> guard release -> verified rollback path.
+    Live controller policy fields (``ip_mode``, ``ip_cidrs``, ``dns_mode``,
+    ``dns_hosts``, ``dns_deny_hosts``) remain unchanged until the entire transaction
+    succeeds.
+    """
+
+    def __init__(self, controller: "LiveNetController") -> None:
+        self._ctrl = controller
+
+    def apply(
+        self,
+        candidate: _PolicySnapshot,
+        *,
+        update_firewall: bool,
+        op_name: str,
+    ) -> None:
+        ctrl = self._ctrl
+        prev_state = ctrl._snapshot_policy()
+        families = ctrl._firewall.active_families() if update_firewall else []
+        orig_cut_map = dict(ctrl._firewall.cut_by_family)
+        orig_unknown = set(ctrl._firewall.unknown_cut_families)
+        orig_policy_unresolved = ctrl._policy_unresolved
+        orig_unresolved_reason = ctrl._policy_unresolved_reason
+        orig_unresolved_guard = ctrl._unresolved_guard_active
+        open_families = [
+            f
+            for f in families
+            if not orig_cut_map.get(f, False) and f not in orig_unknown
+        ]
+
+        ctrl._staged_policy = candidate
+        try:
+            if families and not ctrl.dry_run and open_families:
+                if not ctrl._engage_killswitch_guard(open_families):
+                    raise RuntimeError(
+                        "Failed to engage killswitch guard on all address families"
+                    )
+            try:
+                if update_firewall and families:
+                    ctrl._apply_firewall(
+                        families=families,
+                        orig_cut_map=orig_cut_map,
+                        orig_unknown=orig_unknown,
+                    )
+                if ctrl.dns_rules_file is not None:
+                    ctrl._write_dns_rules_and_reload()
+                if families and not ctrl.dry_run and open_families:
+                    if not ctrl._release_killswitch_guard(open_families):
+                        raise RuntimeError(
+                            "Failed to release killswitch guard on all address families"
+                        )
+            except Exception as apply_err:
+                ctrl._staged_policy = prev_state
+                fw_rollback_ok = True
+                for ipv6 in families:
+                    try:
+                        ctrl._apply_family_rules(ipv6, keep_cut=True)
+                        ctrl._firewall.cut_by_family[ipv6] = True
+                        ctrl._firewall.unknown_cut_families.discard(ipv6)
+                    except Exception:
+                        fw_rollback_ok = False
+                        ctrl._firewall.cut_by_family[ipv6] = False
+                        ctrl._firewall.unknown_cut_families.add(ipv6)
+                dns_rollback_ok = (
+                    ctrl._rollback_dns_rules_verified()
+                    if ctrl.dns_rules_file is not None
+                    else True
+                )
+                if fw_rollback_ok and dns_rollback_ok:
+                    if families and open_families and not ctrl.dry_run:
+                        if not ctrl._release_killswitch_guard(open_families):
+                            ctrl._mark_policy_unresolved(
+                                "Rollback succeeded but releasing killswitch guard failed"
+                            )
+                            raise RuntimeError(
+                                f"Policy update failed ({apply_err}); rollback guard kept active"
+                            ) from apply_err
+                    for f in families:
+                        if f not in open_families:
+                            ctrl._firewall.cut_by_family[f] = True
+                            ctrl._firewall.unknown_cut_families.discard(f)
+                    ctrl._policy_unresolved = orig_policy_unresolved
+                    ctrl._policy_unresolved_reason = orig_unresolved_reason
+                    ctrl._unresolved_guard_active = orig_unresolved_guard
+                    raise
+                reason = (
+                    "firewall rollback failed"
+                    if not fw_rollback_ok
+                    else f"DNS policy rollback unacknowledged after failed {op_name}"
+                )
+                ctrl._mark_policy_unresolved(reason)
+                raise RuntimeError(
+                    f"{apply_err}; {reason} — policy unresolved, killswitch guard engaged"
+                ) from apply_err
+
+            # Commit candidate to live controller state ONLY after apply & ack succeed.
+            ctrl._restore_policy(candidate)
+        finally:
+            ctrl._staged_policy = None
+
+
+class LiveNetController:
+    """Top-level coordinator and RPC router for a single pasta network namespace (#269)."""
+
+    _MAX_LIVE_HISTORY = _FirewallExecutor.MAX_LIVE_HISTORY
+
+    def __init__(
+        self,
+        *,
+        iptables_path: str | None = None,
+        ip6tables_path: str | None = None,
+        is_multicall: bool = False,
+        dns_rules_file: Path | None = None,
+        dns_pid_file: Path | None = None,
+        dns_log_file: Path | None = None,
+        dns_aliases: list[str] | None = None,
+        initial_state: dict[str, Any] | None = None,
+        dry_run: bool = False,
+        dns_ack_timeout: float = 2.0,
+    ) -> None:
+        state = initial_state or {}
+        init_cut = bool(state.get("cut", False))
+
+        self.iptables_path = iptables_path
+        self.ip6tables_path = ip6tables_path
+        self.is_multicall = is_multicall
+        self.dns_rules_file = dns_rules_file
+        self.dns_pid_file = dns_pid_file
+        self.dns_log_file = dns_log_file
+        self.dns_aliases = dns_aliases or []
+        self.dry_run = dry_run
+        self.dns_ack_timeout = float(dns_ack_timeout)
+
+        self._firewall = _FirewallExecutor(
+            iptables_path=iptables_path,
+            ip6tables_path=ip6tables_path,
+            is_multicall=is_multicall,
+            dry_run=dry_run,
+            init_cut=init_cut,
+        )
+        self._dns_publisher = _DnsRulesPublisher(
+            dns_rules_file=dns_rules_file,
+            dns_pid_file=dns_pid_file,
+            dry_run=dry_run,
+            dns_ack_timeout=dns_ack_timeout,
+        )
+        self._dns_log = _DnsLogReader(dns_log_file=dns_log_file)
+        self._dialer = _NetnsDialer()
+        self._policy_tx = _PolicyTransaction(self)
+
+        self.applied_commands = self._firewall.applied_commands
+        self.applied_restore_rules = self._firewall.applied_restore_rules
+
+        self._policy_unresolved: bool = False
+        self._policy_unresolved_reason: str | None = None
+        self._unresolved_guard_active: bool = False
+        self._staged_policy: _PolicySnapshot | None = None
+        self.ip_mode: str = str(state.get("ip_mode", "off"))
+        self.ip_cidrs: list[str] = [str(c) for c in state.get("ip_cidrs", [])]
+        self.dynamic_host_lan_cidrs: list[str] = [
+            str(c) for c in state.get("dynamic_host_lan_cidrs", [])
+        ]
+        self.dns_mode: str = str(state.get("dns_mode", "off"))
+        self.dns_hosts: list[str] = [
+            h for h in (_normalize_domain_pattern(str(x)) for x in state.get("dns_hosts", [])) if h
+        ]
+        self.dns_deny_hosts: list[str] = [
+            h for h in (_normalize_domain_pattern(str(x)) for x in state.get("dns_deny_hosts", [])) if h
+        ]
+        self.host_ports: list[int] = [int(p) for p in state.get("host_ports", []) if 1 <= int(p) <= 65535]
+        self.static_expose_ports: list[int | str] = list(state.get("expose_ports", []))
+        raw_lo = state.get("allow_loopback")
+        self.allow_loopback: bool | None = raw_lo if isinstance(raw_lo, bool) else None
+
+    def _snapshot_policy(self) -> _PolicySnapshot:
+        return _PolicySnapshot(
+            ip_mode=self.ip_mode,
+            ip_cidrs=tuple(self.ip_cidrs),
+            dns_mode=self.dns_mode,
+            dns_hosts=tuple(self.dns_hosts),
+            dns_deny_hosts=tuple(self.dns_deny_hosts),
+        )
+
+    def _restore_policy(self, snapshot: _PolicySnapshot) -> None:
+        self.ip_mode = snapshot.ip_mode
+        self.ip_cidrs = list(snapshot.ip_cidrs)
+        self.dns_mode = snapshot.dns_mode
+        self.dns_hosts = list(snapshot.dns_hosts)
+        self.dns_deny_hosts = list(snapshot.dns_deny_hosts)
+
+    def _ipt_restore_cmd(self, ipv6: bool) -> list[str] | None:
+        return self._firewall.ipt_restore_cmd(ipv6)
+
+    def _run_ipt(self, ipv6: bool, args: list[str], *, check: bool = True) -> None:
+        self._firewall.run_ipt(ipv6, args, check=check)
+
+    def _run_ipt_restore(self, ipv6: bool, ruleset: str) -> bool:
+        return self._firewall.run_ipt_restore_cmd(self._ipt_restore_cmd(ipv6), ruleset)
+
+    def _active_policy_for_apply(self) -> _PolicySnapshot:
+        """Return the staged transaction candidate if in flight, else committed live state."""
+        return self._staged_policy if self._staged_policy is not None else self._snapshot_policy()
+
+    def _effective_ip_cidrs(self, policy: _PolicySnapshot | None = None) -> list[str]:
+        """Return ``ip_cidrs`` plus preserved ``dynamic_host_lan_cidrs`` on private blacklists (#195)."""
+        eff = policy if policy is not None else self._active_policy_for_apply()
+        cidrs = list(eff.ip_cidrs)
+        if eff.ip_mode == "blacklist" and self.dynamic_host_lan_cidrs and any(
+            str(c).strip().lower() in _PRIVATE_LAN_MARKER_CIDRS for c in cidrs
+        ):
+            existing_set = {str(c).strip() for c in cidrs}
+            for dyn in self.dynamic_host_lan_cidrs:
+                dyn_s = str(dyn).strip()
+                if dyn_s and dyn_s not in existing_set:
+                    cidrs.append(dyn_s)
+                    existing_set.add(dyn_s)
+        return cidrs
+
+    def _signal_dns_proxy(self, sig: int, *, best_effort: bool = False) -> None:
+        self._dns_publisher.signal_proxy(sig, best_effort=best_effort)
+
+    def _write_dns_rules_file(self) -> int | None:
+        eff_policy = self._active_policy_for_apply()
+        return self._dns_publisher.write_rules_file(
+            dns_mode=eff_policy.dns_mode,
+            ip_mode=eff_policy.ip_mode,
+            dns_hosts=list(eff_policy.dns_hosts),
+            dns_deny_hosts=list(eff_policy.dns_deny_hosts),
+            effective_cidrs=self._effective_ip_cidrs(eff_policy),
+            ip_cidrs=list(eff_policy.ip_cidrs),
+            dynamic_host_lan_cidrs=self.dynamic_host_lan_cidrs,
+        )
+
+    def _write_dns_rules_and_reload(self) -> None:
+        gen = self._write_dns_rules_file()
+        self._dns_publisher.signal_reload(expected_generation=gen)
+
+    @property
+    def cut(self) -> bool:
+        return self._firewall.cut
+
+    @cut.setter
+    def cut(self, value: bool) -> None:
+        self._firewall.cut = value
+
+    def is_any_family_cut(self) -> bool:
+        return self._firewall.is_any_family_cut()
+
+    @property
+    def partial_cut(self) -> bool:
+        return self._firewall.partial_cut
+
+    def cut_families_dict(self) -> dict[str, str]:
+        return self._firewall.cut_families_dict()
+
+    def _rollback_dns_rules_verified(self) -> bool:
+        """Restore DNS rules file and require proxy ack (if non-dry-run) (#193, #196)."""
+        if self.dns_rules_file is None:
+            return True
+        try:
+            gen = self._write_dns_rules_file()
+        except Exception:
+            return False
+        if self.dry_run or gen is None:
+            return True
+        try:
+            self._dns_publisher.signal_reload(expected_generation=gen)
+            return True
+        except Exception:
+            return False
+
+    def _rollback_dns_rules_best_effort(self) -> None:
+        self._rollback_dns_rules_verified()
+
+    def _build_family_rules(self, ipv6: bool, *, cut_family: bool | None = None) -> list[list[str]]:
+        eff = self._active_policy_for_apply()
+        return self._firewall.build_family_rules(
+            ipv6,
+            ip_mode=eff.ip_mode,
+            effective_ip_cidrs=self._effective_ip_cidrs(eff),
+            dns_mode=eff.dns_mode,
+            dns_proxy_active=self.dns_rules_file is not None,
+            dns_aliases=self.dns_aliases,
+            host_ports=self.host_ports,
+            allow_loopback=self.allow_loopback,
+            cut_family=cut_family,
+        )
+
+    def _engage_killswitch_guard(self, families: list[bool]) -> bool:
+        return self._firewall.engage_killswitch_guard(families)
+
+    def _release_killswitch_guard(self, families: list[bool]) -> bool:
+        return self._firewall.release_killswitch_guard(families)
+
+    def _mark_policy_unresolved(self, reason: str) -> None:
+        """Record unresolved policy state and engage guards until verified reconciliation (#193, #196)."""
+        self._policy_unresolved = True
+        self._policy_unresolved_reason = reason
+        self._unresolved_guard_active = True
+        families = self._firewall.active_families()
+        if not families:
+            self._firewall.cut_fallback = True
+        elif not self.dry_run:
+            self._engage_killswitch_guard(families)
+        else:
+            for f in families:
+                self._firewall.cut_by_family[f] = True
+                self._firewall.unknown_cut_families.discard(f)
+
+    def _apply_family_rules(self, ipv6: bool, *, keep_cut: bool) -> None:
+        family_rules = self._build_family_rules(ipv6, cut_family=keep_cut)
+        self._firewall.apply_family_rules(
+            ipv6,
+            family_rules,
+            restore_fn=self._run_ipt_restore,
+            run_ipt_fn=self._run_ipt,
+        )
+
+    def _apply_firewall(
+        self,
+        *,
+        families: list[bool] | None = None,
+        orig_cut_map: dict[bool, bool] | None = None,
+        orig_unknown: set[bool] | None = None,
+    ) -> None:
+        """Apply staged filter-table rules across active address families (called by ``_PolicyTransaction``)."""
+        target_families = families if families is not None else self._firewall.active_families()
+        cut_map = orig_cut_map if orig_cut_map is not None else dict(self._firewall.cut_by_family)
+        unknown = orig_unknown if orig_unknown is not None else set(self._firewall.unknown_cut_families)
+        for ipv6 in target_families:
+            fam_keep_cut = (
+                cut_map.get(ipv6, False)
+                or ipv6 in unknown
+                or not self.dry_run
+            )
+            self._apply_family_rules(ipv6, keep_cut=fam_keep_cut)
+            if fam_keep_cut:
+                self._firewall.cut_by_family[ipv6] = True
+                self._firewall.unknown_cut_families.discard(ipv6)
+
+    def _reconcile_policy(self) -> None:
+        """Re-apply current firewall + DNS policy and require verified ack before releasing unresolved guard."""
+        families = self._firewall.active_families()
+        try:
+            for ipv6 in families:
+                self._apply_family_rules(ipv6, keep_cut=True)
+                self._firewall.cut_by_family[ipv6] = True
+                self._firewall.unknown_cut_families.discard(ipv6)
+            if self.dns_rules_file is not None:
+                self._write_dns_rules_and_reload()
+        except Exception as e:
+            self._mark_policy_unresolved(f"Policy reconciliation failed: {e}")
+            raise RuntimeError(f"Policy reconciliation failed: {e}") from e
+
+        self._policy_unresolved = False
+        self._policy_unresolved_reason = None
+        self._unresolved_guard_active = False
+        if not self._firewall.user_cut and not self.dry_run and families:
+            if not self._release_killswitch_guard(families):
+                raise RuntimeError("Policy reconciled, but failed to release killswitch guard on all families")
+
+    def _read_dns_log(self, *, limit: int = 100, since_ts: float = 0.0) -> list[dict[str, Any]]:
+        return self._dns_log.read(limit=limit, since_ts=since_ts)
+
+    def status_dict(self) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "cut": self.cut,
+            "partial_cut": self.partial_cut,
+            "cut_families": self.cut_families_dict(),
+            "policy_unresolved": self._policy_unresolved,
+            "policy_unresolved_reason": self._policy_unresolved_reason,
+            "guard_reason": (
+                "policy_unresolved"
+                if self._unresolved_guard_active
+                else ("user_cut" if self.is_any_family_cut() else "none")
+            ),
+            "firewall": {
+                "ip_mode": self.ip_mode,
+                "ip_cidrs": list(self.ip_cidrs),
+                "dynamic_host_lan_cidrs": list(self.dynamic_host_lan_cidrs),
+            },
+            "dns": {
+                "mode": self.dns_mode,
+                "hosts": list(self.dns_hosts),
+                "deny_hosts": list(self.dns_deny_hosts),
+                "has_proxy": self.dns_rules_file is not None,
+            },
+            "ports": {
+                "static_expose_ports": list(self.static_expose_ports),
+                "host_ports": list(self.host_ports),
+            },
+            "log_count": self._dns_log.count_lines(),
+        }
+
+    def _handle_network_cut(self) -> dict[str, Any]:
+        self._firewall.user_cut = True
+        families = self._firewall.active_families()
+        if not families:
+            self._firewall.cut_fallback = True
+            return self.status_dict()
+        errors: list[str] = []
+        for ipv6 in families:
+            if not self._firewall.ensure_family_killswitch_guard(ipv6):
+                errors.append(f"{'ipv6' if ipv6 else 'ipv4'}: failed to install killswitch guard")
+        resp = self.status_dict()
+        if errors:
+            resp.update({"ok": False, "error": "; ".join(errors)})
+        return resp
+
+    def _handle_network_restore(self) -> dict[str, Any]:
+        if self._policy_unresolved or self._unresolved_guard_active:
+            try:
+                self._reconcile_policy()
+            except Exception as e:
+                resp = self.status_dict()
+                resp.update({
+                    "ok": False,
+                    "error": f"Cannot restore network while policy rollback is unresolved: {e}",
+                })
+                return resp
+        self._firewall.user_cut = False
+        if self.is_any_family_cut():
+            families = self._firewall.active_families()
+            if not families:
+                self._firewall.cut_fallback = False
+                return self.status_dict()
+            errors: list[str] = []
+            flushed_families: list[bool] = []
+            for ipv6 in families:
+                try:
+                    self._firewall.run_ipt(ipv6, ["-F", KILLSWITCH_CHAIN], check=True)
+                    self._firewall.cut_by_family[ipv6] = False
+                    self._firewall.unknown_cut_families.discard(ipv6)
+                    flushed_families.append(ipv6)
+                except Exception as e:
+                    errors.append(f"{'ipv6' if ipv6 else 'ipv4'}: {e}")
+            if errors:
+                if flushed_families:
+                    self._engage_killswitch_guard(flushed_families)
+                resp = self.status_dict()
+                resp.update({
+                    "ok": False,
+                    "error": f"Failed to restore network: {'; '.join(errors)}",
+                })
+                return resp
+        return self.status_dict()
+
+    def _handle_firewall_reload(self, req: dict[str, Any]) -> dict[str, Any]:
+        mode = _validate_mode_str(req.get("ip_mode", "off"), "ip_mode", ("off", "whitelist", "blacklist"))
+        validated = _validate_string_list(req.get("ip_cidrs", []), "ip_cidrs", _validate_cidr)
+        prev = self._snapshot_policy()
+        candidate = _PolicySnapshot(
+            ip_mode=mode,
+            ip_cidrs=validated,
+            dns_mode=prev.dns_mode,
+            dns_hosts=prev.dns_hosts,
+            dns_deny_hosts=prev.dns_deny_hosts,
+        )
+        self._policy_tx.apply(candidate, update_firewall=True, op_name="firewall.reload")
+        return self.status_dict()
+
+    def _handle_dns_reload(self, req: dict[str, Any]) -> dict[str, Any]:
+        if self.dns_rules_file is None:
+            return {"ok": False, "error": "DNS proxy is not active for this instance"}
+        mode = _validate_mode_str(req.get("mode", "off"), "dns mode", ("off", "whitelist", "blacklist"))
+        # Strictly reject non-string elements in both lists before mutating or writing (#266)
+        new_hosts = _validate_string_list(req.get("hosts", []), "hosts", _validate_host)
+        new_deny = _validate_string_list(req.get("deny_hosts", []), "deny_hosts", _validate_host)
+        prev = self._snapshot_policy()
+        candidate = _PolicySnapshot(
+            ip_mode=prev.ip_mode,
+            ip_cidrs=prev.ip_cidrs,
+            dns_mode=mode,
+            dns_hosts=new_hosts,
+            dns_deny_hosts=new_deny,
+        )
+        prev_dns_suppressed = (prev.ip_mode == "whitelist" and prev.dns_mode == "off")
+        new_dns_suppressed = (candidate.ip_mode == "whitelist" and candidate.dns_mode == "off")
+        needs_fw = (
+            (prev.dns_mode == "whitelist") != (candidate.dns_mode == "whitelist")
+            or prev_dns_suppressed != new_dns_suppressed
+        )
+        self._policy_tx.apply(candidate, update_firewall=needs_fw, op_name="dns.reload")
+        return self.status_dict()
+
+    def _handle_dns_allow(self, req: dict[str, Any]) -> dict[str, Any]:
+        if self.dns_rules_file is None:
+            return {"ok": False, "error": "DNS proxy is not active for this instance"}
+        host = _validate_host(req.get("host", ""))
+        prev = self._snapshot_policy()
+        new_deny = tuple(h for h in prev.dns_deny_hosts if not _pattern_covered_by(h, host))
+        new_hosts = list(prev.dns_hosts)
+        if prev.dns_mode == "whitelist":
+            if host not in new_hosts:
+                new_hosts.append(host)
+        elif prev.dns_mode == "blacklist":
+            new_hosts = [h for h in new_hosts if not _pattern_covered_by(h, host)]
+        candidate = _PolicySnapshot(
+            ip_mode=prev.ip_mode,
+            ip_cidrs=prev.ip_cidrs,
+            dns_mode=prev.dns_mode,
+            dns_hosts=tuple(new_hosts),
+            dns_deny_hosts=new_deny,
+        )
+        self._policy_tx.apply(candidate, update_firewall=False, op_name="dns.allow")
+        return self.status_dict()
+
+    def _handle_dns_block(self, req: dict[str, Any]) -> dict[str, Any]:
+        if self.dns_rules_file is None:
+            return {"ok": False, "error": "DNS proxy is not active for this instance"}
+        host = _validate_host(req.get("host", ""))
+        prev = self._snapshot_policy()
+        new_mode = prev.dns_mode
+        new_hosts = list(prev.dns_hosts)
+        new_deny = list(prev.dns_deny_hosts)
+        if prev.dns_mode == "off":
+            if prev.ip_mode == "whitelist":
+                if host not in new_deny:
+                    new_deny.append(host)
+            else:
+                new_mode = "blacklist"
+                new_hosts = [host]
+        elif prev.dns_mode == "blacklist":
+            if host not in new_hosts:
+                new_hosts.append(host)
+        elif prev.dns_mode == "whitelist":
+            new_hosts = [h for h in new_hosts if not _pattern_covered_by(h, host)]
+            if any(_patterns_overlap(host, p) for p in new_hosts):
+                if host not in new_deny:
+                    new_deny.append(host)
+        candidate = _PolicySnapshot(
+            ip_mode=prev.ip_mode,
+            ip_cidrs=prev.ip_cidrs,
+            dns_mode=new_mode,
+            dns_hosts=tuple(new_hosts),
+            dns_deny_hosts=tuple(new_deny),
+        )
+        self._policy_tx.apply(candidate, update_firewall=False, op_name="dns.block")
+        return self.status_dict()
+
+    def handle_request(self, req: dict[str, Any]) -> dict[str, Any]:
+        cmd = req.get("cmd")
+        try:
+            if cmd == "status":
+                resp = self.status_dict()
+                if req.get("include_log"):
+                    limit = int(req.get("limit", 100))
+                    since_ts = float(req.get("since_ts", 0.0))
+                    resp["entries"] = self._read_dns_log(limit=limit, since_ts=since_ts)
+                return resp
+
+            if cmd == "policy.reconcile":
+                self._reconcile_policy()
+                return self.status_dict()
+
+            if cmd == "network.cut":
+                return self._handle_network_cut()
+
+            if cmd == "network.restore":
+                return self._handle_network_restore()
+
+            if cmd in ("firewall.reload", "dns.reload", "dns.allow", "dns.block") and self._policy_unresolved:
+                return {
+                    "ok": False,
+                    "error": (
+                        f"Policy is unresolved ({self._policy_unresolved_reason}); "
+                        "reconcile via policy.reconcile or network.restore before making edits"
+                    ),
+                }
+
+            if cmd == "firewall.reload":
+                return self._handle_firewall_reload(req)
+            if cmd == "dns.reload":
+                return self._handle_dns_reload(req)
+            if cmd == "dns.allow":
+                return self._handle_dns_allow(req)
+            if cmd == "dns.block":
+                return self._handle_dns_block(req)
+
+            if cmd == "dns.log":
+                limit = int(req.get("limit", 100))
+                since_ts = float(req.get("since_ts", 0.0))
+                return {"ok": True, "entries": self._read_dns_log(limit=limit, since_ts=since_ts)}
+
+            return {"ok": False, "error": f"Unknown command: {cmd!r}"}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    def dial_local_port(self, req: dict[str, Any]) -> socket.socket:
+        """Open a TCP connection to a local sandbox listener inside this netns."""
+        return self._dialer.dial_local_port(req, is_cut=self.is_any_family_cut())
 
 
 def _pid_alive(pid: int) -> bool:

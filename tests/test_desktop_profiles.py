@@ -108,28 +108,27 @@ class TestGranularDesktopAndHardwareToggles:
         )
 
         # 1. Default (require_wayland_security_context=False): warns and proceeds
+        from bui.core.command_execution import SandboxExecutionError
+
         cfg = SandboxConfig(command=["/bin/true"])
         cfg.desktop.allow_display = True
         with patch("bui.core.desktop.wayland_security.WaylandSecurityContextSession.start", return_value=None), \
              patch("bui.core.detection.detect_display_server", return_value=fake_wl), \
              patch("bui.core.command_execution._execute_direct", return_value=0):
-            with pytest.raises(SystemExit) as exc:
-                execute_sandbox(cfg, None, lambda c, fm: ["bwrap", "--", "true"], None, [])
-            assert exc.value.code == 0
+            rc = execute_sandbox(cfg, None, lambda c, fm: ["bwrap", "--", "true"], None, [])
+            assert rc == 0
         assert "falling back to raw host Wayland socket" in capsys.readouterr().err
 
-        # 2. Opt-in fail-closed (require_wayland_security_context=True): exits 1 before launching bwrap
+        # 2. Opt-in fail-closed (require_wayland_security_context=True): raises typed error before launching bwrap
         cfg_strict = SandboxConfig(command=["/bin/true"])
         cfg_strict.desktop.allow_display = True
         cfg_strict.desktop.require_wayland_security_context = True
         with patch("bui.core.desktop.wayland_security.WaylandSecurityContextSession.start", return_value=None), \
              patch("bui.core.detection.detect_display_server", return_value=fake_wl), \
              patch("bui.core.command_execution._execute_direct") as mock_direct:
-            with pytest.raises(SystemExit) as exc2:
+            with pytest.raises(SandboxExecutionError, match="Refusing to fall back"):
                 execute_sandbox(cfg_strict, None, lambda c, fm: ["bwrap", "--", "true"], None, [])
-            assert exc2.value.code == 1
             mock_direct.assert_not_called()
-        assert "Refusing to fall back" in capsys.readouterr().err
 
         # 3. X11-only session: fails closed when require_wayland_security_context=True, warns when False (#194)
         fake_x11 = DisplayServerInfo(
@@ -140,18 +139,15 @@ class TestGranularDesktopAndHardwareToggles:
         with patch("bui.core.desktop.wayland_security.WaylandSecurityContextSession.start", return_value=None), \
              patch("bui.core.detection.detect_display_server", return_value=fake_x11), \
              patch("bui.core.command_execution._execute_direct") as mock_x11_strict:
-            with pytest.raises(SystemExit) as exc3:
+            with pytest.raises(SandboxExecutionError, match="only X11 was detected"):
                 execute_sandbox(cfg_strict, None, lambda c, fm: ["bwrap", "--", "true"], None, [])
-            assert exc3.value.code == 1
             mock_x11_strict.assert_not_called()
-        assert "only X11 was detected" in capsys.readouterr().err
 
         with patch("bui.core.desktop.wayland_security.WaylandSecurityContextSession.start", return_value=None), \
              patch("bui.core.detection.detect_display_server", return_value=fake_x11), \
              patch("bui.core.command_execution._execute_direct", return_value=0):
-            with pytest.raises(SystemExit) as exc4:
-                execute_sandbox(cfg, None, lambda c, fm: ["bwrap", "--", "true"], None, [])
-            assert exc4.value.code == 0
+            rc4 = execute_sandbox(cfg, None, lambda c, fm: ["bwrap", "--", "true"], None, [])
+            assert rc4 == 0
         assert "raw X11" in capsys.readouterr().err
 
     @patch("bui.core.detection.find_font_paths", return_value=["/usr/share/fonts", "/etc/fonts"])

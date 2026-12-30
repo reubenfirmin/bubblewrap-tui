@@ -60,14 +60,16 @@ class TestSkipConditions:
         assert should_skip_update_check(["compartment", "list", "--json"], env={}) is True
         assert should_skip_update_check(["--quiet", "--profile", "untrusted", "--", "ls"], env={}) is True
         assert should_skip_update_check(["--version"], env={}) is True
+        assert should_skip_update_check(["--help"], env={}) is True
+        assert should_skip_update_check(["-h"], env={}) is True
 
     def test_does_not_skip_normal_commands_or_sandboxed_json_flag(self):
         assert should_skip_update_check([], env={}) is False
         assert should_skip_update_check(["ps"], env={}) is False
         assert should_skip_update_check(["shell", "work-ai"], env={}) is False
-        assert should_skip_update_check(["--help"], env={}) is False
-        # --json after '--' belongs to the sandboxed command, not bui
+        # --json and --help after '--' belong to the sandboxed command, not bui
         assert should_skip_update_check(["--profile", "ai-cli", "--", "tool", "--json"], env={}) is False
+        assert should_skip_update_check(["--profile", "ai-cli", "--", "tool", "--help"], env={}) is False
 
 
 class TestCacheAndCheck:
@@ -155,9 +157,14 @@ class TestBannerFormattingAndCli:
 
         monkeypatch.delenv("BUI_NO_UPDATE_CHECK", raising=False)
         monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
-        monkeypatch.setattr(sys, "argv", ["bui", "--help"])
+        monkeypatch.setattr(sys, "argv", ["bui", "ps"])
 
-        with patch("bui.core.update_check._fetch_latest_release_tag", return_value="99.0.0"):
+        with (
+            patch.object(cli_mod, "maybe_run_first_run_setup", return_value=True),
+            patch("bui.core.desktop.ensure_manager_desktop_entry"),
+            patch.object(cli_mod, "handle_ps_command", side_effect=lambda _a: print("no running instances")),
+            patch("bui.core.update_check._fetch_latest_release_tag", return_value="99.0.0"),
+        ):
             with pytest.raises(SystemExit) as exc:
                 cli_mod.main()
             assert exc.value.code == 0

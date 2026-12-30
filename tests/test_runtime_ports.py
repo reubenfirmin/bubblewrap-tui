@@ -18,49 +18,15 @@ from bui.core.runtime import (
 )
 
 
-def _encode_v4(ip: str, port: int) -> str:
-    word = struct.unpack("=I", socket.inet_pton(socket.AF_INET, ip))[0]
-    return f"{word:08X}:{port:04X}"
-
-
-def _encode_v6(ip: str, port: int) -> str:
-    words = struct.unpack("=4I", socket.inet_pton(socket.AF_INET6, ip))
-    return "".join(f"{w:08X}" for w in words) + f":{port:04X}"
-
-
-def _proc_net_line(idx: int, local: str, remote: str, state: str, inode: int) -> str:
-    return f"  {idx}: {local} {remote} {state} 00000000:00000000 00:00000000 00000000  1000        0 {inode} 1 00000000 100 0 0 10 0\n"
-
-
-def _make_proc(
-    proc_root: Path,
-    pid: int,
-    *,
-    netns: str | None = None,
-    socket_inodes: list[int] | None = None,
-    tcp_lines: list[str] | None = None,
-    tcp6_lines: list[str] | None = None,
-    udp_lines: list[str] | None = None,
-    udp6_lines: list[str] | None = None,
-    unreadable_fd: bool = False,
-) -> None:
-    pdir = proc_root / str(pid)
-    (pdir / "net").mkdir(parents=True, exist_ok=True)
-    if netns is not None:
-        (pdir / "ns").mkdir(parents=True, exist_ok=True)
-        os.symlink(netns, pdir / "ns" / "net")
-    fd_dir = pdir / "fd"
-    fd_dir.mkdir(parents=True, exist_ok=True)
-    for i, inode in enumerate(socket_inodes or [], start=3):
-        os.symlink(f"socket:[{inode}]", fd_dir / str(i))
-    if unreadable_fd:
-        os.chmod(fd_dir, 0o000)
-
-    header = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
-    (pdir / "net" / "tcp").write_text(header + "".join(tcp_lines or []))
-    (pdir / "net" / "tcp6").write_text(header + "".join(tcp6_lines or []))
-    (pdir / "net" / "udp").write_text(header + "".join(udp_lines or []))
-    (pdir / "net" / "udp6").write_text(header + "".join(udp6_lines or []))
+from helpers.procfs import (
+    encode_v4 as _encode_v4,
+    encode_v6 as _encode_v6,
+    make_proc_net as _make_proc,
+    proc_net_line as _proc_net_line,
+)
+from bui.core.runtime.inspector import InstanceSnapshot, ProcessInfo
+from bui.core.runtime.ports import inspect_instance_ports
+from bui.core.runtime.registry import RunningInstance
 
 
 class TestProcNetDecoding:
@@ -222,3 +188,64 @@ class TestInspectInstancePorts:
         assert ports[0].pid is None
         assert ports[0].process_name == "(unknown)"
         assert ports[0].to_dict()["port"] == 9222
+
+
+# ---------------------------------------------------------------------------
+# Internal DNS port filtering on UDP/TCP v4/v6
+# ---------------------------------------------------------------------------
+
+
+class TestInternalDnsPortFiltering:
+    """Port inspection filters out internal DNS listeners across UDP/TCP IPv4/IPv6."""
+
+    def test_ports_filter_skips_internal_dns_on_udp_and_tcp_v4_and_v6(self, tmp_path):
+        proc_root = tmp_path / "proc"
+        pid = 1234
+        net_dir = proc_root / str(pid) / "net"
+        net_dir.mkdir(parents=True)
+        (proc_root / "self" / "ns").mkdir(parents=True)
+        (proc_root / str(pid) / "ns").mkdir(parents=True)
+        (proc_root / "self" / "ns" / "net").symlink_to("net:[999]")
+        (proc_root / str(pid) / "ns" / "net").symlink_to("net:[1234]")
+
+        # Minimal /proc/<pid>/net/{tcp,udp,tcp6,udp6} rows
+        header = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+        (net_dir / "tcp").write_text(
+            header
+            + "   0: 0100007F:0035 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 1001\n"
+            + "   1: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 1002\n",
+            encoding="utf-8",
+        )
+        (net_dir / "udp").write_text(
+            header
+            + "   0: 0100007F:0035 00000000:0000 07 00000000:00000000 00:00000000 00000000  1000        0 1003\n",
+            encoding="utf-8",
+        )
+        (net_dir / "tcp6").write_text(
+            header
+            + "   0: 00000000000000000000000001000000:0035 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 1004\n",
+            encoding="utf-8",
+        )
+        (net_dir / "udp6").write_text(
+            header
+            + "   0: 00000000000000000000000001000000:0035 00000000000000000000000000000000:0000 07 00000000:00000000 00:00000000 00000000  1000        0 1005\n",
+            encoding="utf-8",
+        )
+
+        inst = RunningInstance(
+            instance_id="dns-filter",
+            compartment="web",
+            command=["true"],
+            root_pid=pid,
+            network_mode="filtered",
+            net_control_socket=str(tmp_path / "net.sock"),
+        )
+        snap = InstanceSnapshot(
+            instance=inst,
+            status="running",
+            process_tree="",
+            memory_bytes=0,
+            processes=[ProcessInfo(pid=pid, ppid=1, name="app", state="S", cmdline="app")],
+        )
+        ports = inspect_instance_ports(snap, include_udp=True, proc_root=proc_root)
+        assert [(p.proto, p.address, p.port) for p in ports] == [("tcp", "127.0.0.1", 8080)]

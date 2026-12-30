@@ -9,21 +9,31 @@ from rich.text import Text
 from textual import events, on
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical
-from textual.screen import ModalScreen
-from textual.widgets import Button, Checkbox, DataTable, Input, Label, Select, Static
+from textual.widgets import Button, Checkbox, DataTable, Input, Label, OptionList, Select, Static
+from textual.widgets.option_list import Option
 
 from bui import BUI_VERSION
 from bui.core.desktop import DesktopEntryInfo, discover_host_desktop_entries
 from bui.core.model.bound_directory import BoundDirectory
 from bui.core.net import ExposePortSpec, validate_port
 from bui.core.profiles import Profile, ProfileError
+from bui.manager.base_modal import BaseFormModal
+from bui.manager.path_suggest import (
+    DEFAULT_PATH_SUGGEST_DEBOUNCE,
+    PathSuggestController,
+    PathSuggestion,
+    format_path_suggestion,
+)
 from bui.tui.ui import EditorStatus, ProfileEditorTabs
 
 
-class SandboxAppPickerModal(ModalScreen[DesktopEntryInfo | None]):
+class SandboxAppPickerModal(BaseFormModal[DesktopEntryInfo | None]):
     """Searchable picker over host ``.desktop`` applications to sandbox in a compartment."""
 
-    BINDINGS = [("escape", "cancel", "Cancel")]
+    cancel_button_id = "app-picker-cancel-btn"
+    submit_button_id = "app-picker-add-btn"
+    error_widget_id = "app-picker-error"
+    initial_focus_id = "app-search-input"
 
     def __init__(
         self,
@@ -52,7 +62,7 @@ class SandboxAppPickerModal(ModalScreen[DesktopEntryInfo | None]):
         table.add_columns("Application", "Desktop ID", "Comment")
         self._all_entries = discover_host_desktop_entries(search_dirs=self._search_dirs)
         self._populate("")
-        self.query_one("#app-search-input", Input).focus()
+        super().on_mount()
 
     def _populate(self, query: str) -> None:
         q = query.strip().lower()
@@ -81,9 +91,9 @@ class SandboxAppPickerModal(ModalScreen[DesktopEntryInfo | None]):
     def on_search_changed(self, event: Input.Changed) -> None:
         self._populate(event.value)
 
-    def _select_current(self) -> None:
+    def _submit(self) -> None:
         if not self._filtered:
-            self.query_one("#app-picker-error", Static).update("No matching application selected.")
+            self.show_error("No matching application selected.")
             return
         table = self.query_one("#host-apps-table", DataTable)
         idx = table.cursor_row
@@ -91,32 +101,48 @@ class SandboxAppPickerModal(ModalScreen[DesktopEntryInfo | None]):
             idx = 0
         self.dismiss(self._filtered[idx])
 
-    def action_cancel(self) -> None:
-        self.dismiss(None)
-
-    @on(Button.Pressed, "#app-picker-cancel-btn")
-    def on_cancel(self) -> None:
-        self.dismiss(None)
-
-    @on(Button.Pressed, "#app-picker-add-btn")
-    def on_add(self) -> None:
-        self._select_current()
-
     @on(DataTable.RowSelected, "#host-apps-table")
     def on_row_selected(self) -> None:
-        self._select_current()
+        self._submit()
 
 
-class AddMountModal(ModalScreen[BoundDirectory | None]):
-    """Modal for adding a host directory bind mount to a compartment."""
+class AddMountModal(BaseFormModal[BoundDirectory | None]):
+    """Modal for adding a host directory/file bind mount with live path autosuggest (#212)."""
 
-    BINDINGS = [("escape", "cancel", "Cancel")]
+    cancel_button_id = "mount-cancel-btn"
+    submit_button_id = "mount-ok-btn"
+    error_widget_id = "mount-error"
+    initial_focus_id = "mount-path-input"
+
+    def __init__(
+        self,
+        *,
+        home_dir: Path | None = None,
+        debounce_seconds: float = DEFAULT_PATH_SUGGEST_DEBOUNCE,
+    ) -> None:
+        super().__init__()
+        self._home_dir = home_dir
+        self._suggestions: list[PathSuggestion] = []
+        self._navigated: bool = False
+        self._path_suggester = PathSuggestController(
+            self,
+            on_results=self._apply_suggestion_results,
+            on_invalidate=self._clear_stale_suggestions,
+            home_dir=home_dir,
+            debounce_seconds=debounce_seconds,
+            skip_empty=False,
+        )
 
     def compose(self) -> ComposeResult:
         with Vertical(classes="manager-modal", id="add-mount-modal"):
             yield Label("Add Host Mount", classes="modal-title")
             yield Label("Host path:", classes="modal-label")
-            yield Input(placeholder="/home/user/projects/myapp", id="mount-path-input")
+            yield Input(
+                placeholder="/home/user/projects/myapp (↑/↓ select, Tab complete)",
+                id="mount-path-input",
+            )
+            yield OptionList(id="mount-path-suggestions")
+            yield Static("", id="mount-path-hint")
             yield Checkbox("Read-write (unchecked = read-only)", value=False, id="mount-rw-checkbox")
             yield Static("", classes="modal-error", id="mount-error")
             with Horizontal(classes="modal-buttons"):
@@ -124,36 +150,136 @@ class AddMountModal(ModalScreen[BoundDirectory | None]):
                 yield Button("Add Mount", id="mount-ok-btn", variant="success")
 
     def on_mount(self) -> None:
-        self.query_one("#mount-path-input", Input).focus()
+        self._path_suggester.request("", immediate=True)
+        super().on_mount()
 
-    def action_cancel(self) -> None:
-        self.dismiss(None)
+    def on_unmount(self) -> None:
+        self._path_suggester.cancel()
 
-    @on(Button.Pressed, "#mount-cancel-btn")
-    def on_cancel(self) -> None:
-        self.dismiss(None)
+    def _clear_stale_suggestions(self, _raw_text: str) -> None:
+        self._suggestions = []
+        self._navigated = False
+        if not self.is_mounted:
+            return
+        self.query_one("#mount-path-suggestions", OptionList).clear_options()
+        self.query_one("#mount-path-hint", Static).update("Searching...")
+
+    def _apply_suggestion_results(
+        self,
+        _raw_text: str,
+        suggestions: list[PathSuggestion],
+        hint_msg: str | None,
+    ) -> None:
+        self._suggestions = suggestions
+        opt_list = self.query_one("#mount-path-suggestions", OptionList)
+        opt_list.clear_options()
+        for idx, item in enumerate(suggestions):
+            opt_list.add_option(Option(format_path_suggestion(item), id=str(idx)))
+        if suggestions:
+            opt_list.highlighted = 0
+
+        hint = self.query_one("#mount-path-hint", Static)
+        if hint_msg:
+            hint.update(hint_msg)
+        else:
+            hint.update(
+                f"{len(suggestions)} match(es) • ↑/↓ select • Tab complete • Enter confirm"
+            )
+
+    def _highlighted_suggestion(self) -> PathSuggestion | None:
+        if not self._suggestions:
+            return None
+        opt_list = self.query_one("#mount-path-suggestions", OptionList)
+        idx = opt_list.highlighted
+        if idx is None or idx < 0 or idx >= len(self._suggestions):
+            return self._suggestions[0]
+        return self._suggestions[idx]
+
+    def _apply_suggestion(self, item: PathSuggestion) -> None:
+        path_input = self.query_one("#mount-path-input", Input)
+        path_input.value = item.display_path
+        path_input.cursor_position = len(item.display_path)
+        self._navigated = False
+        self.clear_error()
+        self._path_suggester.request(item.display_path, immediate=True)
+        path_input.focus()
+
+    @on(Input.Changed, "#mount-path-input")
+    def _on_path_changed(self, event: Input.Changed) -> None:
+        self._navigated = False
+        self.clear_error()
+        self._path_suggester.request(event.value)
+
+    @on(OptionList.OptionSelected, "#mount-path-suggestions")
+    def _on_suggestion_selected(self, event: OptionList.OptionSelected) -> None:
+        event.stop()
+        path_input = self.query_one("#mount-path-input", Input)
+        if not self._path_suggester.is_current(path_input.value):
+            return
+        try:
+            idx = int(event.option.id or "")
+        except ValueError:
+            return
+        if 0 <= idx < len(self._suggestions):
+            self._apply_suggestion(self._suggestions[idx])
+
+    def on_key(self, event: events.Key) -> None:
+        path_input = self.query_one("#mount-path-input", Input)
+        if (
+            not path_input.has_focus
+            or not self._suggestions
+            or not self._path_suggester.is_current(path_input.value)
+        ):
+            return
+        opt_list = self.query_one("#mount-path-suggestions", OptionList)
+        if event.key == "down":
+            event.stop()
+            event.prevent_default()
+            cur = opt_list.highlighted if opt_list.highlighted is not None else -1
+            opt_list.highlighted = min(cur + 1, len(self._suggestions) - 1)
+            self._navigated = True
+        elif event.key == "up":
+            event.stop()
+            event.prevent_default()
+            cur = opt_list.highlighted if opt_list.highlighted is not None else 0
+            opt_list.highlighted = max(cur - 1, 0)
+            self._navigated = True
+        elif event.key == "tab":
+            item = self._highlighted_suggestion()
+            if item is not None:
+                event.stop()
+                event.prevent_default()
+                self._apply_suggestion(item)
 
     def _submit(self) -> None:
-        raw = self.query_one("#mount-path-input", Input).value.strip()
+        path_input = self.query_one("#mount-path-input", Input)
+        raw = path_input.value.strip()
+        if self._navigated and self._path_suggester.is_current(path_input.value):
+            chosen = self._highlighted_suggestion()
+            if chosen is not None:
+                raw = chosen.display_path
         if not raw:
-            self.query_one("#mount-error", Static).update("Enter a host path.")
+            self.show_error("Enter a host path.")
             return
+        if self._home_dir is not None and (raw == "~" or raw.startswith("~/")):
+            expanded = self._home_dir if raw == "~" else (self._home_dir / raw[2:])
+        else:
+            expanded = Path(raw).expanduser()
         rw = self.query_one("#mount-rw-checkbox", Checkbox).value
-        self.dismiss(BoundDirectory(path=Path(raw).expanduser().resolve(), readonly=not rw))
-
-    @on(Button.Pressed, "#mount-ok-btn")
-    def on_ok(self) -> None:
-        self._submit()
+        self.dismiss(BoundDirectory(path=expanded.resolve(), readonly=not rw))
 
     @on(Input.Submitted, "#mount-path-input")
     def on_submitted(self) -> None:
         self._submit()
 
 
-class AddShimModal(ModalScreen[dict[str, Any] | None]):
+class AddShimModal(BaseFormModal[dict[str, Any] | None]):
     """Modal for creating a CLI shim bound to a compartment."""
 
-    BINDINGS = [("escape", "cancel", "Cancel")]
+    cancel_button_id = "shim-cancel-btn"
+    submit_button_id = "shim-ok-btn"
+    error_widget_id = "shim-error"
+    initial_focus_id = "shim-target-input"
 
     def compose(self) -> ComposeResult:
         with Vertical(classes="manager-modal", id="add-shim-modal"):
@@ -168,38 +294,27 @@ class AddShimModal(ModalScreen[dict[str, Any] | None]):
                 yield Button("Cancel", id="shim-cancel-btn", variant="default")
                 yield Button("Create Shim", id="shim-ok-btn", variant="success")
 
-    def on_mount(self) -> None:
-        self.query_one("#shim-target-input", Input).focus()
-
-    def action_cancel(self) -> None:
-        self.dismiss(None)
-
-    @on(Button.Pressed, "#shim-cancel-btn")
-    def on_cancel(self) -> None:
-        self.dismiss(None)
-
     def _submit(self) -> None:
         target = self.query_one("#shim-target-input", Input).value.strip()
         if not target:
-            self.query_one("#shim-error", Static).update("Enter a target binary path or name.")
+            self.show_error("Enter a target binary path or name.")
             return
         shim_name = self.query_one("#shim-name-input", Input).value.strip() or None
         bind_cwd = self.query_one("#shim-bind-cwd", Checkbox).value
         self.dismiss({"target": target, "shim_name": shim_name, "bind_cwd": bool(bind_cwd)})
-
-    @on(Button.Pressed, "#shim-ok-btn")
-    def on_ok(self) -> None:
-        self._submit()
 
     @on(Input.Submitted, "#shim-target-input")
     def on_submitted(self) -> None:
         self._submit()
 
 
-class SetSecretModal(ModalScreen[dict[str, Any] | None]):
+class SetSecretModal(BaseFormModal[dict[str, Any] | None]):
     """Modal for adding or updating a masked per-compartment secret."""
 
-    BINDINGS = [("escape", "cancel", "Cancel")]
+    cancel_button_id = "secret-cancel-btn"
+    submit_button_id = "secret-ok-btn"
+    error_widget_id = "secret-error"
+    initial_focus_id = "secret-key-input"
 
     def compose(self) -> ComposeResult:
         with Vertical(classes="manager-modal", id="set-secret-modal"):
@@ -220,22 +335,12 @@ class SetSecretModal(ModalScreen[dict[str, Any] | None]):
                 yield Button("Cancel", id="secret-cancel-btn", variant="default")
                 yield Button("Save Secret", id="secret-ok-btn", variant="success")
 
-    def on_mount(self) -> None:
-        self.query_one("#secret-key-input", Input).focus()
-
-    def action_cancel(self) -> None:
-        self.dismiss(None)
-
     @on(Button.Pressed, "#secret-reveal-btn")
     def on_toggle_reveal(self) -> None:
         val_input = self.query_one("#secret-value-input", Input)
         val_input.password = not val_input.password
         btn = self.query_one("#secret-reveal-btn", Button)
         btn.label = "Hide" if not val_input.password else "👁"
-
-    @on(Button.Pressed, "#secret-cancel-btn")
-    def on_cancel(self) -> None:
-        self.dismiss(None)
 
     def _submit(self) -> None:
         from bui.core.compartments import CompartmentValidationError, validate_secret_key
@@ -244,35 +349,33 @@ class SetSecretModal(ModalScreen[dict[str, Any] | None]):
         try:
             key = validate_secret_key(raw_key)
         except CompartmentValidationError as e:
-            self.query_one("#secret-error", Static).update(str(e))
+            self.show_error(str(e))
             return
 
         from_env = bool(self.query_one("#secret-from-env-checkbox", Checkbox).value)
         value = self.query_one("#secret-value-input", Input).value
         if not from_env and not value:
-            self.query_one("#secret-error", Static).update(
-                "Enter a secret value or check 'Import value from host environment'."
-            )
+            self.show_error("Enter a secret value or check 'Import value from host environment'.")
             return
 
         self.dismiss({"key": key, "value": value, "from_env": from_env})
-
-    @on(Button.Pressed, "#secret-ok-btn")
-    def on_ok(self) -> None:
-        self._submit()
 
     @on(Input.Submitted, "#secret-value-input")
     def on_submitted(self) -> None:
         self._submit()
 
 
-class PolicyEditorModal(ModalScreen[bool]):
+class PolicyEditorModal(BaseFormModal[bool]):
     """Unified full multi-tab profile editor embedded in Compartment Inspector."""
 
     BINDINGS = [
         ("escape", "cancel", "Cancel"),
         ("ctrl+s", "save", "Save"),
     ]
+    cancel_result = False
+    cancel_button_id = "policy-editor-cancel-btn"
+    submit_button_id = "policy-editor-save-btn"
+    error_widget_id = "policy-editor-error"
 
     def __init__(self, profile_path: Path) -> None:
         super().__init__()
@@ -327,22 +430,15 @@ class PolicyEditorModal(ModalScreen[bool]):
         self.query_one("#policy-editor-status", Static).update(event.text)
 
     def _show_error(self, message: str) -> None:
-        err = self.query_one("#policy-editor-error", Static)
-        err.remove_class("hidden")
-        err.update(message)
-
-    def action_cancel(self) -> None:
-        self.dismiss(False)
+        self.show_error(message)
 
     def action_save(self) -> None:
-        self.on_save()
+        self._submit()
 
-    @on(Button.Pressed, "#policy-editor-cancel-btn")
-    def on_cancel(self) -> None:
-        self.dismiss(False)
-
-    @on(Button.Pressed, "#policy-editor-save-btn")
     def on_save(self) -> None:
+        self._submit()
+
+    def _submit(self) -> None:
         self.editor.sync_to_config()
         error = self.editor.validate_config(for_save=True)
         if error:
@@ -355,10 +451,12 @@ class PolicyEditorModal(ModalScreen[bool]):
             self._show_error(str(e))
 
 
-class ExposePortModal(ModalScreen[dict[str, Any] | None]):
+class ExposePortModal(BaseFormModal[dict[str, Any] | None]):
     """Modal for exposing a sandbox TCP port to the host (live and/or persisted)."""
 
-    BINDINGS = [("escape", "cancel", "Cancel")]
+    cancel_button_id = "expose-port-cancel-btn"
+    submit_button_id = "expose-port-ok-btn"
+    error_widget_id = "expose-port-error"
 
     def __init__(
         self,
@@ -382,7 +480,6 @@ class ExposePortModal(ModalScreen[dict[str, Any] | None]):
         with Vertical(classes="manager-modal", id="expose-port-modal"):
             yield Label("Expose Sandbox Port to Host", classes="modal-title")
             if self._process_hint:
-                from rich.text import Text
                 from bui.core.fileutils import sanitize_terminal_text
 
                 yield Static(
@@ -429,13 +526,6 @@ class ExposePortModal(ModalScreen[dict[str, Any] | None]):
         else:
             self.query_one("#expose-sandbox-port-input", Input).focus()
 
-    def action_cancel(self) -> None:
-        self.dismiss(None)
-
-    @on(Button.Pressed, "#expose-port-cancel-btn")
-    def on_cancel(self) -> None:
-        self.dismiss(None)
-
     def _submit(self) -> None:
         raw_sport = self.query_one("#expose-sandbox-port-input", Input).value.strip()
         raw_hport = self.query_one("#expose-host-port-input", Input).value.strip() or raw_sport
@@ -443,10 +533,10 @@ class ExposePortModal(ModalScreen[dict[str, Any] | None]):
         persist = bool(self.query_one("#expose-persist-checkbox", Checkbox).value)
 
         if not validate_port(raw_sport):
-            self.query_one("#expose-port-error", Static).update("Enter a valid sandbox port (1-65535).")
+            self.show_error("Enter a valid sandbox port (1-65535).")
             return
         if not validate_port(raw_hport):
-            self.query_one("#expose-port-error", Static).update("Enter a valid host port (1-65535).")
+            self.show_error("Enter a valid host port (1-65535).")
             return
 
         sandbox_port = int(raw_sport)
@@ -454,7 +544,7 @@ class ExposePortModal(ModalScreen[dict[str, Any] | None]):
         try:
             ExposePortSpec(sandbox_port=sandbox_port, host_port=host_port, bind_addr=bind_addr)
         except ValueError as e:
-            self.query_one("#expose-port-error", Static).update(str(e))
+            self.show_error(str(e))
             return
 
         # If user changed sandbox_port manually, switch sandbox_addr to 'auto'
@@ -466,10 +556,6 @@ class ExposePortModal(ModalScreen[dict[str, Any] | None]):
             "sandbox_addr": saddr,
             "persist": persist,
         })
-
-    @on(Button.Pressed, "#expose-port-ok-btn")
-    def on_ok(self) -> None:
-        self._submit()
 
     @on(Input.Submitted, "#expose-sandbox-port-input")
     @on(Input.Submitted, "#expose-host-port-input")

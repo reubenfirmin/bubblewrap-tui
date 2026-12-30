@@ -27,7 +27,10 @@ _SHIM_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._+-]{0,127}$")
 _RESERVED_SHIM_NAMES = {"bui", "bui-launch"}
 
 
-class ShimError(Exception):
+from bui.core.model.errors import BuiError
+
+
+class ShimError(BuiError):
     """Raised when creating, inspecting, or removing a CLI shim fails."""
 
 

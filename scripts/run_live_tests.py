@@ -28,16 +28,21 @@ LIVE_TEST_TARGETS: tuple[str, ...] = (
     "tests/test_live_network.py",
     "tests/test_live_dns.py",
     "tests/test_executable_binding.py",
-    "tests/test_alpha2_batch2.py",
-    "tests/test_alpha3_batch2.py",
-    "tests/test_alpha3_batch3.py",
-    "tests/test_alpha3_batch4.py",
-    "tests/test_alpha3_batch5.py",
-    "tests/test_alpha3_batch6.py",
-    "tests/test_alpha3_batch7.py",
-    "tests/test_alpha3_review_fixes.py",
+    "tests/test_seccomp_filter.py",
+    "tests/test_audit.py",
+    "tests/test_desktop.py",
+    "tests/test_port_forwarder.py",
+    "tests/test_ssl_certs.py",
+    "tests/test_secrets_keyring.py",
+    "tests/test_mount_precedence.py",
+    "tests/test_dns_proxy.py",
+    "tests/test_net_control.py",
+    "tests/test_runtime.py",
     "tests/test_compartments.py::TestConcurrentCompartmentUsage::test_concurrent_live_bwrap_in_same_compartment",
-    "tests/test_proxy_lifecycle.py",
+    "tests/test_dns_proxy_lifecycle.py",
+    "tests/test_dbus_proxy_lifecycle.py",
+    "tests/test_port_forwarder_lifecycle.py",
+    "tests/test_process_runner_lifecycle.py",
 )
 
 # Required test-file prefixes that must yield at least one collected test case.
@@ -67,44 +72,44 @@ REQUIRED_LIVE_NODEIDS: tuple[str, ...] = (
     "tests/test_live_network.py::test_offline_profile_blocks_host_listeners[ipv6-off]",
     "tests/test_live_network.py::test_offline_profile_blocks_host_listeners[abstract-off]",
     "tests/test_live_network.py::test_pasta_scoped_auto_binds_after_host_port_released",
-    # Alpha2 batch2 live sandbox/pasta/audit tests (including both parameterized variants)
-    "tests/test_alpha2_batch2.py::TestNetlinkExpansionAndSummary::test_live_bwrap_blocks_expanded_netlink_protocols",
-    "tests/test_alpha2_batch2.py::TestAuditHardening::test_live_pasta_audit_enforces_recording_byte_cap_and_private_modes",
-    "tests/test_alpha2_batch2.py::TestAuditHardening::test_live_shell_launch_carries_profile_max_pcap_bytes[False]",
-    "tests/test_alpha2_batch2.py::TestAuditHardening::test_live_shell_launch_carries_profile_max_pcap_bytes[True]",
-    "tests/test_alpha2_batch2.py::TestScopedGpuMounts::test_live_bwrap_gpu_sysfs_symlinks_resolve",
-    "tests/test_alpha2_batch2.py::TestStaticPastaUnexpose::test_live_pasta_static_forward_stays_open_until_restart",
-    "tests/test_alpha2_batch2.py::TestAlpha2ReopenRegressionsBatch2::test_live_audit_with_no_allow_loopback_still_records_and_summarizes",
-    # Alpha3 batch2 live OpenSSL config & trust store tests (#238)
-    "tests/test_alpha3_batch2.py::TestOpenSslLiveSandbox::test_live_disposable_ai_cli_generates_and_verifies_openssl_cert_and_https_trust",
-    "tests/test_alpha3_batch2.py::TestOpenSslLiveSandbox::test_live_bind_ssl_certs_opt_out_hides_openssl_config",
-    # Alpha3 batch3 live zero-disk memfd & SCM_RIGHTS secret delivery tests (#236)
-    "tests/test_alpha3_batch3.py::TestZeroDiskMemfdLiveSandbox::test_live_bwrap_direct_memfd_delivery_and_unlink",
-    "tests/test_alpha3_batch3.py::TestZeroDiskMemfdLiveSandbox::test_live_bwrap_scm_rights_handoff_delivery_and_unlink",
-    # Alpha3 batch4 live mount-precedence & seccomp allowlist tests (#245, #248)
-    "tests/test_alpha3_batch4.py::TestLiveMountPrecedenceAndSeccompAllowlist::test_live_bwrap_ro_and_empty_tmpfs_survive_overlay_and_mediated_sockets_win",
-    "tests/test_alpha3_batch4.py::TestLiveMountPrecedenceAndSeccompAllowlist::test_live_bwrap_seccomp_allowlist_blocks_unlisted_socket_and_netlink_families",
-    # Alpha3 batch5 live git worktree/symlink/external-include protection test (#247)
-    "tests/test_alpha3_batch5.py::TestLiveGitProtectionBypasses::test_live_bwrap_blocks_tampering_in_worktree_hook_symlink_and_subdir",
-    # Alpha3 batch6 live DNS tunneling block tests (#244)
+    # Live seccomp netlink, pasta/audit hardening, GPU sysfs, and static port forwarding tests
+    "tests/test_seccomp_filter.py::TestNetlinkExpansionAndSummary::test_live_bwrap_blocks_expanded_netlink_protocols",
+    "tests/test_audit.py::TestAuditHardening::test_live_pasta_audit_enforces_recording_byte_cap_and_private_modes",
+    "tests/test_audit.py::TestAuditHardening::test_live_shell_launch_carries_profile_max_pcap_bytes[False]",
+    "tests/test_audit.py::TestAuditHardening::test_live_shell_launch_carries_profile_max_pcap_bytes[True]",
+    "tests/test_desktop.py::TestScopedGpuMounts::test_live_bwrap_gpu_sysfs_symlinks_resolve",
+    "tests/test_port_forwarder.py::TestStaticPastaUnexpose::test_live_pasta_static_forward_stays_open_until_restart",
+    "tests/test_audit.py::TestAuditLoopbackRegressions::test_live_audit_with_no_allow_loopback_still_records_and_summarizes",
+    # Live OpenSSL config & trust store tests (#238)
+    "tests/test_ssl_certs.py::TestOpenSslLiveSandbox::test_live_disposable_ai_cli_generates_and_verifies_openssl_cert_and_https_trust",
+    "tests/test_ssl_certs.py::TestOpenSslLiveSandbox::test_live_bind_ssl_certs_opt_out_hides_openssl_config",
+    "tests/test_ssl_certs.py::TestTrustDirPerEntryFiltering::test_live_bwrap_dirty_trust_dir_hides_key_and_private_while_preserving_hash_link",
+    "tests/test_ssl_certs.py::TestStrictTrustMaterialAndPemKeyScanning::test_live_bwrap_excludes_pem_private_key_and_unrelated_files[False]",
+    "tests/test_ssl_certs.py::TestStrictTrustMaterialAndPemKeyScanning::test_live_bwrap_excludes_pem_private_key_and_unrelated_files[True]",
+    "tests/test_ssl_certs.py::TestOpensslIncludeAndBinaryDerKeyRejection::test_live_bwrap_blocks_include_bypass_and_der_private_key",
+    "tests/test_ssl_certs.py::TestBinaryCacertsStoreOmission::test_live_bwrap_omits_binary_cacerts_private_key_store[cacerts]",
+    "tests/test_ssl_certs.py::TestBinaryCacertsStoreOmission::test_live_bwrap_omits_binary_cacerts_private_key_store[cacerts.bin]",
+    # Live zero-disk memfd & SCM_RIGHTS secret delivery tests (#236)
+    "tests/test_secrets_keyring.py::TestZeroDiskMemfdLiveSandbox::test_live_bwrap_direct_memfd_delivery_and_unlink",
+    "tests/test_secrets_keyring.py::TestZeroDiskMemfdLiveSandbox::test_live_bwrap_scm_rights_handoff_delivery_and_unlink",
+    # Live mount-precedence & seccomp allowlist tests (#245, #248)
+    "tests/test_mount_precedence.py::TestLiveMountPrecedenceAndSeccompAllowlist::test_live_bwrap_ro_and_empty_tmpfs_survive_overlay_and_mediated_sockets_win",
+    "tests/test_mount_precedence.py::TestLiveMountPrecedenceAndSeccompAllowlist::test_live_bwrap_seccomp_allowlist_blocks_unlisted_socket_and_netlink_families",
+    "tests/test_mount_precedence.py::TestCanonicalBindDestMountOrder::test_live_bwrap_double_slash_ro_and_empty_tmpfs_survive_overlay",
+    # Live git worktree/symlink/external-include & nested submodule protection tests (#247)
+    "tests/test_git_protect_and_limits.py::TestLiveGitProtectionBypasses::test_live_bwrap_blocks_tampering_in_worktree_hook_symlink_and_subdir",
+    "tests/test_git_protect_and_limits.py::TestGitProtectionSymlinkedAncestor::test_live_bwrap_blocks_hook_tampering_through_symlinked_ancestor",
+    "tests/test_git_protect_and_limits.py::TestNestedRepoOuterHookProtection::test_live_bwrap_nested_submodule_preserves_outer_repo_hook_guard",
+    # Live DNS tunneling block tests (#244)
     *(
-        f"tests/test_alpha3_batch6.py::TestLiveWhitelistDnsTunnelingBlocked::test_live_pasta_blocks_dns_tunneling_in_empty_and_ip_only_whitelists[{ctrl}-{case}]"
+        f"tests/test_dns_proxy.py::TestLiveWhitelistDnsTunnelingBlocked::test_live_pasta_blocks_dns_tunneling_in_empty_and_ip_only_whitelists[{ctrl}-{case}]"
         for ctrl in ("False", "True")
         for case in ("ip_whitelist_empty", "hostname_whitelist_empty")
     ),
-    # Alpha3 batch7 live pasta PID-namespace pause & port-53 hiding test (#246)
-    "tests/test_alpha3_batch7.py::TestPastaPidnsClassificationAndPause::test_live_pasta_pause_keeps_control_server_alive_and_hides_port53",
-    # Alpha3 review-fixes live tests (#247, #248, #238, #257)
-    "tests/test_alpha3_review_fixes.py::TestGitProtectionSymlinkedAncestor::test_live_bwrap_blocks_hook_tampering_through_symlinked_ancestor",
-    "tests/test_alpha3_review_fixes.py::TestTrustDirPerEntryFiltering::test_live_bwrap_dirty_trust_dir_hides_key_and_private_while_preserving_hash_link",
-    "tests/test_alpha3_review_fixes.py::TestLiveControlServerBlockHostWhitelist::test_live_pasta_block_host_removes_wildcard_and_subdomains_with_proxy_ack",
-    "tests/test_alpha3_review_fixes.py::TestCanonicalBindDestMountOrder::test_live_bwrap_double_slash_ro_and_empty_tmpfs_survive_overlay",
-    "tests/test_alpha3_review_fixes.py::TestNestedRepoOuterHookProtection::test_live_bwrap_nested_submodule_preserves_outer_repo_hook_guard",
-    "tests/test_alpha3_review_fixes.py::TestStrictTrustMaterialAndPemKeyScanning::test_live_bwrap_excludes_pem_private_key_and_unrelated_files[False]",
-    "tests/test_alpha3_review_fixes.py::TestStrictTrustMaterialAndPemKeyScanning::test_live_bwrap_excludes_pem_private_key_and_unrelated_files[True]",
-    "tests/test_alpha3_review_fixes.py::TestOpensslIncludeAndBinaryDerKeyRejection::test_live_bwrap_blocks_include_bypass_and_der_private_key",
-    "tests/test_alpha3_review_fixes.py::TestBinaryCacertsStoreOmission::test_live_bwrap_omits_binary_cacerts_private_key_store[cacerts]",
-    "tests/test_alpha3_review_fixes.py::TestBinaryCacertsStoreOmission::test_live_bwrap_omits_binary_cacerts_private_key_store[cacerts.bin]",
+    # Live control-server block-host whitelist test (#257)
+    "tests/test_net_control.py::TestLiveControlServerBlockHostWhitelist::test_live_pasta_block_host_removes_wildcard_and_subdomains_with_proxy_ack",
+    # Live pasta PID-namespace pause & port-53 hiding test (#246)
+    "tests/test_runtime.py::TestPastaPidnsClassificationAndPause::test_live_pasta_pause_keeps_control_server_alive_and_hides_port53",
     # Live bwrap security tests from the other live target files
     "tests/test_security_invariants.py::test_live_bwrap_overlapping_ro_binds_preserve_readonly",
     "tests/test_security_invariants.py::test_live_nested_ro_mount_preserved_with_protect_git_enabled",
@@ -115,26 +120,26 @@ REQUIRED_LIVE_NODEIDS: tuple[str, ...] = (
     # Concurrent live compartment test
     "tests/test_compartments.py::TestConcurrentCompartmentUsage::test_concurrent_live_bwrap_in_same_compartment",
     # All 23 proxy, D-Bus, forwarder, process runner, and detach holder lifecycle tests
-    "tests/test_proxy_lifecycle.py::TestDnsProxyLifecycle::test_inprocess_dns_proxy_udp_tcp_reload_timeout_recovery_and_shutdown[127.0.0.1]",
-    "tests/test_proxy_lifecycle.py::TestDnsProxyLifecycle::test_inprocess_dns_proxy_udp_tcp_reload_timeout_recovery_and_shutdown[::1]",
-    "tests/test_proxy_lifecycle.py::TestDnsProxyLifecycle::test_isolated_subprocess_dns_proxy_sighup_and_sigterm_during_request[127.0.0.1]",
-    "tests/test_proxy_lifecycle.py::TestDnsProxyLifecycle::test_isolated_subprocess_dns_proxy_sighup_and_sigterm_during_request[::1]",
-    "tests/test_proxy_lifecycle.py::TestDnsProxyLifecycle::test_dns_proxy_protocol_and_allowlist_edge_branches",
-    "tests/test_proxy_lifecycle.py::TestDBusProxyBranchesAndLive::test_dbus_proxy_validation_and_error_branches",
-    "tests/test_proxy_lifecycle.py::TestDBusProxyBranchesAndLive::test_session_popen_failure_timeout_detach_and_force_kill",
-    "tests/test_proxy_lifecycle.py::TestDBusProxyBranchesAndLive::test_real_dbus_daemon_and_xdg_dbus_proxy_lifecycle",
-    "tests/test_proxy_lifecycle.py::TestPortForwarderAndControlServerLifecycle::test_inprocess_forwarder_expose_remap_cut_resume_and_unexpose",
-    "tests/test_proxy_lifecycle.py::TestPortForwarderAndControlServerLifecycle::test_daemon_crash_restart_failed_launches_and_static_port_not_found",
+    "tests/test_dns_proxy_lifecycle.py::TestDnsProxyLifecycle::test_inprocess_dns_proxy_udp_tcp_reload_timeout_recovery_and_shutdown[127.0.0.1]",
+    "tests/test_dns_proxy_lifecycle.py::TestDnsProxyLifecycle::test_inprocess_dns_proxy_udp_tcp_reload_timeout_recovery_and_shutdown[::1]",
+    "tests/test_dns_proxy_lifecycle.py::TestDnsProxyLifecycle::test_isolated_subprocess_dns_proxy_sighup_and_sigterm_during_request[127.0.0.1]",
+    "tests/test_dns_proxy_lifecycle.py::TestDnsProxyLifecycle::test_isolated_subprocess_dns_proxy_sighup_and_sigterm_during_request[::1]",
+    "tests/test_dns_proxy_lifecycle.py::TestDnsProxyLifecycle::test_dns_proxy_protocol_and_allowlist_edge_branches",
+    "tests/test_dbus_proxy_lifecycle.py::TestDBusProxyBranchesAndLive::test_dbus_proxy_validation_and_error_branches",
+    "tests/test_dbus_proxy_lifecycle.py::TestDBusProxyBranchesAndLive::test_session_popen_failure_timeout_detach_and_force_kill",
+    "tests/test_dbus_proxy_lifecycle.py::TestDBusProxyBranchesAndLive::test_real_dbus_daemon_and_xdg_dbus_proxy_lifecycle",
+    "tests/test_port_forwarder_lifecycle.py::TestPortForwarderAndControlServerLifecycle::test_inprocess_forwarder_expose_remap_cut_resume_and_unexpose",
+    "tests/test_port_forwarder_lifecycle.py::TestPortForwarderAndControlServerLifecycle::test_daemon_crash_restart_failed_launches_and_static_port_not_found",
     *(
-        f"tests/test_proxy_lifecycle.py::TestPortForwarderAndControlServerLifecycle::test_recv_scm_rights_socket_closes_all_fds_on_every_error[{case}]"
+        f"tests/test_port_forwarder_lifecycle.py::TestPortForwarderAndControlServerLifecycle::test_recv_scm_rights_socket_closes_all_fds_on_every_error[{case}]"
         for case in ("missing", "empty", "bad_json", "not_dict", "ok_false", "zero_fds", "two_fds")
     ),
-    "tests/test_proxy_lifecycle.py::TestPortForwarderAndControlServerLifecycle::test_control_server_policy_rollback_dial_and_main_branches",
-    "tests/test_proxy_lifecycle.py::TestProcessRunnerAndDetachHolder::test_prepare_fds_redaction_and_log_helpers",
-    "tests/test_proxy_lifecycle.py::TestProcessRunnerAndDetachHolder::test_run_with_pty_and_without_pty_lifecycle",
-    "tests/test_proxy_lifecycle.py::TestProcessRunnerAndDetachHolder::test_run_detached_crash_snippet_and_cleanup_on_errors",
-    "tests/test_proxy_lifecycle.py::TestProcessRunnerAndDetachHolder::test_detach_holder_log_relay_signals_quarantine_and_main",
-    "tests/test_proxy_lifecycle.py::TestProcessRunnerAndDetachHolder::test_extra_process_runner_and_detach_holder_branches",
+    "tests/test_port_forwarder_lifecycle.py::TestPortForwarderAndControlServerLifecycle::test_control_server_policy_rollback_dial_and_main_branches",
+    "tests/test_process_runner_lifecycle.py::TestProcessRunnerAndDetachHolder::test_prepare_fds_redaction_and_log_helpers",
+    "tests/test_process_runner_lifecycle.py::TestProcessRunnerAndDetachHolder::test_run_with_pty_and_without_pty_lifecycle",
+    "tests/test_process_runner_lifecycle.py::TestProcessRunnerAndDetachHolder::test_run_detached_crash_snippet_and_cleanup_on_errors",
+    "tests/test_process_runner_lifecycle.py::TestProcessRunnerAndDetachHolder::test_detach_holder_log_relay_signals_quarantine_and_main",
+    "tests/test_process_runner_lifecycle.py::TestProcessRunnerAndDetachHolder::test_extra_process_runner_and_detach_holder_branches",
 )
 
 _OPT_IN_RE = re.compile(r"\bBUI_TEST_NETWORK\b")

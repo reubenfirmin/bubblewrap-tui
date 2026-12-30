@@ -162,6 +162,6 @@ class SandboxConfig:
 
     def get_explanation(self) -> str:
         """Generate a human-readable explanation of the sandbox."""
-        from bui.core.bwrap import BubblewrapSummarizer
+        from bui.core.bwrap_display import BubblewrapSummarizer
 
         return BubblewrapSummarizer(self).summarize()

@@ -195,7 +195,9 @@ def handle_lifecycle_command(
 
 
 def _create_shell_parser() -> argparse.ArgumentParser:
-    """Build the argument parser for ``bui shell``."""
+    """Build the argument parser for ``bui shell`` derived from the shared flag registry (#270)."""
+    from bui.cli.registry import add_common_launch_args
+
     parser = argparse.ArgumentParser(
         prog="bui shell",
         description="Open an interactive shell inside a compartment (opens picker if none given).",
@@ -206,54 +208,7 @@ def _create_shell_parser() -> argparse.ArgumentParser:
         default=None,
         help="Compartment name (omit for interactive picker)",
     )
-    parser.add_argument("--no-pty", action="store_true", help="Run shell in foreground without allocating a PTY")
-    parser.add_argument(
-        "--policy",
-        "--profile",
-        dest="profile",
-        default=None,
-        help="Optional policy override",
-    )
-    parser.add_argument("--bind", action="append", default=[], metavar="PATH", help="Extra read-only host path")
-    parser.add_argument("--bind-rw", action="append", default=[], metavar="PATH", help="Extra read-write host path")
-    parser.add_argument(
-        "--bind-cwd",
-        action="store_true",
-        default=None,
-        help="Bind current working directory read-write (default unless disabled by policy)",
-    )
-    parser.add_argument(
-        "--no-bind-cwd",
-        dest="bind_cwd",
-        action="store_false",
-        help="Do not bind current working directory into the compartment",
-    )
-    parser.add_argument("--bind-env", action="append", default=[], metavar="VAR=VALUE", help="Extra env var")
-    parser.add_argument(
-        "--no-secrets",
-        action="store_true",
-        help="Do not inject stored compartment secrets into this shell",
-    )
-    parser.add_argument(
-        "--secret",
-        action="append",
-        default=[],
-        metavar="KEY",
-        help="Inject only the named compartment secret key (repeatable)",
-    )
-    parser.add_argument(
-        "--compact-header",
-        dest="compact_header",
-        action="store_true",
-        default=None,
-        help="Print a concise compartment reminder instead of full bwrap/pasta commands",
-    )
-    parser.add_argument(
-        "--verbose-header",
-        dest="compact_header",
-        action="store_false",
-        help="Print the full bwrap/pasta command header (overrides compartment compact_header)",
-    )
+    add_common_launch_args(parser, shell_only=True)
     return parser
 
 
@@ -349,7 +304,10 @@ def handle_shell_command(
     bind_paths = [Path(p).expanduser().resolve() for p in args.bind]
     bind_rw_paths = [Path(p).expanduser().resolve() for p in args.bind_rw]
 
-    import bui.cli as cli_pkg
+    from bui.core.launch import run_compartment_command as _default_run_compartment
+
+    cli_mod = sys.modules.get("bui.cli")
+    run_fn = getattr(cli_mod, "run_compartment_command", _default_run_compartment) if cli_mod is not None else _default_run_compartment
 
     shell_kwargs: dict[str, Any] = {
         "compartment_name": compartment,
@@ -366,7 +324,7 @@ def handle_shell_command(
     }
     if args.compact_header is not None:
         shell_kwargs["compact_header"] = args.compact_header
-    cli_pkg.run_compartment_command(**shell_kwargs)
+    run_fn(**shell_kwargs)
 
 
 def handle_logs_command(
@@ -400,7 +358,7 @@ def handle_logs_command(
         return
 
     if args.clear:
-        from bui.core.runtime.detach_holder import clear_safe_log
+        from bui.core.runtime.launch_log import clear_safe_log
 
         try:
             clear_safe_log(log_path)
@@ -410,7 +368,7 @@ def handle_logs_command(
         print(f"Cleared launch log for '{comp.name}'")
         return
 
-    from bui.core.runtime.detach_holder import open_safe_log_fd
+    from bui.core.runtime.launch_log import open_safe_log_fd
 
     try:
         rfd = open_safe_log_fd(log_path, os.O_RDONLY, create_dir=False)
@@ -492,7 +450,7 @@ def follow_log_stream(
     """Follow ``log_path`` across atomic rotations/truncations without dropping new output (#204, #233)."""
     import stat
 
-    from bui.core.runtime.detach_holder import open_safe_log_fd, open_verified_log_dir_fd
+    from bui.core.runtime.launch_log import open_safe_log_fd, open_verified_log_dir_fd
 
     max_recent = 65536
     recent_emitted = ""

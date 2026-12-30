@@ -10,17 +10,15 @@ from pathlib import Path
 from bui import BUI_VERSION
 from bui.core.default_profiles import (
     ensure_profiles_initialized,
-    get_builtin_profile_data,
     list_profiles,
 )
 from bui.core.profiles import (
     BUI_PROFILES_DIR,
     Profile,
     ProfileError,
+    ProfileNotFoundError,
     ProfileValidationError,
-    deserialize,
-    resolve_legacy_policy_path,
-    validate_config,
+    resolve_policy,
     validate_profile_name,
 )
 
@@ -35,41 +33,20 @@ def _resolve_profile_data_and_config(
     Supports bare profile names (saved on disk or non-deleted built-in starters)
     as well as explicit filesystem paths.
     """
-    from bui.core.model import SandboxConfig
-
-    is_bare = "/" not in name and "\\" not in name
-    if is_bare:
-        stem = validate_profile_name(name)
-        ensure_profiles_initialized(profiles_dir)
-        path = profiles_dir / f"{stem}.json"
-    else:
-        path = Path(name).expanduser().resolve()
-        stem = path.stem
-
-    if not path.exists() and is_bare:
-        legacy_path = resolve_legacy_policy_path(profiles_dir, stem)
-        if legacy_path is not None:
-            path = legacy_path
-
-    if path.exists():
-        raw_text = path.read_text(encoding="utf-8")
-        raw_data = json.loads(raw_text)
-        profile = Profile(path)
-        config, warnings = profile.load(["/bin/bash"])
-        for warning in warnings:
-            print(f"Warning: {warning}", file=sys.stderr)
-        return stem, raw_data, config
-
-    if is_bare and not (profiles_dir / ".defaults" / f"{stem}.json").exists():
-        builtin = get_builtin_profile_data(stem)
-        if builtin is not None:
-            config = deserialize(SandboxConfig, builtin, command=["/bin/bash"])
-            warnings = validate_config(config, profile_name=stem)
-            for warning in warnings:
-                print(f"Warning: {warning}", file=sys.stderr)
-            return stem, builtin, config
-
-    raise ProfileError(f"Policy not found: {name}")
+    try:
+        resolved = resolve_policy(
+            name,
+            command=["/bin/bash"],
+            profiles_dir=profiles_dir,
+            initialize=True,
+            validate_bare_name=True,
+            validate=True,
+        )
+    except ProfileNotFoundError as e:
+        raise ProfileError(f"Policy not found: {name}") from e
+    for warning in resolved.warnings:
+        print(f"Warning: {warning}", file=sys.stderr)
+    return resolved.stem, resolved.raw_data, resolved.config
 
 
 def _launch_profile_editor(

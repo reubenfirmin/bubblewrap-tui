@@ -12,8 +12,9 @@ from textual.containers import Horizontal, Vertical
 from textual.widgets import Button, DataTable, Static
 
 from bui.core.fileutils import sanitize_terminal_text
-from bui.core.runtime import InstanceSnapshot, ProcessInfo, RuntimeControlError, format_bytes
+from bui.core.runtime import InstanceSnapshot, ProcessInfo, format_bytes
 from bui.manager.modals import ConfirmActionModal
+from bui.manager.services import ManagerContext, kill_process_in_instance
 from bui.manager.tabs.messages import InspectorStatus, LivePollRequested, RefreshRequested
 
 if TYPE_CHECKING:
@@ -46,6 +47,10 @@ class ProcessesTab(Vertical):
     @property
     def manager_app(self) -> CompartmentManagerApp:
         return self.app  # type: ignore[return-value]
+
+    @property
+    def ctx(self) -> ManagerContext:
+        return ManagerContext.from_app(self.manager_app)
 
     def compose(self) -> ComposeResult:
         yield DataTable(id="proc-table", cursor_type="row", zebra_stripes=True)
@@ -104,18 +109,13 @@ class ProcessesTab(Vertical):
         def _on_confirm(confirmed: bool) -> None:
             if not confirmed:
                 return
-            import bui.manager.inspector as insp_mod
-
-            try:
-                insp_mod.kill_pid_in_instance(
-                    snap.instance,
-                    proc.pid,
-                    sig=signal.SIGTERM,
-                    proc_root=self.manager_app.proc_root,
-                )
-                self.post_message(InspectorStatus(f"Sent SIGTERM to PID {proc.pid}"))
-            except RuntimeControlError as e:
-                self.post_message(InspectorStatus(f"Error: {e}"))
+            res = kill_process_in_instance(
+                snap.instance,
+                proc.pid,
+                sig=signal.SIGTERM,
+                ctx=self.ctx,
+            )
+            self.post_message(InspectorStatus(res.status_message))
             self.post_message(LivePollRequested())
 
         safe_cmd = sanitize_terminal_text(proc.cmdline)

@@ -84,7 +84,10 @@ _DBUS_CALL_RULE_RE = re.compile(
 )
 
 
-class DBusProxyError(Exception):
+from bui.core.model.errors import BuiError
+
+
+class DBusProxyError(BuiError):
     """Raised when xdg-dbus-proxy cannot be configured or started."""
 
 
@@ -291,6 +294,7 @@ class DBusProxySession:
     own: list[str] = field(default_factory=list)
     see: list[str] = field(default_factory=list)
     _handed_over: bool = False
+    _handed_over_fd: int | None = field(default=None, init=False, repr=False)
 
     @classmethod
     def start(
@@ -400,8 +404,23 @@ class DBusProxySession:
         fd = self.hold_fd
         os.set_inheritable(fd, True)
         self.hold_fd = None
+        self._handed_over_fd = fd
         self._handed_over = True
         return fd
+
+    def abort_detach_handover(self, *, fd_closed: bool = False) -> None:
+        """Reclaim ownership if detached launch failed before lifecycle handoff (#262)."""
+        if not self._handed_over:
+            return
+        fd = self._handed_over_fd
+        self._handed_over_fd = None
+        self._handed_over = False
+        if fd is not None and not fd_closed:
+            try:
+                os.set_inheritable(fd, False)
+            except OSError:
+                pass
+            self.hold_fd = fd
 
     def stop(self) -> None:
         """Close the sync pipe so ``xdg-dbus-proxy`` exits cleanly, and remove temp dir."""

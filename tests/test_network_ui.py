@@ -20,14 +20,10 @@ from bui.manager.app import CompartmentManagerApp
 from bui.manager.inspector import CompartmentInspectorScreen
 
 
-def _write_fake_proc(proc_root: Path, *, pid: int, name: str = "agent") -> None:
-    pdir = proc_root / str(pid)
-    pdir.mkdir(parents=True, exist_ok=True)
-    (pdir / "status").write_text(
-        f"Name:\t{name}\nState:\tS (sleeping)\nPPid:\t1\nNSpid:\t{pid}\t1\nVmRSS:\t4096 kB\n"
-    )
-    (pdir / "cmdline").write_bytes(f"{name}\x00".encode())
-    (pdir / "stat").write_text(f"{pid} ({name}) S 1 1 1 0 -1 0 0 0 0 0 1 1 0 0 20 0 1 0 0 0 0\n")
+from functools import partial
+from helpers.procfs import write_fake_proc
+
+_write_fake_proc = partial(write_fake_proc, ns_pid=1, rss_kb=4096)
 
 
 def _write_fake_cgroup(tmp_path: Path, name: str, pid: int) -> Path:

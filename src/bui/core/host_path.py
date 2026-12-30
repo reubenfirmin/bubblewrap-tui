@@ -25,86 +25,18 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from bui.core.model.bound_directory import BoundDirectory
+from bui.core.primitives.path_policy import (
+    HOST_PATH_BLOCKED_SYSTEM_ROOTS as _BLOCKED_SYSTEM_ROOTS,
+    SENSITIVE_HOME_EXACT as _BLOCKED_HOME_EXACT,
+    SENSITIVE_HOME_SUBDIRS as _BLOCKED_HOME_SUBDIRS,
+    STANDARD_SYSTEM_ROOTS as _SYSTEM_ROOTS,
+    is_within_path as _is_within,
+)
 
 if TYPE_CHECKING:
     from bui.core.model.sandbox_config import SandboxConfig
 
-# Standard system roots already covered by base profile RO binds.
-_SYSTEM_ROOTS = (
-    Path("/usr"),
-    Path("/bin"),
-    Path("/sbin"),
-    Path("/lib"),
-    Path("/lib64"),
-)
-
-# System directories that must never be bound via host $PATH.
-_BLOCKED_SYSTEM_ROOTS = (
-    Path("/etc"),
-    Path("/var"),
-    Path("/run"),
-    Path("/tmp"),
-    Path("/proc"),
-    Path("/dev"),
-    Path("/sys"),
-    Path("/root"),
-    Path("/boot"),
-)
-
-# Relative paths under $HOME that hold secrets/state and must never be bound (including subtrees).
-_BLOCKED_HOME_SUBDIRS = (
-    Path(".ssh"),
-    Path(".gnupg"),
-    Path(".aws"),
-    Path(".gcloud"),
-    Path(".azure"),
-    Path(".terraform.d"),
-    Path(".kube"),
-    Path(".docker"),
-    Path(".config"),
-    Path(".password-store"),
-    Path(".mozilla"),
-    Path(".pki"),
-    Path(".claude"),
-    Path(".codex"),
-    Path(".opencode"),
-    Path(".npm"),
-    Path(".gem"),
-    Path(".local/state/bui"),
-    Path(".local/share/keyrings"),
-    Path(".local/share/gnupg"),
-    Path(".local/share/kwalletd"),
-    Path(".local/share/applications"),
-    Path(".local/share/systemd"),
-    Path(".local/share/flatpak"),
-    Path(".cargo/credentials.toml"),
-    Path(".cargo/credentials"),
-    Path(".npmrc"),
-    Path(".netrc"),
-    Path(".git-credentials"),
-    Path(".vault-token"),
-)
-
-# Exact relative directories under $HOME that hold mixed state and must never be bound as a whole,
-# though narrow tool subdirectories (e.g. ~/.local/share/uv/tools/<app>, ~/.gemini/<tool>/bin)
-# remain eligible via narrow resolution.
-_BLOCKED_HOME_EXACT = (
-    Path(".local"),
-    Path(".local/share"),
-    Path(".local/state"),
-    Path(".gemini"),
-    Path(".cargo"),
-)
-
 _DEFAULT_SANDBOX_PATH = "/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin"
-
-
-def _is_within(path: Path, root: Path) -> bool:
-    try:
-        path.relative_to(root)
-        return True
-    except ValueError:
-        return False
 
 
 def _is_system_path(path: Path) -> bool:

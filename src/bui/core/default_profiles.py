@@ -542,18 +542,30 @@ def get_builtin_profile_data(name: str) -> dict[str, Any] | None:
     return starters.get(stem)
 
 
-def list_available_profile_names(profiles_dir: Path | None = None) -> list[str]:
+def list_available_profile_names(
+    profiles_dir: Path | None = None,
+    *,
+    initialize: bool = True,
+) -> list[str]:
     """Return sorted profile names combining on-disk profiles and non-deleted built-ins.
 
     Guarantees out-of-the-box profiles (``ai-cli``, ``ai-gui-electron``,
     ``browser``, ``untrusted``) are selectable when ``profiles_dir`` pre-existed
     without ``.defaults/``, while still respecting explicit user deletions of
     previously seeded starter profiles.
+
+    Pass ``initialize=False`` for strictly read-only callers (such as shell tab
+    completion) so listing never creates config directories or starter files (#261).
     """
     target_dir = profiles_dir if profiles_dir is not None else BUI_PROFILES_DIR
-    ensure_profiles_initialized(target_dir)
+    if initialize:
+        ensure_profiles_initialized(target_dir)
     defaults_dir = target_dir / ".defaults"
     names = {p.name for p in Profile.list_profiles(target_dir)}
+    if not initialize and target_dir.name == "policies":
+        legacy_dir = target_dir.parent / "profiles"
+        if legacy_dir.is_dir():
+            names.update(p.name for p in Profile.list_profiles(legacy_dir))
     for starter_name in build_starter_profiles():
         if starter_name in names:
             continue
