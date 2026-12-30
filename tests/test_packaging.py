@@ -73,18 +73,22 @@ assert not bad, f"Forbidden modules loaded by bui.core: {bad}"
         assert result.returncode == 0, f"Core import boundary check failed:\n{result.stderr}"
 
     def test_bui_launch_help_does_not_import_textual(self):
-        """bui-launch --help runs headlessly without importing textual."""
+        """bui-launch --help runs headlessly via the CLI entrypoint without importing textual (#302)."""
         code = """
 import sys
-from bui.core.launch import main
+from bui.cli.launch_cli import main
 
 try:
     main(["--help"])
 except SystemExit as exc:
     assert exc.code == 0
 
-bad = [m for m in sys.modules if m == "textual" or m.startswith("textual.")]
-assert not bad, f"bui-launch imported textual: {bad}"
+bad = [
+    m for m in sys.modules
+    if m in ("textual", "bui.tui", "bui.manager")
+    or m.startswith(("textual.", "bui.tui.", "bui.manager."))
+]
+assert not bad, f"bui-launch imported UI packages: {bad}"
 """
         result = _run_python(code)
         assert result.returncode == 0, f"bui-launch check failed:\n{result.stderr}"

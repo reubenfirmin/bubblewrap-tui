@@ -637,3 +637,406 @@ class TestUninstall:
             )
             assert rc_real_dis == 0
             assert ran_disabled == []
+
+    def test_first_compartment_created_during_uninstall_is_never_deleted(self, tmp_path):
+        """Regression (#261): uninstall coordinates inventory lock even when compartments/ does not exist yet."""
+        import threading
+        import time
+
+        import bui.core.install_lifecycle as il
+
+        # 1. Same-thread creation at the final live-instance check aborts without removing state tree
+        paths_sync = _make_paths(tmp_path / "sync_first")
+        maybe_run_first_run_setup(paths=paths_sync, assume_yes=True, output_fn=lambda _m: None)
+        assert (paths_sync.state_dir / ".setup-done").is_file()
+        assert not paths_sync.compartments_dir.exists()
+
+        real_live_check = il._check_no_live_sandboxes_strict_readonly
+        calls = [0]
+
+        def _create_on_final_check(*args, **kwargs):
+            calls[0] += 1
+            res = real_live_check(*args, **kwargs)
+            if calls[0] == 2:
+                comp = create_compartment("first-comp", base_dir=paths_sync.compartments_dir)
+                (comp.get_home_dir(paths_sync.compartments_dir) / "notes.txt").write_text(
+                    "precious", encoding="utf-8"
+                )
+            return res
+
+        with (
+            patch.object(il, "_check_no_live_sandboxes_strict_readonly", side_effect=_create_on_final_check),
+            patch.object(il, "safe_rmtree", side_effect=AssertionError("must not delete any tree")),
+            pytest.raises(UninstallError, match="changed after preview"),
+        ):
+            run_uninstall(
+                paths=paths_sync,
+                assume_yes=True,
+                uninstall_package=False,
+                output_fn=lambda _m: None,
+            )
+
+        assert (paths_sync.compartments_dir / "first-comp" / "home" / "notes.txt").read_text(
+            encoding="utf-8"
+        ) == "precious"
+        assert (paths_sync.state_dir / ".setup-done").is_file()
+
+        # 2. First compartment created inside confirmation callback also aborts cleanly
+        paths_cb = _make_paths(tmp_path / "cb_first")
+        maybe_run_first_run_setup(paths=paths_cb, assume_yes=True, output_fn=lambda _m: None)
+        assert not paths_cb.compartments_dir.exists()
+
+        def _confirm_and_create_first(_prompt: str) -> str:
+            create_compartment("cb-comp", base_dir=paths_cb.compartments_dir)
+            return "y"
+
+        with pytest.raises(UninstallError, match="changed after preview"):
+            run_uninstall(
+                paths=paths_cb,
+                input_fn=_confirm_and_create_first,
+                output_fn=lambda _m: None,
+                uninstall_package=False,
+            )
+        assert (paths_cb.compartments_dir / "cb-comp" / "compartment.json").is_file()
+
+        # 3. Concurrent thread creating the first compartment during uninstall blocks on the
+        #    exclusive inventory lock through state removal, then creates its home safely after.
+        paths_mt = _make_paths(tmp_path / "mt_first")
+        maybe_run_first_run_setup(paths=paths_mt, assume_yes=True, output_fn=lambda _m: None)
+        assert not paths_mt.compartments_dir.exists()
+
+        mt_calls = [0]
+        creator_started = threading.Event()
+        creator_finished = threading.Event()
+        creator_blocked_during_uninstall = [False]
+        creator_error: list[BaseException] = []
+
+        def _bg_create() -> None:
+            creator_started.set()
+            try:
+                comp = create_compartment("concurrent-first", base_dir=paths_mt.compartments_dir)
+                (comp.get_home_dir(paths_mt.compartments_dir) / "alive.txt").write_text(
+                    "survived", encoding="utf-8"
+                )
+            except BaseException as exc:
+                creator_error.append(exc)
+            finally:
+                creator_finished.set()
+
+        bg_thread = threading.Thread(target=_bg_create, daemon=True)
+
+        def _spawn_creator_on_final_check(*args, **kwargs):
+            mt_calls[0] += 1
+            res = real_live_check(*args, **kwargs)
+            if mt_calls[0] == 2:
+                bg_thread.start()
+                creator_started.wait(timeout=2.0)
+                time.sleep(0.08)
+                creator_blocked_during_uninstall[0] = not creator_finished.is_set()
+            return res
+
+        with patch.object(
+            il, "_check_no_live_sandboxes_strict_readonly", side_effect=_spawn_creator_on_final_check
+        ):
+            rc = run_uninstall(
+                paths=paths_mt,
+                assume_yes=True,
+                uninstall_package=False,
+                output_fn=lambda _m: None,
+            )
+
+        bg_thread.join(timeout=5.0)
+        assert rc == 0
+        assert creator_error == []
+        assert creator_blocked_during_uninstall[0] is True
+        assert creator_finished.is_set()
+        assert (
+            paths_mt.compartments_dir / "concurrent-first" / "home" / "alive.txt"
+        ).read_text(encoding="utf-8") == "survived"
+
+    def test_replaced_shim_and_desktop_entry_after_preview_are_not_deleted(self, tmp_path):
+        """Regression (#261): uninstall revalidates managed marker and confirmed identity before unlinking."""
+        paths = _make_paths(tmp_path)
+        maybe_run_first_run_setup(paths=paths, assume_yes=True, output_fn=lambda _m: None)
+        create_compartment("work", base_dir=paths.compartments_dir)
+
+        paths.bin_dir.mkdir(parents=True, exist_ok=True)
+        add_shim("work", "/bin/echo", shim_name="work-echo", base_dir=paths.compartments_dir, bin_dir=paths.bin_dir)
+        add_shim("work", "/bin/true", shim_name="work-true", base_dir=paths.compartments_dir, bin_dir=paths.bin_dir)
+        add_shim("work", "/bin/cat", shim_name="work-cat", base_dir=paths.compartments_dir, bin_dir=paths.bin_dir)
+
+        shim_inplace = paths.bin_dir / "work-echo"
+        shim_replaced = paths.bin_dir / "work-cat"
+        shim_untouched = paths.bin_dir / "work-true"
+
+        paths.applications_dir.mkdir(parents=True, exist_ok=True)
+        managed_desktop = paths.applications_dir / "bui-work-app.desktop"
+        managed_desktop.write_text(
+            "[Desktop Entry]\nType=Application\nName=App [work]\nX-Bui-Compartment=work\nExec=bui-launch work app\n",
+            encoding="utf-8",
+        )
+
+        unrelated_script = "#!/bin/sh\necho user-custom-script\n"
+        atomic_script = "#!/bin/sh\necho atomically-replaced\n"
+        unrelated_desktop = "[Desktop Entry]\nType=Application\nName=Custom\nExec=custom\n"
+
+        def _mutate_during_confirm(_prompt: str) -> str:
+            # 1. In-place overwrite of shim with unrelated script (same inode)
+            shim_inplace.write_text(unrelated_script, encoding="utf-8")
+            # 2. Atomic replace of shim with unrelated script (new inode)
+            tmp_f = paths.bin_dir / ".work-cat.new"
+            tmp_f.write_text(atomic_script, encoding="utf-8")
+            os.replace(tmp_f, shim_replaced)
+            # 3. Overwrite managed desktop file with non-bui desktop entry
+            managed_desktop.write_text(unrelated_desktop, encoding="utf-8")
+            return "y"
+
+        out: list[str] = []
+        rc = run_uninstall(
+            paths=paths,
+            input_fn=_mutate_during_confirm,
+            output_fn=out.append,
+            uninstall_package=False,
+        )
+        assert rc == 0
+        # All modified/replaced files MUST be preserved untouched
+        assert shim_inplace.read_text(encoding="utf-8") == unrelated_script
+        assert shim_replaced.read_text(encoding="utf-8") == atomic_script
+        assert managed_desktop.read_text(encoding="utf-8") == unrelated_desktop
+        # Untouched managed shim and bui config were still cleanly removed
+        assert not shim_untouched.exists()
+        assert not paths.config_dir.exists()
+        rendered = "\n".join(out)
+        assert "Skipped modified or non-bui file" in rendered
+        assert str(shim_inplace) in rendered
+
+    def test_compartment_and_secret_completion_are_strictly_readonly_for_legacy_metadata(
+        self, tmp_path, monkeypatch
+    ):
+        """Regression (#261): completing --compartment and secret keys never migrates legacy metadata or creates locks."""
+        import json
+        import sys
+
+        import bui.cli as cli
+        from bui.cli.completion import complete_words
+
+        paths = _make_paths(tmp_path)
+        legacy_dir = paths.compartments_dir / "legacy-box"
+        legacy_dir.mkdir(parents=True, mode=0o700)
+        meta_path = legacy_dir / "compartment.json"
+        legacy_raw = json.dumps({"name": "legacy-box", "policy": "untrusted"}, indent=2)
+        meta_path.write_text(legacy_raw, encoding="utf-8")
+        (legacy_dir / "secrets.env").write_text("API_KEY='synthetic_val'\n", encoding="utf-8")
+
+        # 1. Direct completion helper for --compartment and secret remove
+        comp_cands = complete_words(
+            ["bui", "--compartment", ""], 2, base_dir=paths.compartments_dir
+        )
+        assert comp_cands == ["legacy-box"]
+
+        key_cands = complete_words(
+            ["bui", "secret", "remove", "legacy-box", ""],
+            4,
+            base_dir=paths.compartments_dir,
+        )
+        assert key_cands == ["API_KEY"]
+
+        # 2. End-to-end via `bui __complete 2 bui --compartment ""`
+        monkeypatch.setenv("HOME", str(paths.home_dir))
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(paths.xdg_config_home))
+        monkeypatch.setenv("XDG_STATE_HOME", str(paths.state_dir.parent))
+        monkeypatch.setenv("XDG_DATA_HOME", str(paths.xdg_data_home))
+        monkeypatch.setenv("XDG_CACHE_HOME", str(paths.cache_dir.parent))
+        with (
+            patch.object(sys, "argv", ["bui", "__complete", "2", "bui", "--compartment", ""]),
+            pytest.raises(SystemExit) as exc,
+        ):
+            cli.main()
+        assert exc.value.code == 0
+
+        # compartment.json is byte-for-byte unchanged (no media_id injected) and no .locks/ created
+        assert meta_path.read_text(encoding="utf-8") == legacy_raw
+        assert "media_id" not in meta_path.read_text(encoding="utf-8")
+        assert not (paths.compartments_dir / ".locks").exists()
+
+    def test_keep_data_refuses_overlapping_nested_and_aliased_paths_and_cleans_distinct_roots(
+        self, tmp_path
+    ):
+        """Regression (#289): --keep-data never deletes compartment homes when roots overlap, nest, or alias."""
+        marker_text = "intro-home-must-survive\n"
+
+        def _seed_intro(paths: HostPaths) -> Path:
+            maybe_run_first_run_setup(paths=paths, assume_yes=True, output_fn=lambda _m: None)
+            comp = create_compartment("intro", base_dir=paths.compartments_dir)
+            marker = comp.get_home_dir(paths.compartments_dir) / "marker.txt"
+            marker.write_text(marker_text, encoding="utf-8")
+            paths.cache_dir.mkdir(parents=True, exist_ok=True)
+            (paths.cache_dir / "update_check.json").write_text("{}", encoding="utf-8")
+            if paths.runtime_bui_dir is not None:
+                paths.runtime_bui_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+                (paths.runtime_bui_dir / "marker").write_text("rt", encoding="utf-8")
+            return marker
+
+        def _assert_preview_and_apply_refuse(paths: HostPaths, marker: Path, expected_root: str) -> None:
+            with pytest.raises(UninstallError) as dry_exc:
+                run_uninstall(
+                    paths=paths,
+                    keep_data=True,
+                    dry_run=True,
+                    uninstall_package=False,
+                    output_fn=lambda _m: None,
+                )
+            with pytest.raises(UninstallError) as exec_exc:
+                run_uninstall(
+                    paths=paths,
+                    keep_data=True,
+                    assume_yes=True,
+                    uninstall_package=False,
+                    output_fn=lambda _m: None,
+                )
+            assert str(dry_exc.value) == str(exec_exc.value)
+            assert expected_root in str(exec_exc.value)
+            assert "compartments_dir" in str(exec_exc.value) or "state_dir" in str(exec_exc.value)
+            assert marker.read_text(encoding="utf-8") == marker_text
+
+        # 1. State shares root with config
+        shared_cfg = tmp_path / "shared_cfg"
+        home1 = shared_cfg / "home"
+        home1.mkdir(parents=True)
+        rt1 = shared_cfg / "rt"
+        rt1.mkdir(mode=0o700)
+        p_cfg = HostPaths.resolve(
+            home_dir=home1,
+            config_home=shared_cfg / "root",
+            state_home=shared_cfg / "root",
+            runtime_dir=rt1,
+            tmp_dir=shared_cfg / "tmp",
+        )
+        m_cfg = _seed_intro(p_cfg)
+        _assert_preview_and_apply_refuse(p_cfg, m_cfg, "config_dir")
+
+        # 2. State shares root with cache
+        shared_cache = tmp_path / "shared_cache"
+        home2 = shared_cache / "home"
+        home2.mkdir(parents=True)
+        rt2 = shared_cache / "rt"
+        rt2.mkdir(mode=0o700)
+        p_cache = HostPaths.resolve(
+            home_dir=home2,
+            cache_home=shared_cache / "root",
+            state_home=shared_cache / "root",
+            runtime_dir=rt2,
+            tmp_dir=shared_cache / "tmp",
+        )
+        m_cache = _seed_intro(p_cache)
+        _assert_preview_and_apply_refuse(p_cache, m_cache, "cache_dir")
+
+        # 3. State shares root with private runtime
+        shared_rt = tmp_path / "shared_rt"
+        home3 = shared_rt / "home"
+        home3.mkdir(parents=True)
+        shared_rt_root = shared_rt / "root"
+        shared_rt_root.mkdir(mode=0o700)
+        p_rt = HostPaths.resolve(
+            home_dir=home3,
+            state_home=shared_rt_root,
+            runtime_dir=shared_rt_root,
+            tmp_dir=shared_rt / "tmp",
+        )
+        m_rt = _seed_intro(p_rt)
+        _assert_preview_and_apply_refuse(p_rt, m_rt, "runtime_dir")
+
+        # 4a. Nested path: state lives inside config_dir
+        nested1 = tmp_path / "nested_state_in_cfg"
+        home4a = nested1 / "home"
+        home4a.mkdir(parents=True)
+        cfg_home4a = nested1 / "cfg"
+        p_nested_in_cfg = HostPaths.resolve(
+            home_dir=home4a,
+            config_home=cfg_home4a,
+            state_home=cfg_home4a / "bui" / "nested-state",
+            runtime_dir=nested1 / "rt",
+            tmp_dir=nested1 / "tmp",
+        )
+        m_nested_in_cfg = _seed_intro(p_nested_in_cfg)
+        _assert_preview_and_apply_refuse(p_nested_in_cfg, m_nested_in_cfg, "config_dir")
+
+        # 4b. Nested path: cache lives inside retained intro compartment home
+        nested2 = tmp_path / "nested_cache_in_comp"
+        home4b = nested2 / "home"
+        home4b.mkdir(parents=True)
+        state_home4b = nested2 / "state"
+        p_nested_in_comp = HostPaths.resolve(
+            home_dir=home4b,
+            state_home=state_home4b,
+            cache_home=state_home4b / "bui" / "compartments" / "intro" / "home" / ".cache",
+            runtime_dir=nested2 / "rt",
+            tmp_dir=nested2 / "tmp",
+        )
+        m_nested_in_comp = _seed_intro(p_nested_in_comp)
+        _assert_preview_and_apply_refuse(p_nested_in_comp, m_nested_in_comp, "cache_dir")
+
+        # 5. Filesystem alias: config_home is a symlink pointing to state_home
+        alias_case = tmp_path / "alias_case"
+        home5 = alias_case / "home"
+        home5.mkdir(parents=True)
+        real_state_home = alias_case / "real_state"
+        real_state_home.mkdir()
+        cfg_alias = alias_case / "cfg_alias"
+        cfg_alias.symlink_to(real_state_home)
+        p_alias = HostPaths.resolve(
+            home_dir=home5,
+            config_home=cfg_alias,
+            state_home=real_state_home,
+            runtime_dir=alias_case / "rt",
+            tmp_dir=alias_case / "tmp",
+        )
+        m_alias = _seed_intro(p_alias)
+        _assert_preview_and_apply_refuse(p_alias, m_alias, "config_dir")
+
+        # 6. TOCTOU recheck: distinct at preview, aliased inside confirmation callback -> refused before deletion
+        toctou_case = tmp_path / "toctou_case"
+        p_toctou = _make_paths(toctou_case)
+        m_toctou = _seed_intro(p_toctou)
+
+        def _alias_cache_on_confirm(_prompt: str) -> str:
+            import shutil as _shutil
+
+            cache_parent = p_toctou.cache_dir.parent
+            _shutil.rmtree(cache_parent)
+            cache_parent.symlink_to(p_toctou.state_dir.parent)
+            return "y"
+
+        with pytest.raises(UninstallError, match="cache_dir"):
+            run_uninstall(
+                paths=p_toctou,
+                keep_data=True,
+                input_fn=_alias_cache_on_confirm,
+                output_fn=lambda _m: None,
+                uninstall_package=False,
+            )
+        assert m_toctou.read_text(encoding="utf-8") == marker_text
+        assert p_toctou.config_dir.is_dir()
+
+        # 7. Distinct roots: safe --keep-data cleans up config, cache, runtime, and markers while preserving home
+        distinct_case = tmp_path / "distinct_case"
+        p_distinct = _make_paths(distinct_case)
+        (p_distinct.home_dir / "Desktop").mkdir()
+        m_distinct = _seed_intro(p_distinct)
+        assert (p_distinct.state_dir / ".setup-done").is_file()
+        assert (p_distinct.state_dir / ".desktop-installed").is_file()
+
+        rc = run_uninstall(
+            paths=p_distinct,
+            keep_data=True,
+            assume_yes=True,
+            uninstall_package=False,
+            output_fn=lambda _m: None,
+        )
+        assert rc == 0
+        assert not p_distinct.config_dir.exists()
+        assert not p_distinct.cache_dir.exists()
+        assert p_distinct.runtime_bui_dir is not None and not p_distinct.runtime_bui_dir.exists()
+        assert not (p_distinct.state_dir / ".setup-done").exists()
+        assert not (p_distinct.state_dir / ".desktop-installed").exists()
+        assert m_distinct.read_text(encoding="utf-8") == marker_text

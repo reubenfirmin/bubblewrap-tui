@@ -11,13 +11,10 @@ from bui.core.compartments.model import (
     CompartmentError,
     CompartmentValidationError,
 )
+from bui.core.compartments.secrets import dbus_probe
 from bui.core.compartments.secrets.dbus_probe import (
     KEYRING_SERVICE_ATTR,
-    _dbus_search_items,
-    _facade_attr,
-    _has_session_bus,
     _is_locked_error,
-    detect_keyring_status,
 )
 
 MAX_KEYRING_SECRET_BYTES = 8192  # libsecret secret-tool store stdin buffer limit
@@ -29,7 +26,7 @@ def _require_secret_tool() -> str:
         raise CompartmentError(
             "secret-tool (libsecret) is not installed; cannot access encrypted keyring."
         )
-    if not _facade_attr("_has_session_bus", _has_session_bus)():
+    if not dbus_probe._has_session_bus():
         raise CompartmentError(
             "No D-Bus session bus available; cannot access encrypted Secret Service keyring."
         )
@@ -37,7 +34,7 @@ def _require_secret_tool() -> str:
 
 
 def _ensure_keyring_unlocked(action: str) -> None:
-    status = _facade_attr("detect_keyring_status", detect_keyring_status)()
+    status = dbus_probe.detect_keyring_status()
     if status.locked:
         raise CompartmentError(f"Host keyring is locked; cannot {action}.")
     if not status.available:
@@ -132,16 +129,14 @@ def _keyring_lookup(media_id: str, key: str, *, timeout: float = 10.0) -> str | 
 def _keyring_clear(media_id: str, key: str, *, timeout: float = 10.0) -> None:
     tool = _require_secret_tool()
     _ensure_keyring_unlocked(f"remove secret '{key}'")
-    lookup_fn = _facade_attr("_keyring_lookup", _keyring_lookup)
-    search_fn = _facade_attr("_dbus_search_items", _dbus_search_items)
 
-    unlocked_before, locked_before = search_fn(media_id, key=key, timeout=min(timeout, 5.0))
+    unlocked_before, locked_before = dbus_probe._dbus_search_items(media_id, key=key, timeout=min(timeout, 5.0))
     if locked_before:
         raise CompartmentError(
             f"Cannot remove secret '{key}': {len(locked_before)} matching record(s) are in a locked "
             "keyring collection; unlock all collections and retry."
         )
-    if not unlocked_before and lookup_fn(media_id, key, timeout=timeout) is None:
+    if not unlocked_before and _keyring_lookup(media_id, key, timeout=timeout) is None:
         return
     try:
         res = subprocess.run(
@@ -173,12 +168,12 @@ def _keyring_clear(media_id: str, key: str, *, timeout: float = 10.0) -> None:
             raise CompartmentError(
                 f"Failed to remove secret '{key}' from keyring: {detail or f'exit {res.returncode}'}"
             )
-    unlocked_after, locked_after = search_fn(media_id, key=key, timeout=min(timeout, 5.0))
+    unlocked_after, locked_after = dbus_probe._dbus_search_items(media_id, key=key, timeout=min(timeout, 5.0))
     if locked_after:
         raise CompartmentError(
             f"Cannot confirm removal of secret '{key}': {len(locked_after)} locked record(s) remain."
         )
-    if unlocked_after or lookup_fn(media_id, key, timeout=timeout) is not None:
+    if unlocked_after or _keyring_lookup(media_id, key, timeout=timeout) is not None:
         raise CompartmentError(f"Secret '{key}' still present in keyring after clear.")
 
 
@@ -191,11 +186,8 @@ def purge_compartment_keyring_secrets(
     """Remove all keyring secrets belonging to immutable compartment ``media_id`` (#236)."""
     tool = _require_secret_tool()
     _ensure_keyring_unlocked(f"purge secrets for '{media_id}'")
-    lookup_fn = _facade_attr("_keyring_lookup", _keyring_lookup)
-    clear_fn = _facade_attr("_keyring_clear", _keyring_clear)
-    search_fn = _facade_attr("_dbus_search_items", _dbus_search_items)
 
-    unlocked_before, locked_before = search_fn(media_id, timeout=min(timeout, 5.0))
+    unlocked_before, locked_before = dbus_probe._dbus_search_items(media_id, timeout=min(timeout, 5.0))
     if locked_before:
         raise CompartmentError(
             f"Cannot purge keyring secrets for '{media_id}': {len(locked_before)} matching record(s) "
@@ -203,7 +195,7 @@ def purge_compartment_keyring_secrets(
         )
     if not unlocked_before:
         for key in keys:
-            if lookup_fn(media_id, key, timeout=timeout) is not None:
+            if _keyring_lookup(media_id, key, timeout=timeout) is not None:
                 break
         else:
             return
@@ -235,12 +227,12 @@ def purge_compartment_keyring_secrets(
             pass
         elif keys:
             for key in keys:
-                clear_fn(media_id, key, timeout=timeout)
+                _keyring_clear(media_id, key, timeout=timeout)
         else:
             raise CompartmentError(
                 f"Failed to purge keyring secrets for '{media_id}': {detail or f'exit {res.returncode}'}"
             )
-    unlocked_after, locked_after = search_fn(media_id, timeout=min(timeout, 5.0))
+    unlocked_after, locked_after = dbus_probe._dbus_search_items(media_id, timeout=min(timeout, 5.0))
     if locked_after:
         raise CompartmentError(
             f"Cannot complete keyring purge for '{media_id}': {len(locked_after)} locked record(s) remain; "
@@ -251,7 +243,7 @@ def purge_compartment_keyring_secrets(
             f"Keyring purge incomplete for '{media_id}': {len(unlocked_after)} unlocked record(s) remain."
         )
     for key in keys:
-        if lookup_fn(media_id, key, timeout=timeout) is not None:
+        if _keyring_lookup(media_id, key, timeout=timeout) is not None:
             raise CompartmentError(
                 f"Keyring secret '{key}' for '{media_id}' still readable after purge."
             )
@@ -281,10 +273,9 @@ def _load_keyring_secrets(
                 "failed rotation in the host keyring; explicitly re-set or remove them before "
                 "loading or launching."
             )
-    lookup_fn = _facade_attr("_keyring_lookup", _keyring_lookup)
     secrets: dict[str, str] = {}
     for key in target_keys:
-        val = lookup_fn(comp.media_id, key)
+        val = _keyring_lookup(comp.media_id, key)
         if val is None:
             raise CompartmentError(
                 f"Secret '{key}' is listed for compartment '{comp.name}' but missing from keyring."

@@ -219,7 +219,15 @@ class TestSiteClaimsAndArchCaptionRoundTrip:
         initial_caption = m.group(1)
         assert "live network filtering enabled" in initial_caption
         assert "Each compartment combines" not in app_js
-        assert "archCaption?.innerHTML" in app_js or "archCaption.innerHTML" in app_js
+        assert any(
+            token in app_js
+            for token in (
+                "caption?.innerHTML",
+                "caption.innerHTML",
+                "archCaption?.innerHTML",
+                "archCaption.innerHTML",
+            )
+        )
 
         # Verify install section lists explicit tested Linux distributions
         assert "Fedora 44" in index_html
@@ -235,14 +243,45 @@ let current = initial;
 const caption = {{ get innerHTML() {{ return current; }}, set innerHTML(v) {{ current = v; }} }};
 const src = require('fs').readFileSync({str(repo_root / 'site' / 'public' / 'app.js')!r}, 'utf8');
 const start = src.indexOf('const coreSource =') !== -1 ? src.indexOf('const coreSource =') : src.indexOf('const LAYER_CAPTIONS =');
-const end = src.indexOf('\\n  archTabs.forEach', start);
-const snippet = src.slice(start, end);
-const fn = new Function('archCaption', 'archSvg', 'archTabs', snippet + '; return {{ setArchLayer, LAYER_CAPTIONS }};');
-const api = fn(caption, {{ removeAttribute() {{}}, setAttribute() {{}} }}, []);
-api.setArchLayer('pasta');
-const pastaText = caption.innerHTML;
-api.setArchLayer('all');
-const roundTripText = caption.innerHTML;
+let pastaText = '';
+let roundTripText = '';
+if (src.includes('function setupDiagramHighlight(')) {{
+  const end = src.indexOf('/* ====', start);
+  const snippet = end === -1 ? src.slice(start) : src.slice(start, end);
+  const makeTab = (layer) => {{
+    const listeners = {{}};
+    return {{
+      dataset: {{ layer }},
+      classList: {{ toggle() {{}} }},
+      addEventListener(ev, cb) {{ listeners[ev] = cb; }},
+      click() {{ if (listeners.click) listeners.click(); }},
+    }};
+  }};
+  const pastaTab = makeTab('pasta');
+  const allTab = makeTab('all');
+  const doc = {{
+    getElementById(id) {{
+      if (id === 'architecture') return {{ querySelectorAll: () => [allTab, pastaTab] }};
+      if (id === 'arch-svg') return {{ removeAttribute() {{}}, setAttribute() {{}} }};
+      if (id === 'arch-layer-caption') return caption;
+      return null;
+    }},
+  }};
+  new Function('document', snippet)(doc);
+  pastaTab.click();
+  pastaText = caption.innerHTML;
+  allTab.click();
+  roundTripText = caption.innerHTML;
+}} else {{
+  const end = src.indexOf('\\n  archTabs.forEach', start);
+  const snippet = src.slice(start, end);
+  const fn = new Function('archCaption', 'archSvg', 'archTabs', snippet + '; return {{ setArchLayer, LAYER_CAPTIONS }};');
+  const api = fn(caption, {{ removeAttribute() {{}}, setAttribute() {{}} }}, []);
+  api.setArchLayer('pasta');
+  pastaText = caption.innerHTML;
+  api.setArchLayer('all');
+  roundTripText = caption.innerHTML;
+}}
 console.log(JSON.stringify({{ pastaText, roundTripText }}));
 """
             res = subprocess.run([node_bin, "-e", harness], capture_output=True, text=True, check=True)

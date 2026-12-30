@@ -19,6 +19,7 @@ from bui.core.net.control import NetControlClient, NetControlError
 from bui.core.net.control_server import LiveNetController, serve_control_socket
 from bui.core.net.port_forwarder import (
     PortForwardError,
+    PortForwardResult,
     expose_instance_port,
     get_port_forward_socket_path,
     list_instance_forwards,
@@ -899,15 +900,20 @@ class TestPauseResumePersistentDrainAndCliPartialUnexpose:
             network_mode="full",
         )
         args = argparse.Namespace(port=9001, persist=False)
-        incomplete_removed = [
-            {
-                "sandbox_port": 9001,
-                "host_port": 9001,
-                "incomplete": True,
-                "drain_error": "Timed out draining active connections",
-            }
-        ]
-        with patch("bui.cli.net.unexpose_instance_port", return_value=incomplete_removed):
+        incomplete_removed = PortForwardResult(
+            ok=True,
+            removed=(
+                {
+                    "host_addr": "127.0.0.1",
+                    "sandbox_port": 9001,
+                    "host_port": 9001,
+                    "incomplete": True,
+                    "drain_error": "Timed out draining active connections",
+                },
+            ),
+            incomplete=True,
+        )
+        with patch("bui.cli.net.unexpose_instance_port_result", return_value=incomplete_removed):
             with pytest.raises(SystemExit) as exc_info:
                 _cmd_unexpose([inst], args, running_dir=tmp_path, base_dir=tmp_path)
         assert exc_info.value.code == 2
@@ -1113,7 +1119,11 @@ class TestStaticPastaUnexpose:
 
         with (
             patch.object(net_cli, "get_running_instances_for", return_value=[inst]),
-            patch.object(net_cli, "unexpose_instance_port", side_effect=PortForwardError("not found")),
+            patch.object(
+                net_cli,
+                "unexpose_instance_port_result",
+                side_effect=PortForwardNotFoundError("not found"),
+            ),
             patch.object(net_cli, "connect_instance_net_control", return_value=mock_ctrl),
         ):
             with pytest.raises(SystemExit) as exc:
@@ -1136,7 +1146,14 @@ class TestStaticPastaUnexpose:
 
         with (
             patch.object(net_cli, "get_running_instances_for", return_value=[inst]),
-            patch.object(net_cli, "unexpose_instance_port", return_value=[{"sandbox_port": 9090}]),
+            patch.object(
+                net_cli,
+                "unexpose_instance_port_result",
+                return_value=PortForwardResult(
+                    ok=True,
+                    removed=({"host_addr": "127.0.0.1", "host_port": 9090, "sandbox_port": 9090},),
+                ),
+            ),
             patch.object(net_cli, "connect_instance_net_control", return_value=mock_ctrl),
         ):
             with pytest.raises(SystemExit) as exc:
@@ -1154,7 +1171,11 @@ class TestStaticPastaUnexpose:
         inst = self._make_inst(tmp_path)
         with (
             patch.object(net_cli, "get_running_instances_for", return_value=[inst]),
-            patch.object(net_cli, "unexpose_instance_port", side_effect=PortForwardNotFoundError("not found")),
+            patch.object(
+                net_cli,
+                "unexpose_instance_port_result",
+                side_effect=PortForwardNotFoundError("not found"),
+            ),
             patch.object(
                 net_cli,
                 "connect_instance_net_control",
@@ -1188,7 +1209,11 @@ class TestStaticPastaUnexpose:
         )
         with (
             patch.object(net_cli, "get_running_instances_for", return_value=[inst]),
-            patch.object(net_cli, "unexpose_instance_port", side_effect=PortForwardNotFoundError("not found")),
+            patch.object(
+                net_cli,
+                "unexpose_instance_port_result",
+                side_effect=PortForwardNotFoundError("not found"),
+            ),
         ):
             net_cli.handle_net_command(
                 ["unexpose", "hostnet", "9090", "--persist"],
@@ -1278,7 +1303,11 @@ class TestStaticPastaUnexpose:
             }
             with (
                 patch.object(net_cli, "get_running_instances_for", return_value=[inst]),
-                patch.object(net_cli, "unexpose_instance_port", side_effect=PortForwardError("not found")),
+                patch.object(
+                    net_cli,
+                    "unexpose_instance_port_result",
+                    side_effect=PortForwardNotFoundError("not found"),
+                ),
                 patch.object(net_cli, "connect_instance_net_control", return_value=mock_ctrl),
             ):
                 with pytest.raises(SystemExit) as exc:
@@ -1418,12 +1447,15 @@ class TestStaticPastaUnexpose:
 
         def _fake_unexpose(inst, **_kw):
             if inst.instance_id == "inst-1":
-                return [{"sandbox_port": 9090}]
+                return PortForwardResult(
+                    ok=True,
+                    removed=({"host_addr": "127.0.0.1", "host_port": 9090, "sandbox_port": 9090},),
+                )
             raise PortForwardError("timed out contacting forwarder")
 
         with (
             patch.object(net_cli, "get_running_instances_for", return_value=[inst1, inst2]),
-            patch.object(net_cli, "unexpose_instance_port", side_effect=_fake_unexpose),
+            patch.object(net_cli, "unexpose_instance_port_result", side_effect=_fake_unexpose),
             patch.object(net_cli, "connect_instance_net_control", return_value=mock_ctrl),
         ):
             with pytest.raises(SystemExit) as exc:
@@ -1446,11 +1478,20 @@ class TestStaticPastaUnexpose:
             if kw.get("sandbox_port") is not None:
                 raise PortForwardError("timed out contacting forwarder")
             # Simulate P->P listener that would succeed on host_port fallback while Q->P stays open
-            return [{"host_port": kw.get("host_port"), "sandbox_port": kw.get("host_port")}]
+            return PortForwardResult(
+                ok=True,
+                removed=(
+                    {
+                        "host_addr": "127.0.0.1",
+                        "host_port": kw.get("host_port"),
+                        "sandbox_port": kw.get("host_port"),
+                    },
+                ),
+            )
 
         with (
             patch.object(net_cli, "get_running_instances_for", return_value=[inst]),
-            patch.object(net_cli, "unexpose_instance_port", side_effect=_fake_unexpose),
+            patch.object(net_cli, "unexpose_instance_port_result", side_effect=_fake_unexpose),
             patch.object(net_cli, "connect_instance_net_control", return_value=mock_ctrl),
         ):
             with pytest.raises(SystemExit) as exc:
@@ -1463,6 +1504,210 @@ class TestStaticPastaUnexpose:
         assert "stopped " not in captured.out
         assert "Could not check or stop live port forwarder" in captured.err
         assert "timed out" in captured.err
+
+    def test_unexpose_persist_targets_only_selected_rule_handles_fallback_timeout_ambiguity_and_persist_error(
+        self, tmp_path, capsys
+    ):
+        """Regression (#292): exact (bind_addr, host_port, sandbox_port) unpersist across live, fallback, timeout, static, saved-only, and error paths."""
+        from bui.core.compartments import CompartmentError
+        from bui.core.compartments.storage import save_compartment
+
+        comp_root = tmp_path / "compartments"
+        comp = create_compartment("intro", policy="untrusted", color="blue", base_dir=comp_root)
+        comp.network.expose_ports = [
+            "18080:8080",
+            "8080:9000",
+            "127.0.0.2:18080:8080",
+        ]
+        save_compartment(comp, base_dir=comp_root)
+
+        inst = self._make_inst(tmp_path, iid="intro-1", comp="intro")
+        mock_ctrl = MagicMock()
+        mock_ctrl.status.return_value = {"ports": {"static_expose_ports": []}}
+
+        # 1. Live removal of 127.0.0.1:18080 -> sandbox:8080 preserves 8080:9000 AND 127.0.0.2:18080:8080
+        with (
+            patch.object(net_cli, "get_running_instances_for", return_value=[inst]),
+            patch.object(
+                net_cli,
+                "unexpose_instance_port_result",
+                return_value=PortForwardResult(
+                    ok=True,
+                    removed=({"host_addr": "127.0.0.1", "host_port": 18080, "sandbox_port": 8080},),
+                ),
+            ),
+            patch.object(net_cli, "connect_instance_net_control", return_value=mock_ctrl),
+        ):
+            net_cli.handle_net_command(
+                ["unexpose", "intro", "8080", "--persist"],
+                running_dir=tmp_path,
+                base_dir=comp_root,
+            )
+        out = capsys.readouterr().out
+        assert "stopped 1 live forward(s)" in out
+        assert "removed from compartment" in out
+        assert load_compartment("intro", base_dir=comp_root).network.expose_ports == [
+            "8080:9000",
+            "127.0.0.2:18080:8080",
+        ]
+
+        # 2. Definite miss on sandbox_port falls back to host_port and removes only that exact bind_addr/ports rule
+        comp = load_compartment("intro", base_dir=comp_root)
+        comp.network.expose_ports = ["8080:9000", "127.0.0.2:8080:9000"]
+        save_compartment(comp, base_dir=comp_root)
+        fallback_calls: list[dict] = []
+
+        def _miss_then_hit(_inst, **kw):
+            fallback_calls.append(dict(kw))
+            if kw.get("sandbox_port") is not None:
+                raise PortForwardNotFoundError("no sandbox port 8080")
+            return PortForwardResult(
+                ok=True,
+                removed=({"host_addr": "127.0.0.1", "host_port": 8080, "sandbox_port": 9000},),
+            )
+
+        with (
+            patch.object(net_cli, "get_running_instances_for", return_value=[inst]),
+            patch.object(net_cli, "unexpose_instance_port_result", side_effect=_miss_then_hit),
+            patch.object(net_cli, "connect_instance_net_control", return_value=mock_ctrl),
+        ):
+            net_cli.handle_net_command(
+                ["unexpose", "intro", "8080", "--persist"],
+                running_dir=tmp_path,
+                base_dir=comp_root,
+            )
+        capsys.readouterr()
+        assert len(fallback_calls) == 2
+        assert fallback_calls[0].get("sandbox_port") == 8080
+        assert fallback_calls[1].get("host_port") == 8080
+        assert load_compartment("intro", base_dir=comp_root).network.expose_ports == [
+            "127.0.0.2:8080:9000"
+        ]
+
+        # 3. Timeout leaves saved rules intact (never falls back or wipes saved entries)
+        comp = load_compartment("intro", base_dir=comp_root)
+        comp.network.expose_ports = ["18080:8080", "8080:9000"]
+        save_compartment(comp, base_dir=comp_root)
+        with (
+            patch.object(net_cli, "get_running_instances_for", return_value=[inst]),
+            patch.object(
+                net_cli,
+                "unexpose_instance_port_result",
+                side_effect=PortForwardError("timed out"),
+            ),
+            patch.object(net_cli, "connect_instance_net_control", return_value=mock_ctrl),
+            pytest.raises(SystemExit) as exc,
+        ):
+            net_cli.handle_net_command(
+                ["unexpose", "intro", "8080", "--persist"],
+                running_dir=tmp_path,
+                base_dir=comp_root,
+            )
+        assert exc.value.code == 2
+        capsys.readouterr()
+        assert load_compartment("intro", base_dir=comp_root).network.expose_ports == [
+            "18080:8080",
+            "8080:9000",
+        ]
+
+        # 4. Static-only rule removes only the selected static rule and preserves 8080:9000
+        mock_ctrl_static = MagicMock()
+        mock_ctrl_static.status.return_value = {
+            "ports": {"static_expose_ports": ["127.0.0.1:18080:8080", "127.0.0.1:8080:9000"]}
+        }
+        with (
+            patch.object(net_cli, "get_running_instances_for", return_value=[inst]),
+            patch.object(
+                net_cli,
+                "unexpose_instance_port_result",
+                side_effect=PortForwardNotFoundError("not live"),
+            ),
+            patch.object(net_cli, "connect_instance_net_control", return_value=mock_ctrl_static),
+            pytest.raises(SystemExit) as exc,
+        ):
+            net_cli.handle_net_command(
+                ["unexpose", "intro", "8080", "--persist"],
+                running_dir=tmp_path,
+                base_dir=comp_root,
+            )
+        assert exc.value.code == 2
+        capsys.readouterr()
+        assert load_compartment("intro", base_dir=comp_root).network.expose_ports == ["8080:9000"]
+
+        # 5. Saved-only rules: unambiguous removes only sandbox match; ambiguous refuses to guess
+        comp = load_compartment("intro", base_dir=comp_root)
+        comp.network.expose_ports = ["18080:8080", "8080:9000"]
+        save_compartment(comp, base_dir=comp_root)
+        with (
+            patch.object(net_cli, "get_running_instances_for", return_value=[inst]),
+            patch.object(
+                net_cli,
+                "unexpose_instance_port_result",
+                side_effect=PortForwardNotFoundError("not live"),
+            ),
+            patch.object(net_cli, "connect_instance_net_control", return_value=mock_ctrl),
+        ):
+            net_cli.handle_net_command(
+                ["unexpose", "intro", "8080", "--persist"],
+                running_dir=tmp_path,
+                base_dir=comp_root,
+            )
+        capsys.readouterr()
+        assert load_compartment("intro", base_dir=comp_root).network.expose_ports == ["8080:9000"]
+
+        comp = load_compartment("intro", base_dir=comp_root)
+        comp.network.expose_ports = ["127.0.0.1:18080:8080", "127.0.0.2:18080:8080"]
+        save_compartment(comp, base_dir=comp_root)
+        with (
+            patch.object(net_cli, "get_running_instances_for", return_value=[inst]),
+            patch.object(
+                net_cli,
+                "unexpose_instance_port_result",
+                side_effect=PortForwardNotFoundError("not live"),
+            ),
+            patch.object(net_cli, "connect_instance_net_control", return_value=mock_ctrl),
+            pytest.raises(SystemExit) as exc,
+        ):
+            net_cli.handle_net_command(
+                ["unexpose", "intro", "8080", "--persist"],
+                running_dir=tmp_path,
+                base_dir=comp_root,
+            )
+        assert exc.value.code == 2
+        assert "Multiple saved port forwards match port 8080" in capsys.readouterr().err
+        assert load_compartment("intro", base_dir=comp_root).network.expose_ports == [
+            "18080:8080",
+            "127.0.0.2:18080:8080",
+        ]
+
+        # 6. Live success + persistence failure reports BOTH outcomes clearly
+        with (
+            patch.object(net_cli, "get_running_instances_for", return_value=[inst]),
+            patch.object(
+                net_cli,
+                "unexpose_instance_port_result",
+                return_value=PortForwardResult(
+                    ok=True,
+                    removed=({"host_addr": "127.0.0.1", "host_port": 18080, "sandbox_port": 8080},),
+                ),
+            ),
+            patch.object(net_cli, "connect_instance_net_control", return_value=mock_ctrl),
+            patch(
+                "bui.core.net.port_selection.update_compartment",
+                side_effect=CompartmentError("read-only metadata"),
+            ),
+            pytest.raises(SystemExit) as exc,
+        ):
+            net_cli.handle_net_command(
+                ["unexpose", "intro", "8080", "--persist"],
+                running_dir=tmp_path,
+                base_dir=comp_root,
+            )
+        assert exc.value.code == 2
+        both = capsys.readouterr()
+        assert "stopped 1 live forward(s)" in both.out
+        assert "Failed to update saved port forwards" in both.err
+        assert "read-only metadata" in both.err
 
     def test_execute_with_pasta_excludes_skipped_busy_port_from_control_state(self, tmp_path, monkeypatch):
         import json as _json
@@ -1618,3 +1863,184 @@ class TestScmRightsHardening:
             text=True,
         )
         assert res.returncode == 0, res.stderr
+
+
+class TestUnexposeAmbiguousLiveAndTimeoutPersist292:
+    """#292: Exercise real HostPortForwarderServer ambiguous multi-bind removal and controller-timeout persistence."""
+
+    def test_ambiguous_real_forwarder_refuses_to_stop_both_and_disambiguates_with_bind(
+        self, tmp_path, capsys
+    ):
+        """Real HostPortForwarderServer with 127.0.0.1:P and 127.0.0.2:P -> sandbox:8080:
+        bare `unexpose intro 8080 --persist` must stop NEITHER listener and leave saved rules intact;
+        passing `--bind 127.0.0.1` stops and unpersists ONLY 127.0.0.1."""
+        import threading
+        from bui.core.compartments.storage import save_compartment
+        from bui.core.net.port_forwarder import HostPortForwarderServer
+        from bui.core.net.port_forward_client import get_port_forward_socket_path
+
+        comp_root = tmp_path / "compartments"
+        rdir = tmp_path / "running"
+        rdir.mkdir()
+        p1 = _free_tcp_port()
+
+        comp = create_compartment("intro", policy="untrusted", color="blue", base_dir=comp_root)
+        comp.network.expose_ports = [
+            f"127.0.0.1:{p1}:8080",
+            f"127.0.0.2:{p1}:8080",
+            "8080:9000",
+        ]
+        save_compartment(comp, base_dir=comp_root)
+
+        ctrl_sock = rdir / "intro-live.net.sock"
+        ctrl_sock.write_text("", encoding="utf-8")
+        inst = RunningInstance(
+            instance_id="intro-live",
+            compartment="intro",
+            command=["/bin/sleep", "60"],
+            root_pid=os.getpid(),
+            network_mode="filter",
+            net_control_socket=str(ctrl_sock),
+        )
+        fwd_sock = get_port_forward_socket_path(inst.instance_id, running_dir=rdir)
+
+        server = HostPortForwarderServer(
+            control_socket=fwd_sock,
+            net_socket=ctrl_sock,
+            watch_pid=os.getpid(),
+            exit_when_empty=False,
+        )
+        ready = threading.Event()
+        loop_holder: list[asyncio.AbstractEventLoop] = []
+
+        def _run_server() -> None:
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+            loop_holder.append(loop)
+
+            async def _main() -> None:
+                task = asyncio.create_task(server.serve())
+                for _ in range(100):
+                    if fwd_sock.exists():
+                        break
+                    await asyncio.sleep(0.02)
+                ready.set()
+                await task
+
+            try:
+                loop.run_until_complete(_main())
+            finally:
+                loop.close()
+
+        thread = threading.Thread(target=_run_server, daemon=True)
+        thread.start()
+        assert ready.wait(timeout=5.0)
+
+        mock_ctrl = MagicMock()
+        mock_ctrl.status.return_value = {"ports": {"static_expose_ports": []}}
+
+        try:
+            client = PortForwardClient(fwd_sock, timeout=3.0)
+            client.expose(8080, host_port=p1, host_addr="127.0.0.1")
+            client.expose(8080, host_port=p1, host_addr="127.0.0.2")
+            assert len(client.list_forwards()) == 2
+
+            # 1. Ambiguous bare port: MUST NOT stop either live listener AND MUST preserve all saved rules
+            with (
+                patch.object(net_cli, "get_running_instances_for", return_value=[inst]),
+                patch.object(net_cli, "connect_instance_net_control", return_value=mock_ctrl),
+                pytest.raises(SystemExit) as exc,
+            ):
+                net_cli.handle_net_command(
+                    ["unexpose", "intro", "8080", "--persist"],
+                    running_dir=rdir,
+                    base_dir=comp_root,
+                )
+            assert exc.value.code == 2
+            captured = capsys.readouterr()
+            assert "Multiple active port forwards match" in captured.err
+            assert len(client.list_forwards()) == 2
+            assert load_compartment("intro", base_dir=comp_root).network.expose_ports == [
+                f"{p1}:8080",
+                f"127.0.0.2:{p1}:8080",
+                "8080:9000",
+            ]
+
+            # 2. Explicit --bind 127.0.0.1 stops & unpersists ONLY 127.0.0.1, leaving 127.0.0.2 and 8080:9000
+            with (
+                patch.object(net_cli, "get_running_instances_for", return_value=[inst]),
+                patch.object(net_cli, "connect_instance_net_control", return_value=mock_ctrl),
+            ):
+                net_cli.handle_net_command(
+                    ["unexpose", "intro", "8080", "--bind", "127.0.0.1", "--persist"],
+                    running_dir=rdir,
+                    base_dir=comp_root,
+                )
+            out = capsys.readouterr().out
+            assert "stopped 1 live forward(s)" in out
+            assert "removed from compartment" in out
+            remaining_live = client.list_forwards()
+            assert len(remaining_live) == 1
+            assert remaining_live[0]["host_addr"] == "127.0.0.2"
+            assert load_compartment("intro", base_dir=comp_root).network.expose_ports == [
+                f"127.0.0.2:{p1}:8080",
+                "8080:9000",
+            ]
+        finally:
+            try:
+                PortForwardClient(fwd_sock, timeout=1.0).request({"cmd": "shutdown"})
+            except Exception:
+                pass
+            thread.join(timeout=3.0)
+
+    def test_live_removal_followed_by_controller_timeout_preserves_saved_rules(self, tmp_path, capsys):
+        """Regression (#292): when live unexpose succeeds but static-forward controller check times out,
+        CLI reports the live stop, warns, exits 2, and leaves saved compartment rules untouched."""
+        from bui.core.compartments.storage import save_compartment
+
+        comp_root = tmp_path / "compartments"
+        comp = create_compartment("intro", policy="untrusted", color="blue", base_dir=comp_root)
+        comp.network.expose_ports = ["18080:8080", "8080:9000"]
+        save_compartment(comp, base_dir=comp_root)
+
+        ctrl_sock = tmp_path / "intro-t.net.sock"
+        ctrl_sock.write_text("", encoding="utf-8")
+        inst = RunningInstance(
+            instance_id="intro-t",
+            compartment="intro",
+            command=["/bin/sleep", "60"],
+            root_pid=os.getpid(),
+            network_mode="filter",
+            net_control_socket=str(ctrl_sock),
+        )
+        mock_ctrl = MagicMock()
+        mock_ctrl.status.side_effect = NetControlError("controller status timed out")
+
+        with (
+            patch.object(net_cli, "get_running_instances_for", return_value=[inst]),
+            patch.object(
+                net_cli,
+                "unexpose_instance_port_result",
+                return_value=PortForwardResult(
+                    ok=True,
+                    removed=({"host_addr": "127.0.0.1", "host_port": 18080, "sandbox_port": 8080},),
+                ),
+            ),
+            patch.object(net_cli, "connect_instance_net_control", return_value=mock_ctrl),
+            pytest.raises(SystemExit) as exc,
+        ):
+            net_cli.handle_net_command(
+                ["unexpose", "intro", "8080", "--persist"],
+                running_dir=tmp_path,
+                base_dir=comp_root,
+            )
+
+        assert exc.value.code == 2
+        captured = capsys.readouterr()
+        assert "stopped 1 live forward(s)" in captured.out
+        assert "removed from compartment" not in captured.out
+        assert "saved rules were not modified" in captured.err
+        assert load_compartment("intro", base_dir=comp_root).network.expose_ports == [
+            "18080:8080",
+            "8080:9000",
+        ]

@@ -344,16 +344,16 @@ class TestExecuteDirect:
                     side_effect=RuntimeRegistrationError("reg failed"),
                 ),
             ):
-                rc = execute_sandbox(
-                    cfg2,
-                    None,
-                    lambda c, _f: list(c.command),
-                    None,
-                    [],
-                    detach=True,
-                    quiet=True,
-                )
-            assert rc == 1
+                with pytest.raises(RuntimeRegistrationError, match="reg failed"):
+                    execute_sandbox(
+                        cfg2,
+                        None,
+                        lambda c, _f: list(c.command),
+                        None,
+                        [],
+                        detach=True,
+                        quiet=True,
+                    )
             assert cfg2.process.die_with_parent is True
             assert not wl_sock2.exists()
             assert os.read(wl_r2, 1) == b""
@@ -751,3 +751,85 @@ class TestCopyWinsize:
             _copy_winsize(fd, fd)  # ioctl fails on a regular file -> no raise
         finally:
             os.close(fd)
+
+
+class TestRuntimeRegistrationErrorPropagation273:
+    """#273: Core runners propagate typed RuntimeRegistrationError while real child exit 1 returns 1."""
+
+    def test_execute_sandbox_distinguishes_child_exit_1_from_registration_failure(self, capsys):
+        from bui.core.model import SandboxConfig
+        from bui.core.runtime import RuntimeRegistrationError
+
+        cfg = SandboxConfig(command=["/bin/false"])
+        cfg.network.share_net = False
+
+        # 1. Real child exit status 1 returns 1 with empty stderr
+        with (
+            patch("bui.core.runtime.has_systemd_user_session", return_value=False),
+            patch("bui.core.command_execution._execute_direct", return_value=1),
+        ):
+            rc = execute_sandbox(cfg, None, lambda c, _f: list(c.command), None, [], quiet=True)
+        assert rc == 1
+        assert capsys.readouterr().err == ""
+
+        # 2. Registry write OSError inside on_spawn raises RuntimeRegistrationError with empty stderr
+        def _direct_calling_on_spawn(*_args, **kwargs):
+            cb = kwargs.get("on_spawn")
+            assert cb is not None
+            cb(os.getpid())
+            return 0
+
+        with (
+            patch("bui.core.runtime.has_systemd_user_session", return_value=False),
+            patch("bui.core.command_execution._execute_direct", side_effect=_direct_calling_on_spawn),
+            patch(
+                "bui.core.runtime.register_running_instance",
+                side_effect=OSError("test registry write failed"),
+            ),
+        ):
+            with pytest.raises(RuntimeRegistrationError, match="test registry write failed"):
+                execute_sandbox(cfg, None, lambda c, _f: list(c.command), None, [], quiet=True)
+        assert capsys.readouterr().err == ""
+
+    def test_execute_with_audit_propagates_runtime_registration_error_and_cli_formats_once(
+        self, tmp_path, capsys
+    ):
+        from bui.cli.launch_cli import invoke_launch_and_exit
+        from bui.core.model import SandboxConfig
+        from bui.core.net.pasta_exec import execute_with_audit
+        from bui.core.runtime import RuntimeRegistrationError
+
+        cfg = SandboxConfig(command=["/bin/true"])
+        cfg.network.share_net = True
+        cfg.network.network_mode = "audit"
+        cfg.network.bind_resolv_conf = False
+
+        fake_proc = MagicMock()
+        fake_proc.pid = 424242
+
+        def _failing_on_spawn(_pid: int) -> None:
+            raise RuntimeRegistrationError("audit reg boom")
+
+        with (
+            patch("bui.core.net.utils.discover_host_and_lan_cidrs_with_status", return_value=([], [])),
+            patch("bui.core.net.pasta_exec.validate_filtering_requirements", return_value=("/sbin/iptables", "/sbin/ip6tables", False)),
+            patch("bui.core.net.pasta_args.pasta_supports_scoped_auto", return_value=True),
+            patch("bui.core.net.pasta_exec.subprocess.Popen", return_value=fake_proc),
+        ):
+            with pytest.raises(RuntimeRegistrationError, match="audit reg boom"):
+                execute_with_audit(
+                    cfg,
+                    None,
+                    lambda _c, _f: ["bwrap", "--unshare-user", "--cap-drop", "ALL", "--", "/bin/true"],
+                    quiet=True,
+                    on_spawn=_failing_on_spawn,
+                )
+        fake_proc.terminate.assert_called_once()
+        assert capsys.readouterr().err == ""
+
+        # CLI boundary formats RuntimeRegistrationError once to stderr and exits 1
+        with pytest.raises(SystemExit) as exc:
+            invoke_launch_and_exit(lambda: (_ for _ in ()).throw(RuntimeRegistrationError("audit reg boom")))
+        assert exc.value.code == 1
+        err = capsys.readouterr().err
+        assert err.count("audit reg boom") == 1

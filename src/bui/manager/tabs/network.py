@@ -23,7 +23,12 @@ from bui.manager.services import (
     toggle_network_cut,
     unexpose_compartment_port,
 )
-from bui.manager.tabs.messages import InspectorStatus, LivePollRequested, RestartRequired
+from bui.manager.tabs.messages import (
+    InspectorStatus,
+    LivePollRequested,
+    LiveStateMutated,
+    RestartRequired,
+)
 from bui.manager.tabs.network_models import (
     NetworkPollData,
     PortOrderTracker,
@@ -62,6 +67,8 @@ class NetworkTab(Vertical):
         self.live_forwards: dict[str, list[dict[str, Any]]] = {}
         self.port_rows: list[PortRow] = []
         self.net_cut: bool = False
+        self._last_poll_data: NetworkPollData = NetworkPollData()
+        self._last_poll_compartment: str | None = None
         self._port_tracker = PortOrderTracker()
 
     @property
@@ -104,18 +111,23 @@ class NetworkTab(Vertical):
         *,
         prefetched: NetworkPollData | None = None,
     ) -> None:
+        """Render the Network tab strictly from a prepared snapshot with zero controller or /proc I/O (#301)."""
+        comp_name = compartment.name if compartment is not None else None
+        if comp_name != self._last_poll_compartment:
+            self._last_poll_data = NetworkPollData()
+            self._last_poll_compartment = comp_name
+
         self._compartment = compartment
         self._snapshots = snapshots
 
-        poll = (
-            prefetched
-            if prefetched is not None
-            else poll_network_data(
-                snapshots,
-                proc_root=self.ctx.proc_root,
-                running_dir=self.ctx.running_dir,
-            )
-        )
+        if prefetched is not None:
+            self._last_poll_data = prefetched
+            poll = prefetched
+        elif not snapshots:
+            self._last_poll_data = NetworkPollData()
+            poll = self._last_poll_data
+        else:
+            poll = self._last_poll_data
 
         self.net_statuses = poll.net_statuses
         self.dns_log_rows = poll.dns_log_rows
@@ -220,6 +232,15 @@ class NetworkTab(Vertical):
             _on_result,
         )
 
+    def _notify_live_mutation(self, updated_compartment: Compartment | None = None) -> None:
+        """Invalidate in-flight Inspector polls synchronously and request one shared background refresh (#291, #301)."""
+        invalidate = getattr(self.screen, "_invalidate_live_polls", None)
+        if callable(invalidate):
+            invalidate()
+        if updated_compartment is not None and hasattr(self.screen, "_compartment"):
+            self.screen._compartment = updated_compartment  # type: ignore[attr-defined]
+        self.post_message(LiveStateMutated(updated_compartment=updated_compartment))
+
     def _apply_expose_result(
         self,
         result: dict[str, Any],
@@ -241,8 +262,10 @@ class NetworkTab(Vertical):
         )
         if res.updated_compartment is not None:
             self._compartment = res.updated_compartment
-        if res.ok or "Port exposed live" in res.status_message:
-            self.render_state(self._compartment, self._snapshots)
+        if res.live_changed or res.persisted is True:
+            if not res.live_changed:
+                self.render_state(self._compartment, self._snapshots)
+            self._notify_live_mutation(res.updated_compartment)
         if res.restart_required:
             self.post_message(RestartRequired())
         self.post_message(InspectorStatus(res.status_message))
@@ -264,8 +287,10 @@ class NetworkTab(Vertical):
         )
         if res.updated_compartment is not None:
             self._compartment = res.updated_compartment
-        if res.ok or "Stopped live forward" in res.status_message:
-            self.render_state(self._compartment, self._snapshots)
+        if res.live_changed or res.persisted is True:
+            if not res.live_changed:
+                self.render_state(self._compartment, self._snapshots)
+            self._notify_live_mutation(res.updated_compartment)
         if res.restart_required:
             self.post_message(RestartRequired())
         self.post_message(InspectorStatus(res.status_message))
@@ -283,8 +308,8 @@ class NetworkTab(Vertical):
         )
         if res.updated_compartment is not None:
             self._compartment = res.updated_compartment
-        if res.ok or "Live rule applied" in res.status_message:
-            self.render_state(self._compartment, self._snapshots)
+        if res.live_changed or res.persisted is True:
+            self._notify_live_mutation(res.updated_compartment)
         self.post_message(InspectorStatus(res.status_message))
 
     def toggle_cut(self) -> None:
@@ -296,8 +321,8 @@ class NetworkTab(Vertical):
             no_controller_msg="No active live network controller for this compartment",
             noun="network egress",
         )
-        if res.ok or res.status_message.startswith("Error:"):
-            self.render_state(self._compartment, self._snapshots)
+        if res.live_changed:
+            self._notify_live_mutation()
         self.post_message(InspectorStatus(res.status_message))
 
     @on(Button.Pressed, "#btn-port-expose")

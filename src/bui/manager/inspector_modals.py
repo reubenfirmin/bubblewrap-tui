@@ -16,7 +16,7 @@ from bui import BUI_VERSION
 from bui.core.desktop import DesktopEntryInfo, discover_host_desktop_entries
 from bui.core.model.bound_directory import BoundDirectory
 from bui.core.net import ExposePortSpec, validate_port
-from bui.core.profiles import Profile, ProfileError
+from bui.core.profiles import Profile, ProfileError, check_protected_bind_path
 from bui.manager.base_modal import BaseFormModal
 from bui.manager.path_suggest import (
     DEFAULT_PATH_SUGGEST_DEBOUNCE,
@@ -199,6 +199,7 @@ class AddMountModal(BaseFormModal[BoundDirectory | None]):
         path_input = self.query_one("#mount-path-input", Input)
         path_input.value = item.display_path
         path_input.cursor_position = len(item.display_path)
+        path_input.remove_class("input-error")
         self._navigated = False
         self.clear_error()
         self._path_suggester.request(item.display_path, immediate=True)
@@ -207,6 +208,7 @@ class AddMountModal(BaseFormModal[BoundDirectory | None]):
     @on(Input.Changed, "#mount-path-input")
     def _on_path_changed(self, event: Input.Changed) -> None:
         self._navigated = False
+        event.input.remove_class("input-error")
         self.clear_error()
         self._path_suggester.request(event.value)
 
@@ -265,8 +267,14 @@ class AddMountModal(BaseFormModal[BoundDirectory | None]):
             expanded = self._home_dir if raw == "~" else (self._home_dir / raw[2:])
         else:
             expanded = Path(raw).expanduser()
+        resolved = expanded.resolve()
+        blocked = check_protected_bind_path(resolved)
+        if blocked:
+            self.show_error(blocked)
+            path_input.add_class("input-error")
+            return
         rw = self.query_one("#mount-rw-checkbox", Checkbox).value
-        self.dismiss(BoundDirectory(path=expanded.resolve(), readonly=not rw))
+        self.dismiss(BoundDirectory(path=resolved, readonly=not rw))
 
     @on(Input.Submitted, "#mount-path-input")
     def on_submitted(self) -> None:
@@ -427,7 +435,14 @@ class PolicyEditorModal(BaseFormModal[bool]):
 
     @on(EditorStatus)
     def _on_editor_status(self, event: EditorStatus) -> None:
-        self.query_one("#policy-editor-status", Static).update(event.text)
+        status = self.query_one("#policy-editor-status", Static)
+        if event.is_error:
+            status.add_class("status-error")
+            status.update(event.text)
+        else:
+            status.remove_class("status-error")
+            status.update(event.text)
+            self.clear_error(hide=True)
 
     def _show_error(self, message: str) -> None:
         self.show_error(message)

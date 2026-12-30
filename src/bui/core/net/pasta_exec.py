@@ -247,7 +247,11 @@ def execute_with_pasta(
 
     bindings = getattr(config, "runtime_bindings", None)
     secrets_payload = getattr(bindings, "secrets_payload", None) if bindings else None
-    secrets_handoff = SecretsHandoffContext(tmp_path, secrets_payload)
+    secrets_handoff = SecretsHandoffContext(
+        tmp_path,
+        secrets_payload,
+        expected_cgroup_unit=scope_unit,
+    )
 
     use_auto_expose = pasta_supports_scoped_auto()
     try:
@@ -275,6 +279,8 @@ def execute_with_pasta(
         }
         if secrets_handoff.socket_path is not None:
             wrapper_kwargs["secrets_handoff_socket"] = secrets_handoff.socket_path
+        if secrets_handoff.token_path is not None:
+            wrapper_kwargs["secrets_handoff_token_file"] = secrets_handoff.token_path
         if net_control_socket is not None:
             wrapper_kwargs["control_socket_path"] = net_control_socket
         if dynamic_host_lan_cidrs:
@@ -341,6 +347,7 @@ def execute_with_pasta(
             extra_pass_fds=extra_pass_fds,
             on_spawn=on_spawn,
             extra_log_details=discovery_warning_lines,
+            extra_cleanup_paths=secrets_handoff.cleanup_paths(),
             extra_terminate_pids=secrets_handoff.terminate_targets(),
         )
 
@@ -395,6 +402,7 @@ def _prepare_audit_child_cmd(
     restore_umask: int | None = None,
     restore_fsize_soft: int | None = None,
     secrets_handoff_socket: Path | None = None,
+    secrets_handoff_token_file: Path | None = None,
 ) -> tuple[list[str], list[str]]:
     """Build audit-mode bwrap command and wrapper script for baseline firewall, DNS proxy, FDs & limits.
 
@@ -407,6 +415,7 @@ def _prepare_audit_child_cmd(
         cmd,
         seccomp_filter_path,
         secrets_handoff_socket=secrets_handoff_socket,
+        secrets_handoff_token_file=secrets_handoff_token_file,
     )
     has_fd_rewrites = bool(
         wrapped_fds.seccomp_setup
@@ -642,7 +651,11 @@ def execute_with_audit(
 
     audit_bindings = getattr(config, "runtime_bindings", None)
     audit_secrets_payload = getattr(audit_bindings, "secrets_payload", None) if audit_bindings else None
-    audit_handoff = SecretsHandoffContext(tmp_path, audit_secrets_payload)
+    audit_handoff = SecretsHandoffContext(
+        tmp_path,
+        audit_secrets_payload,
+        expected_cgroup_unit=scope_unit,
+    )
 
     def _cleanup_audit_setup_helpers() -> None:
         audit_handoff.stop()
@@ -694,6 +707,7 @@ def execute_with_audit(
             restore_umask=orig_umask,
             restore_fsize_soft=orig_fsize_soft,
             secrets_handoff_socket=audit_handoff.socket_path,
+            secrets_handoff_token_file=audit_handoff.token_path,
         )
 
         if not quiet and not is_detached:
@@ -734,7 +748,10 @@ def execute_with_audit(
             pcap_in_tmp = pcap_path.resolve().is_relative_to(tmp_path.resolve())
         except OSError:
             pcap_in_tmp = True
-        helper_cleanups = tuple(str(tmp_path / name) for name in _audit_helper_names)
+        helper_cleanups = (
+            *(str(tmp_path / name) for name in _audit_helper_names),
+            *audit_handoff.cleanup_paths(),
+        )
         detached_tmp_dir: str | None = None if pcap_in_tmp else tmp_dir
         return _run_pasta_detached(
             full_cmd,
@@ -787,6 +804,10 @@ def execute_with_audit(
             print(f"Error: Command not found: {e}", file=sys.stderr)
             exit_code = 127
         except OSError as e:
+            from bui.core.runtime.registry import RuntimeRegistrationError
+
+            if isinstance(e, RuntimeRegistrationError):
+                raise
             print(f"Error: Failed to run command: {e}", file=sys.stderr)
             exit_code = 1
     finally:

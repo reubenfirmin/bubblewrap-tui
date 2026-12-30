@@ -8,10 +8,8 @@ import re
 import shlex
 import shutil
 import subprocess
-import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, TypeVar
 
 from bui.core.compartments.model import CompartmentError
 
@@ -21,16 +19,6 @@ _SECRET_SERVICE_PATH = "/org/freedesktop/secrets"
 _SECRET_SERVICE_IFACE = "org.freedesktop.Secret.Service"
 _SECRET_DEFAULT_COLLECTION_PATH = "/org/freedesktop/secrets/aliases/default"
 _SECRET_COLLECTION_IFACE = "org.freedesktop.Secret.Collection"
-
-_T = TypeVar("_T")
-
-
-def _facade_attr(name: str, default: _T) -> _T:
-    """Resolve ``name`` on the ``bui.core.compartments.secrets`` package facade when loaded."""
-    facade = sys.modules.get("bui.core.compartments.secrets")
-    if facade is not None:
-        return getattr(facade, name, default)
-    return default
 
 
 @dataclass(frozen=True)
@@ -151,7 +139,7 @@ def detect_keyring_status(*, timeout: float = 2.0) -> KeyringStatus:
             tool_path=None,
             reason="secret-tool (libsecret) is not installed on host",
         )
-    if not _facade_attr("_has_session_bus", _has_session_bus)():
+    if not _has_session_bus():
         return KeyringStatus(
             available=False,
             ready=False,
@@ -298,7 +286,7 @@ def _dbus_search_items(
     timeout: float = 5.0,
 ) -> tuple[list[str], list[str]]:
     """Query Secret Service ``SearchItems`` without unlocking/decrypting; returns ``(unlocked, locked)`` (#236)."""
-    if not _facade_attr("_has_session_bus", _has_session_bus)():
+    if not _has_session_bus():
         raise CompartmentError("No D-Bus session bus available to inspect Secret Service records.")
 
     attrs: list[tuple[str, str]] = [

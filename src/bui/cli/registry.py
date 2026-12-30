@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 SETUP_ACCEPT_FLAGS: frozenset[str] = frozenset({"-y", "--yes"})
@@ -36,6 +37,7 @@ TOP_LEVEL_SUBCOMMANDS: tuple[str, ...] = (
 #   - ``"args"``: ``handler(bui_args[1:])``
 #   - ``"subcmd_args"``: ``handler(subcmd, bui_args[1:])``
 #   - ``"args_cmd"``: ``handler(bui_args[1:], command_args)``
+#   - ``"raw_args"``: ``handler(raw_sub_args)`` (preserves ``--`` and trailing tokens)
 SUBCOMMAND_DISPATCH: dict[str, tuple[str, str]] = {
     "shell": ("handle_shell_command", "args_cmd"),
     "policy": ("handle_profile_command", "args"),
@@ -53,7 +55,7 @@ SUBCOMMAND_DISPATCH: dict[str, tuple[str, str]] = {
     "media": ("handle_media_command", "args"),
     "net": ("handle_net_command", "args"),
     "completion": ("handle_completion_command", "args"),
-    "__complete": ("handle_complete_internal", "args"),
+    "__complete": ("handle_complete_internal", "raw_args"),
 }
 
 CLI_SUBCOMMANDS: frozenset[str] = frozenset(SUBCOMMAND_DISPATCH)
@@ -118,7 +120,7 @@ COMMON_LAUNCH_FLAG_SPECS: tuple[LaunchFlagSpec, ...] = (
     LaunchFlagSpec(
         names=("--no-bind-cwd",),
         help="Do not automatically bind current working directory in a compartment",
-        kwargs=(("dest", "bind_cwd"), ("action", "store_false")),
+        kwargs=(("dest", "bind_cwd"), ("action", "store_false"), ("default", argparse.SUPPRESS)),
         in_shell=True,
     ),
     LaunchFlagSpec(
@@ -148,7 +150,7 @@ COMMON_LAUNCH_FLAG_SPECS: tuple[LaunchFlagSpec, ...] = (
     LaunchFlagSpec(
         names=("--verbose-header",),
         help="Print the full bwrap/pasta command header (overrides compartment compact_header)",
-        kwargs=(("dest", "compact_header"), ("action", "store_false")),
+        kwargs=(("dest", "compact_header"), ("action", "store_false"), ("default", argparse.SUPPRESS)),
         in_shell=True,
     ),
     LaunchFlagSpec(
@@ -254,6 +256,8 @@ def add_common_launch_args(
     shell_only: bool = False,
 ) -> None:
     """Register shared sandbox launch flags on ``bui``, ``bui-launch``, and ``bui shell`` parsers."""
+    cwd_group = parser.add_mutually_exclusive_group()
+    header_group = parser.add_mutually_exclusive_group()
     for spec in COMMON_LAUNCH_FLAG_SPECS:
         if shell_only and not spec.in_shell:
             continue
@@ -261,4 +265,135 @@ def add_common_launch_args(
         if kw.get("default") == ():
             kw["default"] = []
         kw["help"] = argparse.SUPPRESS if suppress_help else spec.help
-        parser.add_argument(*spec.names, **kw)
+        if spec.primary_flag in ("--bind-cwd", "--no-bind-cwd"):
+            cwd_group.add_argument(*spec.names, **kw)
+        elif spec.primary_flag in ("--compact-header", "--verbose-header"):
+            header_group.add_argument(*spec.names, **kw)
+        else:
+            parser.add_argument(*spec.names, **kw)
+
+
+def create_shell_parser() -> argparse.ArgumentParser:
+    """Build the argument parser for ``bui shell`` derived from the shared flag registry (#270, #293)."""
+    parser = argparse.ArgumentParser(
+        prog="bui shell",
+        description="Open an interactive shell inside a compartment (opens picker if none given).",
+        allow_abbrev=False,
+    )
+    parser.add_argument(
+        "compartment",
+        nargs="?",
+        default=None,
+        help="Compartment name (omit for interactive picker)",
+    )
+    add_common_launch_args(parser, shell_only=True)
+    return parser
+
+
+def validate_launch_options(
+    parser: argparse.ArgumentParser,
+    args: argparse.Namespace,
+    *,
+    has_compartment: bool,
+) -> None:
+    """Reject unsupported launch option combinations before side effects (#293)."""
+    secret_names = list(getattr(args, "secret", None) or ())
+    no_secrets = bool(getattr(args, "no_secrets", False))
+
+    if secret_names and not has_compartment:
+        parser.error("--secret requires --compartment.")
+
+    if no_secrets and not has_compartment:
+        parser.error("--no-secrets requires --compartment.")
+
+    if no_secrets and secret_names:
+        parser.error("--no-secrets and --secret cannot be combined.")
+
+    for env_spec in getattr(args, "bind_env", None) or ():
+        if "=" not in env_spec or not env_spec.split("=", 1)[0]:
+            parser.error(f"Invalid --bind-env value {env_spec!r}: expected VAR=VALUE.")
+
+
+@dataclass(frozen=True)
+class LaunchRequest:
+    """Normalized launch request shared across ``bui``, ``bui-launch``, and ``bui shell`` (#293)."""
+
+    command: tuple[str, ...]
+    compartment_name: str | None = None
+    profile_path: str | None = None
+    bind_cwd: bool | None = None
+    bind_paths: tuple[Path, ...] = ()
+    bind_rw_paths: tuple[Path, ...] = ()
+    bind_env: tuple[str, ...] = ()
+    detach: bool = False
+    use_pty: bool = True
+    quiet: bool = False
+    no_secrets: bool = False
+    secret_names: tuple[str, ...] = ()
+    compact_header: bool | None = None
+
+    def compartment_kwargs(self) -> dict[str, object]:
+        """Build keyword arguments for ``bui.core.launch.run_compartment_command``."""
+        kwargs: dict[str, object] = {
+            "compartment_name": self.compartment_name,
+            "command": list(self.command),
+            "profile_override": self.profile_path,
+            "bind_cwd": self.bind_cwd,
+            "bind_paths": list(self.bind_paths),
+            "bind_rw_paths": list(self.bind_rw_paths),
+            "bind_env": list(self.bind_env),
+            "detach": self.detach,
+            "use_pty": self.use_pty,
+            "quiet": self.quiet,
+            "no_secrets": self.no_secrets,
+            "secret_names": list(self.secret_names),
+        }
+        if self.compact_header is not None:
+            kwargs["compact_header"] = self.compact_header
+        return kwargs
+
+    def profile_kwargs(self, *, default_profile: str = "untrusted") -> dict[str, object]:
+        """Build keyword arguments for ``bui.core.launch.run_profile_command``."""
+        kwargs: dict[str, object] = {
+            "profile_path": self.profile_path or default_profile,
+            "command": list(self.command),
+            "bind_cwd": self.bind_cwd,
+            "bind_paths": list(self.bind_paths),
+            "bind_rw_paths": list(self.bind_rw_paths),
+            "bind_env": list(self.bind_env),
+            "detach": self.detach,
+            "use_pty": self.use_pty,
+            "quiet": self.quiet,
+        }
+        if self.compact_header is not None:
+            kwargs["compact_header"] = self.compact_header
+        return kwargs
+
+
+def build_launch_request(
+    args: argparse.Namespace,
+    command: Sequence[str],
+    *,
+    compartment_name: str | None = None,
+    extra_bind_env: Sequence[str] = (),
+) -> LaunchRequest:
+    """Build a normalized :class:`LaunchRequest` from parsed CLI launch flags (#293)."""
+    resolved_comp = compartment_name if compartment_name is not None else getattr(args, "compartment", None)
+    bind_paths = tuple(Path(p).expanduser().resolve() for p in (getattr(args, "bind", None) or ()))
+    bind_rw_paths = tuple(Path(p).expanduser().resolve() for p in (getattr(args, "bind_rw", None) or ()))
+    bind_env = tuple([*extra_bind_env, *(getattr(args, "bind_env", None) or ())])
+    return LaunchRequest(
+        command=tuple(command),
+        compartment_name=resolved_comp,
+        profile_path=getattr(args, "profile", None),
+        bind_cwd=getattr(args, "bind_cwd", None),
+        bind_paths=bind_paths,
+        bind_rw_paths=bind_rw_paths,
+        bind_env=bind_env,
+        detach=bool(getattr(args, "detach", False)),
+        use_pty=not bool(getattr(args, "no_pty", False)),
+        quiet=bool(getattr(args, "quiet", False)),
+        no_secrets=bool(getattr(args, "no_secrets", False)),
+        secret_names=tuple(getattr(args, "secret", None) or ()),
+        compact_header=getattr(args, "compact_header", None),
+    )

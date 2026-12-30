@@ -1359,3 +1359,95 @@ async def test_failed_initial_poll_is_distinguished_from_confirmed_stopped_and_r
             assert "Stopped" in str(table.get_row("alpha")[3])
             assert "Running: 0" in str(app.query_one("#summary-bar", Static).render())
             assert app.query_one("#btn-destroy", Button).disabled is False
+
+
+@pytest.mark.asyncio
+async def test_unreadable_registry_directory_shows_unknown_recovers_and_retains_confirmed_state(
+    tmp_path,
+):
+    """Regression (#288): real unreadable registry dir propagates RegistryStateError instead of looking Stopped."""
+    import os
+
+    if os.geteuid() == 0:
+        pytest.skip("root bypasses chmod 0o000 directory permissions")
+
+    comp_root = tmp_path / "compartments"
+    running_dir = tmp_path / "running"
+    proc_root = tmp_path / "proc"
+
+    create_compartment("alpha", policy="ai-cli", color="green", base_dir=comp_root)
+    _make_running_scope(
+        tmp_path,
+        running_dir=running_dir,
+        proc_root=proc_root,
+        instance_id="live-io-1",
+        compartment="alpha",
+        pid=9301,
+        command=["/bin/bash"],
+    )
+
+    running_dir.chmod(0o000)
+    try:
+        app = CompartmentManagerApp(
+            base_dir=comp_root,
+            running_dir=running_dir,
+            proc_root=proc_root,
+            cgroup_root=tmp_path,
+            profiles_dir=tmp_path / "profiles",
+            refresh_interval=0,
+        )
+        async with app.run_test(size=(130, 32)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+
+            # 1. First poll fails on unreadable registry -> Unknown, NOT Stopped; controls disabled
+            assert app._has_confirmed_sample is False
+            assert app._rows["alpha"].status == "unknown"
+            table = app.query_one("#compartments-table", DataTable)
+            assert "Unknown" in str(table.get_row("alpha")[3])
+            assert "Stopped" not in str(table.get_row("alpha")[3])
+            summary_unknown = str(app.query_one("#summary-bar", Static).render())
+            assert "Running: ?" in summary_unknown
+            assert "Running: 0" not in summary_unknown
+            assert app.query_one("#btn-pause", Button).disabled is True
+            assert app.query_one("#btn-net-cut", Button).disabled is True
+            assert app.query_one("#btn-stop", Button).disabled is True
+            assert app.query_one("#btn-destroy", Button).disabled is True
+            assert "Live status unavailable" in str(app.query_one("#status-bar", Static).render())
+
+            # Keyboard Destroy action is also blocked while live state is unknown
+            app.action_destroy_compartment()
+            await pilot.pause()
+            assert len(app.screen_stack) == 1
+
+            # 2. Restoring read access and refreshing recovers to confirmed Running
+            running_dir.chmod(0o700)
+            app.action_refresh()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+
+            assert app._has_confirmed_sample is True
+            assert app._rows["alpha"].status == "running"
+            assert "Running" in str(table.get_row("alpha")[3])
+            assert "Running: 1" in str(app.query_one("#summary-bar", Static).render())
+            assert app.query_one("#btn-pause", Button).disabled is False
+            assert app.query_one("#btn-stop", Button).disabled is False
+            assert app.query_one("#btn-destroy", Button).disabled is False
+
+            # 3. Removing read access again preserves the last confirmed Running state (never flips to Stopped)
+            running_dir.chmod(0o000)
+            app.action_refresh()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+
+            assert app._has_confirmed_sample is True
+            assert app._rows["alpha"].status == "running"
+            assert "Running" in str(table.get_row("alpha")[3])
+            assert "Stopped" not in str(table.get_row("alpha")[3])
+            assert "Running: 1" in str(app.query_one("#summary-bar", Static).render())
+            assert app.query_one("#btn-pause", Button).disabled is False
+            assert app.query_one("#btn-stop", Button).disabled is False
+            assert app.query_one("#btn-destroy", Button).disabled is False
+            assert "Refresh failed" in str(app.query_one("#status-bar", Static).render())
+    finally:
+        running_dir.chmod(0o700)

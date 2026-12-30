@@ -814,7 +814,9 @@ def test_failed_registration_aborts_and_reaps_child(tmp_path, monkeypatch, untru
     with pytest.raises(ProcessLookupError):
         os.kill(spawned_det[0], 0)
 
-    # 3. execute_sandbox exits non-zero instead of returning normally with a handle
+    # 3. execute_sandbox propagates typed RuntimeRegistrationError instead of returning normally (#273)
+    from bui.core.runtime import RuntimeRegistrationError
+
     comp_root = tmp_path / "compartments"
     rt_dir = tmp_path / "rt"
     rt_dir.mkdir(mode=0o700)
@@ -827,17 +829,17 @@ def test_failed_registration_aborts_and_reaps_child(tmp_path, monkeypatch, untru
         Mock(side_effect=OSError("simulated registration failure")),
     )
     untrusted_config.command = [sys.executable, "-c", "import time; time.sleep(30)"]
-    rc = execute_sandbox(
-        untrusted_config,
-        None,
-        lambda cfg, _fm: list(cfg.command),
-        "demo",
-        [],
-        use_pty=False,
-        quiet=True,
-        compartment_base_dir=comp_root,
-    )
-    assert rc == 1
+    with pytest.raises(RuntimeRegistrationError, match="simulated registration failure"):
+        execute_sandbox(
+            untrusted_config,
+            None,
+            lambda cfg, _fm: list(cfg.command),
+            "demo",
+            [],
+            use_pty=False,
+            quiet=True,
+            compartment_base_dir=comp_root,
+        )
 
 
 def test_compartment_lock_serializes_concurrent_clone_and_lifecycle(tmp_path):

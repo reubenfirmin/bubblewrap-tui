@@ -307,16 +307,15 @@ finally:
     key.unlink(missing_ok=True)
     crt.unlink(missing_ok=True)
 """
-        with pytest.raises(SystemExit) as exc_info:
-            run_compartment_command(
-                "disp-openssl",
-                ["/usr/bin/python3", "-c", script],
-                bind_cwd=False,
-                base_dir=base_dir,
-                use_pty=False,
-                quiet=True,
-            )
-        assert exc_info.value.code == 0
+        rc = run_compartment_command(
+            "disp-openssl",
+            ["/usr/bin/python3", "-c", script],
+            bind_cwd=False,
+            base_dir=base_dir,
+            use_pty=False,
+            quiet=True,
+        )
+        assert rc == 0
         # Disposable compartment must not retain a persistent home dir on disk after exit
         assert not (base_dir / "disp-openssl" / "home").exists()
 

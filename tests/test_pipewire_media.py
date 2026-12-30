@@ -146,10 +146,10 @@ class TestWirePlumberPolicyAndState:
     def test_check_media_policy_status_fails_closed_on_missing_components(self, tmp_path):
         # 1. No pipewire socket => not ready
         with (
-            patch("bui.core.desktop.pipewire_media.detect_pipewire_socket", return_value=None),
-            patch("bui.core.desktop.pipewire_media.find_pw_container", return_value="/usr/bin/pw-container"),
-            patch("bui.core.desktop.pipewire_media.find_pw_metadata", return_value="/usr/bin/pw-metadata"),
-            patch("bui.core.desktop.pipewire_media.detect_wireplumber_version", return_value=(0, 5, 19)),
+            patch("bui.core.desktop.media_discovery.detect_pipewire_socket", return_value=None),
+            patch("bui.core.desktop.media_discovery.find_pw_container", return_value="/usr/bin/pw-container"),
+            patch("bui.core.desktop.media_discovery.find_pw_metadata", return_value="/usr/bin/pw-metadata"),
+            patch("bui.core.desktop.media_discovery.detect_wireplumber_version", return_value=(0, 5, 19)),
         ):
             st = check_media_policy_status(config_home=tmp_path / "cfg", data_home=tmp_path / "data")
             assert not st.ready
@@ -157,24 +157,24 @@ class TestWirePlumberPolicyAndState:
 
         # 2. WirePlumber < 0.5.15 (including 0.5.14) or missing select-access.lua => not ready
         with (
-            patch("bui.core.desktop.pipewire_media.detect_pipewire_socket", return_value=tmp_path / "pipewire-0"),
-            patch("bui.core.desktop.pipewire_media.find_pw_container", return_value="/usr/bin/pw-container"),
-            patch("bui.core.desktop.pipewire_media.find_pw_metadata", return_value="/usr/bin/pw-metadata"),
-            patch("bui.core.desktop.pipewire_media.detect_wireplumber_version", return_value=(0, 5, 14)),
-            patch("bui.core.desktop.pipewire_media.check_wireplumber_access_scripts", return_value=True),
-            patch("bui.core.desktop.pipewire_media.read_media_state", return_value=MediaState()),
+            patch("bui.core.desktop.media_discovery.detect_pipewire_socket", return_value=tmp_path / "pipewire-0"),
+            patch("bui.core.desktop.media_discovery.find_pw_container", return_value="/usr/bin/pw-container"),
+            patch("bui.core.desktop.media_discovery.find_pw_metadata", return_value="/usr/bin/pw-metadata"),
+            patch("bui.core.desktop.media_discovery.detect_wireplumber_version", return_value=(0, 5, 14)),
+            patch("bui.core.desktop.media_discovery.check_wireplumber_access_scripts", return_value=True),
+            patch("bui.core.desktop.media_discovery.read_media_state", return_value=MediaState()),
         ):
             st = check_media_policy_status(config_home=tmp_path / "cfg", data_home=tmp_path / "data")
             assert not st.ready
             assert "WirePlumber >= 0.5.15" in st.reason
 
         with (
-            patch("bui.core.desktop.pipewire_media.detect_pipewire_socket", return_value=tmp_path / "pipewire-0"),
-            patch("bui.core.desktop.pipewire_media.find_pw_container", return_value="/usr/bin/pw-container"),
-            patch("bui.core.desktop.pipewire_media.find_pw_metadata", return_value="/usr/bin/pw-metadata"),
-            patch("bui.core.desktop.pipewire_media.detect_wireplumber_version", return_value=(0, 5, 19)),
-            patch("bui.core.desktop.pipewire_media.check_wireplumber_access_scripts", return_value=False),
-            patch("bui.core.desktop.pipewire_media.read_media_state", return_value=MediaState()),
+            patch("bui.core.desktop.media_discovery.detect_pipewire_socket", return_value=tmp_path / "pipewire-0"),
+            patch("bui.core.desktop.media_discovery.find_pw_container", return_value="/usr/bin/pw-container"),
+            patch("bui.core.desktop.media_discovery.find_pw_metadata", return_value="/usr/bin/pw-metadata"),
+            patch("bui.core.desktop.media_discovery.detect_wireplumber_version", return_value=(0, 5, 19)),
+            patch("bui.core.desktop.media_discovery.check_wireplumber_access_scripts", return_value=False),
+            patch("bui.core.desktop.media_discovery.read_media_state", return_value=MediaState()),
         ):
             st = check_media_policy_status(config_home=tmp_path / "cfg", data_home=tmp_path / "data")
             assert not st.ready
@@ -188,13 +188,13 @@ class TestWirePlumberPolicyAndState:
         )
         assert conf_p.is_file() and lua_p.is_file()
         with (
-            patch("bui.core.desktop.pipewire_media.detect_pipewire_socket", return_value=tmp_path / "pipewire-0"),
-            patch("bui.core.desktop.pipewire_media.find_pw_container", return_value="/usr/bin/pw-container"),
-            patch("bui.core.desktop.pipewire_media.find_pw_metadata", return_value="/usr/bin/pw-metadata"),
-            patch("bui.core.desktop.pipewire_media.detect_wireplumber_version", return_value=(0, 5, 19)),
-            patch("bui.core.desktop.pipewire_media.check_wireplumber_access_scripts", return_value=True),
+            patch("bui.core.desktop.media_discovery.detect_pipewire_socket", return_value=tmp_path / "pipewire-0"),
+            patch("bui.core.desktop.media_discovery.find_pw_container", return_value="/usr/bin/pw-container"),
+            patch("bui.core.desktop.media_discovery.find_pw_metadata", return_value="/usr/bin/pw-metadata"),
+            patch("bui.core.desktop.media_discovery.detect_wireplumber_version", return_value=(0, 5, 19)),
+            patch("bui.core.desktop.media_discovery.check_wireplumber_access_scripts", return_value=True),
             patch(
-                "bui.core.desktop.pipewire_media.read_media_state",
+                "bui.core.desktop.media_discovery.read_media_state",
                 return_value=MediaState(policy_version=BUI_MEDIA_POLICY_VERSION),
             ),
         ):
@@ -205,13 +205,13 @@ class TestWirePlumberPolicyAndState:
 
         # 4. Outdated policy version "1" running during upgrade => NOT ready (#209)
         with (
-            patch("bui.core.desktop.pipewire_media.detect_pipewire_socket", return_value=tmp_path / "pipewire-0"),
-            patch("bui.core.desktop.pipewire_media.find_pw_container", return_value="/usr/bin/pw-container"),
-            patch("bui.core.desktop.pipewire_media.find_pw_metadata", return_value="/usr/bin/pw-metadata"),
-            patch("bui.core.desktop.pipewire_media.detect_wireplumber_version", return_value=(0, 5, 19)),
-            patch("bui.core.desktop.pipewire_media.check_wireplumber_access_scripts", return_value=True),
+            patch("bui.core.desktop.media_discovery.detect_pipewire_socket", return_value=tmp_path / "pipewire-0"),
+            patch("bui.core.desktop.media_discovery.find_pw_container", return_value="/usr/bin/pw-container"),
+            patch("bui.core.desktop.media_discovery.find_pw_metadata", return_value="/usr/bin/pw-metadata"),
+            patch("bui.core.desktop.media_discovery.detect_wireplumber_version", return_value=(0, 5, 19)),
+            patch("bui.core.desktop.media_discovery.check_wireplumber_access_scripts", return_value=True),
             patch(
-                "bui.core.desktop.pipewire_media.read_media_state",
+                "bui.core.desktop.media_discovery.read_media_state",
                 return_value=MediaState(policy_version="1"),
             ),
         ):
@@ -231,9 +231,9 @@ class TestWirePlumberPolicyAndState:
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
         with (
-            patch("bui.core.desktop.pipewire_media.check_media_policy_status", return_value=_needs_setup_status()),
-            patch("bui.core.desktop.pipewire_media.shutil.which", return_value="/usr/bin/systemctl"),
-            patch("bui.core.desktop.pipewire_media.subprocess.run", side_effect=fake_run),
+            patch("bui.core.desktop.media_policy.check_media_policy_status", return_value=_needs_setup_status()),
+            patch("shutil.which", return_value="/usr/bin/systemctl"),
+            patch("subprocess.run", side_effect=fake_run),
             pytest.raises(PipeWireMediaError, match="rolled back"),
         ):
             install_wireplumber_policy(
@@ -251,17 +251,17 @@ class TestWirePlumberPolicyAndState:
         assert systemctl_calls[1] == ["/usr/bin/systemctl", "--user", "restart", "wireplumber.service"]
 
     def test_set_media_permission_rejects_inactive_policy_and_updates_when_ready(self):
-        with patch("bui.core.desktop.pipewire_media.check_media_policy_status", return_value=_needs_setup_status()):
+        with patch("bui.core.desktop.media_policy.check_media_policy_status", return_value=_needs_setup_status()):
             with pytest.raises(PipeWireMediaError, match="not installed"):
                 set_media_permission("global", "speaker", True)
 
         run_mock = MagicMock(return_value=subprocess.CompletedProcess([], 0, stdout="", stderr=""))
         with (
-            patch("bui.core.desktop.pipewire_media.check_media_policy_status", return_value=_ready_status()),
-            patch("bui.core.desktop.pipewire_media.find_pw_metadata", return_value="/usr/bin/pw-metadata"),
-            patch("bui.core.desktop.pipewire_media.subprocess.run", run_mock),
+            patch("bui.core.desktop.media_policy.check_media_policy_status", return_value=_ready_status()),
+            patch("bui.core.desktop.media_discovery.find_pw_metadata", return_value="/usr/bin/pw-metadata"),
+            patch("subprocess.run", run_mock),
             patch(
-                "bui.core.desktop.pipewire_media.read_media_state",
+                "bui.core.desktop.media_discovery.read_media_state",
                 return_value=MediaState(global_perms=MediaPermissions(speaker=True), policy_version=BUI_MEDIA_POLICY_VERSION),
             ),
         ):
@@ -765,11 +765,11 @@ class TestManagerAndInspectorMixerUI:
         # Write readback mismatch raises PipeWireMediaError
         run_mock = MagicMock(return_value=subprocess.CompletedProcess([], 0, stdout="", stderr=""))
         with (
-            patch("bui.core.desktop.pipewire_media.check_media_policy_status", return_value=_ready_status()),
-            patch("bui.core.desktop.pipewire_media.find_pw_metadata", return_value="/usr/bin/pw-metadata"),
-            patch("bui.core.desktop.pipewire_media.subprocess.run", run_mock),
+            patch("bui.core.desktop.media_policy.check_media_policy_status", return_value=_ready_status()),
+            patch("bui.core.desktop.media_discovery.find_pw_metadata", return_value="/usr/bin/pw-metadata"),
+            patch("subprocess.run", run_mock),
             patch(
-                "bui.core.desktop.pipewire_media.read_media_state",
+                "bui.core.desktop.media_discovery.read_media_state",
                 return_value=MediaState(global_perms=MediaPermissions(speaker=False), policy_version=BUI_MEDIA_POLICY_VERSION),
             ),
             pytest.raises(PipeWireMediaError, match="readback mismatch"),
@@ -957,14 +957,14 @@ class TestManagerAndInspectorMixerUI:
             f"update: id:0 key:'{BUI_MEDIA_VERSION_KEY}' value:'{BUI_MEDIA_POLICY_VERSION}' type:'Spa:String'\n"
         )
         with (
-            patch("bui.core.desktop.pipewire_media.detect_pipewire_socket", return_value=tmp_path / "pw-0"),
-            patch("bui.core.desktop.pipewire_media.find_pw_container", return_value="/usr/bin/pw-container"),
-            patch("bui.core.desktop.pipewire_media.find_pw_metadata", return_value="/usr/bin/pw-metadata"),
-            patch("bui.core.desktop.pipewire_media.detect_wireplumber_version", return_value=(0, 5, 19)),
-            patch("bui.core.desktop.pipewire_media.check_wireplumber_access_scripts", return_value=True),
-            patch("bui.core.desktop.pipewire_media.get_wireplumber_policy_paths", return_value=(wp_conf, wp_lua)),
+            patch("bui.core.desktop.media_discovery.detect_pipewire_socket", return_value=tmp_path / "pw-0"),
+            patch("bui.core.desktop.media_discovery.find_pw_container", return_value="/usr/bin/pw-container"),
+            patch("bui.core.desktop.media_discovery.find_pw_metadata", return_value="/usr/bin/pw-metadata"),
+            patch("bui.core.desktop.media_discovery.detect_wireplumber_version", return_value=(0, 5, 19)),
+            patch("bui.core.desktop.media_discovery.check_wireplumber_access_scripts", return_value=True),
+            patch("bui.core.desktop.media_discovery.get_wireplumber_policy_paths", return_value=(wp_conf, wp_lua)),
             patch(
-                "bui.core.desktop.pipewire_media.subprocess.run",
+                "subprocess.run",
                 return_value=subprocess.CompletedProcess([], 0, stdout=meta_out, stderr=""),
             ) as mock_run,
         ):
@@ -1586,12 +1586,12 @@ class TestDashboardMediaUnknownOnInconsistentMetadata:
 
         def _run_case(returned_state: MediaState):
             with (
-                patch("bui.core.desktop.pipewire_media.detect_pipewire_socket", return_value=tmp_path / "pipewire-0"),
-                patch("bui.core.desktop.pipewire_media.find_pw_container", return_value="/usr/bin/pw-container"),
-                patch("bui.core.desktop.pipewire_media.find_pw_metadata", return_value="/usr/bin/pw-metadata"),
-                patch("bui.core.desktop.pipewire_media.detect_wireplumber_version", return_value=(0, 5, 15)),
-                patch("bui.core.desktop.pipewire_media.check_wireplumber_access_scripts", return_value=True),
-                patch("bui.core.desktop.pipewire_media.read_media_state", return_value=returned_state),
+                patch("bui.core.desktop.media_discovery.detect_pipewire_socket", return_value=tmp_path / "pipewire-0"),
+                patch("bui.core.desktop.media_discovery.find_pw_container", return_value="/usr/bin/pw-container"),
+                patch("bui.core.desktop.media_discovery.find_pw_metadata", return_value="/usr/bin/pw-metadata"),
+                patch("bui.core.desktop.media_discovery.detect_wireplumber_version", return_value=(0, 5, 15)),
+                patch("bui.core.desktop.media_discovery.check_wireplumber_access_scripts", return_value=True),
+                patch("bui.core.desktop.media_discovery.read_media_state", return_value=returned_state),
                 patch("bui.manager.media_ui.check_media_policy_status", side_effect=lambda: real_check(config_home=cfg_home, data_home=data_home)),
             ):
                 snap = read_media_snapshot()
@@ -1620,3 +1620,106 @@ class TestDashboardMediaUnknownOnInconsistentMetadata:
         assert snap_ok.status.ready is True
         assert snap_ok.error is None
         assert "S" in cell_ok and "C" in cell_ok and "M" in cell_ok and "?" not in cell_ok
+
+
+class TestAcyclicMediaDiscoveryAndPolicySeparation:
+    """Regressions (#304): read-only discovery is separated from policy checks/writes with zero _facade_attr."""
+
+    def test_patching_media_discovery_controls_policy_and_writes_after_package_import(self, tmp_path):
+        """After importing facade + submodules, patching call-site discovery reliably controls results."""
+        import ast
+
+        import bui.core.desktop as desktop_pkg
+        from bui.core.desktop import (
+            media_discovery,
+            media_metadata,
+            media_policy,
+            media_session,
+            pipewire_media,
+        )
+
+        # 1. Patching discovery directly controls check_media_policy_status without performing writes
+        cfg_ro = tmp_path / "ro-cfg"
+        data_ro = tmp_path / "ro-data"
+        with (
+            patch.object(media_discovery, "detect_pipewire_socket", return_value=None),
+            patch.object(media_discovery, "find_pw_container", return_value="/usr/bin/pw-container"),
+            patch.object(media_discovery, "find_pw_metadata", return_value="/usr/bin/pw-metadata"),
+            patch.object(media_discovery, "detect_wireplumber_version", return_value=(0, 5, 19)),
+            patch.object(
+                media_policy,
+                "write_file_atomic",
+                side_effect=AssertionError("read-only check must never write files"),
+            ),
+        ):
+            status = media_policy.check_media_policy_status(config_home=cfg_ro, data_home=data_ro)
+        assert status.ready is False
+        assert "PipeWire socket" in status.reason
+        assert not cfg_ro.exists()
+        assert not data_ro.exists()
+
+        # 2. Write failures in media_metadata still surface as PipeWireMediaError
+        with (
+            patch.object(media_policy, "check_media_policy_status", return_value=_ready_status()),
+            patch.object(media_discovery, "find_pw_metadata", return_value="/usr/bin/pw-metadata"),
+            patch(
+                "subprocess.run",
+                return_value=subprocess.CompletedProcess([], 1, stdout="", stderr="pw-metadata write denied"),
+            ),
+            pytest.raises(PipeWireMediaError, match="pw-metadata write denied"),
+        ):
+            media_metadata.set_global_media_permission("speaker", True)
+
+        # 3. Verify strictly acyclic dependency graph and zero `_facade_attr` in all media modules
+        media_files = {
+            "media_discovery": Path(media_discovery.__file__),
+            "media_policy": Path(media_policy.__file__),
+            "media_metadata": Path(media_metadata.__file__),
+            "media_session": Path(media_session.__file__),
+            "pipewire_media": Path(pipewire_media.__file__),
+        }
+        imports_by_mod: dict[str, set[str]] = {}
+        for mod_name, path in media_files.items():
+            src = path.read_text(encoding="utf-8")
+            assert "_facade_attr" not in src, f"_facade_attr remains in {mod_name}"
+            tree = ast.parse(src, filename=str(path))
+            imported: set[str] = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom):
+                    if node.module:
+                        imported.add(node.module)
+                    for alias in node.names:
+                        if node.module:
+                            imported.add(f"{node.module}.{alias.name}")
+                elif isinstance(node, ast.Import):
+                    for alias in node.names:
+                        imported.add(alias.name)
+            imports_by_mod[mod_name] = imported
+
+        # media_discovery must not depend on media_policy, media_metadata, or media_session
+        assert not any(
+            m.endswith(("media_policy", "media_metadata", "media_session", "pipewire_media"))
+            for m in imports_by_mod["media_discovery"]
+        )
+        # media_policy must NOT import media_metadata (bidirectional cycle eliminated!)
+        assert not any(m.endswith("media_metadata") for m in imports_by_mod["media_policy"])
+        # media_session must NOT import media_policy or media_metadata
+        assert not any(
+            m.endswith(("media_policy", "media_metadata")) for m in imports_by_mod["media_session"]
+        )
+
+        # 4. Public re-exports on pipewire_media and bui.core.desktop all resolve cleanly
+        for sym in pipewire_media.__all__:
+            assert hasattr(pipewire_media, sym), f"Missing pipewire_media export: {sym}"
+        for sym in (
+            "MediaPermissions",
+            "MediaPolicyStatus",
+            "MediaState",
+            "PipeWireMediaError",
+            "PipeWireMediaSession",
+            "check_media_policy_status",
+            "detect_pipewire_socket",
+            "read_media_state",
+            "set_global_media_permission",
+        ):
+            assert hasattr(desktop_pkg, sym), f"Missing bui.core.desktop export: {sym}"

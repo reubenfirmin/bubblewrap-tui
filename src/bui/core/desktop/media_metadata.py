@@ -1,99 +1,29 @@
-"""Live ``pw-metadata`` state store for PipeWire mediated media permissions (#209, #268)."""
+"""Live ``pw-metadata`` permission writes for PipeWire mediated media controls (#209, #268, #304).
+
+Depends strictly one-way on ``media_discovery`` (read-only probes/reader) and
+``media_policy`` (readiness check). Read-only metadata helpers are re-exported
+from ``media_discovery`` for backwards compatibility.
+"""
 
 from __future__ import annotations
 
-import re
 import subprocess
 
 from bui.core.compartments.model import validate_media_id
-from bui.core.desktop.media_policy import (
+from bui.core.desktop import media_discovery, media_policy
+from bui.core.desktop.media_discovery import (  # noqa: F401 — re-exported for callers
     BUI_MEDIA_METADATA_NAME,
     BUI_MEDIA_POLICY_VERSION,
-    BUI_MEDIA_VERSION_KEY,
     MEDIA_CLASSES,
     MediaPermissions,
-    MediaPolicyStatus,
     MediaReadError,
     MediaState,
     PipeWireMediaError,
-    _facade_attr,
     _validate_media_class,
-    check_media_policy_status,
-    find_pw_metadata,
+    parse_media_metadata_output,
+    read_media_state,
+    validate_media_state_for_status,
 )
-
-_META_LINE_RE = re.compile(r"key:'([^']+)'\s+value:'([^']*)'")
-
-
-def parse_media_metadata_output(output: str) -> MediaState:
-    """Parse ``pw-metadata -n bui-media 0`` output into a ``MediaState``."""
-    state = MediaState()
-    for match in _META_LINE_RE.finditer(output):
-        key, value = match.group(1), match.group(2)
-        if key == BUI_MEDIA_VERSION_KEY:
-            state.policy_version = value
-            continue
-        enabled = value in ("1", "true")
-        if key.startswith("global:"):
-            mclass = key[len("global:") :]
-            if mclass in MEDIA_CLASSES:
-                state.global_perms.set(mclass, enabled)
-        elif key.startswith("comp:"):
-            rest = key[len("comp:") :]
-            if ":" in rest:
-                comp_name, mclass = rest.rsplit(":", 1)
-                if mclass in MEDIA_CLASSES and comp_name:
-                    perms = state.compartments.setdefault(comp_name, MediaPermissions())
-                    perms.set(mclass, enabled)
-    return state
-
-
-def read_media_state(*, timeout: float = 2.0, raise_on_error: bool = False) -> MediaState:
-    """Query live ``bui-media`` PipeWire metadata.
-
-    When ``raise_on_error=True``, raises :class:`MediaReadError` instead of
-    returning a fake empty all-OFF ``MediaState`` (#209).
-    """
-    pw_meta = _facade_attr("find_pw_metadata", find_pw_metadata)()
-    if not pw_meta:
-        if raise_on_error:
-            raise MediaReadError("pw-metadata not found")
-        return MediaState()
-    try:
-        res = subprocess.run(
-            [pw_meta, "-n", BUI_MEDIA_METADATA_NAME, "0"],
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError) as e:
-        if raise_on_error:
-            raise MediaReadError(f"Failed to query pw-metadata: {e}") from e
-        return MediaState()
-    if res.returncode != 0:
-        if raise_on_error:
-            detail = (res.stderr or res.stdout).strip()
-            raise MediaReadError(
-                f"pw-metadata exited {res.returncode}" + (f": {detail}" if detail else "")
-            )
-        return MediaState()
-    return parse_media_metadata_output(res.stdout)
-
-
-def validate_media_state_for_status(status: MediaPolicyStatus, state: MediaState) -> MediaState:
-    """Reject empty or version-mismatched metadata snapshots instead of showing fake Off (#234)."""
-    if state.policy_version is None:
-        raise MediaReadError("bui-media metadata missing policy version")
-    if state.policy_version != BUI_MEDIA_POLICY_VERSION:
-        raise MediaReadError(
-            f"bui-media policy version mismatch (got {state.policy_version!r}, expected {BUI_MEDIA_POLICY_VERSION!r})"
-        )
-    if status.policy_version is not None and state.policy_version != status.policy_version:
-        raise MediaReadError(
-            f"bui-media policy version changed during read ({status.policy_version!r} -> {state.policy_version!r})"
-        )
-    return state
 
 
 def _write_and_verify_media_key(
@@ -105,11 +35,11 @@ def _write_and_verify_media_key(
     scope_id: str,
     timeout: float = 2.0,
 ) -> MediaState:
-    status = _facade_attr("check_media_policy_status", check_media_policy_status)()
+    status = media_policy.check_media_policy_status()
     if not status.ready:
         raise PipeWireMediaError(status.reason)
 
-    pw_meta = _facade_attr("find_pw_metadata", find_pw_metadata)()
+    pw_meta = media_discovery.find_pw_metadata()
     assert pw_meta is not None
     try:
         res = subprocess.run(
@@ -136,7 +66,7 @@ def _write_and_verify_media_key(
             f"pw-metadata failed (exit {res.returncode})" + (f": {detail}" if detail else "")
         )
 
-    new_state = _facade_attr("read_media_state", read_media_state)(
+    new_state = media_discovery.read_media_state(
         timeout=timeout,
         raise_on_error=True,
     )
@@ -202,7 +132,7 @@ def clear_compartment_media_permissions(
 ) -> None:
     """Revoke/clear all volatile ``comp:<media_id>:*`` grants from ``bui-media`` on destroy."""
     validate_media_id(media_id)
-    pw_meta = _facade_attr("find_pw_metadata", find_pw_metadata)()
+    pw_meta = media_discovery.find_pw_metadata()
     if not pw_meta:
         return
     for mclass in MEDIA_CLASSES:
@@ -245,7 +175,7 @@ def seed_compartment_media_defaults(
         return
     validate_media_id(compartment)
     try:
-        current = _facade_attr("read_media_state", read_media_state)(
+        current = media_discovery.read_media_state(
             timeout=timeout,
             raise_on_error=True,
         )
@@ -255,7 +185,7 @@ def seed_compartment_media_defaults(
         return
     if compartment in current.compartments:
         return
-    pw_meta = _facade_attr("find_pw_metadata", find_pw_metadata)()
+    pw_meta = media_discovery.find_pw_metadata()
     if not pw_meta:
         return
     for mclass in MEDIA_CLASSES:

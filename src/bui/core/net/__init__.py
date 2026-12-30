@@ -37,6 +37,12 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "list_instance_forwards": ("bui.core.net.port_forward_client", "list_instance_forwards"),
     "stop_instance_forwarder": ("bui.core.net.port_forward_client", "stop_instance_forwarder"),
     "unexpose_instance_port": ("bui.core.net.port_forward_client", "unexpose_instance_port"),
+    "unexpose_instance_port_result": ("bui.core.net.port_forward_client", "unexpose_instance_port_result"),
+    "AmbiguousPortSelectionError": ("bui.core.net.port_selection", "AmbiguousPortSelectionError"),
+    "select_and_unpersist_saved_port": ("bui.core.net.port_selection", "select_and_unpersist_saved_port"),
+    "select_specs_for_port": ("bui.core.net.port_selection", "select_specs_for_port"),
+    "specs_from_removed_forwards": ("bui.core.net.port_selection", "specs_from_removed_forwards"),
+    "unpersist_expose_specs": ("bui.core.net.port_selection", "unpersist_expose_specs"),
     # dns proxy
     "DNS_PROXY_SCRIPT_PATH": ("bui.core.net.dns_proxy", "DNS_PROXY_SCRIPT_PATH"),
     "build_dns_proxy_config": ("bui.core.net.dns_proxy", "build_dns_proxy_config"),

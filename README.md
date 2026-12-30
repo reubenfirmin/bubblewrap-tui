@@ -1,478 +1,280 @@
-# bui — Qubes-Style Compartment Manager on Bubblewrap
+# bui — Linux Compartment Manager on Bubblewrap
 
-A Linux compartment manager built on [bubblewrap](https://github.com/containers/bubblewrap), [pasta](https://passt.top/), `systemd` user scopes, filtered `xdg-dbus-proxy`, and Wayland `wp_security_context_v1`.
+**bui** organizes coding agents, browsers, and untrusted tools into named, color-coded **compartments** on your Linux desktop—built on [bubblewrap](https://github.com/containers/bubblewrap), [pasta](https://passt.top/), `systemd` user scopes, filtered `xdg-dbus-proxy`, and Wayland `wp_security_context_v1`. Each compartment gets its own persistent or disposable home directory, scoped secrets, live DNS/IP filtering with a network kill switch, `.desktop` launchers and CLI shims, and mediated PipeWire speaker/camera/mic controls—sharing the Linux host kernel with no VM or privileged daemon.
 
-Organize CLI tools, AI coding agents, browsers, and untrusted apps into color-coded **compartments** with isolated persistent (or disposable) home directories, per-compartment secrets, `.desktop` launchers, `~/.local/bin` shims, live process/memory/CPU/network monitoring, live DNS allow/block rules, a live network kill switch, and on-demand host port forwarding.
+**[Website & Interactive Overview →](https://bui-promo.rf-fcc.workers.dev/)** · [Watch Demos](https://bui-promo.rf-fcc.workers.dev/#demo-codex) · [Architecture](https://bui-promo.rf-fcc.workers.dev/#architecture) · [Follow a Launch](#architecture-trace) · [Compare vs. VMs & Containers](https://bui-promo.rf-fcc.workers.dev/#compare) · [Release Install](https://bui-promo.rf-fcc.workers.dev/#install)
 
-## Contents
+> [!WARNING]
+> **Alpha status (`v2.0.0` pre-release).** `HEAD` is under active security hardening ahead of the `v2.0.0` release (the CLI currently reports `2.0.0`). The latest published GitHub release (`v0.6.x`) uses an older single-script architecture without compartments or `uv` packaging.
+>
+> **Where we're going:** We are stabilizing the compartment manager, rootless `pasta` live network/DNS controls, and Wayland/PipeWire desktop mediation for a signed `v2.0.0` PyPI and GitHub release—tested on **Fedora 44** and **Ubuntu 26.04 LTS**. Do your own diligence before trusting critical data to it, and help audit or break it via the [beta audit guide](https://bui-promo.rf-fcc.workers.dev/#beta) and [GitHub Issues](https://github.com/reubenfirmin/bubblewrap-tui/issues).
 
-- [Status](#status)
-- [Requirements](#requirements)
-- [Installation](#installation)
-- [Quick Start](#quick-start)
-- [Compartments](#compartments)
-  - [Sandboxing CLI Tools & AI Agents](#sandboxing-cli-tools--ai-agents)
-  - [Sandboxing Desktop Apps & Browsers](#sandboxing-desktop-apps--browsers)
-  - [Per-Compartment Secrets](#per-compartment-secrets)
-- [Policies](#policies)
-- [Runtime Monitoring & Control](#runtime-monitoring--control)
-- [Network Filtering & Live Controls](#network-filtering--live-controls)
-  - [Why pasta?](#why-pasta)
-  - [Live Firewall, DNS Rules & Port Forwarding](#live-firewall-dns-rules--port-forwarding)
-  - [Audit Mode](#audit-mode)
-- [Shell Completion](#shell-completion)
-- [Development](#development)
-- [License](#license)
+## Demos
 
-## Status
+Click any recording to open the interactive, chapter-synced [asciinema](https://asciinema.org/) player on the [bui website](https://bui-promo.rf-fcc.workers.dev/#demos):
 
-- Active development / beta quality. `bui` does not require root privileges and manages its own state under `~/.config/bui`, `~/.local/state/bui`, `~/.local/bin` (shims), and `~/.local/share/applications` (sandboxed `.desktop` launchers), plus temporary runtime directories in `/tmp` and `$XDG_RUNTIME_DIR/bui`.
-- Do your own diligence before trusting critical data to it, and review Bubblewrap / kernel user-namespace security advisories.
-- Intended for modern Linux distributions (does not support macOS).
+<details open>
+<summary><strong>1. Monitor &amp; control compartments</strong> — live CPU/RAM/disk/network dashboard, pause/resume, network kill switch, DNS log, ports, and PipeWire media (<a href="https://bui-promo.rf-fcc.workers.dev/#demo-dashboard">interactive version →</a>)</summary>
 
-## Requirements
+<p>
+  <a href="https://bui-promo.rf-fcc.workers.dev/#demo-dashboard">
+    <img src="assets/dashboard.gif" alt="bui Compartment Manager dashboard demo showing live resource usage, pause/resume, network kill switch, DNS log, and PipeWire media switches" width="773">
+  </a>
+</p>
+</details>
 
-- [uv](https://github.com/astral-sh/uv) (for installation and upgrades)
-- [bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`)
-- For network filtering (enabled by default in starter policies):
-  - `pasta` (from the `passt` package)
-  - `iptables` (and `ip6tables` for IPv6 filtering)
-- For filtered D-Bus in GUI compartments (`browser`, `ai-gui-electron`):
-  - `xdg-dbus-proxy`
-- For mediated Speaker, Camera, and Microphone controls in GUI compartments (**PipeWire-only**; PulseAudio is intentionally unsupported):
-  - `pipewire`, `wireplumber` (`>= 0.5.15`), and `pipewire-utils` (`pw-container`, `pw-metadata`)
-- Optional: `systemd --user` (transient scope cgroup v2 resource limits & freeze/kill control; falls back cleanly when unavailable).
+<details>
+<summary><strong>2. Create &amp; use a compartment</strong> — host vs. sandbox isolation (<code>~/.ssh</code> hidden, host <code>localhost:5200</code> blocked), creating an <code>ai-cli</code> compartment, <code>bui shell</code>, and running Codex (<a href="https://bui-promo.rf-fcc.workers.dev/#demo-codex">interactive version →</a>)</summary>
 
-## Installation
+<p>
+  <a href="https://bui-promo.rf-fcc.workers.dev/#demo-codex">
+    <img src="assets/create-compartment.gif" alt="Creating an ai-cli compartment in bui, opening bui shell, verifying ~/.ssh and host localhost isolation, and running Codex" width="773">
+  </a>
+</p>
+</details>
 
-Install bui v2.0.0 from [PyPI](https://pypi.org/project/bubblewrap-tui/2.0.0/) or [verify the wheel before installing](#verify-the-pypi-wheel).
+<details>
+<summary><strong>3. Explore the Policy Editor</strong> — directories, environment variables, sandbox/desktop/resource limits, hostname/IP rules, overlays, and <code>bwrap</code>/<code>pasta</code> command preview (<a href="https://bui-promo.rf-fcc.workers.dev/#demo-policy">interactive version →</a>)</summary>
+
+<p>
+  <a href="https://bui-promo.rf-fcc.workers.dev/#demo-policy">
+    <img src="assets/policy.gif" alt="Exploring bui policy ai-cli across Directories, Environment, Sandbox, Network, Overlays, and Command Preview tabs" width="773">
+  </a>
+</p>
+</details>
+
+---
+
+## Installation (from HEAD)
+
+> [!IMPORTANT]
+> **Just want to use `bui`?** Follow the [release installation instructions](https://bui-promo.rf-fcc.workers.dev/#install) (or [GitHub Releases](https://github.com/reubenfirmin/bubblewrap-tui/releases)) instead of installing from `HEAD`. Until `v2.0.0` is published, the latest tagged release (`v0.6.x`) is the legacy pre-compartment version; use the `HEAD` instructions below if you want to test `v2.0.0` alpha.
+
+Install directly from `HEAD` with [uv](https://docs.astral.sh/uv/):
 
 ```bash
-uv tool install bubblewrap-tui==2.0.0
+# Install `bui` and headless `bui-launch` from HEAD
+uv tool install git+https://github.com/reubenfirmin/bubblewrap-tui.git
+
+# Update an existing HEAD install (or replace an older version)
+uv tool install --force --reinstall git+https://github.com/reubenfirmin/bubblewrap-tui.git
 ```
 
-This installs two commands into `~/.local/bin`:
+To test a specific pre-release branch before it merges to `main`, append `@<branch>` (for example, `git+https://github.com/reubenfirmin/bubblewrap-tui.git@2.0.0-alpha4`).
 
-- `bui` — Unified CLI and Qubes-style Compartment Manager TUI (default when invoked with no arguments; automatically registers `bui.desktop` on first launch when `~/Desktop` exists)
-- `bui-launch` — Fast headless launcher used by `.desktop` entries and CLI shims (zero Textual import overhead)
+This installs two commands into `uv`'s tool bin directory (`uv tool dir --bin`):
 
-Use `--force` to upgrade to v2.0.0, including from the standalone v0.6.x releases.
+- `bui` — Unified CLI, Compartment Manager dashboard, and Policy Editor TUI.
+- `bui-launch` — Headless launcher used by `.desktop` entries and `~/.local/bin` CLI shims.
+
+### Quick check & everyday commands
+
+Inspect the starter `untrusted` policy, create the `intro` compartment used in the [Architecture trace](#architecture-trace), and verify sandbox identity:
 
 ```bash
-uv tool install --force bubblewrap-tui==2.0.0
+bui policy show untrusted
+bui compartment create intro --policy untrusted
+bui --compartment intro --no-pty -- /usr/bin/id
 ```
 
-`bui` checks GitHub Releases at most once every 24 hours (cached in `$XDG_CACHE_HOME/bui/update_check.json`) and prints an upgrade banner on `stderr` when a newer release is available. Set `BUI_NO_UPDATE_CHECK=1` to disable update checks (headless `bui-launch`, `--json`, and `--quiet` skip it automatically).
+With the shipped `untrusted` policy, expect `uid=1000(sandbox) gid=1000(sandbox)`. This checks only the process identity and does not establish file or network isolation; review defaults below before running untrusted code. To explore visually, open `bui` (press `i` to inspect `intro`, `Esc` to return, `q` to quit).
 
-Starter policies are seeded automatically on first run into `~/.config/bui/policies/` (existing `~/.config/bui/profiles/` directories are migrated automatically). On your first interactive launch, `bui` lists the exact host directories and desktop launcher it will create and asks `Proceed? [Y/n]` before writing anything. On upgrades, `bui` silently 3-way merges updated defaults into untouched fields of starter policies while preserving all user edits and respecting deleted starter policies.
-
-### Uninstall
-
-Run `bui --uninstall` to preview and cleanly remove all `bui`-managed host files (starter policies, desktop launchers, `~/.local/bin` shims, WirePlumber policy files, cache/runtime files, compartment state/secrets, and the `uv tool` package if installed via `uv`):
+Core commands once installed:
 
 ```bash
-# Preview what will be removed without deleting anything
+bui                                                            # Open the Compartment Manager dashboard
+bui shell                                                      # Open a shell in a compartment (picker if omitted)
+bui policy                                                     # Open the standalone Policy Editor TUI
+bui -- /bin/bash                                               # Edit mounts/network visually, then run one-off command
+bui compartment create work-ai --policy ai-cli --color purple  # Create a persistent compartment
+bui shim add work-ai claude                                    # Create a ~/.local/bin wrapper running inside work-ai
+bui desktop add chrome google-chrome.desktop                   # Create a color-badged .desktop app menu launcher
+```
+
+Run `bui --help`, `bui-launch --help`, or `bui <subcommand> --help` for full syntax, aliases, live network/media controls, and shell completion (`bui completion bash|zsh|fish`).
+
+### Host requirements
+
+Intended for modern Linux distributions (tested on **Fedora 44** and **Ubuntu 26.04 LTS**; macOS is unsupported).
+
+| Feature | Requirements and behavior when unavailable |
+| --- | --- |
+| Starter launch | Linux with unprivileged user namespaces permitted, Python 3.12+, Bubblewrap (`bwrap`), and host `libseccomp` (`uv` installs the `pyseccomp` Python wrapper). Missing namespace or syscall-filter support prevents launch. |
+| Starter networking | `pasta` (from `passt`), `iptables`, and `ip6tables`. All four starters include IPv6 rules, so missing `ip6tables` prevents launch even for IPv4 workloads. |
+| Resource limits | `systemd --user` session and cgroup v2. Without a user session, `bui` warns and runs without configured task, CPU, or memory limits; pause and stop fall back to process signals. |
+| GUI starters | A Wayland compositor supporting `wp_security_context_v1`, session D-Bus, and `xdg-dbus-proxy`. Failure to establish either the Wayland security context or filtered bus prevents launch. |
+| Mediated media | PipeWire, `pw-container`, `pw-metadata`, and WirePlumber `>= 0.5.15` with the `bui` policy active (`bui media setup`). **PulseAudio is unsupported.** Apps can start muted when mediation is unavailable. |
+| Keyring secrets *(optional)* | An unlocked Secret Service provider and `secret-tool` (only required if migrating off plaintext `0600` storage). |
+
+### First-run host writes & update checks
+
+- **First-run setup:** On a fresh account, interactive `bui` prints the exact host paths it will create (starter policies and `.defaults/` baselines under `~/.config/bui/policies/`, a setup marker, and `bui.desktop` if `~/Desktop` exists) and asks `Proceed? [Y/n]` before writing. Non-interactive commands can initialize policies without prompting.
+- **Read-only invocations:** `--help`, `--version`, `--uninstall`, `--dry-run`, and shell tab completion (`bui completion` / `__complete`) skip both first-run setup and update checks without modifying host files.
+- **Update checks:** Other host CLI invocations check the [GitHub Releases API](https://api.github.com/repos/reubenfirmin/bubblewrap-tui/releases/latest) at most once every 24 hours (cached in `$XDG_CACHE_HOME/bui/update_check.json`), independent of sandbox networking. Set `BUI_NO_UPDATE_CHECK=1` to disable checks entirely (`bui-launch`, `--json`, and `--quiet` skip them automatically).
+
+## How isolation works
+
+A **policy** is a reusable JSON file describing mounts, process restrictions, networking, and desktop access. A **compartment** pairs a base policy with a name, color tag, home directory, optional secrets, and overrides. Each launch creates a separate **instance** sharing the Linux host kernel.
+
+`bui` resolves settings in order: **base policy → compartment home and overrides → launch options**.
+
+- Editing a shared base policy affects future launches of every compartment referencing it.
+- Passing `--policy <other>` for a single launch swaps only the base policy while keeping the compartment's home, mounts, and overrides—and can change which stored secrets are delivered.
+- `bui shell` starts a new instance. Two shells in the same persistent compartment share `/home/sandbox` but get separate network namespaces (so a loopback server in one shell is local to that instance). Use an instance ID when a compartment name matches multiple running launches.
+
+### Starter policies
+
+These defaults apply to **persistent compartments** before overrides. All four starters mount system paths (`/usr`, `/bin`, `/lib`, etc.) read-only, enable strict seccomp and Git protection, and allow public Internet access through Filter mode while blocking private LAN ranges.
+
+| Policy | Auto-mount working directory | Sandbox loopback | Stored secrets delivered | Nested user namespaces |
+| --- | --- | --- | --- | --- |
+| `untrusted` | No | Blocked | Explicit keys only (`--secret`) | Blocked |
+| `ai-cli` | Read-write | Allowed | All | Blocked |
+| `ai-gui-electron` | Read-write | Allowed | All | Allowed |
+| `browser` | No | Blocked | All | Allowed |
+
+- `ai-cli` also mounts selected host `PATH` binary directories read-only and preserves `TERM`, `COLORTERM`, and `LANG`.
+- `ai-gui-electron` and `browser` enable Wayland security context, filtered D-Bus, selective `/dev/dri/renderD*` GPU access, fonts, and eligible read-only `/opt` bundles (`TasksMax=1024`). They allow nested user namespaces so Chromium/Electron internal sandboxes work (with `nf_tables` still blocked by seccomp).
+- A **disposable compartment** (`--disposable`) gets a fresh in-memory `tmpfs` home per launch and skips automatic working-directory sharing; its config, overrides, and stored secrets persist until `bui compartment destroy`.
+- A **policy-only launch** (`bui --policy <name> -- <cmd>`) uses an in-memory home, has no compartment secret store, and does not auto-bind the working directory. Both disposable and policy-only launches can still write to explicitly granted paths (`--bind-rw`).
+
+### Writable host files & Git protection
+
+> [!WARNING]
+> **A write to a shared host folder modifies your host copy immediately.** Automatic working-directory sharing skips sensitive locations (`/`, `$HOME`, and hidden directories directly under `$HOME`), and existing mounts can suppress it. Pass `--no-bind-cwd` to disable automatic sharing; review explicit mounts separately.
+
+- With Git protection enabled, `bui` scans writable directory mounts before launch and mounts existing `.git` directories, `.git` pointer files, and workspace `[include]` targets read-only. An unsafe layout or incomplete scan refuses launch.
+- On exit, `bui` scans for newly created `.git` entries and moves them to `.git.bui-quarantined` (detached runs do this in a background holder and record it in `bui logs <compartment>`). Inspect quarantined entries and check for warnings before trusting or restoring them.
+- **Race window & host-executed files:** While a sandbox is running, a host shell prompt, IDE, or file watcher that invokes `git` in the same writable directory can pick up a newly planted `.git` before exit quarantine runs—avoid running host `git` there until exit. Other workspace files executed later by your host (`.envrc`, `Makefile`, `package.json` scripts, `.venv/bin/activate`, `.vscode/tasks.json`, pre-commit hooks) are **not** protected; review changes before running them on the host.
+- **Never mount Docker or Podman management sockets** into a compartment: granting access to a container runtime socket gives the process host authority well beyond the shared project.
+
+### Per-compartment secrets
+
+- **Storage:** New compartments store secrets in plaintext in `<compartment>/secrets.env` (mode `0600`). You can optionally migrate a compartment to your host Secret Service keyring via `bui secret migrate <compartment> keyring` (requires `secret-tool` and an unlocked provider; fails closed if locked). Note that a login-unlocked keyring protects compartment directories and backups on disk, not against other unsandboxed software running as your host user; rotate credentials if older backups may hold plaintext copies.
+- **Delivery & inheritance:** Selected secrets are passed via a file descriptor, loaded into the process environment by a wrapper, and unlinked before `exec` (never placed in `bwrap` CLI arguments). Child processes—including package install scripts or build tools—can inherit those environment variables.
+- **Per-launch scoping:** Use `--secret KEY` (repeatable) to inject only specific stored keys, or `--no-secrets` to withhold all managed secrets. `--no-secrets` does not hide credentials already stored inside `/home/sandbox`, mounted checkouts, or configured environment variables.
+
+## Network and desktop access
+
+### Network modes
+
+> [!IMPORTANT]
+> **Allow network + Mode `Off` shares the host network namespace (including host `localhost`).** Disable **Allow network** for an offline launch.
+
+| Allow network | Mode | Effective access |
+| --- | --- | --- |
+| Disabled | Any | Offline: separate network namespace without external connectivity |
+| Enabled | Off | Full host network namespace, including host loopback |
+| Enabled | Filter | Separate `pasta` network namespace with firewall rules and live controls |
+| Enabled | Audit | Separate `pasta` network namespace with a baseline firewall and packet capture |
+
+- **Enforcement boundary:** In Filter mode, `bui` applies `iptables`/`ip6tables` rules and runs the DNS proxy and live control daemon inside `pasta`'s network namespace, outside `bwrap`'s mount namespace, before `exec`ing unprivileged `bwrap`.
+- **IP & loopback defaults:** Starters block RFC1918 LANs, CGNAT, link-local/cloud metadata, and IPv6 ULA ranges, and isolate host loopback separately (`pasta --map-host-loopback none`). Intra-sandbox loopback is blocked in `untrusted` and `browser`, and allowed in `ai-cli` and `ai-gui-electron`.
+- **Live DNS & egress controls:** Hostname filtering starts off on fresh starters. `bui net block-host` starts a live denylist; `bui net allow-host` removes a denial without creating an allowlist. DNS blocks do not prevent direct IP connections where IP rules allow them, and hostname allowlists permit resolved IPs that may be shared across services. Live DNS edits and egress cuts (`bui net cut` / `restore`) apply only to targeted running Filter instances—verify per instance with `bui net status <target>`.
+- **Port forwarding direction:** `host_ports` makes selected **host** TCP ports reachable from the sandbox. `bui net expose` makes a **sandbox** TCP port reachable on host loopback (`127.0.0.1`) by default; binding a wider address exposes it beyond the host. `--persist` saves forwards for future launches; existing connections can drain after stopping a listener, and launch-time forwards can require a restart to remove.
+- **Audit mode:** Uses its own baseline firewall blocking host, LAN, and cloud metadata addresses, with the local DNS proxy blocking `.local`, `.in-addr.arpa`, `.ip6.arpa`, and `.home.arpa`. Captures cap at 100 MiB by default (reported as partial if reached). Foreground exits summarize traffic with DNS-inferred hostnames; detached runs skip the summary. Both retain private capture files on disk (which may contain sensitive payloads); delete them manually.
+- **TLS trust:** When enabled, `bui` mounts selected host CA trust stores and OpenSSL configuration read-only. Disabling automatic certificate mounts stops those binds, but `/usr` and application-bundled trust stores remain available.
+
+### Desktop & PipeWire media
+
+- **Wayland & D-Bus:** GUI starters require a Wayland security context (`wp_security_context_v1`) and fail closed on X11-only sessions or when context creation fails; the compositor enforces what tagged clients may do. `xdg-dbus-proxy` filters the session bus (blocking direct host `systemd1` and restricting portal methods). Note that a portal file chooser can return real host paths even when the sandbox cannot access them through its mounts.
+- **Mediated media (PipeWire-only):** PulseAudio is unsupported. Speaker, microphone, and camera access start **OFF**. Each device requires both the **Global** and **Compartment** switches (`bui` dashboard `m`, or `bui media set`). Live changes reset on reboot, while saved policy defaults can re-apply on launch. Raw PipeWire access is off by default and bypasses mediation if explicitly enabled.
+- **`bui media setup`:** Installs user WirePlumber `0.5.15+` configuration and Lua policy script, and restarts the user WirePlumber service by default (which can briefly interrupt other audio/video apps).
+
+## Host state, upgrades, and removal
+
+Default paths below follow `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`, `XDG_RUNTIME_DIR`, and `TMPDIR`:
+
+- `~/.config/bui/policies/` — Policy JSON files and `.defaults/` snapshots used for upgrade merges.
+- `~/.local/state/bui/compartments/` — Compartment metadata, persistent homes, plaintext `secrets.env` (if used), and detached `launch.log`.
+- `~/.local/share/applications/` and `~/.local/share/icons/bui/` — Managed `.desktop` launchers and badged icons. Optional `bui media setup` writes WirePlumber files under config/data roots.
+- `~/.local/bin/` — Managed CLI shims (`uv` places `bui` / `bui-launch` in `uv tool dir --bin`).
+- `~/.cache/bui/update_check.json` — Update check cache. Runtime records live in `$XDG_RUNTIME_DIR/bui/` (with a private fallback under state); transient files and default audit captures use `/tmp` (`$TMPDIR`).
+
+| Data | After exit | Clone | Reset | Successful destroy |
+| --- | --- | --- | --- | --- |
+| Persistent home (including app cookies/tokens) | Kept | Copied by default | Cleared | Removed |
+| Disposable home (`tmpfs`) | Discarded | Fresh per launch | No saved home | No saved home |
+| Shared host mounts | Changes remain | Same host paths | Unchanged | Unchanged |
+| Compartment overrides & `env_vars` | Kept | Copied | Kept | Removed |
+| Base policy (`custom_env_vars`) | Kept | Shared by reference | Kept | Kept |
+| Managed secrets (`bui secret`) | Kept | Excluded | Kept | Purged |
+| Detached `launch.log` | Kept | Excluded | Kept | Removed |
+| Default audit capture (`audit.pcap`) | Kept | Excluded | Kept | Kept separately |
+
+Policy `custom_env_vars` and compartment `env_vars` are ordinary config; CLI shims can record `--bind-env` values literally; command arguments appear in runtime records and detached log headers; child stdout/stderr can print anything. Never pass credentials as CLI arguments.
+
+### Upgrades from `v0.6.x` & policy sync
+
+Back up existing policies and state before replacing a `v0.6.x` installation, and recreate legacy sandboxes and wrappers as compartments and shims. When `~/.config/bui/policies/` is absent, `bui` atomically renames a trusted user-owned legacy `profiles/` directory. On upgrades, untouched starter policy fields 3-way merge using `.defaults/` baselines while preserving user edits and deleted starters; review policies after upgrading if no baseline existed.
+
+### Removal
+
+Always preview what `bui` would remove before confirming:
+
+```bash
 bui --uninstall --dry-run
-
-# Remove everything managed by bui (prompts for confirmation)
-bui --uninstall
-
-# Remove bui config, desktop entries, shims, and package while preserving ~/.local/state/bui/
-bui --uninstall --keep-data
 ```
+
+Normal `bui --uninstall` can remove **all policies (including custom ones)**, compartment homes, managed secrets, logs, shims, launchers, and WirePlumber policy files. Adding `--keep-data` preserves compartment data and secrets, but still removes configuration/policies and can remove setup markers and `bui.log`—back up custom policies separately. Running instances, unverifiable paths, or a locked keyring prevent removal; retained audit captures are preserved and must be deleted manually. Automatic package removal requires a detected `uv tool` install and `uv` on `PATH`.
+
+## Development and verification
+
+```bash
+git clone https://github.com/reubenfirmin/bubblewrap-tui.git
+cd bubblewrap-tui
+uv sync --locked          # runtime dependencies only (use `uv sync --dev --locked` to run tests)
+
+# Run from checkout or install editable into uv's tool bin
+uv run bui --help
+uv tool install -e .
+
+# Ordinary test suite (includes core/UI import-boundary checks; requires `uv sync --dev --locked`)
+uv run pytest -q
+
+# Verify live sandbox test collection (omit --check-only to run on a rootless-sandbox host)
+uv run python scripts/run_live_tests.py --check-only
+```
+
+### Architecture trace
+
+The runtime core (`bui.core`) never imports `textual`, `bui.tui`, or `bui.manager` (enforced by tests). Three core concepts appear throughout the code: a **policy** (named `profile` in older modules/fields) is a reusable JSON rule set; a **compartment** pairs a base policy with a persistent or disposable home directory, overrides, and secrets; and each launch creates a separate **running instance** with its own `instance_id`, namespaces, and systemd user scope (so two concurrent launches in the same compartment share one home directory while remaining independently tracked and stoppable).
+
+Tracing a single compartment launch — after `uv run bui compartment create intro --policy untrusted`, running `uv run bui --compartment intro --no-pty -- /usr/bin/id` from CLI through cleanup:
+
+1. **CLI dispatch** ([`src/bui/cli/__init__.py`](src/bui/cli/__init__.py), [`src/bui/cli/launch_cli.py`](src/bui/cli/launch_cli.py)): Preflight validates flags before host writes, builds a normalized `LaunchRequest`, and dispatches to the core launcher (or headless `bui-launch` for `.desktop` launchers and shims).
+2. **Policy & compartment preparation** ([`src/bui/core/launch.py`](src/bui/core/launch.py), [`src/bui/core/profiles.py`](src/bui/core/profiles.py), [`src/bui/core/compartments/apply.py`](src/bui/core/compartments/apply.py)): Acquires the compartment lock, loads the base policy (`profile`), binds the compartment home and merges compartment/CLI overrides, applies `.git` read-only protection, and stages `0700` virtual files (`/etc/passwd`, `/etc/group`, `seccomp.bpf`).
+3. **Command & mount plan** ([`src/bui/core/bwrap.py`](src/bui/core/bwrap.py)): Emits Bubblewrap flags in deterministic order — virtual filesystems, overlays, regular binds sorted by destination depth, then post-overlay `.git` read-only layers and seccomp/secrets file descriptors.
+4. **Execution mode selection** ([`src/bui/core/command_execution.py`](src/bui/core/command_execution.py), [`src/bui/core/net/pasta_exec.py`](src/bui/core/net/pasta_exec.py)): Routes **Filter** launches (the default shown in the website Startup diagram) through `execute_with_pasta` (`pasta` + `wrapper.sh` + DNS proxy + live network controller), **Audit** launches through `execute_with_audit` (packet capture), and **Offline / Direct** launches through `_execute_direct` (skipping `pasta` and `/tmp/bui-net-*` entirely). Starts Wayland/D-Bus/PipeWire proxies when enabled.
+5. **Instance registration & cleanup** ([`src/bui/core/runtime/registry.py`](src/bui/core/runtime/registry.py), [`src/bui/core/runtime/detach_holder.py`](src/bui/core/runtime/detach_holder.py)): Registers the launch under its unique `instance_id` for `bui` / `bui ps` / live control, then unregisters it, stops helper proxies, and deletes staging directories on exit (inline for foreground launches, or via a zero-CPU `pidfd` `detach_holder` for detached GUI launches).
+
+| Feature | Primary source | Focused tests |
+| --- | --- | --- |
+| Starter policies & 3-way sync | [`src/bui/core/default_profiles.py`](src/bui/core/default_profiles.py) | [`tests/test_default_profiles.py`](tests/test_default_profiles.py) |
+| Mount & overlay precedence | [`src/bui/core/bwrap.py`](src/bui/core/bwrap.py) | [`tests/test_mount_precedence.py`](tests/test_mount_precedence.py) |
+| Live DNS & firewall rules | [`src/bui/core/net/dns_proxy.py`](src/bui/core/net/dns_proxy.py) | [`tests/test_dns_proxy.py`](tests/test_dns_proxy.py) |
+| Host port forwarding | [`src/bui/core/net/port_forwarder.py`](src/bui/core/net/port_forwarder.py) | [`tests/test_port_forwarder.py`](tests/test_port_forwarder.py) |
+| Detached launch & cleanup | [`src/bui/core/runtime/detach_holder.py`](src/bui/core/runtime/detach_holder.py) | [`tests/test_process_runner_lifecycle.py`](tests/test_process_runner_lifecycle.py) |
+| Mediated PipeWire media | [`src/bui/core/desktop/media_discovery.py`](src/bui/core/desktop/media_discovery.py), [`media_policy.py`](src/bui/core/desktop/media_policy.py) | [`tests/test_pipewire_media.py`](tests/test_pipewire_media.py) |
 
 ### Verify the PyPI wheel
 
-The release workflow publishes the same wheel to PyPI and GitHub Releases. Compare the wheel’s SHA-256 on [PyPI](https://pypi.org/project/bubblewrap-tui/2.0.0/#files) with its entry in [GitHub’s SHA256SUMS](https://github.com/reubenfirmin/bubblewrap-tui/releases/download/v2.0.0/SHA256SUMS).
-
-For a byte-for-byte comparison, download `bubblewrap_tui-2.0.0-py3-none-any.whl` from PyPI into an empty directory. Sign in to the [GitHub CLI](https://cli.github.com/) and run these commands there.
-
-`cmp` compares the two downloads. [`gh attestation verify`](https://cli.github.com/manual/gh_attestation_verify) checks the signed build record for the PyPI wheel against bui’s release workflow and the `v2.0.0` tag. If both checks pass, `uv` installs the local wheel. Dependencies are outside the scope of these checks.
+Once `v2.0.0` (and subsequent `v2.x` releases) are published to PyPI and GitHub Releases, the release workflow publishes the exact same wheel to both. To verify byte-for-byte parity and signed build provenance before installing, download the wheel from PyPI into an empty directory, sign in to the [GitHub CLI](https://cli.github.com/), and run (substituting the release version):
 
 ```bash
 repo=reubenfirmin/bubblewrap-tui
-wheel=bubblewrap_tui-2.0.0-py3-none-any.whl
-gh release download v2.0.0 -R "$repo" -p "$wheel" -D github &&
+version=2.0.0
+wheel="bubblewrap_tui-${version}-py3-none-any.whl"
+gh release download "v${version}" -R "$repo" -p "$wheel" -D github &&
   cmp "$wheel" "github/$wheel" &&
   gh attestation verify "$wheel" -R "$repo" \
     --signer-workflow "$repo/.github/workflows/release.yml" \
-    --source-ref refs/tags/v2.0.0 &&
+    --source-ref "refs/tags/v${version}" &&
   uv tool install "./$wheel"
 ```
 
-## Quick Start
-
-Core daily commands:
-
-```bash
-# Open the Qubes-style Compartment Manager dashboard
-bui
-
-# Open an interactive shell inside a compartment (shows a picker if omitted)
-bui shell [compartment]
-
-# Open the standalone Policy Editor TUI to view or customize policies (no command needed)
-bui policy [name]
-
-# Configure mounts/network visually and run a one-off ephemeral command
-bui -- /bin/bash
-```
-
-From the dashboard (`bui`) you can create compartments (`n`), inspect processes/network/apps/storage/secrets/policy (`i` or `Enter`), launch apps with fuzzy `.desktop` & binary autosuggest (`l`), pause/resume (`p`), toggle the live network kill switch (`w`), stop (`s`), or destroy (`d`), while watching live process count, memory, CPU, and per-compartment `Net ↓` / `Net ↑` throughput.
-
-## Compartments
-
-A **compartment** pairs a base security policy with:
-- Its own persistent home directory at `~/.local/state/bui/compartments/<name>/home` (or an in-memory `tmpfs` home if created with `--disposable`; note that `--disposable` wipes `/home/sandbox` on exit while host-side metadata — `compartment.json`, stored secrets, and detached `launch.log` — remains until `bui compartment destroy <name>`)
-- A Qubes-style color tag (`blue`, `green`, `yellow`, `orange`, `red`, `purple`, `gray`, `black`)
-- Per-compartment bind mounts, environment variables, network overrides, and D-Bus overrides
-- Masked `0600` per-compartment secrets
-- Tracked `~/.local/bin` CLI shims and `~/.local/share/applications` `.desktop` launchers
-- Detached launch logs (`~/.local/state/bui/compartments/<name>/launch.log`, viewable via `bui logs <name>`)
-
-```bash
-bui compartment create <name> [--policy ai-cli|browser|ai-gui-electron|untrusted] [--color blue] [--disposable]
-bui compartment list [--json]
-bui compartment show <name> [--json]
-bui compartment clone <src> <dst> [--no-copy-home]
-bui compartment reset <name>
-bui compartment destroy <name>
-```
-
-### Sandboxing CLI Tools & AI Agents
-
-Run AI coding assistants (Claude Code, Codex, `pi`, etc.) or untrusted CLI tools without exposing `~/.ssh`, `~/.aws`, `~/.gnupg`, or browser profiles:
-
-```bash
-# 1. Create a persistent compartment with an isolated home dir under ~/.local/state/bui/compartments/work-ai
-bui compartment create work-ai --policy ai-cli --color purple
-
-# 2. Open an interactive shell inside work-ai (e.g., to install a CLI tool into /home/sandbox)
-bui shell work-ai
-
-# 3. Create a ~/.local/bin/claude wrapper script (resolving host PATH or work-ai's home) so typing `claude` runs inside work-ai
-bui shim add work-ai claude
-
-# Or expose a specific binary installed inside work-ai's persistent home under a custom command name
-bui shim add work-ai /home/sandbox/.deno/bin/deno --as deno
-
-# 4. Run the shimmed command from any host project dir — bui transparently launches it inside work-ai with CWD bound RW
-cd ~/projects/myapp
-claude
-```
-
-When running in a compartment, `bui` automatically refuses to auto-mount `$HOME` or `/` as CWD unless `--bind-cwd` is passed explicitly.
-
-#### Writable workspaces are a shared trust zone
-
-A directory mounted read-write (the auto-bound CWD, `--bind-rw`, or a compartment mount) is shared between the sandbox and your host. `bui` adds these protections:
-
-- Every existing `.git` directory or `.git` pointer file inside a writable mount is mounted **read-only**, so its `config`, `hooks`, `commondir`, and `worktrees` can't be changed. `[include]` targets inside the workspace are mounted read-only too.
-- When the sandbox exits, any **new** `.git` it created (for example `git init`, or a planted `sub/.git` with `core.fsmonitor`) is renamed to `.git.bui-quarantined` before control returns to you. Detached launches do the same from a background holder process and record it in `bui logs <compartment>`. Inspect a quarantined repo before restoring it with `mv .git.bui-quarantined .git`.
-
-Limits to keep in mind:
-
-- **While a sandbox is running**, a host shell prompt, IDE, or file watcher that runs `git` inside the same writable directory can still pick up a freshly planted `.git` before the exit scan. Avoid running host `git` in directories the sandbox is writing to until it exits.
-- Other files in the workspace that your host later executes are **not** protected: `.envrc`, `.venv/bin/activate`, `Makefile`, `package.json` scripts, `.vscode/tasks.json`, pre-commit config, and similar. Review changes to them before running them on the host.
-
-### Sandboxing Desktop Apps & Browsers
-
-```bash
-# Create a browser compartment (Wayland security context, GPU, filtered D-Bus; PipeWire audio opt-in)
-bui compartment create chrome --policy browser --color orange
-
-# Search installed host .desktop entries (e.g. under /usr/share/applications) to find the app ID
-bui desktop list-host --search chrome
-
-# Clone host google-chrome.desktop into ~/.local/share/applications/bui-chrome-google-chrome.desktop
-# -> Appears in your app menu as "Google Chrome [chrome]" with an orange-badged icon and Exec=bui-launch chrome --detach -- ...
-bui desktop add chrome google-chrome.desktop
-
-# Or launch directly in the background without a PTY (output logged to chrome's launch.log)
-bui-launch chrome --detach -- /usr/bin/google-chrome-stable
-
-# View the compartment's detached launch log (use -f to follow live)
-bui logs chrome
-```
-
-What `bui desktop add chrome google-chrome.desktop` creates:
-- **File**: `~/.local/share/applications/bui-chrome-google-chrome.desktop` (copied from your existing host `/usr/share/applications/google-chrome.desktop`)
-- **Menu label & icon**: `Name=Google Chrome [chrome]` (customizable with `--name`) and a compartment-color-badged icon under `~/.local/share/icons/bui/`
-- **Command**: rewrites `Exec=` (including right-click desktop actions like New Incognito Window) to `bui-launch chrome --detach -- /usr/bin/google-chrome-stable %U` and sets `DBusActivatable=false` so launches always go through `bui-launch`
-- **Tracked cleanup**: recorded in `chrome`'s `compartment.json`, so `bui desktop remove` or `bui compartment destroy chrome` deletes both the `.desktop` file and its badged icon.
-
-GUI policies (`browser`, `ai-gui-electron`) enable:
-- Compositor-enforced `wp_security_context_v1` Wayland isolation when supported (e.g., Sway/wlroots)
-- Filtered D-Bus via `xdg-dbus-proxy` (blocking host `systemd1` escape paths; default portal calls exclude `DBus.Properties.Set`, and `FileChooser` returns real host paths without Flatpak `/.flatpak-info` though bubblewrap still enforces mount boundaries)
-- Selective `/dev/dri/renderD*` GPU access (no `card*` nodes, no full `/dev/dri` or `/sys/bus/pci` exposure; only per-GPU `/sys` paths), mediated **PipeWire-only** media controls (no PulseAudio; Speaker, Camera, and Mic start **OFF** by default and reset on reboot), and read-only system fonts
-- Opt-in read-only `/opt/<app>` bundle auto-binding (`bind_opt_apps`, toggleable per policy in the Sandbox policy tab)
-
-#### Mediated Media Controls (PipeWire-Only)
-
-`bui` never binds PulseAudio (`pulse/native`). Instead, GUI compartments use a per-instance PipeWire `SecurityContext` (`pw-container`) paired with a WirePlumber `0.5.15+` policy that enforces independent **Speaker** (`Audio/Sink`, blocking `.monitor` eavesdropping), **Camera** (`Video/Source`), and **Microphone** (`Audio/Source`) permissions — failing closed if enforcement is not active.
-
-- **Sound/Camera** opens the selected compartment’s device permissions. Press `m` or click a row’s **Media** icons to open the same tab. Choose **Setup** once to install the WirePlumber policy. Setup leaves all devices off.
-- **Device access** requires both **Global** and **Compartment** to be on. Gray icons mean off or awaiting setup, amber means the global switch is off, and green means access is enabled. Changes take effect live and reset on reboot.
-- **Policy defaults:** Customize per-policy media defaults under **Media (PipeWire)** in `bui policy`.
-- **CLI:**
-  ```bash
-  bui media setup                              # install WirePlumber 0.5.15+ policy & reload wireplumber
-  bui media status                             # verify active enforcement and live mixer state
-  bui media set global speaker on              # enable global speaker master
-  bui media set chrome speaker on              # enable speaker for chrome live
-  ```
-
-### Per-Compartment Secrets
-
-Store API keys or tokens scoped strictly to a single compartment (mode `0600`, masked in UI, never written into `bwrap` CLI args or `/proc/<pid>/cmdline`):
-
-```bash
-# Prompt securely (hidden input) and store ANTHROPIC_API_KEY in work-ai's 0600 secrets file
-bui secret set work-ai ANTHROPIC_API_KEY
-
-# List stored secret key names for work-ai (values are never printed)
-bui secret list work-ai
-
-# Delete a stored secret from work-ai
-bui secret remove work-ai ANTHROPIC_API_KEY
-```
-
-**Environment propagation & per-launch scoping:** `bui` delivers secrets via a one-shot file descriptor unlinked before `exec` (failing closed if removal fails), then exports them into the sandbox process environment. Any process inside that launch — including package installs, build scripts, or child processes inspecting `/proc/<pid>/environ` — can read the exported variables. Use `--no-secrets` or repeatable `--secret KEY` to restrict which secrets a single launch receives:
-
-```bash
-# Run an untrusted build or package install without exposing any compartment secrets
-bui --compartment work-ai --no-secrets -- npm install
-
-# Expose only a single stored secret for a targeted command (works with bui, bui-launch, and bui shell)
-bui --compartment work-ai --secret GH_TOKEN -- gh pr status
-bui shell work-ai --no-secrets
-
-# Check active backend / keyring status and migrate between plaintext and encrypted keyring
-bui secret status work-ai [--json]
-bui secret migrate work-ai keyring
-```
-
-**Storage backends & delivery:**
-- **Encrypted keyring (Secret Service / `libsecret`):** Stores secrets outside compartment directories via host `secret-tool`, indexed by immutable compartment `media_id` (so delete/recreate cannot collide). Keyring lookup fails explicitly if locked or unavailable (never silently falls back to plaintext or empty values). For headless/unattended runs, unlock the Secret Service provider beforehand or use `--no-secrets`. Note that a login-unlocked keyring protects against copying the compartment directory/backups, not against software running unsandboxed as the same logged-in host user.
-- **Plaintext fallback (`secrets.env`, `0600`):** Existing compartments default to `secrets.env` until migrated via `bui secret migrate` (readback-verified before removing the old store). Rotate high-value credentials if older backups or snapshots may contain plaintext copies.
-- **Zero-disk launch delivery:** Selected secrets are delivered to the sandbox through an anonymous in-memory descriptor (`memfd`, or one-shot `SCM_RIGHTS` handoff across `pasta`) into `/run/bui-secrets.env` and unlinked before `exec`. New `untrusted` policies default to explicit-only delivery (`secrets_delivery: "explicit"` — pass `--secret KEY` to inject); `--no-secrets` never touches or unlocks the keyring.
-
-**Storage & retention boundaries:**
-
-| Data | Where stored | Permissions | Retention / redaction |
-| --- | --- | --- | --- |
-| Compartment secrets (`bui secret`) | Encrypted host keyring (by `media_id`) or `<compartment>/secrets.env` | Keyring / `0600` (`0700` dir) | Excluded from clone/logs; delivered via `memfd` and unlinked before `exec`; retained on `reset`; purged/removed on `destroy` |
-| Policy `env_vars` | `~/.config/bui/policies/<name>.json` | `0600` (`0700` dir) | Shared by reference across clones; values redacted in logged `--setenv` args; retained when compartments referencing the policy are destroyed |
-| Compartment `env_vars` | `<compartment>/compartment.json` | `0600` (`0700` dir) | Copied on clone; values redacted in logged `--setenv` args; retained on `reset`; removed on `destroy` |
-| Command arguments | Detached launch header & `running/*.json` | `0600` | Recorded verbatim (except redacted `--setenv`/`--bind-env`) — never pass secrets as CLI args |
-| Process output (`launch.log`) | `<compartment>/launch.log` | `0600` | Continuously capped (1 MiB, locked rotation); retained on `reset`; removed on `destroy` |
-
-## Policies
-
-Policies are reusable JSON security configurations stored in `~/.config/bui/policies/` (legacy `~/.config/bui/profiles/` is migrated automatically). Compartments reference a policy as their base policy, and you can also launch one-off ephemeral commands directly against a policy. Four starter policies ship out of the box:
-
-| Policy | Intended Use | Key Defaults |
-| --- | --- | --- |
-| `untrusted` | General untrusted CLI tools | Isolated home, loopback/LAN blocked, `disable_userns`, strict seccomp, `.git` protection |
-| `ai-cli` | CLI/TUI coding agents | `untrusted` + host PATH binary dirs RO, `TERM`/`COLORTERM`/`LANG` preserved |
-| `ai-gui-electron` | Electron / Chromium apps | Wayland, GPU, PipeWire audio (off by default), fonts, filtered D-Bus, `/dev/shm`, `/opt` app bundles, `TasksMax=1024` |
-| `browser` | Chrome / Firefox / Brave | Same desktop stack as `ai-gui-electron`, no auto-CWD bind, `MOZ_ENABLE_WAYLAND=1` |
-
-Manage policies from the CLI or visual Policy Editor (deprecated `bui profile`, `--profile`, and `--list-profiles` aliases still work):
-
-```bash
-# Open the standalone Policy Editor TUI (or pre-load a specific policy)
-bui policy
-bui policy browser
-
-# List available policies (built-ins + saved)
-bui policy list
-
-# Print the JSON definition of a policy
-bui policy show ai-cli
-
-# Delete a saved policy from ~/.config/bui/policies/
-bui policy delete my-policy
-```
-
-Run an ephemeral one-off command using any policy (unbacked persistent overlays automatically run in memory without leaving directories on disk):
-
-```bash
-# Run an ephemeral bash shell using the untrusted policy (in-memory /home/sandbox)
-bui --policy untrusted -- bash
-
-# Run a script with an extra host directory mounted read-only
-bui --policy untrusted --bind /path/to/data -- python analyze.py
-```
-
-You can also edit a compartment's base policy directly from **Inspector → Policy** in `bui`. Note that passing `--policy <other>` alongside `--compartment <name>` (or `bui shell <name> --policy <other>`) swaps only the base policy for that launch while still inheriting the compartment's home directory, bind mounts, network overrides, and secrets (combine with `--no-secrets` if you do not want the compartment's secrets exposed under the alternate policy).
-
-## Runtime Monitoring & Control
-
-```bash
-# List running compartments (or process trees / JSON)
-bui ps [--tree] [--json]
-
-# Live top-style resource monitor for running compartments
-bui top [--interval 1] [--once]
-
-# Freeze, resume, or terminate a running compartment or instance ID
-bui pause <compartment|id>
-bui resume <compartment|id>
-bui kill <compartment|id> [--pid PID]
-
-# Open a shell inside a compartment (interactive picker if omitted)
-bui shell [compartment]
-
-# View or follow detached launch logs
-bui logs <compartment> [-n 50] [-f] [--path] [--clear]
-
-# Clean stale temporary runtime directories in /tmp
-bui --clean
-```
-
-## Network Filtering & Live Controls
-
-### Why pasta?
-
-Creating an isolated network namespace normally requires root privileges. `pasta` provides rootless user-space networking:
-
-1. `pasta` creates an isolated user + network namespace with explicit `-t/-u/-T/-U none` defaults (nothing auto-forwarded).
-2. A setup wrapper applies `iptables`/`ip6tables` rules with `CAP_NET_ADMIN`, starts the local DNS proxy and live control daemon outside `bwrap`'s mount namespace, then `exec`s `bwrap --unshare-user`.
-3. Sandboxed processes run unprivileged and cannot modify firewall rules, bypass the DNS proxy (`SO_MARK 0x53`), or access the host control socket.
-
-By default, starter policies block RFC1918 private LANs, link-local, and IPv6 ULA ranges inside the isolated network namespace (`untrusted` and `browser` also block isolated sandbox loopback `127.0.0.0/8` / `::1/128`, whereas `ai-cli` and `ai-gui-electron` allow isolated sandbox loopback for local dev servers). Host loopback is always isolated separately by `pasta --map-host-loopback none`. Hostname filtering operates at the DNS proxy layer (blacklist/whitelist); blocking a hostname via DNS does not stop direct IP connections unless L3 IP allow/block rules are also configured.
-
-### Live Firewall, DNS Rules & Port Forwarding
-
-Control running `pasta` **Filter**-mode compartments (instances with an active network control socket; not `off`, `full`, or `audit` mode) in real time from **Inspector → Network** in `bui` or from the CLI:
-
-```bash
-# Inspect live firewall, DNS status, and recent DNS queries
-bui net status <target> [--json]
-bui net log <target> [-n 50] [--json]
-
-# Instant network kill switch
-bui net cut <target>
-bui net restore <target>
-
-# Update DNS allow/block rules without restarting the compartment
-bui net allow-host <target> api.github.com
-bui net block-host <target> telemetry.example.com
-
-# Discover open ports inside a compartment and expose/unexpose them on host loopback
-bui net ports <target> [--json]
-bui net expose <target> 3000 [--host-port 8080] [--bind 127.0.0.1] [--persist]
-bui net unexpose <target> 3000 [--persist]
-```
-
-### Audit Mode
-
-Audit mode captures compartment network traffic to a private (`0600`) pcap file inside a `0700` directory with a kernel-enforced recording byte cap (default `100 MiB`, reported as partial if hit; configurable per policy via `_network_group._values.max_pcap_bytes` or flat `network.max_pcap_bytes` as a positive integer byte count) while keeping baseline host, LAN, and cloud-metadata IP blocking active (plus `.local`/`.arpa` LAN DNS blocking and any configured `network.dns_server` via the local DNS proxy). Retained default captures are skipped by `bui --clean` until deleted manually. Foreground and interrupted exits run bounded pcap analysis with resolver-verified DNS attribution and print a summary; detached runs retain the capture and record its path without an automatic exit summary.
-
-### SSL Trust & OpenSSL Configuration
-
-When **SSL certificates** (`bind_ssl_certs=true`) is enabled, `bui` mounts only approved public CA trust stores, OpenSSL configuration files, and distribution crypto-policy includes read-only (never all of `/etc`, `/etc/ssl`, or `/etc/pki/tls`):
-
-- **Fedora / RHEL-style:** `/etc/pki/tls/{certs,openssl.cnf,ct_log_list.cnf,fips_local.cnf,openssl.d}`, `/etc/pki/ca-trust/extracted`, and `/etc/crypto-policies/back-ends/openssl*.config` (plus resolved targets under `/usr/share/crypto-policies`).
-- **Debian / Ubuntu-style:** `/etc/ssl/{certs,cert.pem,openssl.cnf}`, `/etc/ca-certificates`, and `/usr/share/ca-certificates`.
-
-Private directories (`/etc/ssl/private`, `/etc/pki/tls/private`), private keys, unrelated `/etc` files, and unapproved `.include` or symlink targets are strictly excluded. Effective read-only paths and diagnostics (for example, when no approved host `openssl.cnf` is detected) are shown in the policy preview. Disable **SSL certificates** (`bind_ssl_certs=false`) to opt out completely.
-
-### Running Containers / Tests from a Sandbox (Host API Pattern)
-
-`bui`'s default Bubblewrap policies block nested user namespaces, map a single UID/GID, filter mount syscalls, and do not delegate cgroups—so rootless Podman or Docker cannot run directly inside a compartment without relaxing the outer sandbox or adding VM overhead.
-
-If a workflow (such as an AI coding agent) needs to run containerized tests or builds from inside a compartment, run a small, single-purpose HTTP/RPC service on the host and forward only that port into the compartment using **`host_ports`** (under **Network → Port Forwarding**):
-
-1. Start a narrow host service bound to `127.0.0.1:<port>` that owns Podman (pinned image, fixed mounts, resource limits, and cleanup).
-2. Add `<port>` to the compartment's **`host_ports`** so the sandbox can reach `127.0.0.1:<port>` (and nothing else on the host).
-3. Have the in-compartment tool call narrow task endpoints (for example, `POST /tests/run` with an allowlisted test selector, then poll `GET /tests/<id>`).
-
-Security guardrails—do not skip these:
-
-- **Never forward the raw Podman/Docker API:** Proxying `podman system service`, `/var/run/docker.sock`, or a container TCP endpoint is equivalent to full host takeover (a caller can mount `/` and escape immediately). Expose only narrow, task-specific endpoints with allowlisted parameters.
-- **Never execute repository scripts on the host:** Do not run a `Makefile`, wrapper, or test script from an agent-writable checkout directly on the host. Mount the worktree read-only into the container and run tests inside the container with `--network=none`, `--cap-drop=ALL`, `--security-opt=no-new-privileges`, memory/PID limits, and a timeout.
-- **Bind loopback-only + require a bearer token:** Bind the host service strictly to `127.0.0.1` (never `0.0.0.0`) and authenticate requests with a per-compartment bearer token (stored via `bui secret`).
-- **Validate all parameters and output paths:** Reject shell metacharacters, `..` traversal, arbitrary container flags, environment overrides, or arbitrary host paths in request payloads.
-
-## Shell Completion
-
-Enable tab completion for `bui` and `bui-launch` (compartments, running targets, subcommands, secrets, and flags):
-
-```bash
-# Bash
-eval "$(bui completion bash)"
-
-# Zsh
-eval "$(bui completion zsh)"
-
-# Fish
-bui completion fish | source
-```
-
-## Development
-
-```bash
-# Install dev dependencies into .venv
-uv sync --dev
-
-# Run directly from source
-uv run bui
-uv run bui-launch --help
-
-# Editable install into ~/.local/bin (changes take effect immediately)
-uv tool install -e .
-
-# Run full test suite
-uv run pytest tests/ -q
-
-# Optional live isolation/DNS/firewall tests (rootless; use controlled listeners)
-BUI_TEST_NETWORK=1 uv run pytest tests/test_live_dns.py tests/test_live_network.py tests/test_executable_binding.py -v
-```
-
-### Code Layout
-
-```
-src/bui/
-├── cli/                        # Unified `bui` CLI & subcommands
-│   ├── __init__.py             # Main argument parser, help formatter, dispatch
-│   ├── compartments.py         # `bui compartment`
-│   ├── completion.py           # `bui completion` & fast `__complete` helper
-│   ├── desktop.py              # `bui desktop` & `bui shim`
-│   ├── net.py                  # `bui net` (kill switch, DNS rules, port exposure)
-│   ├── profiles.py             # `bui policy` (standalone Policy Editor TUI, list/show/delete)
-│   ├── runtime.py              # `bui ps`, `top`, `pause|resume|kill`, `shell`, `logs`
-│   └── secrets.py              # `bui secret`
-├── core/                       # Pure sandboxing engine (no Textual/UI imports)
-│   ├── bwrap.py                # bwrap command builder
-│   ├── command_execution.py    # Sandbox orchestration, helper daemons, cleanup
-│   ├── commandoutput.py        # Syntax-highlighted execution headers & notices
-│   ├── default_profiles.py     # Built-in starter policies & 3-way default sync
-│   ├── launch.py               # Headless launcher entry point (`bui-launch`)
-│   ├── paths.py                # Centralized XDG Base Directory path resolution
-│   ├── process_runner.py       # PTY, non-PTY, detached runners & launch logging
-│   ├── profiles.py             # Policy load/save/validation
-│   ├── compartments/           # Compartment model, storage, config projection, secrets
-│   ├── desktop/                # .desktop entries, CLI shims, xdg-dbus-proxy, Wayland sec ctx
-│   ├── model/                  # SandboxConfig, typed section dataclasses, UIFields, serializers
-│   ├── net/                    # pasta args/exec, iptables, DNS proxy, live control, port forwarder
-│   └── runtime/                # systemd scopes, /proc & net/dev inspection, lifecycle, metrics, ports
-├── manager/                    # Qubes-style Compartment Manager TUI (`bui`)
-│   ├── app.py                  # Dashboard app (responsive Procs/Mem/CPU/Net ↓/Net ↑ table)
-│   ├── inspector.py            # Compartment Inspector screen
-│   ├── launch_suggest.py       # Fuzzy .desktop / compartment / PATH autosuggest
-│   ├── modals.py               # New, Launch, Confirm modals
-│   └── tabs/                   # Processes, Network, Apps, Storage, Secrets, Policy tabs
-└── tui/                        # Interactive Policy Editor TUI (`bui policy`, `bui -- <cmd>`)
-    ├── app.py                  # Main editor app (also embeds into Inspector -> Policy)
-    └── ui/                     # ProfileEditorTabs, self-contained tabs, field_sync, widgets, styles
-```
-
-**Key invariants:**
-- `bui.core` never imports `textual`, `bui.tui`, or `bui.manager` (enforced by tests).
-- `bui-launch` and `bui __complete` stay strictly in `bui.core` for millisecond startup.
+`cmp` verifies the PyPI wheel matches GitHub's release asset byte-for-byte, and [`gh attestation verify`](https://cli.github.com/manual/gh_attestation_verify) checks the signed build provenance against the release workflow and tag. Third-party dependencies are outside the scope of these checks.
 
 ## License
 
-MIT
+[MIT](https://github.com/reubenfirmin/bubblewrap-tui/blob/main/LICENSE)

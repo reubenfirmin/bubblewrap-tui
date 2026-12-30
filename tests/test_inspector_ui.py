@@ -707,9 +707,11 @@ class TestCompartmentInspectorUI:
         from bui.tui.app import BubblewrapTUI
         from bui.tui.ui.widgets import BoundDirItem
 
+        sample_dir = tmp_path / "sample-dir"
+        sample_dir.mkdir()
         cfg = SandboxConfig(
             command=["/usr/bin/python3", "-m", "http.server", "--directory", "/home/user/very/long/path"],
-            bound_dirs=[BoundDirectory(path=Path("/tmp"), readonly=True)],
+            bound_dirs=[BoundDirectory(path=sample_dir, readonly=True)],
             overlays=[OverlayConfig(mode="persistent", source="/tmp", dest="/tmp", write_dir="/tmp/w")],
         )
         tui_app = BubblewrapTUI(command=cfg.command, config=cfg)
@@ -1515,3 +1517,159 @@ class TestPathAutosuggest:
             await app.workers.wait_for_complete()
             await pilot.pause()
             assert mount_input.value == "~/workspace/"
+
+
+class TestManagerProtectedBindRefusalUX321:
+    """#321: PolicyEditorModal, AddMountModal, NewCompartmentModal, and CLI clearly refuse protected binds."""
+
+    @pytest.mark.asyncio
+    async def test_policy_editor_modal_refuses_protected_bind_with_clear_ux(self, tmp_path, monkeypatch):
+        from bui.core.model import SandboxConfig
+        from bui.core.profiles import Profile
+        from bui.manager.inspector_modals import PolicyEditorModal
+
+        cfg_home = tmp_path / "cfg"
+        bui_cfg = cfg_home / "bui"
+        bui_cfg.mkdir(parents=True)
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(cfg_home))
+
+        profiles_dir = tmp_path / "policies"
+        profiles_dir.mkdir(mode=0o700)
+        profile_path = profiles_dir / "custom.json"
+        Profile(profile_path).save(SandboxConfig(command=["/bin/bash"]))
+
+        comp_root = tmp_path / "compartments"
+        create_compartment("demo", policy="custom", base_dir=comp_root)
+
+        app = CompartmentManagerApp(
+            base_dir=comp_root,
+            running_dir=tmp_path / "running",
+            proc_root=tmp_path / "proc",
+            profiles_dir=profiles_dir,
+            refresh_interval=0,
+        )
+        async with app.run_test(size=(110, 34)) as pilot:
+            await pilot.pause()
+            app.push_screen(PolicyEditorModal(profile_path))
+            await pilot.pause()
+            modal = app.screen
+            assert isinstance(modal, PolicyEditorModal)
+            modal.query_one("#config-tabs").active = "dirs-tab"
+            await pilot.pause()
+
+            path_input = modal.query_one("#path-input", Input)
+            dirs_err = modal.query_one("#dirs-error", Static)
+            editor_status = modal.query_one("#policy-editor-status", Static)
+
+            # Submitting /tmp displays clear inline refusal banner & error status
+            path_input.value = "/tmp"
+            await path_input.action_submit()
+            await pilot.pause()
+            assert not dirs_err.has_class("hidden")
+            assert "Blocked:" in str(dirs_err.render())
+            assert "/tmp/my-project" in str(dirs_err.render())
+            assert editor_status.has_class("status-error")
+            assert path_input.has_class("input-error")
+
+            # Submitting bui config dir also refuses cleanly
+            path_input.value = str(bui_cfg)
+            await path_input.action_submit()
+            await pilot.pause()
+            assert not dirs_err.has_class("hidden")
+            assert "config directory" in str(dirs_err.render())
+
+            # Adding a safe directory clears the error and allows saving
+            safe_dir = tmp_path / "safe-proj"
+            safe_dir.mkdir()
+            path_input.value = str(safe_dir)
+            await path_input.action_submit()
+            await pilot.pause()
+            assert dirs_err.has_class("hidden")
+            assert not editor_status.has_class("status-error")
+
+    @pytest.mark.asyncio
+    async def test_add_mount_and_new_compartment_modals_refuse_protected_paths_inline(
+        self, tmp_path, monkeypatch
+    ):
+        state_home = tmp_path / "state"
+        bui_state = state_home / "bui"
+        bui_state.mkdir(parents=True)
+        safe_dir = tmp_path / "work"
+        safe_dir.mkdir()
+        monkeypatch.setenv("XDG_STATE_HOME", str(state_home))
+
+        class _Host(App):
+            pass
+
+        # 1. AddMountModal stays open with inline error on /tmp and bui state, then accepts safe dir
+        app1 = _Host()
+        mount_results: list[BoundDirectory | None] = []
+        async with app1.run_test(size=(110, 32)) as pilot:
+            modal = AddMountModal(debounce_seconds=0.02)
+            app1.push_screen(modal, mount_results.append)
+            await pilot.pause()
+
+            path_input = modal.query_one("#mount-path-input", Input)
+            err = modal.query_one("#mount-error", Static)
+
+            path_input.value = "/tmp"
+            await path_input.action_submit()
+            await pilot.pause()
+            assert mount_results == []
+            assert "Blocked:" in str(err.render())
+            assert "/tmp/my-project" in str(err.render())
+            assert path_input.has_class("input-error")
+
+            path_input.value = str(bui_state)
+            await path_input.action_submit()
+            await pilot.pause()
+            assert mount_results == []
+            assert "state directory" in str(err.render())
+
+            path_input.value = str(safe_dir)
+            await pilot.pause()
+            assert not path_input.has_class("input-error")
+            await path_input.action_submit()
+            await pilot.pause()
+            assert len(mount_results) == 1 and mount_results[0] is not None
+            assert mount_results[0].path == safe_dir.resolve()
+
+        # 2. NewCompartmentModal stays open with inline error when initial host mount is /tmp
+        app2 = _Host()
+        comp_results: list[dict | None] = []
+        async with app2.run_test(size=(110, 34)) as pilot:
+            modal = NewCompartmentModal(["untrusted"], debounce_seconds=0.02)
+            app2.push_screen(modal, comp_results.append)
+            await pilot.pause()
+
+            modal.query_one("#new-comp-name", Input).value = "demo"
+            mount_input = modal.query_one("#new-comp-mount", Input)
+            mount_input.value = "/tmp"
+            await pilot.click("#new-comp-create-btn")
+            await pilot.pause()
+            assert comp_results == []
+            err = modal.query_one("#new-comp-error", Static)
+            assert not err.has_class("hidden")
+            assert "Blocked:" in str(err.render())
+            assert mount_input.has_class("input-error")
+
+            mount_input.value = str(safe_dir)
+            await pilot.pause()
+            assert not mount_input.has_class("input-error")
+            await pilot.click("#new-comp-create-btn")
+            await pilot.pause()
+            assert len(comp_results) == 1 and comp_results[0] is not None
+            assert comp_results[0]["bound_dirs"] == [(safe_dir.resolve(), True)]
+
+    def test_cli_compartment_create_refuses_protected_bind(self, tmp_path, capsys):
+        from bui.cli.compartments import handle_compartment_command
+
+        with pytest.raises(SystemExit) as exc:
+            handle_compartment_command(
+                ["create", "bad-comp", "--bind", "/tmp"],
+                base_dir=tmp_path / "compartments",
+            )
+        assert exc.value.code == 1
+        err = capsys.readouterr().err
+        assert "Blocked:" in err
+        assert not (tmp_path / "compartments" / "bad-comp").exists()

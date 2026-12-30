@@ -736,3 +736,64 @@ class TestSafeDefaultsTuiSync:
             app._sync_config_from_ui()
             assert app.config.user.uid == 1000
             assert app.config.user.gid == 1000
+
+
+class TestProtectedBindRefusalUX321:
+    """#321: Policy Editor (DirectoriesTab / BubblewrapTUI) gives clear UX when refusing protected binds."""
+
+    @pytest.mark.asyncio
+    async def test_directories_tab_refuses_tmp_and_bui_state_with_clear_banner_and_recovery(
+        self, tmp_path, monkeypatch
+    ):
+        state_home = tmp_path / "state"
+        bui_state = state_home / "bui"
+        bui_state.mkdir(parents=True)
+        safe_project = tmp_path / "my-project"
+        safe_project.mkdir()
+        monkeypatch.setenv("XDG_STATE_HOME", str(state_home))
+
+        config = SandboxConfig(command=["bash"])
+        app = BubblewrapTUI(command=["bash"], config=config)
+
+        async with app.run_test(size=(110, 32)) as pilot:
+            await pilot.pause()
+            path_input = app.query_one(css(ids.PATH_INPUT), Input)
+            dirs_err = app.query_one("#dirs-error", Static)
+            status_bar = app.query_one(css(ids.STATUS_BAR), Static)
+
+            assert dirs_err.has_class("hidden")
+
+            # 1. Attempting to bind /tmp refuses immediately with actionable explanation
+            path_input.value = "/tmp"
+            await path_input.action_submit()
+            await pilot.pause()
+
+            assert all(bd.path.resolve() != Path("/tmp") for bd in app.config.bound_dirs)
+            assert not dirs_err.has_class("hidden")
+            err_text = str(dirs_err.render())
+            assert "Blocked:" in err_text
+            assert "/tmp/my-project" in err_text
+            assert path_input.has_class("input-error")
+            assert path_input.value == "/tmp"  # Kept intact so user can refine to a safe subdir
+            assert status_bar.has_class("status-error")
+            assert "Blocked:" in str(status_bar.render())
+
+            # 2. Attempting to bind bui state dir also refuses with clear explanation
+            path_input.value = str(bui_state)
+            await path_input.action_submit()
+            await pilot.pause()
+            assert all(bd.path.resolve() != bui_state.resolve() for bd in app.config.bound_dirs)
+            assert not dirs_err.has_class("hidden")
+            assert "state directory" in str(dirs_err.render())
+
+            # 3. Editing to a safe directory clears the error styling and adds cleanly
+            path_input.value = str(safe_project)
+            await pilot.pause()
+            assert dirs_err.has_class("hidden")
+            assert not path_input.has_class("input-error")
+
+            await path_input.action_submit()
+            await pilot.pause()
+            assert any(bd.path.resolve() == safe_project.resolve() for bd in app.config.bound_dirs)
+            assert dirs_err.has_class("hidden")
+            assert not status_bar.has_class("status-error")

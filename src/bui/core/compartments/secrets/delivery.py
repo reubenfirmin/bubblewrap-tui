@@ -10,7 +10,6 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from bui.core.compartments.model import CompartmentValidationError, get_compartment_dir
-from bui.core.compartments.secrets.dbus_probe import _facade_attr
 from bui.core.compartments.secrets.journal import load_compartment_secrets
 from bui.core.compartments.secrets.keyring_backend import _load_keyring_secrets
 from bui.core.compartments.secrets.plaintext_backend import (
@@ -161,9 +160,8 @@ def write_scoped_secrets_file(
     comp_dir = get_compartment_dir(compartment_name, base_dir)
     comp_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     tmp_path = comp_dir / f"bui-scoped-secrets-{os.getpid()}-{uuid.uuid4().hex[:12]}.env"
-    write_fn = _facade_attr("write_file_atomic", write_file_atomic)
     try:
-        write_fn(tmp_path, payload, 0o600)
+        write_file_atomic(tmp_path, payload, 0o600)
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise

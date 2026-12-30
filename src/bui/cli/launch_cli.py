@@ -10,7 +10,11 @@ import argparse
 import sys
 from pathlib import Path
 
-from bui.cli.registry import add_common_launch_args
+from bui.cli.registry import (
+    add_common_launch_args,
+    build_launch_request,
+    validate_launch_options,
+)
 
 
 def create_parser() -> argparse.ArgumentParser:
@@ -45,6 +49,8 @@ def parse_launch_args(raw_argv: list[str]) -> tuple[argparse.Namespace, list[str
     parser = create_parser()
     if has_sep:
         args = parser.parse_args(launch_args)
+        if args.target and args.compartment and args.target != args.compartment:
+            parser.error("Cannot specify both positional compartment and --compartment.")
         compartment = args.compartment or args.target
         command = command_args
     else:
@@ -56,7 +62,63 @@ def parse_launch_args(raw_argv: list[str]) -> tuple[argparse.Namespace, list[str
         else:
             command = extra
 
+    validate_launch_options(parser, args, has_compartment=bool(compartment))
     return args, command, compartment
+
+
+def format_launch_error(exc: BaseException) -> None:
+    """Format core launch/setup errors for stderr at the CLI boundary (#273)."""
+    from bui.core.commandoutput import print_error_box
+    from bui.core.git_protect import GitProtectionError
+    from bui.core.launch import PastaRequirementError
+    from bui.core.net import get_install_instructions
+    from bui.core.profiles import (
+        LegacyPolicyMigrationError,
+        ProfileError,
+        ProfileNotFoundError,
+        ProfileValidationError,
+    )
+    from bui.core.seccomp_filter import SeccompError
+
+    if isinstance(exc, LegacyPolicyMigrationError):
+        print_error_box("Policy directory migration failed", str(exc))
+    elif isinstance(exc, GitProtectionError):
+        print_error_box(
+            "Git protection failed (fail-closed)",
+            str(exc),
+            "",
+            "Fix the repository layout or disable protect_git in the policy if trusted.",
+        )
+    elif isinstance(exc, SeccompError):
+        print_error_box("Seccomp syscall filtering unavailable", str(exc))
+    elif isinstance(exc, PastaRequirementError):
+        print_error_box(
+            "Network filtering requires pasta",
+            f"Install with: {get_install_instructions()}",
+            "",
+            "Or disable network filtering in the policy.",
+        )
+    elif isinstance(exc, ProfileValidationError):
+        print(f"Policy validation error: {exc}", file=sys.stderr)
+    elif isinstance(exc, ProfileNotFoundError):
+        print(f"Error: {exc}", file=sys.stderr)
+    elif isinstance(exc, ProfileError):
+        print(f"Policy error: {exc}", file=sys.stderr)
+    else:
+        print(f"Error: {exc}", file=sys.stderr)
+
+
+def invoke_launch_and_exit(fn, /, *args, **kwargs) -> None:
+    """Invoke a core launch function, formatting typed errors and exiting with its status (#273)."""
+    from bui.core.model.errors import BuiError
+
+    try:
+        rc = fn(*args, **kwargs)
+    except (BuiError, OSError) as exc:
+        format_launch_error(exc)
+        sys.exit(1)
+    if isinstance(rc, int) and not isinstance(rc, bool):
+        sys.exit(rc)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -70,43 +132,11 @@ def main(argv: list[str] | None = None) -> None:
 
     from bui.core.launch import run_compartment_command, run_profile_command
 
-    bind_paths = [Path(p).expanduser().resolve() for p in args.bind]
-    bind_rw_paths = [Path(p).expanduser().resolve() for p in args.bind_rw]
-    use_pty = not args.no_pty
-
-    if compartment:
-        comp_kwargs: dict[str, object] = {
-            "compartment_name": compartment,
-            "command": command,
-            "profile_override": args.profile,
-            "bind_cwd": args.bind_cwd,
-            "bind_paths": bind_paths,
-            "bind_rw_paths": bind_rw_paths,
-            "bind_env": args.bind_env,
-            "detach": args.detach,
-            "use_pty": use_pty,
-            "quiet": args.quiet,
-            "no_secrets": args.no_secrets,
-            "secret_names": args.secret,
-        }
-        if args.compact_header is not None:
-            comp_kwargs["compact_header"] = args.compact_header
-        run_compartment_command(**comp_kwargs)  # type: ignore[arg-type]
+    request = build_launch_request(args, command, compartment_name=compartment)
+    if request.compartment_name:
+        invoke_launch_and_exit(run_compartment_command, **request.compartment_kwargs())
     else:
-        if args.secret:
-            print("Error: --secret requires a compartment.", file=sys.stderr)
-            sys.exit(1)
-        run_profile_command(
-            profile_path=args.profile or "untrusted",
-            command=command,
-            bind_cwd=bool(args.bind_cwd),
-            bind_paths=bind_paths,
-            bind_rw_paths=bind_rw_paths,
-            bind_env=args.bind_env,
-            detach=args.detach,
-            use_pty=use_pty,
-            quiet=args.quiet,
-        )
+        invoke_launch_and_exit(run_profile_command, **request.profile_kwargs())
 
 
 if __name__ == "__main__":

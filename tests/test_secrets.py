@@ -364,7 +364,10 @@ class TestLockedSecretEditsAndIdentity:
             finally:
                 remove_finished.set()
 
-        with patch("bui.core.compartments.secrets._write_secrets_atomic", side_effect=_paused_write):
+        with patch(
+            "bui.core.compartments.secrets.plaintext_backend._write_secrets_atomic",
+            side_effect=_paused_write,
+        ):
             t_add = threading.Thread(target=_writer_add_k2)
             t_rem = threading.Thread(target=_writer_remove_k1)
             t_add.start()
@@ -501,13 +504,13 @@ class TestLockedSecretEditsAndIdentity:
         import io
         from bui.cli.secrets import handle_secret_command
         from bui.core.compartments import secrets as secrets_mod
-        from bui.core.compartments.secrets import KeyringStatus
+        from bui.core.compartments.secrets import KeyringStatus, journal, keyring_backend
 
         store: dict[tuple[str, str], str] = {}
         create_compartment("metaerr", policy="ai-cli", secrets_backend="plaintext", base_dir=tmp_path)
 
         monkeypatch.setattr(
-            secrets_mod,
+            journal,
             "detect_keyring_status",
             lambda: KeyringStatus(
                 available=True,
@@ -518,17 +521,15 @@ class TestLockedSecretEditsAndIdentity:
             ),
         )
         monkeypatch.setattr(
-            secrets_mod,
+            journal,
             "_keyring_store",
             lambda media_id, _name, key, value: store.__setitem__((media_id, key), value),
         )
+        lookup_fn = lambda media_id, key: store.get((media_id, key))
+        monkeypatch.setattr(journal, "_keyring_lookup", lookup_fn)
+        monkeypatch.setattr(keyring_backend, "_keyring_lookup", lookup_fn)
         monkeypatch.setattr(
-            secrets_mod,
-            "_keyring_lookup",
-            lambda media_id, key: store.get((media_id, key)),
-        )
-        monkeypatch.setattr(
-            secrets_mod,
+            journal,
             "_keyring_clear",
             lambda media_id, key: store.pop((media_id, key), None),
         )
@@ -537,7 +538,7 @@ class TestLockedSecretEditsAndIdentity:
         secrets_mod.migrate_compartment_secrets("metaerr", "keyring", base_dir=tmp_path)
 
         # 1. Commit-phase OSError from _persist_compartment_meta -> clean SystemExit(1) + rollback
-        real_persist = secrets_mod._persist_compartment_meta
+        real_persist = journal._persist_compartment_meta
         calls = {"n": 0}
 
         def fail_on_commit(comp, *, base_dir=None):
@@ -546,7 +547,7 @@ class TestLockedSecretEditsAndIdentity:
                 raise OSError("simulated commit write failure")
             return real_persist(comp, base_dir=base_dir)
 
-        monkeypatch.setattr(secrets_mod, "_persist_compartment_meta", fail_on_commit)
+        monkeypatch.setattr(journal, "_persist_compartment_meta", fail_on_commit)
         monkeypatch.setattr("sys.stdin", io.StringIO("secret123\n"))
         with pytest.raises(SystemExit) as exc_commit:
             handle_secret_command(["set", "metaerr", "API_KEY", "--stdin"], base_dir=tmp_path)
@@ -556,9 +557,9 @@ class TestLockedSecretEditsAndIdentity:
         assert store == {}
 
         # 2. Prepare-phase OSError from atomic_write_json inside _persist_compartment_meta -> clean SystemExit(1)
-        monkeypatch.setattr(secrets_mod, "_persist_compartment_meta", real_persist)
+        monkeypatch.setattr(journal, "_persist_compartment_meta", real_persist)
         monkeypatch.setattr(
-            secrets_mod,
+            journal,
             "atomic_write_json",
             lambda *_a, **_kw: (_ for _ in ()).throw(OSError("simulated prepare write failure")),
         )

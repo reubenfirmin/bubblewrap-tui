@@ -27,7 +27,7 @@ from bui.cli.registry import (
 def _compartment_names(base_dir: Path | None = None) -> list[str]:
     from bui.core.compartments.storage import list_compartments
 
-    return [c.name for c in list_compartments(base_dir=base_dir)]
+    return [c.name for c in list_compartments(base_dir=base_dir, migrate=False)]
 
 
 def _running_targets(running_dir: Path | None = None) -> list[str]:
@@ -200,7 +200,11 @@ def complete_words(
             from bui.core.compartments import CompartmentError, list_compartment_secret_keys
 
             try:
-                return _filter(list_compartment_secret_keys(words[sub_idx + 2], base_dir=base_dir))
+                return _filter(
+                    list_compartment_secret_keys(
+                        words[sub_idx + 2], base_dir=base_dir, read_only=True
+                    )
+                )
             except (CompartmentError, OSError):
                 return []
         return []

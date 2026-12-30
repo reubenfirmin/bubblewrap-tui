@@ -12,9 +12,10 @@ class ConfigChanged(Message):
 class EditorStatus(Message):
     """Posted by an editor tab to display a status bar message."""
 
-    def __init__(self, text: str) -> None:
+    def __init__(self, text: str, *, is_error: bool = False) -> None:
         super().__init__()
         self.text = text
+        self.is_error = is_error
 
 
 class HomeOverlayToggled(Message):

@@ -421,22 +421,24 @@ class TestFailClosedSecretsAndCliScoping:
         assert rc == 0
         assert not scoped_file.exists()
 
-        # 4. Missing secret key fails with exit 1
+        # 4. Missing secret key raises CompartmentError (no SystemExit in core, #273)
+        from bui.core.compartments import CompartmentError
+        from bui.core.launch import LaunchError
+
         with (
             patch("bui.core.launch.load_profile", return_value=untrusted_config),
             patch("bui.core.launch.validate_network_filter", return_value=True),
-            pytest.raises(SystemExit) as exc,
+            pytest.raises(CompartmentError),
         ):
             launch.run_compartment_command(
                 "work-ai", ["/bin/true"], base_dir=tmp_path, secret_names=["NONEXISTENT"]
             )
-        assert exc.value.code == 1
 
-        # 5. Combining --no-secrets and --secret fails with exit 1
+        # 5. Combining --no-secrets and --secret raises LaunchError (no SystemExit in core, #273)
         with (
             patch("bui.core.launch.load_profile", return_value=untrusted_config),
             patch("bui.core.launch.validate_network_filter", return_value=True),
-            pytest.raises(SystemExit) as exc,
+            pytest.raises(LaunchError, match="--no-secrets"),
         ):
             launch.run_compartment_command(
                 "work-ai",
@@ -445,7 +447,6 @@ class TestFailClosedSecretsAndCliScoping:
                 no_secrets=True,
                 secret_names=["GH_TOKEN"],
             )
-        assert exc.value.code == 1
 
     def test_cli_launch_and_shell_parsers_support_secret_scoping_flags(self, monkeypatch):
         args, cmd, comp = launch.parse_launch_args(
@@ -704,12 +705,21 @@ class TestReleaseHardeningAndPinnedDocs:
         assert res.returncode != 0
         assert f"Missing required live test node ID: {nodeid}" in res.stderr
 
-    def test_readme_pins_pypi_install_and_upgrade_to_v2_0_0(self):
+    def test_readme_matches_active_distribution_channel_and_documents_secret_scoping(self):
+        """Regression (#207, #290): README documents the active source/local install channel and secret scoping."""
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
-        assert "uv tool install bubblewrap-tui==2.0.0" in readme
-        assert "uv tool install --force bubblewrap-tui==2.0.0" in readme
-        assert "git+https://github.com/reubenfirmin/bubblewrap-tui" not in readme
+        # Active alpha channel installs from source / local checkout rather than an unpublished PyPI 2.0.0 wheel
+        assert "uv tool install git+https://github.com/reubenfirmin/bubblewrap-tui.git" in readme
+        assert "uv sync --locked" in readme
+        assert "uv run bui --help" in readme
+        assert "uv tool install bubblewrap-tui==2.0.0" not in readme
+        assert "uv tool install --force bubblewrap-tui==2.0.0" not in readme
+        assert "gh attestation verify" in readme
         assert "--no-secrets" in readme and "--secret" in readme
+        # All local media assets referenced by README exist in the repo
+        for asset in ("assets/dashboard.gif", "assets/create-compartment.gif", "assets/policy.gif"):
+            assert asset in readme
+            assert (REPO_ROOT / asset).is_file()
 
     def test_scoped_secrets_cleaned_on_base_exception_and_unready_holder(self, tmp_path):
         """#208: KeyboardInterrupt during creation and crash/timeout of detach_holder clean scoped copy."""
@@ -737,7 +747,10 @@ class TestReleaseHardeningAndPinnedDocs:
             raise KeyboardInterrupt()
 
         with (
-            patch("bui.core.compartments.secrets.write_file_atomic", side_effect=_interrupt_during_write),
+            patch(
+                "bui.core.compartments.secrets.delivery.write_file_atomic",
+                side_effect=_interrupt_during_write,
+            ),
             pytest.raises(KeyboardInterrupt),
         ):
             write_scoped_secrets_file("sec-b3", ["GH_TOKEN"], base_dir=tmp_path)

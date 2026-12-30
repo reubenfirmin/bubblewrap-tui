@@ -31,12 +31,15 @@ from bui.core.net import (
     connect_instance_net_control,
     expose_instance_port,
     parse_expose_port_spec,
-    unexpose_instance_port,
 )
 from bui.core.net.port_forward_client import (
     extract_incomplete_drain_details,
-    unexpose_instance_port as _default_unexpose_instance_port,
     unexpose_instance_port_result,
+)
+from bui.core.net.port_selection import (
+    select_and_unpersist_saved_port,
+    specs_from_removed_forwards,
+    unpersist_expose_specs,
 )
 from bui.core.net.control import is_status_partially_cut
 from bui.core.profiles import BUI_PROFILES_DIR
@@ -118,6 +121,8 @@ class ServiceResult:
     status_message: str
     restart_required: bool = False
     updated_compartment: Compartment | None = None
+    live_changed: bool = False
+    persisted: bool | None = None
 
 
 class DashboardSampler:
@@ -222,6 +227,7 @@ class DashboardSampler:
         media_status, media_state, media_error = read_media_snapshot()
         snapshots = inspect_all_running(
             prune_stale=True,
+            strict=True,
             running_dir=ctx.running_dir,
             proc_root=ctx.proc_root,
             cgroup_root=ctx.cgroup_root,
@@ -375,11 +381,16 @@ def toggle_network_cut(
     total = len(online_snaps) or len(controllable)
     verb = "Cut" if target_cut else "Restored"
     if applied == 0:
-        return ServiceResult(ok=False, status_message=f"Error: {last_err or 'Failed to toggle network'}")
+        return ServiceResult(
+            ok=False,
+            status_message=f"Error: {last_err or 'Failed to toggle network'}",
+            live_changed=False,
+        )
     if applied == total and failed == 0 and unmanaged == 0:
         return ServiceResult(
             ok=True,
             status_message=f"{verb} {noun} for '{compartment_name}' (all {total} running instance(s))",
+            live_changed=True,
         )
     details: list[str] = []
     if unmanaged:
@@ -392,6 +403,7 @@ def toggle_network_cut(
             f"Partial: {verb.lower()} {applied}/{total} running instance(s) "
             f"in '{compartment_name}' ({', '.join(details)})"
         ),
+        live_changed=True,
     )
 
 
@@ -465,9 +477,11 @@ def apply_dns_rule(
         return ServiceResult(
             ok=False,
             status_message=f"Error: {errors[0] if errors else 'Network control failed'}",
+            live_changed=False,
+            persisted=False if persist else None,
         )
 
-    persisted = False
+    persisted: bool | None = False if persist else None
     persist_note = ""
     updated_comp = compartment
     dns_disagree = len(seen_dns_states) > 1
@@ -483,6 +497,8 @@ def apply_dns_rule(
                     ok=False,
                     status_message=f"Live rule applied, but failed to persist: {e}",
                     updated_compartment=compartment,
+                    live_changed=True,
+                    persisted=False,
                 )
         elif dns_disagree:
             persist_note = "; NOT persisted (running instances have differing DNS rules)"
@@ -496,12 +512,16 @@ def apply_dns_rule(
             ok=True,
             status_message=f"{verb} '{hostname}'{suffix}",
             updated_compartment=updated_comp,
+            live_changed=True,
+            persisted=persisted,
         )
     if full_success and dns_disagree:
         return ServiceResult(
             ok=True,
             status_message=f"{verb} '{hostname}' on all {total} running instance(s){persist_note}",
             updated_compartment=updated_comp,
+            live_changed=True,
+            persisted=persisted,
         )
     details: list[str] = []
     if unmanaged:
@@ -515,6 +535,8 @@ def apply_dns_rule(
             f"({', '.join(details)}{persist_note})"
         ),
         updated_compartment=updated_comp,
+        live_changed=True,
+        persisted=persisted,
     )
 
 
@@ -553,35 +575,69 @@ def unpersist_port(
     sandbox_port: int,
     *,
     host_port: int | None = None,
+    bind_addr: str | None = None,
+    specs: list[ExposePortSpec] | None = None,
     ctx: ManagerContext,
 ) -> tuple[Compartment, bool]:
-    """Remove matching exposed port entries from ``compartment.json``."""
-    removed = False
+    """Remove only the selected exposed port rule(s) from ``compartment.json`` (#292)."""
+    if specs is not None:
+        if not specs:
+            return compartment, False
+        updated, removed_specs = unpersist_expose_specs(
+            compartment.name,
+            specs,
+            base_dir=ctx.base_dir,
+            expected_media_id=compartment.media_id,
+        )
+        return updated, bool(removed_specs)
 
-    def _mutate(fresh: Compartment) -> None:
-        nonlocal removed
-        kept: list[int | str] = []
-        for existing in fresh.network.expose_ports:
-            try:
-                ex = parse_expose_port_spec(existing)
-                if ex.sandbox_port == sandbox_port or (
-                    host_port is not None and ex.host_port == host_port
-                ):
-                    removed = True
-                    continue
-            except ValueError:
-                pass
-            kept.append(existing)
-        if removed:
-            fresh.network.expose_ports = kept
+    if bind_addr is not None and host_port is not None:
+        target = ExposePortSpec(
+            sandbox_port=sandbox_port,
+            host_port=host_port,
+            bind_addr=bind_addr,
+        )
+        updated, removed_specs = unpersist_expose_specs(
+            compartment.name,
+            [target],
+            base_dir=ctx.base_dir,
+            expected_media_id=compartment.media_id,
+        )
+        return updated, bool(removed_specs)
 
-    updated = update_compartment(
+    if host_port is not None:
+        removed = False
+
+        def _mutate(fresh: Compartment) -> None:
+            nonlocal removed
+            kept: list[int | str] = []
+            for existing in fresh.network.expose_ports:
+                try:
+                    ex = parse_expose_port_spec(existing)
+                    if ex.sandbox_port == sandbox_port and ex.host_port == host_port:
+                        removed = True
+                        continue
+                except ValueError:
+                    pass
+                kept.append(existing)
+            if removed:
+                fresh.network.expose_ports = kept
+
+        updated = update_compartment(
+            compartment.name,
+            _mutate,
+            base_dir=ctx.base_dir,
+            expected_media_id=compartment.media_id,
+        )
+        return updated, removed
+
+    updated, removed_specs = select_and_unpersist_saved_port(
         compartment.name,
-        _mutate,
+        sandbox_port,
         base_dir=ctx.base_dir,
         expected_media_id=compartment.media_id,
     )
-    return updated, removed
+    return updated, bool(removed_specs)
 
 
 def expose_compartment_port(
@@ -609,7 +665,13 @@ def expose_compartment_port(
             live_applied = True
             host_label = str(fwd.get("host_label", spec.host_label()))
         except PortForwardError as e:
-            return ServiceResult(ok=False, status_message=f"Error: {e}", updated_compartment=compartment)
+            return ServiceResult(
+                ok=False,
+                status_message=f"Error: {e}",
+                updated_compartment=compartment,
+                live_changed=False,
+                persisted=False if persist else None,
+            )
     else:
         host_label = spec.host_label()
         if not persist:
@@ -619,19 +681,28 @@ def expose_compartment_port(
                     "No active pasta network controller — check 'Persist to compartment' to configure for next launch"
                 ),
                 updated_compartment=compartment,
+                live_changed=False,
+                persisted=None,
             )
 
-    persisted = False
+    persisted: bool | None = False if persist else None
     updated_comp = compartment
     if persist and compartment is not None:
         try:
             updated_comp = persist_expose_spec(compartment, spec, ctx=ctx)
             persisted = True
         except CompartmentError as e:
+            msg = (
+                f"Port exposed live, but failed to persist: {e}"
+                if live_applied
+                else f"Error: Failed to persist port: {e}"
+            )
             return ServiceResult(
                 ok=False,
-                status_message=f"Port exposed live, but failed to persist: {e}",
+                status_message=msg,
                 updated_compartment=compartment,
+                live_changed=live_applied,
+                persisted=False,
             )
 
     if live_applied:
@@ -640,12 +711,16 @@ def expose_compartment_port(
             ok=True,
             status_message=f"Exposed sandbox:{spec.sandbox_port} -> {host_label}{suffix}",
             updated_compartment=updated_comp,
+            live_changed=True,
+            persisted=persisted,
         )
     return ServiceResult(
         ok=True,
         status_message=f"Saved port exposure sandbox:{spec.sandbox_port} -> {host_label} to compartment",
         restart_required=bool(snapshots),
         updated_compartment=updated_comp,
+        live_changed=False,
+        persisted=persisted,
     )
 
 
@@ -663,40 +738,53 @@ def unexpose_compartment_port(
         snap = next((s for s in snapshots if s.instance.instance_id == row.instance_id), None)
         if snap is None:
             return ServiceResult(ok=False, status_message="Instance is no longer running", updated_compartment=compartment)
+        selected_host_port = int(row.live_forward["host_port"])
+        selected_host_addr = str(row.live_forward["host_addr"])
         try:
-            if unexpose_instance_port is _default_unexpose_instance_port:
-                unexpose_outcome = unexpose_instance_port_result(
-                    snap.instance,
-                    host_port=int(row.live_forward["host_port"]),
-                    host_addr=str(row.live_forward["host_addr"]),
-                    running_dir=ctx.running_dir,
-                )
-            else:
-                unexpose_outcome = unexpose_instance_port(
-                    snap.instance,
-                    host_port=int(row.live_forward["host_port"]),
-                    host_addr=str(row.live_forward["host_addr"]),
-                    running_dir=ctx.running_dir,
-                )
+            unexpose_outcome = unexpose_instance_port_result(
+                snap.instance,
+                host_port=selected_host_port,
+                host_addr=selected_host_addr,
+                running_dir=ctx.running_dir,
+            )
         except PortForwardError as e:
-            return ServiceResult(ok=False, status_message=f"Error: {e}", updated_compartment=compartment)
+            return ServiceResult(
+                ok=False,
+                status_message=f"Error: {e}",
+                updated_compartment=compartment,
+                live_changed=False,
+                persisted=False if persist else None,
+            )
 
         drain_issues = extract_incomplete_drain_details(unexpose_outcome)
+        removed_specs = specs_from_removed_forwards(unexpose_outcome.removed)
+        if not removed_specs:
+            removed_specs = [
+                ExposePortSpec(
+                    sandbox_port=row.sandbox_port,
+                    host_port=selected_host_port,
+                    bind_addr=selected_host_addr,
+                )
+            ]
 
         removed_persisted = False
+        persisted_state: bool | None = False if persist else None
         if persist and compartment is not None:
             try:
                 updated_comp, removed_persisted = unpersist_port(
                     compartment,
                     row.sandbox_port,
-                    host_port=int(row.live_forward["host_port"]),
+                    specs=removed_specs,
                     ctx=ctx,
                 )
+                persisted_state = True
             except CompartmentError as e:
                 return ServiceResult(
                     ok=False,
                     status_message=f"Stopped live forward, but failed to update compartment: {e}",
                     updated_compartment=compartment,
+                    live_changed=True,
+                    persisted=False,
                 )
 
         if drain_issues:
@@ -709,6 +797,8 @@ def unexpose_compartment_port(
                     f"but relay drain is incomplete ({detail})"
                 ),
                 updated_compartment=updated_comp,
+                live_changed=True,
+                persisted=persisted_state,
             )
 
         suffix = " (removed from compartment)" if removed_persisted else " (live)"
@@ -716,6 +806,8 @@ def unexpose_compartment_port(
             ok=True,
             status_message=f"Unexposed port {row.sandbox_port}{suffix}",
             updated_compartment=updated_comp,
+            live_changed=True,
+            persisted=persisted_state,
         )
 
     if row.static_spec is not None:
@@ -723,12 +815,18 @@ def unexpose_compartment_port(
             try:
                 updated_comp, _ = unpersist_port(
                     compartment,
-                    row.sandbox_port,
-                    host_port=row.static_spec.host_port,
+                    row.static_spec.sandbox_port,
+                    specs=[row.static_spec],
                     ctx=ctx,
                 )
             except CompartmentError as e:
-                return ServiceResult(ok=False, status_message=f"Error: {e}", updated_compartment=compartment)
+                return ServiceResult(
+                    ok=False,
+                    status_message=f"Error: {e}",
+                    updated_compartment=compartment,
+                    live_changed=False,
+                    persisted=False,
+                )
             return ServiceResult(
                 ok=True,
                 status_message=(
@@ -737,6 +835,8 @@ def unexpose_compartment_port(
                 ),
                 restart_required=True,
                 updated_compartment=updated_comp,
+                live_changed=False,
+                persisted=True,
             )
         return ServiceResult(
             ok=False,
@@ -745,22 +845,32 @@ def unexpose_compartment_port(
                 "check 'Persist to compartment' and restart to remove"
             ),
             updated_compartment=compartment,
+            live_changed=False,
+            persisted=None,
         )
 
     if row.persisted_spec is not None and compartment is not None:
         try:
             updated_comp, _ = unpersist_port(
                 compartment,
-                row.sandbox_port,
-                host_port=row.persisted_spec.host_port,
+                row.persisted_spec.sandbox_port,
+                specs=[row.persisted_spec],
                 ctx=ctx,
             )
         except CompartmentError as e:
-            return ServiceResult(ok=False, status_message=f"Error: {e}", updated_compartment=compartment)
+            return ServiceResult(
+                ok=False,
+                status_message=f"Error: {e}",
+                updated_compartment=compartment,
+                live_changed=False,
+                persisted=False,
+            )
         return ServiceResult(
             ok=True,
             status_message=f"Removed configured port {row.sandbox_port} from compartment",
             updated_compartment=updated_comp,
+            live_changed=False,
+            persisted=True,
         )
 
     return ServiceResult(

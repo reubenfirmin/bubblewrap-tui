@@ -264,8 +264,9 @@ def wrap_bwrap_fds_for_shell(
     seccomp_filter_path: str | None,
     *,
     secrets_handoff_socket: Path | None = None,
+    secrets_handoff_token_file: Path | None = None,
 ) -> WrappedBwrapFds:
-    """Attach FD 8 (seccomp BPF) and FD 9 (one-shot secrets) to ``bwrap_cmd`` (#273).
+    """Attach FD 8 (seccomp BPF) and FD 9 (one-shot secrets) to ``bwrap_cmd`` (#273, #320).
 
     Shared by both pasta filter wrappers (``create_wrapper_script``) and audit
     wrappers (``_prepare_audit_child_cmd``). Uses single-digit FDs (0-9) for
@@ -315,9 +316,10 @@ def wrap_bwrap_fds_for_shell(
             "--recv-exec",
             str(secrets_handoff_socket),
             "9",
-            "--",
-            *wrapped,
         ]
+        if secrets_handoff_token_file is not None:
+            exec_cmd.extend(["--token-file", str(secrets_handoff_token_file)])
+        exec_cmd.extend(["--", *wrapped])
     else:
         exec_cmd = list(wrapped)
 
@@ -335,12 +337,14 @@ def _wrap_bwrap_fds(
     seccomp_filter_path: str | None,
     *,
     secrets_handoff_socket: Path | None = None,
+    secrets_handoff_token_file: Path | None = None,
 ) -> tuple[list[str], str, str, bool]:
     """Backwards-compatible tuple wrapper over :func:`wrap_bwrap_fds_for_shell`."""
     res = wrap_bwrap_fds_for_shell(
         bwrap_cmd,
         seccomp_filter_path,
         secrets_handoff_socket=secrets_handoff_socket,
+        secrets_handoff_token_file=secrets_handoff_token_file,
     )
     return res.bwrap_cmd, res.seccomp_setup, res.secrets_setup, res.use_memfd_handoff
 
@@ -358,6 +362,7 @@ def create_wrapper_script(
     dynamic_host_lan_cidrs: list[str] | None = None,
     active_expose_ports: list[int | str] | None = None,
     secrets_handoff_socket: Path | None = None,
+    secrets_handoff_token_file: Path | None = None,
 ) -> Path:
     """Create the wrapper script that runs iptables/DNS setup then execs bwrap.
 
@@ -441,6 +446,7 @@ def create_wrapper_script(
         bwrap_cmd,
         seccomp_filter_path,
         secrets_handoff_socket=secrets_handoff_socket,
+        secrets_handoff_token_file=secrets_handoff_token_file,
     )
     seccomp_setup = wrapped_fds.seccomp_setup
     secrets_setup = wrapped_fds.secrets_setup

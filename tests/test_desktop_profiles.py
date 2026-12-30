@@ -467,18 +467,18 @@ class TestBuiltinProfiles:
         ]
 
         # Once initialized, user deletions are respected (no zombie resurrection)
+        from bui.core.profiles import ProfileNotFoundError
+
         (profiles_dir / "browser.json").unlink()
         assert ensure_profiles_initialized(profiles_dir) is False
         assert not (profiles_dir / "browser.json").exists()
-        with pytest.raises(SystemExit) as exc:
+        with pytest.raises(ProfileNotFoundError):
             launch.load_profile("browser", ["/bin/bash"])
-        assert exc.value.code == 1
         assert not (profiles_dir / "browser.json").exists()
 
-        # Unknown profile still exits cleanly with error
-        with pytest.raises(SystemExit) as exc:
+        # Unknown profile still raises typed ProfileNotFoundError
+        with pytest.raises(ProfileNotFoundError):
             launch.load_profile("does-not-exist", ["/bin/bash"])
-        assert exc.value.code == 1
 
 
 class TestTuiDesktopToggleWidgets:

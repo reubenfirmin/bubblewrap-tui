@@ -18,7 +18,6 @@ from bui.core.net import (
     expose_instance_port,
     list_instance_forwards,
     parse_expose_port_spec,
-    unexpose_instance_port,
 )
 from bui.core.net.port_forward_client import (
     PortForwardClient,
@@ -27,6 +26,13 @@ from bui.core.net.port_forward_client import (
     extract_incomplete_drain_details,
     get_port_forward_socket_path,
     unexpose_instance_port_result,
+)
+from bui.core.net.port_selection import (
+    AmbiguousPortSelectionError,
+    select_and_unpersist_saved_port,
+    select_specs_for_port,
+    specs_from_removed_forwards,
+    unpersist_expose_specs,
 )
 from bui.core.runtime import (
     RunningInstance,
@@ -69,29 +75,23 @@ def _unpersist_expose_port(
     compartment_name: str | None,
     port: int,
     *,
+    specs: list[ExposePortSpec] | None = None,
+    bind_addr: str | None = None,
     base_dir: Path | None = None,
 ) -> bool:
     if not compartment_name:
         return False
-    removed = False
-
-    def _mutate(comp) -> None:
-        nonlocal removed
-        kept: list[int | str] = []
-        for existing in comp.network.expose_ports:
-            try:
-                ex = parse_expose_port_spec(existing)
-                if ex.sandbox_port == port or ex.host_port == port:
-                    removed = True
-                    continue
-            except ValueError:
-                pass
-            kept.append(existing)
-        if removed:
-            comp.network.expose_ports = kept
-
-    update_compartment(compartment_name, _mutate, base_dir=base_dir)
-    return removed
+    if specs is not None:
+        if not specs:
+            return False
+        _updated, removed = unpersist_expose_specs(
+            compartment_name, specs, base_dir=base_dir
+        )
+        return bool(removed)
+    _updated, removed = select_and_unpersist_saved_port(
+        compartment_name, port, bind_addr=bind_addr, base_dir=base_dir
+    )
+    return bool(removed)
 
 
 def _create_net_parser() -> argparse.ArgumentParser:
@@ -139,6 +139,11 @@ def _create_net_parser() -> argparse.ArgumentParser:
     p_unexpose = sub.add_parser("unexpose", help="Stop forwarding an exposed port to the host")
     p_unexpose.add_argument("target", help="Compartment name or instance ID")
     p_unexpose.add_argument("port", type=int, help="Compartment or host port number to unexpose")
+    p_unexpose.add_argument(
+        "--bind",
+        default=None,
+        help="Optional host bind address to disambiguate multiple forwards on the same port",
+    )
     p_unexpose.add_argument("--persist", action="store_true", help="Also remove from compartment.json")
 
     return parser
@@ -467,63 +472,138 @@ def _cmd_unexpose(
     incomplete_drains: list[tuple[RunningInstance, str]] = []
     unverified_controllers: list[tuple[RunningInstance, str]] = []
     unverified_forwarders: list[tuple[RunningInstance, str]] = []
+    ambiguous_warnings: list[str] = []
+    persist_errors: list[tuple[str, str]] = []
 
-    def _record_incomplete_removals(
-        inst: RunningInstance,
-        outcome: PortForwardResult | list[dict],
-    ) -> int:
+    live_removed_by_comp: dict[str, list[ExposePortSpec]] = {}
+    static_specs_by_comp: dict[str, list[ExposePortSpec]] = {}
+    unverified_comps: set[str] = set()
+    ambiguous_comps: set[str] = set()
+    bind_addr: str | None = getattr(args, "bind", None)
+
+    def _record_outcome(inst: RunningInstance, outcome: PortForwardResult) -> int:
         for detail in extract_incomplete_drain_details(outcome):
             incomplete_drains.append((inst, detail))
-        return len(outcome.removed) if isinstance(outcome, PortForwardResult) else len(outcome)
-
-    from bui.core.net.port_forward_client import unexpose_instance_port as _orig_unexpose
-
-    use_typed = unexpose_instance_port is _orig_unexpose
+        removed_specs = specs_from_removed_forwards(outcome.removed)
+        if inst.compartment and removed_specs:
+            live_removed_by_comp.setdefault(inst.compartment, []).extend(removed_specs)
+        return len(outcome.removed)
 
     for inst in matches:
+        addr_kw: dict[str, Any] = {"host_addr": bind_addr} if bind_addr is not None else {}
         try:
-            outcome = (
-                unexpose_instance_port_result(inst, sandbox_port=args.port, running_dir=running_dir)
-                if use_typed
-                else unexpose_instance_port(inst, sandbox_port=args.port, running_dir=running_dir)
+            outcome = unexpose_instance_port_result(
+                inst, sandbox_port=args.port, running_dir=running_dir, **addr_kw
             )
-            removed_total += _record_incomplete_removals(inst, outcome)
+            removed_total += _record_outcome(inst, outcome)
+        except AmbiguousPortSelectionError as e:
+            last_err = str(e)
+            ambiguous_warnings.append(str(e))
+            if inst.compartment:
+                ambiguous_comps.add(inst.compartment)
         except PortForwardNotFoundError as e:
             last_err = str(e)
             try:
-                outcome = (
-                    unexpose_instance_port_result(inst, host_port=args.port, running_dir=running_dir)
-                    if use_typed
-                    else unexpose_instance_port(inst, host_port=args.port, running_dir=running_dir)
+                outcome = unexpose_instance_port_result(
+                    inst, host_port=args.port, running_dir=running_dir, **addr_kw
                 )
-                removed_total += _record_incomplete_removals(inst, outcome)
+                removed_total += _record_outcome(inst, outcome)
+            except AmbiguousPortSelectionError as e2:
+                last_err = str(e2)
+                ambiguous_warnings.append(str(e2))
+                if inst.compartment:
+                    ambiguous_comps.add(inst.compartment)
             except PortForwardNotFoundError as e2:
                 last_err = str(e2)
             except PortForwardError as e2:
+                last_err = str(e2)
                 unverified_forwarders.append((inst, str(e2)))
+                if inst.compartment:
+                    unverified_comps.add(inst.compartment)
         except PortForwardError as e:
             last_err = str(e)
             unverified_forwarders.append((inst, str(e)))
+            if inst.compartment:
+                unverified_comps.add(inst.compartment)
 
         if inst.net_control_socket:
             try:
                 st = connect_instance_net_control(inst).status()
+                parsed_static: list[ExposePortSpec] = []
                 for raw_spec in st.get("ports", {}).get("static_expose_ports", []):
                     sp = parse_expose_port_spec(raw_spec)
-                    if sp.sandbox_port == args.port or sp.host_port == args.port:
-                        active_static.append((inst, sp))
+                    if bind_addr is not None and sp.bind_addr != bind_addr:
+                        continue
+                    parsed_static.append(sp)
+                matched_static, static_ambiguous = select_specs_for_port(parsed_static, args.port)
+                for sp in matched_static:
+                    active_static.append((inst, sp))
+                if inst.compartment and matched_static:
+                    static_specs_by_comp.setdefault(inst.compartment, []).extend(matched_static)
+                if static_ambiguous:
+                    labels = ", ".join(
+                        f"{s.host_label()} -> sandbox:{s.sandbox_port}" for s in matched_static
+                    )
+                    ambiguous_warnings.append(
+                        f"Multiple launch-time static pasta forwards match port {args.port} on "
+                        f"{inst.instance_id} ({labels}); saved rules were not modified."
+                    )
+                    if inst.compartment:
+                        ambiguous_comps.add(inst.compartment)
             except (NetControlError, ValueError) as e:
                 unverified_controllers.append((inst, str(e)))
+                if inst.compartment:
+                    unverified_comps.add(inst.compartment)
         else:
             if inst.network_mode not in ("off", "full"):
                 unverified_controllers.append((inst, "no network control socket"))
+                if inst.compartment:
+                    unverified_comps.add(inst.compartment)
 
     persisted_removed = False
     if args.persist:
         comp_names = list(dict.fromkeys(i.compartment for i in matches if i.compartment))
         for comp_name in comp_names:
-            if _unpersist_expose_port(comp_name, args.port, base_dir=base_dir):
-                persisted_removed = True
+            # Never mutate saved rules when a forwarder/controller error prevented
+            # verifying live state (e.g. timeout) or when live selection was ambiguous (#292).
+            if comp_name in unverified_comps or comp_name in ambiguous_comps:
+                continue
+
+            live_specs = live_removed_by_comp.get(comp_name)
+            if live_specs:
+                try:
+                    if _unpersist_expose_port(
+                        comp_name, args.port, specs=live_specs, base_dir=base_dir
+                    ):
+                        persisted_removed = True
+                except CompartmentError as e:
+                    persist_errors.append((comp_name, str(e)))
+                continue
+
+            static_specs = static_specs_by_comp.get(comp_name)
+            if static_specs:
+                matched_static, static_ambiguous = select_specs_for_port(static_specs, args.port)
+                if static_ambiguous:
+                    continue
+                try:
+                    if _unpersist_expose_port(
+                        comp_name, args.port, specs=matched_static, base_dir=base_dir
+                    ):
+                        persisted_removed = True
+                except CompartmentError as e:
+                    persist_errors.append((comp_name, str(e)))
+                continue
+
+            # Saved-only rule (neither live nor static active, and live checks verified cleanly)
+            try:
+                if _unpersist_expose_port(
+                    comp_name, args.port, bind_addr=bind_addr, base_dir=base_dir
+                ):
+                    persisted_removed = True
+            except AmbiguousPortSelectionError as e:
+                ambiguous_warnings.append(str(e))
+            except CompartmentError as e:
+                persist_errors.append((comp_name, str(e)))
 
     if (
         removed_total == 0
@@ -531,6 +611,8 @@ def _cmd_unexpose(
         and not active_static
         and not unverified_controllers
         and not unverified_forwarders
+        and not ambiguous_warnings
+        and not persist_errors
     ):
         raise PortForwardError(last_err or f"No active forward found for port {args.port}")
 
@@ -583,8 +665,20 @@ def _cmd_unexpose(
         details = ", ".join(
             f"{inst.instance_id} ({err})" for inst, err in unverified_controllers
         )
+        saved_note = "; saved rules were not modified." if args.persist else "."
         print(
-            f"Warning: Could not verify launch-time static pasta forwards for: {details}",
+            f"Warning: Could not verify launch-time static pasta forwards for: {details}{saved_note}",
+            file=sys.stderr,
+        )
+
+    for warn in ambiguous_warnings:
+        had_partial = True
+        print(f"Warning: {warn}", file=sys.stderr)
+
+    for comp_name, err in persist_errors:
+        had_partial = True
+        print(
+            f"Warning: Failed to update saved port forwards for '{comp_name}': {err}",
             file=sys.stderr,
         )
 

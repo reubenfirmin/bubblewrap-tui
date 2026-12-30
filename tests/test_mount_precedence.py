@@ -110,7 +110,11 @@ class TestOverlayTraversalAndMountShadowing:
         cfg.desktop.allow_dbus = True
         cfg.desktop.dbus_raw = False
         with patch("bui.core.detection.get_runtime_dir", return_value="/run/user/1000"):
-            with pytest.raises(ProfileValidationError, match="raw host runtime sockets"):
+            with pytest.raises(ProfileValidationError, match="host runtime sockets"):
+                validate_config(cfg)
+            # Also rejected unconditionally when desktop mediation is OFF (#321)
+            cfg.desktop.allow_dbus = False
+            with pytest.raises(ProfileValidationError, match="host runtime sockets"):
                 validate_config(cfg)
 
 
@@ -261,7 +265,7 @@ class TestMountValidationAndCanonicalOverlays:
         cfg = SandboxConfig(command=["/bin/true"], bound_dirs=[bd_post])
         cfg.desktop.allow_dbus = True
         cfg.desktop.dbus_raw = False
-        with pytest.raises(ProfileValidationError, match="mediated desktop"):
+        with pytest.raises(ProfileValidationError, match="host runtime sockets"):
             validate_config(cfg)
 
         # Remapped destination targeting /run/user/<uid> also rejected even with layer_after_overlays=True
@@ -276,7 +280,11 @@ class TestMountValidationAndCanonicalOverlays:
         cfg2 = SandboxConfig(command=["/bin/true"], bound_dirs=[bd_remap])
         cfg2.desktop.allow_dbus = True
         cfg2.desktop.dbus_raw = False
-        with pytest.raises(ProfileValidationError, match="mediated desktop"):
+        with pytest.raises(ProfileValidationError, match="host runtime sockets"):
+            validate_config(cfg2)
+        # And rejected on CLI-only policies without desktop mediation (#321)
+        cfg2.desktop.allow_dbus = False
+        with pytest.raises(ProfileValidationError, match="host runtime sockets"):
             validate_config(cfg2)
 
         # Even if saved JSON tries to sneak internal_system=True, from_dict ignores it

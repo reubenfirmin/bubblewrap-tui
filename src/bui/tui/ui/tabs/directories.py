@@ -47,6 +47,7 @@ class DirectoriesTab(Vertical):
             "Files and directories listed here will be accessible inside the sandbox.",
             id="dirs-hint",
         )
+        yield Static("", id="dirs-error", classes="dirs-error hidden", markup=False)
         with Horizontal(id="dirs-tab-content"):
             with Vertical(id="dir-browser-container"):
                 yield Label("Browser")
@@ -85,6 +86,34 @@ class DirectoriesTab(Vertical):
             return "/tmp is already mounted via Virtual Filesystems"
         return None
 
+    def _show_error(self, message: str, *, mark_input: bool = False) -> None:
+        """Display a prominent refusal/validation banner in the Directories tab (#321)."""
+        try:
+            err = self.query_one("#dirs-error", Static)
+            err.update(message)
+            err.remove_class("hidden")
+        except NoMatches:
+            pass
+        if mark_input:
+            try:
+                self.query_one(css(ids.PATH_INPUT), Input).add_class("input-error")
+            except NoMatches:
+                pass
+        self.post_message(EditorStatus(message, is_error=True))
+
+    def _clear_error(self) -> None:
+        """Hide any inline Directories tab refusal banner and clear input error styling."""
+        try:
+            err = self.query_one("#dirs-error", Static)
+            err.update("")
+            err.add_class("hidden")
+        except NoMatches:
+            pass
+        try:
+            self.query_one(css(ids.PATH_INPUT), Input).remove_class("input-error")
+        except NoMatches:
+            pass
+
     def _on_item_updated(self) -> None:
         self.post_message(ConfigChanged())
 
@@ -95,6 +124,7 @@ class DirectoriesTab(Vertical):
         resolved = removed_path.resolve()
         self._config.bound_dirs.remove(item.bound_dir)
         item.remove()
+        self._clear_error()
 
         # Keep quick shortcut checkbox in sync if the removed path matches one
         for field in QUICK_SHORTCUTS:
@@ -128,8 +158,21 @@ class DirectoriesTab(Vertical):
             return
         resolved = path.resolve()
         if enabled:
+            from bui.core.profiles import check_protected_bind_path
+
+            blocked = check_protected_bind_path(resolved)
+            if blocked:
+                try:
+                    cb = self.query_one(f"#{field.widget_id}", Checkbox)
+                    with cb.prevent(Checkbox.Changed):
+                        cb.value = False
+                except NoMatches:
+                    pass
+                self._show_error(blocked)
+                return
             if self._is_path_already_bound(path):
                 return
+            self._clear_error()
             bound_dir = BoundDirectory(path=path, readonly=True)
             self._config.bound_dirs.append(bound_dir)
             self._mount_bound_dir(bound_dir)
@@ -206,6 +249,8 @@ class DirectoriesTab(Vertical):
 
     def add_path_from_input(self) -> None:
         """Validate and add the path typed into ``#path-input``."""
+        from bui.core.profiles import check_protected_bind_path
+
         try:
             path_input = self.query_one(css(ids.PATH_INPUT), Input)
         except NoMatches:
@@ -214,19 +259,25 @@ class DirectoriesTab(Vertical):
         if not path_str:
             return
         path = Path(path_str).expanduser().resolve()
+        blocked = check_protected_bind_path(path)
+        if blocked:
+            self._show_error(blocked, mark_input=True)
+            return
         if not path.exists():
-            self.post_message(EditorStatus(f"Path does not exist: {path}"))
+            self._show_error(f"Path does not exist: {path}", mark_input=True)
             return
         if not path.is_dir():
-            self.post_message(EditorStatus(f"Not a directory: {path}"))
+            self._show_error(f"Not a directory: {path}", mark_input=True)
             return
         if self._is_path_already_bound(path):
+            self._clear_error()
             self.post_message(EditorStatus(f"Already added: {path}"))
             return
         conflict = self._check_vfs_conflict(path)
         if conflict:
-            self.post_message(EditorStatus(conflict))
+            self._show_error(conflict, mark_input=True)
             return
+        self._clear_error()
         bound_dir = BoundDirectory(path=path, readonly=True)
         self._config.bound_dirs.append(bound_dir)
         self._mount_bound_dir(bound_dir)
@@ -236,6 +287,8 @@ class DirectoriesTab(Vertical):
 
     def add_selected_directory(self) -> None:
         """Add the directory currently selected in ``#dir-tree``."""
+        from bui.core.profiles import check_protected_bind_path
+
         try:
             tree = self.query_one(css(ids.DIR_TREE), FilteredDirectoryTree)
         except NoMatches:
@@ -246,21 +299,32 @@ class DirectoriesTab(Vertical):
         path = data.path if hasattr(data, "path") else data
         if not (isinstance(path, Path) and path.is_dir()):
             return
+        blocked = check_protected_bind_path(path.resolve())
+        if blocked:
+            self._show_error(blocked)
+            return
         if self._is_path_already_bound(path):
+            self._clear_error()
             self.post_message(EditorStatus(f"Already added: {path}"))
             return
         conflict = self._check_vfs_conflict(path)
         if conflict:
-            self.post_message(EditorStatus(conflict))
+            self._show_error(conflict)
             return
+        self._clear_error()
         bound_dir = BoundDirectory(path=path, readonly=True)
         self._config.bound_dirs.append(bound_dir)
         self._mount_bound_dir(bound_dir)
         self.post_message(ConfigChanged())
         self.post_message(EditorStatus(f"Added: {path}"))
 
+    @on(Input.Changed, css(ids.PATH_INPUT))
+    def _on_path_input_changed(self) -> None:
+        self._clear_error()
+
     @on(Button.Pressed, css(ids.PARENT_DIR_BTN))
     def _on_parent_dir(self) -> None:
+        self._clear_error()
         try:
             tree = self.query_one(css(ids.DIR_TREE), FilteredDirectoryTree)
             if tree.path.parent != tree.path:

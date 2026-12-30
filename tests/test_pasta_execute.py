@@ -895,3 +895,84 @@ class TestCheckIptables:
         from bui.core.net.iptables import check_iptables
 
         assert check_iptables() is False
+
+
+class TestPastaSecretsHandoffWiring320:
+    """#320: Detached pasta launch wires runtime-dir token file and cleanup paths."""
+
+    def test_pasta_detached_wires_token_file_and_handoff_cleanup_paths(self, tmp_path, monkeypatch):
+        from bui.core.net.pasta_exec import execute_with_pasta
+        from bui.core.runtime_bindings import RuntimeBindings
+
+        rt_dir = tmp_path / "rt"
+        rt_dir.mkdir(mode=0o700)
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(rt_dir))
+
+        cfg = SandboxConfig(command=["/bin/true"])
+        cfg.network.share_net = True
+        cfg.network.network_mode = "filter"
+        cfg.network.bind_resolv_conf = False
+        cfg.runtime_bindings = RuntimeBindings(secrets_payload="API_KEY='xyz'\n")
+
+        captured_wrapper_text: list[str] = []
+        captured_detach_kwargs: list[dict] = []
+
+        def _fake_run_detached(full_cmd, **kwargs):
+            wrapper_path = Path(full_cmd[-1])
+            captured_wrapper_text.append(wrapper_path.read_text(encoding="utf-8"))
+            captured_detach_kwargs.append(kwargs)
+            return 0
+
+        with (
+            patch("bui.core.net.pasta_exec.validate_filtering_requirements", return_value=("/sbin/iptables", "/sbin/ip6tables", False)),
+            patch("bui.core.net.pasta_exec.pasta_supports_scoped_auto", return_value=True),
+            patch("bui.core.net.pasta_exec._run_detached", side_effect=_fake_run_detached),
+            patch("bui.core.net.utils.discover_host_and_lan_cidrs_with_status", return_value=([], [])),
+        ):
+            rc = execute_with_pasta(
+                cfg,
+                None,
+                lambda _c, _f: [
+                    "bwrap",
+                    "--unshare-user",
+                    "--cap-drop",
+                    "ALL",
+                    "--ro-bind",
+                    "__BUI_SECRETS_MEMFD__",
+                    "/run/bui-secrets.env",
+                    "--",
+                    "/bin/true",
+                ],
+                detach=True,
+                quiet=True,
+            )
+
+        assert rc == 0
+        assert captured_wrapper_text and captured_detach_kwargs
+        script = captured_wrapper_text[0]
+        assert "--recv-exec" in script
+        assert "--token-file" in script
+        assert str(rt_dir / "bui") in script
+
+        cleanup_paths = captured_detach_kwargs[0].get("cleanup_paths", ())
+        sock_cleanups = [p for p in cleanup_paths if p.endswith(".sock")]
+        tok_cleanups = [p for p in cleanup_paths if p.endswith(".tok")]
+        assert len(sock_cleanups) == 1 and str(rt_dir / "bui") in sock_cleanups[0]
+        assert len(tok_cleanups) == 1 and str(rt_dir / "bui") in tok_cleanups[0]
+
+        # Terminate the spawned handoff server and clean up temp dir from mock run
+        import shutil
+        import signal
+
+        for target in captured_detach_kwargs[0].get("terminate_pids", ()):
+            pid = int(str(target).split(":", 1)[0])
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+        for p in cleanup_paths:
+            path = Path(p)
+            if path.is_dir():
+                shutil.rmtree(path, ignore_errors=True)
+            else:
+                path.unlink(missing_ok=True)

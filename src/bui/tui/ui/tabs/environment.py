@@ -83,8 +83,14 @@ class EnvironmentTab(Vertical):
         try:
             btn = self.query_one(css(ids.TOGGLE_CLEAR_BTN), Button)
             grid_scroll = self.query_one(css(ids.ENV_GRID_SCROLL))
+            has_explicit_custom = any(
+                k != "PATH" for k in self._config.environment.custom_env_vars
+            )
             if self._config.environment.clear_env:
-                grid_scroll.add_class("hidden")
+                if has_explicit_custom:
+                    grid_scroll.remove_class("hidden")
+                else:
+                    grid_scroll.add_class("hidden")
                 btn.label = "Restore System Env"
                 btn.variant = "primary"
             else:
@@ -119,11 +125,17 @@ class EnvironmentTab(Vertical):
         all_vars = self._model_env_entries()
         col_buckets = split_env_vars_into_columns(all_vars, num_columns=self._num_columns)
         keep_set = self._config.environment.keep_env_vars
+        custom_set = set(self._config.environment.custom_env_vars.keys())
 
         col_widgets = [
             Vertical(
                 *[
-                    EnvVarItem(name, value, self._toggle_env_var, keep=(name in keep_set))
+                    EnvVarItem(
+                        name,
+                        value,
+                        self._toggle_env_var,
+                        keep=(name in keep_set or name in custom_set),
+                    )
                     for name, value in bucket
                 ],
                 classes="env-column",

@@ -194,11 +194,15 @@ class NewCompartmentModal(BaseFormModal[dict[str, Any] | None]):
         mount_input = self.query_one("#new-comp-mount", Input)
         mount_input.value = item.display_path
         mount_input.cursor_position = len(item.display_path)
+        mount_input.remove_class("input-error")
+        self.clear_error(hide=True)
         self._path_suggester.request(item.display_path, immediate=True)
         mount_input.focus()
 
     @on(Input.Changed, "#new-comp-mount")
     def _on_mount_changed(self, event: Input.Changed) -> None:
+        event.input.remove_class("input-error")
+        self.clear_error(hide=True)
         self._path_suggester.request(event.value)
 
     @on(OptionList.OptionSelected, "#new-comp-mount-suggestions")
@@ -272,11 +276,19 @@ class NewCompartmentModal(BaseFormModal[dict[str, Any] | None]):
 
         bound_dirs: list[tuple[Path, bool]] = []
         if mount_str:
+            from bui.core.profiles import check_protected_bind_path
+
             if self._home_dir is not None and (mount_str == "~" or mount_str.startswith("~/")):
                 expanded_mount = self._home_dir if mount_str == "~" else (self._home_dir / mount_str[2:])
             else:
                 expanded_mount = Path(mount_str).expanduser()
-            bound_dirs.append((expanded_mount.resolve(), not mount_rw))
+            resolved_mount = expanded_mount.resolve()
+            blocked = check_protected_bind_path(resolved_mount)
+            if blocked:
+                self.show_error(blocked)
+                self.query_one("#new-comp-mount", Input).add_class("input-error")
+                return
+            bound_dirs.append((resolved_mount, not mount_rw))
 
         self.dismiss({
             "name": name,

@@ -771,3 +771,756 @@ class TestLiveNetworkUI:
             net_policy_unresolved=True,
         )
         assert row.net_partial_cut is True
+
+    @pytest.mark.asyncio
+    async def test_inspector_stale_poll_never_reverts_cut_or_restore_and_discards_on_switch_or_close(
+        self, tmp_path
+    ):
+        """Regression (#291): late pre-mutation polls cannot revert Cut/Restore, newer poll, switch, or close."""
+        import asyncio
+        from unittest.mock import patch
+
+        from bui.manager import inspector as insp_mod
+        from bui.manager.tabs import network_models
+
+        comp_root = tmp_path / "compartments"
+        proc_root = tmp_path / "proc"
+        rdir = tmp_path / "running"
+        rdir.mkdir(parents=True, exist_ok=True)
+        create_compartment("agents", policy="ai-cli", color="green", base_dir=comp_root)
+        create_compartment("other", policy="untrusted", color="blue", base_dir=comp_root)
+        _write_fake_proc(proc_root, pid=7301, name="pi")
+        cg_dir = _write_fake_cgroup(tmp_path, "agents", 7301)
+
+        register_running_instance(
+            RunningInstance(
+                instance_id="net-race",
+                compartment="agents",
+                command=["pi"],
+                root_pid=7301,
+                cgroup_path=str(cg_dir),
+                network_mode="filter",
+                net_control_socket=str(rdir / "fake.sock"),
+            ),
+            running_dir=rdir,
+        )
+
+        class _FakeController:
+            def __init__(self) -> None:
+                self.cut = False
+                self.cut_calls = 0
+                self.restore_calls = 0
+                self.timeout = 0.35
+
+            def status(self) -> dict:
+                return {
+                    "ok": True,
+                    "cut": self.cut,
+                    "firewall": {"ip_mode": "blacklist", "ip_cidrs": ["10.0.0.0/8"]},
+                    "dns": {"mode": "off", "hosts": [], "deny_hosts": []},
+                    "ports": {"static_expose_ports": []},
+                }
+
+            def status_with_log(self, limit: int = 80) -> tuple[dict, list[dict]]:
+                return self.status(), []
+
+            def dns_log(self, limit: int = 80) -> list[dict]:
+                return []
+
+            def cut_network(self) -> dict:
+                self.cut = True
+                self.cut_calls += 1
+                return self.status()
+
+            def restore_network(self) -> dict:
+                self.cut = False
+                self.restore_calls += 1
+                return self.status()
+
+        ctrl = _FakeController()
+        hold_gate: list[tuple[threading.Event, threading.Event] | None] = [None]
+        real_poll_net = insp_mod.poll_network_data
+
+        def _controlled_poll_net(*args, **kwargs):
+            data = real_poll_net(*args, **kwargs)
+            gate = hold_gate[0]
+            if gate is not None:
+                entered, release = gate
+                hold_gate[0] = None
+                entered.set()
+                release.wait(timeout=5.0)
+            return data
+
+        app = CompartmentManagerApp(
+            base_dir=comp_root,
+            running_dir=rdir,
+            proc_root=proc_root,
+            cgroup_root=tmp_path,
+            profiles_dir=tmp_path / "profiles",
+            refresh_interval=0,
+        )
+
+        with (
+            patch("bui.manager.tabs.network.connect_instance_net_control", return_value=ctrl),
+            patch.object(network_models, "connect_instance_net_control", return_value=ctrl),
+            patch("bui.manager.services.connect_instance_net_control", return_value=ctrl),
+            patch.object(insp_mod, "poll_network_data", side_effect=_controlled_poll_net),
+        ):
+            async with app.run_test(size=(130, 36)) as pilot:
+                await app.workers.wait_for_complete()
+                await pilot.pause()
+
+                screen = CompartmentInspectorScreen("agents", initial_tab="tab-network")
+                app.push_screen(screen)
+                await pilot.pause()
+
+                net_tab = screen.query_one("#network-tab-widget")
+                cut_btn = net_tab.query_one("#btn-net-toggle-cut", Button)
+                cut_btn.active_effect_duration = 0
+                assert str(cut_btn.label) == "Cut Network"
+                assert net_tab.net_cut is False
+
+                # --- 1. Cut Network while an uncut poll is held ---
+                entered1, release1 = threading.Event(), threading.Event()
+                hold_gate[0] = (entered1, release1)
+                screen._request_live_poll()
+                for _ in range(100):
+                    if entered1.is_set():
+                        break
+                    await asyncio.sleep(0.01)
+                assert entered1.is_set()
+
+                await pilot.click("#btn-net-toggle-cut")
+                await pilot.pause()
+                assert ctrl.cut is True
+                assert ctrl.cut_calls == 1
+                assert str(cut_btn.label) == "Restore Network"
+                assert net_tab.net_cut is True
+
+                # Release the stale uncut poll -> button MUST remain "Restore Network"
+                release1.set()
+                await app.workers.wait_for_complete()
+                await pilot.pause()
+                assert str(cut_btn.label) == "Restore Network"
+                assert net_tab.net_cut is True
+
+                # Next click restores exactly once (not repeating Cut)
+                await pilot.click("#btn-net-toggle-cut")
+                await pilot.pause()
+                assert ctrl.cut is False
+                assert ctrl.cut_calls == 1
+                assert ctrl.restore_calls == 1
+                assert str(cut_btn.label) == "Cut Network"
+
+                # --- 2. Reversed: Restore Network while a cut poll is held ---
+                await pilot.click("#btn-net-toggle-cut")
+                await pilot.pause()
+                assert ctrl.cut is True and ctrl.cut_calls == 2
+                assert str(cut_btn.label) == "Restore Network"
+
+                entered2, release2 = threading.Event(), threading.Event()
+                hold_gate[0] = (entered2, release2)
+                screen._request_live_poll()
+                for _ in range(100):
+                    if entered2.is_set():
+                        break
+                    await asyncio.sleep(0.01)
+                assert entered2.is_set()
+
+                await pilot.click("#btn-net-toggle-cut")
+                await pilot.pause()
+                assert ctrl.cut is False
+                assert ctrl.restore_calls == 2
+                assert str(cut_btn.label) == "Cut Network"
+                assert net_tab.net_cut is False
+
+                release2.set()
+                await app.workers.wait_for_complete()
+                await pilot.pause()
+                assert str(cut_btn.label) == "Cut Network"
+                assert net_tab.net_cut is False
+
+                # Next click cuts exactly once
+                await pilot.click("#btn-net-toggle-cut")
+                await pilot.pause()
+                assert ctrl.cut is True
+                assert ctrl.cut_calls == 3
+                assert ctrl.restore_calls == 2
+                assert str(cut_btn.label) == "Restore Network"
+
+                # --- 3. Discard late poll after starting a newer read ---
+                stale_gen = screen._poll_generation
+                stale_net_data = real_poll_net(
+                    screen._snapshots, proc_root=proc_root, running_dir=rdir
+                )
+                ctrl.cut = False
+                screen._poll_live_views()
+                await app.workers.wait_for_complete()
+                await pilot.pause()
+                assert str(cut_btn.label) == "Cut Network"
+                screen._apply_live_poll(
+                    screen._snapshots,
+                    stale_net_data,
+                    insp_mod.read_media_snapshot(),
+                    generation=stale_gen,
+                    compartment_name="agents",
+                )
+                assert str(cut_btn.label) == "Cut Network"
+
+                # --- 4. Discard late poll after switching compartments ---
+                gen_before_switch = screen._poll_generation
+                screen.compartment_name = "other"
+                assert screen._poll_generation > gen_before_switch
+                screen._apply_live_poll(
+                    screen._snapshots,
+                    stale_net_data,
+                    insp_mod.read_media_snapshot(),
+                    generation=screen._poll_generation,
+                    compartment_name="agents",
+                )
+                assert str(cut_btn.label) == "Cut Network"
+
+                # --- 5. Discard late poll after closing Inspector ---
+                screen.compartment_name = "agents"
+                entered3, release3 = threading.Event(), threading.Event()
+                hold_gate[0] = (entered3, release3)
+                screen._request_live_poll()
+                for _ in range(100):
+                    if entered3.is_set():
+                        break
+                    await asyncio.sleep(0.01)
+                assert entered3.is_set()
+                render_after_close: list[bool] = []
+                orig_render = net_tab.render_state
+                net_tab.render_state = lambda *a, **kw: (  # type: ignore[method-assign]
+                    render_after_close.append(True),
+                    orig_render(*a, **kw),
+                )[1]
+                screen.action_back()
+                await pilot.pause()
+                assert screen not in app.screen_stack
+                release3.set()
+                await app.workers.wait_for_complete()
+                await pilot.pause()
+                assert render_after_close == []
+
+    def test_inspector_unexpose_persists_only_selected_rule_and_reports_persist_failure(
+        self, tmp_path
+    ):
+        """Regression (#292): Inspector unexpose removes only the exact (bind_addr, host_port, sandbox_port) rule."""
+        from unittest.mock import patch
+
+        from bui.core.compartments import CompartmentError
+        from bui.core.compartments.storage import save_compartment
+        from bui.core.net.port_forward_client import PortForwardResult
+        from bui.core.net.utils import ExposePortSpec
+        from bui.core.runtime.inspector import InstanceSnapshot
+        from bui.manager.services import ManagerContext, unexpose_compartment_port
+        from bui.manager.tabs.network_models import PortRow
+
+        comp_root = tmp_path / "compartments"
+        comp = create_compartment("intro", policy="untrusted", color="blue", base_dir=comp_root)
+        comp.network.expose_ports = [
+            "18080:8080",
+            "8080:9000",
+            "127.0.0.2:18080:8080",
+        ]
+        save_compartment(comp, base_dir=comp_root)
+
+        inst = RunningInstance(
+            instance_id="i-intro",
+            compartment="intro",
+            command=["sh"],
+            root_pid=os.getpid(),
+            network_mode="filter",
+            net_control_socket=str(tmp_path / "net.sock"),
+        )
+        snap = InstanceSnapshot(
+            instance=inst,
+            status="running",
+            processes=[],
+            process_tree=[],
+            memory_bytes=0,
+        )
+        ctx = ManagerContext(
+            base_dir=comp_root,
+            running_dir=tmp_path / "running",
+            proc_root=tmp_path / "proc",
+            profiles_dir=tmp_path / "policies",
+        )
+
+        # 1. Live row unexpose preserves 8080:9000 and alternate bind address 127.0.0.2:18080:8080
+        live_row = PortRow(
+            proto="tcp",
+            sandbox_port=8080,
+            sandbox_display="127.0.0.1:8080",
+            dial_address="127.0.0.1",
+            process_label="app",
+            instance_id="i-intro",
+            network_mode="filter",
+            live_forward={"host_addr": "127.0.0.1", "host_port": 18080, "sandbox_port": 8080},
+        )
+        typed_res = PortForwardResult(
+            ok=True,
+            removed=({"host_addr": "127.0.0.1", "host_port": 18080, "sandbox_port": 8080},),
+        )
+        with patch("bui.manager.services.unexpose_instance_port_result", return_value=typed_res):
+            res = unexpose_compartment_port(
+                load_compartment("intro", base_dir=comp_root),
+                [snap],
+                row=live_row,
+                persist=True,
+                ctx=ctx,
+            )
+        assert res.ok is True
+        assert "removed from compartment" in res.status_message
+        assert load_compartment("intro", base_dir=comp_root).network.expose_ports == [
+            "8080:9000",
+            "127.0.0.2:18080:8080",
+        ]
+
+        # 2. Static-only row unpersist removes only that exact bind_addr/ports tuple
+        comp = load_compartment("intro", base_dir=comp_root)
+        comp.network.expose_ports = ["18080:8080", "8080:9000", "127.0.0.2:18080:8080"]
+        save_compartment(comp, base_dir=comp_root)
+        static_row = PortRow(
+            proto="tcp",
+            sandbox_port=8080,
+            sandbox_display="127.0.0.1:8080",
+            dial_address="127.0.0.1",
+            process_label="app",
+            instance_id="i-intro",
+            network_mode="filter",
+            static_spec=ExposePortSpec(sandbox_port=8080, host_port=18080, bind_addr="127.0.0.1"),
+        )
+        res_static = unexpose_compartment_port(
+            load_compartment("intro", base_dir=comp_root),
+            [snap],
+            row=static_row,
+            persist=True,
+            ctx=ctx,
+        )
+        assert res_static.ok is True
+        assert res_static.restart_required is True
+        assert load_compartment("intro", base_dir=comp_root).network.expose_ports == [
+            "8080:9000",
+            "127.0.0.2:18080:8080",
+        ]
+
+        # 3. Saved-only row removes only its exact spec
+        saved_row = PortRow(
+            proto="tcp",
+            sandbox_port=8080,
+            sandbox_display="sandbox:8080",
+            dial_address="auto",
+            process_label="-",
+            instance_id="-",
+            network_mode="filter",
+            persisted_spec=ExposePortSpec(sandbox_port=8080, host_port=18080, bind_addr="127.0.0.2"),
+        )
+        res_saved = unexpose_compartment_port(
+            load_compartment("intro", base_dir=comp_root),
+            [snap],
+            row=saved_row,
+            persist=True,
+            ctx=ctx,
+        )
+        assert res_saved.ok is True
+        assert load_compartment("intro", base_dir=comp_root).network.expose_ports == ["8080:9000"]
+
+        # 4. Live success + persistence failure reports both outcomes
+        with (
+            patch("bui.manager.services.unexpose_instance_port_result", return_value=typed_res),
+            patch(
+                "bui.core.net.port_selection.update_compartment",
+                side_effect=CompartmentError("permission denied"),
+            ),
+        ):
+            res_err = unexpose_compartment_port(
+                load_compartment("intro", base_dir=comp_root),
+                [snap],
+                row=live_row,
+                persist=True,
+                ctx=ctx,
+            )
+        assert res_err.ok is False
+        assert res_err.live_changed is True
+        assert res_err.persisted is False
+        assert "Stopped live forward" in res_err.status_message
+        assert "permission denied" in res_err.status_message
+
+    @pytest.mark.asyncio
+    async def test_delayed_controller_keeps_keyboard_responsive_and_snapshot_render_has_zero_io(
+        self, tmp_path
+    ):
+        """Regression (#301): delayed controller does not block tab navigation; render_state does zero I/O."""
+        import asyncio
+        from unittest.mock import patch
+
+        from bui.manager import inspector as insp_mod
+        from bui.manager.tabs import network as net_tab_mod
+        from bui.manager.tabs import network_models
+        from bui.manager.tabs.network_models import NetworkPollData
+
+        comp_root = tmp_path / "compartments"
+        proc_root = tmp_path / "proc"
+        rdir = tmp_path / "running"
+        rdir.mkdir(parents=True, exist_ok=True)
+        create_compartment("slowbox", policy="ai-cli", color="blue", base_dir=comp_root)
+        _write_fake_proc(proc_root, pid=7401, name="app")
+        cg_dir = _write_fake_cgroup(tmp_path, "slowbox", 7401)
+        register_running_instance(
+            RunningInstance(
+                instance_id="slow1",
+                compartment="slowbox",
+                command=["app"],
+                root_pid=7401,
+                cgroup_path=str(cg_dir),
+                network_mode="filter",
+                net_control_socket=str(rdir / "slow.sock"),
+            ),
+            running_dir=rdir,
+        )
+
+        entered = threading.Event()
+        release = threading.Event()
+
+        def _slow_poll(*_a, **_kw):
+            entered.set()
+            release.wait(timeout=5.0)
+            return NetworkPollData()
+
+        app = CompartmentManagerApp(
+            base_dir=comp_root,
+            running_dir=rdir,
+            proc_root=proc_root,
+            cgroup_root=tmp_path,
+            profiles_dir=tmp_path / "profiles",
+            refresh_interval=0,
+        )
+
+        try:
+            with patch.object(insp_mod, "poll_network_data", side_effect=_slow_poll):
+                async with app.run_test(size=(130, 36)) as pilot:
+                    await app.workers.wait_for_complete()
+                    await pilot.pause()
+
+                    screen = CompartmentInspectorScreen("slowbox", initial_tab="tab-processes")
+                    app.push_screen(screen)
+                    for _ in range(100):
+                        if entered.is_set():
+                            break
+                        await asyncio.sleep(0.01)
+                    assert entered.is_set(), "Background poll did not start on mount"
+
+                    # While controller poll is still blocked, keyboard navigation remains responsive
+                    assert screen.active_tab == "tab-processes"
+                    await pilot.press("right")
+                    await pilot.pause()
+                    assert screen.active_tab == "tab-network"
+                    await pilot.press("right")
+                    await pilot.pause()
+                    assert screen.active_tab == "tab-media"
+
+                    # Rendering a supplied snapshot performs zero controller or /proc I/O
+                    net_tab = screen.query_one("#network-tab-widget")
+                    prepared = NetworkPollData(
+                        net_statuses=[],
+                        dns_log_rows=[],
+                        listening_ports=[],
+                        live_forwards={},
+                    )
+                    with (
+                        patch.object(
+                            network_models,
+                            "poll_network_data",
+                            side_effect=AssertionError("must not poll inside render_state"),
+                        ),
+                        patch.object(
+                            net_tab_mod,
+                            "poll_network_data",
+                            side_effect=AssertionError("must not poll inside render_state"),
+                        ),
+                        patch.object(
+                            net_tab_mod,
+                            "connect_instance_net_control",
+                            side_effect=AssertionError("must not connect inside render_state"),
+                        ),
+                    ):
+                        net_tab.render_state(screen._compartment, screen._snapshots, prefetched=prepared)
+                        # Even without prefetched, render_state never initiates socket/process I/O
+                        net_tab.render_state(screen._compartment, screen._snapshots)
+
+                    release.set()
+                    await app.workers.wait_for_complete()
+                    await pilot.pause()
+        finally:
+            release.set()
+
+    @pytest.mark.asyncio
+    async def test_mutation_triggers_single_refresh_independent_of_status_wording(self, tmp_path):
+        """Regression (#301): live success + persistence failure triggers exactly one background refresh
+        regardless of English message text, while non-mutating results trigger zero refreshes."""
+        import asyncio
+        from unittest.mock import patch
+
+        from bui.core.compartments import CompartmentError
+        from bui.manager import inspector as insp_mod
+        from bui.manager.services import ServiceResult
+        from bui.manager.tabs.network_models import NetworkPollData, PortRow
+
+        comp_root = tmp_path / "compartments"
+        proc_root = tmp_path / "proc"
+        rdir = tmp_path / "running"
+        rdir.mkdir(parents=True, exist_ok=True)
+        create_compartment("wording", policy="ai-cli", color="green", base_dir=comp_root)
+        _write_fake_proc(proc_root, pid=7501, name="app")
+        cg_dir = _write_fake_cgroup(tmp_path, "wording", 7501)
+        register_running_instance(
+            RunningInstance(
+                instance_id="w1",
+                compartment="wording",
+                command=["app"],
+                root_pid=7501,
+                cgroup_path=str(cg_dir),
+                network_mode="filter",
+                net_control_socket=str(rdir / "w1.sock"),
+            ),
+            running_dir=rdir,
+        )
+
+        class _FakeCtrl:
+            def __init__(self) -> None:
+                self.timeout = 0.35
+
+            def status(self) -> dict:
+                return {
+                    "ok": True,
+                    "cut": False,
+                    "firewall": {"ip_mode": "off", "ip_cidrs": []},
+                    "dns": {"mode": "whitelist", "hosts": ["ok.example"], "deny_hosts": []},
+                    "ports": {"static_expose_ports": []},
+                }
+
+            def status_with_log(self, limit: int = 80) -> tuple[dict, list[dict]]:
+                return self.status(), []
+
+            def allow_host(self, _h: str) -> dict:
+                return self.status()
+
+        poll_calls = 0
+
+        def _counting_poll(*_a, **_kw):
+            nonlocal poll_calls
+            poll_calls += 1
+            return NetworkPollData()
+
+        app = CompartmentManagerApp(
+            base_dir=comp_root,
+            running_dir=rdir,
+            proc_root=proc_root,
+            cgroup_root=tmp_path,
+            profiles_dir=tmp_path / "profiles",
+            refresh_interval=0,
+        )
+
+        with patch.object(insp_mod, "poll_network_data", side_effect=_counting_poll):
+            async with app.run_test(size=(130, 36)) as pilot:
+                await app.workers.wait_for_complete()
+                await pilot.pause()
+
+                screen = CompartmentInspectorScreen("wording", initial_tab="tab-network")
+                app.push_screen(screen)
+                await app.workers.wait_for_complete()
+                await pilot.pause()
+
+                net_tab = screen.query_one("#network-tab-widget")
+                net_tab.query_one("#net-persist-checkbox", Checkbox).value = True
+                dns_panel = net_tab.query_one("#dns-log-panel")
+                dns_panel.selected_hostname = lambda: "ok.example"  # type: ignore[method-assign]
+
+                # 1. Real service: live DNS success + persistence failure sets live_changed=True, persisted=False
+                # and triggers exactly ONE refresh.
+                poll_calls = 0
+                with (
+                    patch("bui.manager.tabs.network.connect_instance_net_control", return_value=_FakeCtrl()),
+                    patch("bui.manager.services.persist_dns_state", side_effect=CompartmentError("disk full")),
+                ):
+                    net_tab.apply_dns_action("allow")
+                await app.workers.wait_for_complete()
+                await pilot.pause()
+                assert poll_calls == 1
+                assert "disk full" in str(screen.query_one("#inspector-status", Static).render())
+
+                # 2. Vary status_message to completely arbitrary wording (no English keywords at all):
+                # live_changed=True, persisted=False MUST still trigger exactly 1 refresh for DNS, expose, unexpose.
+                for idx, action_kind in enumerate(("dns", "expose", "unexpose")):
+                    poll_calls = 0
+                    opaque_res = ServiceResult(
+                        ok=False,
+                        status_message=f"opaque-outcome-{idx}",
+                        live_changed=True,
+                        persisted=False,
+                    )
+                    if action_kind == "dns":
+                        with patch("bui.manager.tabs.network.apply_dns_rule", return_value=opaque_res):
+                            net_tab.apply_dns_action("allow")
+                    elif action_kind == "expose":
+                        with patch("bui.manager.tabs.network.expose_compartment_port", return_value=opaque_res):
+                            net_tab._apply_expose_result(
+                                {"sandbox_port": 8080, "host_port": 18080, "host_addr": "127.0.0.1", "persist": True},
+                                None,
+                            )
+                    else:
+                        dummy_row = PortRow(
+                            proto="tcp",
+                            sandbox_port=8080,
+                            sandbox_display="127.0.0.1:8080",
+                            dial_address="127.0.0.1",
+                            process_label="app",
+                            instance_id="w1",
+                            network_mode="filter",
+                        )
+                        ports_panel = net_tab.query_one("#ports-panel")
+                        ports_panel.selected_row = lambda r=dummy_row: r  # type: ignore[method-assign]
+                        with patch("bui.manager.tabs.network.unexpose_compartment_port", return_value=opaque_res):
+                            net_tab.unexpose_selected_port()
+
+                    await app.workers.wait_for_complete()
+                    await pilot.pause()
+                    assert poll_calls == 1, f"{action_kind} should trigger exactly 1 refresh"
+
+                # 3. Converse: deceptive English message ("Live rule applied" / "Port exposed live" / "Error:")
+                # with live_changed=False, persisted=False MUST trigger ZERO refreshes!
+                poll_calls = 0
+                deceptive_dns = ServiceResult(
+                    ok=False,
+                    status_message="Live rule applied (fake prose)",
+                    live_changed=False,
+                    persisted=False,
+                )
+                with patch("bui.manager.tabs.network.apply_dns_rule", return_value=deceptive_dns):
+                    net_tab.apply_dns_action("allow")
+                deceptive_cut = ServiceResult(
+                    ok=False,
+                    status_message="Error: transient failure",
+                    live_changed=False,
+                )
+                with patch("bui.manager.tabs.network.toggle_network_cut", return_value=deceptive_cut):
+                    net_tab.toggle_cut()
+                await app.workers.wait_for_complete()
+                await pilot.pause()
+                assert poll_calls == 0
+
+    @pytest.mark.asyncio
+    async def test_periodic_timer_coalesces_slow_polls_so_cut_reaches_restore_and_restores_once(
+        self, tmp_path
+    ):
+        """Regression (#291): when periodic refresh ticks faster than slow network polls,
+        in-flight polls are coalesced so Cut reaches Restore and the next click restores exactly once."""
+        import asyncio
+        import time
+        from unittest.mock import patch
+
+        from bui.manager import inspector as insp_mod
+        from bui.manager.tabs.network_models import NetworkPollData
+
+        comp_root = tmp_path / "compartments"
+        proc_root = tmp_path / "proc"
+        rdir = tmp_path / "running"
+        rdir.mkdir(parents=True, exist_ok=True)
+        create_compartment("slowpoll", policy="ai-cli", color="red", base_dir=comp_root)
+        _write_fake_proc(proc_root, pid=7601, name="app")
+        cg_dir = _write_fake_cgroup(tmp_path, "slowpoll", 7601)
+        register_running_instance(
+            RunningInstance(
+                instance_id="sp1",
+                compartment="slowpoll",
+                command=["app"],
+                root_pid=7601,
+                cgroup_path=str(cg_dir),
+                network_mode="filter",
+                net_control_socket=str(rdir / "sp1.sock"),
+            ),
+            running_dir=rdir,
+        )
+
+        state = {"cut": False, "cut_calls": 0, "restore_calls": 0, "delay_polls": False}
+
+        class _FakeCtrl:
+            def __init__(self) -> None:
+                self.timeout = 1.0
+
+            def status(self) -> dict:
+                if state["delay_polls"]:
+                    # Slower than the 0.12s periodic refresh timer (ratio ~2.5x, mirroring 2.4s vs 2.0s / 750ms vs 400ms)
+                    time.sleep(0.30)
+                return {
+                    "ok": True,
+                    "cut": state["cut"],
+                    "firewall": {"ip_mode": "off", "ip_cidrs": []},
+                    "dns": {"mode": "whitelist", "hosts": [], "deny_hosts": []},
+                    "ports": {"static_expose_ports": []},
+                }
+
+            def status_with_log(self, limit: int = 80) -> tuple[dict, list[dict]]:
+                return self.status(), []
+
+            def cut_network(self) -> dict:
+                state["cut"] = True
+                state["cut_calls"] += 1
+                return {"ok": True, "cut": True}
+
+            def restore_network(self) -> dict:
+                state["cut"] = False
+                state["restore_calls"] += 1
+                return {"ok": True, "cut": False}
+
+        fake_ctrl = _FakeCtrl()
+        app = CompartmentManagerApp(
+            base_dir=comp_root,
+            running_dir=rdir,
+            proc_root=proc_root,
+            cgroup_root=tmp_path,
+            profiles_dir=tmp_path / "profiles",
+            refresh_interval=0.12,
+        )
+
+        with (
+            patch("bui.manager.tabs.network_models.connect_instance_net_control", return_value=fake_ctrl),
+            patch("bui.manager.services.connect_instance_net_control", return_value=fake_ctrl),
+            patch("bui.manager.tabs.network.connect_instance_net_control", return_value=fake_ctrl),
+        ):
+            async with app.run_test(size=(130, 36)) as pilot:
+                await pilot.pause(0.05)
+                screen = CompartmentInspectorScreen("slowpoll", initial_tab="tab-network")
+                app.push_screen(screen)
+                await asyncio.sleep(0.10)
+                await pilot.pause(0.05)
+
+                net_tab = screen.query_one("#network-tab-widget")
+                cut_btn = net_tab.query_one("#btn-net-toggle-cut", Button)
+                assert net_tab.net_cut is False
+                assert "Cut" in str(cut_btn.label)
+
+                # Enable slow polls (>2x timer interval) and click Cut
+                state["delay_polls"] = True
+                await pilot.click("#btn-net-toggle-cut")
+                # Wait past multiple timer intervals (> 3x 0.12s) so slow post-Cut poll finishes
+                await asyncio.sleep(0.55)
+                await pilot.pause(0.05)
+
+                assert state["cut_calls"] == 1
+                assert state["restore_calls"] == 0
+                assert net_tab.net_cut is True
+                assert "Restore" in str(cut_btn.label)
+
+                # Clicking the button again must call Restore exactly once (never Cut a second time)
+                await pilot.click("#btn-net-toggle-cut")
+                await asyncio.sleep(0.55)
+                await pilot.pause(0.05)
+
+                assert state["cut_calls"] == 1
+                assert state["restore_calls"] == 1
+                assert net_tab.net_cut is False
+                assert "Cut" in str(cut_btn.label)

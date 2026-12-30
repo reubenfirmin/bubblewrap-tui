@@ -754,6 +754,7 @@ def inspect_instance(
 def inspect_all_running(
     *,
     prune_stale: bool = True,
+    strict: bool = False,
     running_dir: Path | None = None,
     proc_root: Path = Path("/proc"),
     cgroup_root: Path = Path("/sys/fs/cgroup"),
@@ -761,6 +762,7 @@ def inspect_all_running(
     """Return snapshots for all live running sandbox instances."""
     instances = list_running_instances(
         prune_stale=prune_stale,
+        strict=strict,
         running_dir=running_dir,
         proc_root=proc_root,
         cgroup_root=cgroup_root,

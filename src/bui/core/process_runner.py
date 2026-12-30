@@ -564,7 +564,12 @@ def _cleanup_transient_launch_path(raw_path: str | Path) -> None:
             except OSError:
                 pass
         return
-    if name in _TRANSIENT_HELPER_FILENAMES or name.startswith("bui-seccomp-"):
+    is_secrets_handoff = (
+        name.startswith("s-")
+        and (name.endswith(".sock") or name.endswith(".tok"))
+        and len(name) <= 32
+    )
+    if name in _TRANSIENT_HELPER_FILENAMES or name.startswith("bui-seccomp-") or is_secrets_handoff:
         try:
             p.unlink(missing_ok=True)
         except OSError:

@@ -1342,8 +1342,12 @@ class TestPidReuseVerification:
 class TestDetachedAuditAndSecretsCleanup:
     """#232: Clean empty bui-audit-* pre-PCAP, terminate audit handoff, and cover pre-Popen setup errors."""
 
-    def test_detached_audit_pre_pcap_failure_removes_empty_dir_and_stops_handoff(self, tmp_path):
+    def test_detached_audit_pre_pcap_failure_removes_empty_dir_and_stops_handoff(self, tmp_path, monkeypatch):
         from bui.core.runtime_bindings import RuntimeBindings
+
+        rt_dir = tmp_path / "rt"
+        rt_dir.mkdir(mode=0o700)
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(rt_dir))
 
         created_dirs: list[Path] = []
         orig_mkdtemp = pasta_exec.tempfile.mkdtemp
@@ -1388,12 +1392,16 @@ class TestDetachedAuditAndSecretsCleanup:
                 quiet=True,
             )
         assert rc == 1
-        # No audit.pcap was created -> empty bui-audit-* dir & secrets.sock MUST be removed (#232)
+        # No audit.pcap was created -> empty bui-audit-* dir & runtime secrets handoff files MUST be removed (#232, #320)
         assert created_dirs and not created_dirs[0].exists()
         assert spawned_handoffs
         for hp in spawned_handoffs:
             hp.wait(timeout=3.0)
             assert hp.poll() is not None
+        bui_rt = rt_dir / "bui"
+        if bui_rt.exists():
+            assert list(bui_rt.glob("s-*.sock")) == []
+            assert list(bui_rt.glob("s-*.tok")) == []
 
     def test_run_detached_pre_popen_log_error_still_cleans_helpers(self, tmp_path):
         helper = tmp_path / "wrapper.sh"

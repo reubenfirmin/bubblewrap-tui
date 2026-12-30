@@ -887,9 +887,6 @@ def run_sandbox(
                 use_info_fd=not scope_unit,
                 on_info=None if scope_unit else on_bwrap_info,
             )
-    except RuntimeRegistrationError as e:
-        print(f"Error: {e}", file=sys.stderr)
-        exit_code = 1
     finally:
         _release_local_lock()
         if detach and not cleanup_handed_off:

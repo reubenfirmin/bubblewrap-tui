@@ -165,7 +165,7 @@ class TestLaunchersShimsAndDesktop:
         ok, _ = spawn_compartment_launcher("demo", ["true"], detach=True, bind_cwd=False)
         assert ok is True
         argv = run.call_args.args[0]
-        assert argv[1:4] == ["-I", "-m", "bui.core.launch"]
+        assert argv[1:4] == ["-I", "-m", "bui.cli.launch_cli"]
 
 
 class TestBoundedLogsLimitsAndAuditCleanup:

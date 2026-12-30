@@ -13,7 +13,7 @@ from bui.core.compartments.model import (
     CompartmentNotFoundError,
     CompartmentValidationError,
 )
-from bui.core.compartments.secrets.dbus_probe import _facade_attr, detect_keyring_status
+from bui.core.compartments.secrets.dbus_probe import detect_keyring_status
 from bui.core.compartments.secrets.keyring_backend import (
     _ensure_keyring_unlocked,
     _keyring_clear,
@@ -29,7 +29,11 @@ from bui.core.compartments.secrets.plaintext_backend import (
     get_secrets_path,
     validate_secret_key,
 )
-from bui.core.compartments.storage import compartment_lock_if_unheld, load_compartment
+from bui.core.compartments.storage import (
+    _load_compartment_unlocked,
+    compartment_lock_if_unheld,
+    load_compartment,
+)
 from bui.core.fileutils import atomic_write_json
 
 
@@ -91,9 +95,8 @@ def _check_expected_media_id(comp: Compartment, expected_media_id: str | None) -
 
 
 def _persist_compartment_meta(comp: Compartment, *, base_dir: Path | None = None) -> None:
-    write_json_fn = _facade_attr("atomic_write_json", atomic_write_json)
     try:
-        write_json_fn(comp.get_metadata_path(base_dir), comp.to_dict(), mode=0o600)
+        atomic_write_json(comp.get_metadata_path(base_dir), comp.to_dict(), mode=0o600)
     except OSError as e:
         raise CompartmentError(
             f"Cannot persist compartment metadata for '{comp.name}': {e}"
@@ -107,9 +110,8 @@ def _commit_compartment_meta(
     label: str = "compartment metadata",
 ) -> None:
     """Persist compartment metadata, normalizing OSError to CompartmentError (#264)."""
-    persist_fn = _facade_attr("_persist_compartment_meta", _persist_compartment_meta)
     try:
-        persist_fn(comp, base_dir=base_dir)
+        _persist_compartment_meta(comp, base_dir=base_dir)
     except OSError as e:
         raise CompartmentError(f"Cannot persist {label} for '{comp.name}': {e}") from e
 
@@ -143,9 +145,21 @@ def list_compartment_secret_keys(
     compartment_name: str,
     *,
     base_dir: Path | None = None,
+    read_only: bool = False,
 ) -> list[str]:
-    """Return sorted secret key names for ``compartment_name`` without unlocking keyring (#230)."""
+    """Return sorted secret key names for ``compartment_name`` without unlocking keyring (#230).
+
+    When ``read_only=True``, reads metadata without creating ``.locks/`` or
+    migrating legacy ``compartment.json`` files (used by tab completion, #261).
+    """
     try:
+        if read_only:
+            comp, _ = _load_compartment_unlocked(
+                compartment_name, base_dir=base_dir, migrate_media_id=False
+            )
+            if comp.secrets_backend == "keyring":
+                return sorted(set(comp.secret_keys))
+            return sorted(_load_plaintext_secrets(compartment_name, base_dir=base_dir))
         with compartment_lock_if_unheld(compartment_name, base_dir=base_dir, shared=True):
             comp = load_compartment(compartment_name, base_dir=base_dir)
             if comp.secrets_backend == "keyring":
@@ -180,11 +194,6 @@ def update_compartment_secrets(
     resolve_keys: Sequence[str] = (),
 ) -> dict[str, str]:
     """Atomically load, mutate, and commit secrets under the compartment lock (#230, #236)."""
-    store_fn = _facade_attr("_keyring_store", _keyring_store)
-    lookup_fn = _facade_attr("_keyring_lookup", _keyring_lookup)
-    clear_fn = _facade_attr("_keyring_clear", _keyring_clear)
-    persist_fn = _facade_attr("_persist_compartment_meta", _persist_compartment_meta)
-
     with compartment_lock_if_unheld(compartment_name, base_dir=base_dir):
         comp = load_compartment(compartment_name, base_dir=base_dir)
         _check_expected_media_id(comp, expected_media_id)
@@ -210,7 +219,7 @@ def update_compartment_secrets(
                 remaining_stale = list(prior_stale)
                 try:
                     for k in prior_stale:
-                        clear_fn(comp.media_id, k)
+                        _keyring_clear(comp.media_id, k)
                         remaining_stale.remove(k)
                 finally:
                     still_pending_pre = sorted(
@@ -220,7 +229,7 @@ def update_compartment_secrets(
                     recovery.pending_purge_keys = still_pending_pre
                     recovery.apply_to(comp)
                     try:
-                        persist_fn(comp, base_dir=base_dir)
+                        _persist_compartment_meta(comp, base_dir=base_dir)
                     except Exception:
                         pass
                 prior_pending = list(comp.pending_keyring_purge_keys)
@@ -255,8 +264,8 @@ def update_compartment_secrets(
                 for k in changed_keys:
                     v = secrets[k]
                     attempted_writes.append(k)
-                    store_fn(comp.media_id, comp.name, k, v)
-                    readback = lookup_fn(comp.media_id, k)
+                    _keyring_store(comp.media_id, comp.name, k, v)
+                    readback = _keyring_lookup(comp.media_id, k)
                     if readback != v:
                         raise CompartmentError(
                             f"Keyring readback mismatch while saving secret '{k}'."
@@ -282,8 +291,8 @@ def update_compartment_secrets(
                     if k in before:
                         restored = False
                         try:
-                            store_fn(comp.media_id, comp.name, k, before[k])
-                            if lookup_fn(comp.media_id, k) == before[k]:
+                            _keyring_store(comp.media_id, comp.name, k, before[k])
+                            if _keyring_lookup(comp.media_id, k) == before[k]:
                                 restored = True
                         except CompartmentError:
                             restored = False
@@ -293,7 +302,7 @@ def update_compartment_secrets(
                     else:
                         still_pending.add(k)
                         try:
-                            clear_fn(comp.media_id, k)
+                            _keyring_clear(comp.media_id, k)
                             still_pending.discard(k)
                         except CompartmentError:
                             pass
@@ -302,7 +311,7 @@ def update_compartment_secrets(
                 recovery.unresolved_keys = sorted(unresolved_after & set(before))
                 recovery.apply_to(comp)
                 try:
-                    persist_fn(comp, base_dir=base_dir)
+                    _persist_compartment_meta(comp, base_dir=base_dir)
                 except Exception:
                     pass
                 if unconfirmed_rotations and isinstance(exc, CompartmentError):
@@ -316,14 +325,14 @@ def update_compartment_secrets(
                 remaining_clear = list(post_commit_clear)
                 try:
                     for k in post_commit_clear:
-                        clear_fn(comp.media_id, k)
+                        _keyring_clear(comp.media_id, k)
                         remaining_clear.remove(k)
                 finally:
                     recovery.pending_purge = bool(remaining_clear)
                     recovery.pending_purge_keys = list(remaining_clear)
                     recovery.apply_to(comp)
                     try:
-                        persist_fn(comp, base_dir=base_dir)
+                        _persist_compartment_meta(comp, base_dir=base_dir)
                     except Exception:
                         pass
             return dict(secrets)
@@ -416,14 +425,6 @@ def migrate_compartment_secrets(
             f"Invalid target secrets backend {target_backend!r}: must be 'plaintext' or 'keyring'"
         )
 
-    detect_fn = _facade_attr("detect_keyring_status", detect_keyring_status)
-    purge_fn = _facade_attr("purge_compartment_keyring_secrets", purge_compartment_keyring_secrets)
-    store_fn = _facade_attr("_keyring_store", _keyring_store)
-    lookup_fn = _facade_attr("_keyring_lookup", _keyring_lookup)
-    clear_fn = _facade_attr("_keyring_clear", _keyring_clear)
-    persist_fn = _facade_attr("_persist_compartment_meta", _persist_compartment_meta)
-    write_plain_fn = _facade_attr("_write_secrets_atomic", _write_secrets_atomic)
-
     with compartment_lock_if_unheld(compartment_name, base_dir=base_dir):
         comp = load_compartment(compartment_name, base_dir=base_dir)
         _check_expected_media_id(comp, expected_media_id)
@@ -433,7 +434,7 @@ def migrate_compartment_secrets(
             if target_backend == "keyring":
                 plain_path = get_secrets_path(compartment_name, base_dir=base_dir)
                 if plain_path.exists():
-                    status = detect_fn()
+                    status = detect_keyring_status()
                     if not status.ready:
                         raise CompartmentError(
                             f"Cannot finish cleanup of leftover secrets.env: {status.reason}"
@@ -441,12 +442,12 @@ def migrate_compartment_secrets(
                     _load_keyring_secrets(comp)
                     plain_path.unlink(missing_ok=True)
             elif target_backend == "plaintext" and recovery.pending_purge:
-                status = detect_fn()
+                status = detect_keyring_status()
                 if not status.ready:
                     raise CompartmentError(
                         f"Cannot finish keyring purge for '{compartment_name}': {status.reason}"
                     )
-                purge_fn(comp.media_id, recovery.pending_purge_keys)
+                purge_compartment_keyring_secrets(comp.media_id, recovery.pending_purge_keys)
                 recovery.pending_purge = False
                 recovery.pending_purge_keys = []
                 recovery.apply_to(comp)
@@ -459,7 +460,7 @@ def migrate_compartment_secrets(
             secrets = _load_plaintext_secrets(compartment_name, base_dir=base_dir)
 
         if target_backend == "keyring":
-            status = detect_fn()
+            status = detect_keyring_status()
             if not status.ready:
                 raise CompartmentError(
                     f"Cannot migrate secrets to keyring: {status.reason}"
@@ -467,12 +468,12 @@ def migrate_compartment_secrets(
 
             stale_pending = recovery.stale_pending_keys(secrets)
             if recovery.pending_purge and not recovery.pending_purge_keys:
-                purge_fn(comp.media_id, ())
+                purge_compartment_keyring_secrets(comp.media_id, ())
             elif stale_pending:
                 remaining_stale = list(stale_pending)
                 for stale_key in stale_pending:
                     try:
-                        clear_fn(comp.media_id, stale_key)
+                        _keyring_clear(comp.media_id, stale_key)
                     except CompartmentError:
                         recovery.pending_purge = True
                         recovery.pending_purge_keys = sorted(
@@ -502,18 +503,18 @@ def migrate_compartment_secrets(
             try:
                 for k in sorted(secrets):
                     attempted_keys.append(k)
-                    store_fn(comp.media_id, comp.name, k, secrets[k])
-                    if lookup_fn(comp.media_id, k) != secrets[k]:
+                    _keyring_store(comp.media_id, comp.name, k, secrets[k])
+                    if _keyring_lookup(comp.media_id, k) != secrets[k]:
                         raise CompartmentError(
                             f"Keyring readback verification failed for secret '{k}'; migration aborted."
                         )
                 for k in sorted(secrets):
-                    if lookup_fn(comp.media_id, k) != secrets[k]:
+                    if _keyring_lookup(comp.media_id, k) != secrets[k]:
                         raise CompartmentError(
                             f"Final keyring verification failed for secret '{k}'; migration aborted."
                         )
                 for stale_key in stale_pending:
-                    if lookup_fn(comp.media_id, stale_key) is not None:
+                    if _keyring_lookup(comp.media_id, stale_key) is not None:
                         raise CompartmentError(
                             f"Stale keyring secret '{stale_key}' could not be verified removed; migration aborted."
                         )
@@ -530,8 +531,8 @@ def migrate_compartment_secrets(
                 still_in_keyring = set(pre_existing_pending) | set(attempted_keys)
                 for k in attempted_keys:
                     try:
-                        clear_fn(comp.media_id, k)
-                        if lookup_fn(comp.media_id, k) is None:
+                        _keyring_clear(comp.media_id, k)
+                        if _keyring_lookup(comp.media_id, k) is None:
                             still_in_keyring.discard(k)
                     except CompartmentError:
                         pass
@@ -539,7 +540,7 @@ def migrate_compartment_secrets(
                 recovery.pending_purge_keys = sorted(still_in_keyring)
                 recovery.apply_to(comp)
                 try:
-                    persist_fn(comp, base_dir=base_dir)
+                    _persist_compartment_meta(comp, base_dir=base_dir)
                 except Exception:
                     pass
                 raise
@@ -560,7 +561,7 @@ def migrate_compartment_secrets(
                 )
         except BaseException:
             if had_existing_plain and prev_plain is not None:
-                write_plain_fn(plain_path, prev_plain)
+                _write_secrets_atomic(plain_path, prev_plain)
             else:
                 plain_path.unlink(missing_ok=True)
             raise
@@ -573,7 +574,7 @@ def migrate_compartment_secrets(
         recovery.pending_purge_keys = list(old_keys)
         recovery.apply_to(comp)
         _commit_compartment_meta(comp, base_dir=base_dir)
-        purge_fn(old_media_id, old_keys)
+        purge_compartment_keyring_secrets(old_media_id, old_keys)
         recovery.pending_purge = False
         recovery.pending_purge_keys = []
         recovery.apply_to(comp)

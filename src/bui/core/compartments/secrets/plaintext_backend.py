@@ -9,7 +9,6 @@ import uuid
 from pathlib import Path
 
 from bui.core.compartments.model import CompartmentValidationError, get_compartment_dir
-from bui.core.compartments.secrets.dbus_probe import _facade_attr
 from bui.core.fileutils import write_file_atomic
 
 SECRETS_FILENAME = "secrets.env"
@@ -88,9 +87,8 @@ def _write_secrets_atomic(path: Path, content: str) -> None:
     """Atomically write ``secrets.env`` with mode ``0600`` (never truncates in place)."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.parent / f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
-    write_fn = _facade_attr("write_file_atomic", write_file_atomic)
     try:
-        write_fn(tmp_path, content, 0o600)
+        write_file_atomic(tmp_path, content, 0o600)
         os.replace(tmp_path, path)
     except Exception:
         tmp_path.unlink(missing_ok=True)
@@ -116,8 +114,6 @@ def _save_plaintext_secrets(
 ) -> None:
     path = get_secrets_path(compartment_name, base_dir=base_dir)
     if secrets:
-        _facade_attr("_write_secrets_atomic", _write_secrets_atomic)(
-            path, _serialize_secrets_env(secrets)
-        )
+        _write_secrets_atomic(path, _serialize_secrets_env(secrets))
     else:
         path.unlink(missing_ok=True)

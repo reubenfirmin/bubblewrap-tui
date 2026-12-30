@@ -862,3 +862,72 @@ class TestNarrowPickerRenderedScreen:
             return app.return_value
 
         assert asyncio.run(_run()) == c2.name
+
+
+class TestShellCwdModesAndValidation:
+    """Regressions (#293): `bui shell` automatic/--bind-cwd/--no-bind-cwd and pre-side-effect rejection."""
+
+    def test_bui_shell_cwd_modes_automatic_enabled_and_disabled(self, tmp_path, monkeypatch):
+        """bui shell honors automatic (default), --bind-cwd, and --no-bind-cwd end-to-end."""
+        profiles_dir = tmp_path / "profiles"
+        ensure_profiles_initialized(profiles_dir)
+        comp_root = tmp_path / "compartments"
+        create_compartment("coder", policy="ai-cli", base_dir=comp_root)
+        create_compartment("strict", policy="untrusted", base_dir=comp_root)
+
+        proj = tmp_path / "workspace"
+        proj.mkdir()
+        monkeypatch.chdir(proj)
+
+        def _fake_load_profile(name, cmd):
+            cfg, _ = Profile(profiles_dir / f"{name}.json").load(cmd)
+            return cfg
+
+        cases = [
+            (["coder"], True),  # automatic with ai-cli binds safe project CWD RW
+            (["coder", "--no-bind-cwd"], False),  # explicit disable suppresses auto-bind
+            (["strict"], False),  # automatic with untrusted keeps CWD unbound
+            (["strict", "--bind-cwd"], True),  # explicit enable binds CWD RW
+        ]
+        for shell_argv, expect_bound in cases:
+            captured = []
+            with (
+                patch("bui.core.launch.load_profile", side_effect=_fake_load_profile),
+                patch("bui.core.launch.validate_network_filter", return_value=True),
+                patch("bui.core.launch.execute_sandbox", side_effect=lambda *a, **kw: captured.append(a[0]) or 0),
+                pytest.raises(SystemExit) as exc,
+            ):
+                cli.handle_shell_command(shell_argv, ["/bin/true"], base_dir=comp_root)
+            assert exc.value.code == 0
+            has_proj_rw = any(
+                bd.path.resolve() == proj.resolve() and not bd.readonly for bd in captured[0].bound_dirs
+            )
+            assert has_proj_rw is expect_bound, f"Unexpected CWD state for bui shell {shell_argv}"
+
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["--no-secrets", "--secret", "API_KEY"],
+            ["coder", "--no-secrets", "--secret", "API_KEY"],
+            ["coder", "--bind-cwd", "--no-bind-cwd"],
+            ["coder", "--compact-header", "--verbose-header"],
+            ["coder", "--bind-env", "BAD_SPEC"],
+            ["coder", "--detach"],
+        ],
+    )
+    def test_bui_shell_rejects_unsupported_combinations_before_picker_or_launch(
+        self, tmp_path, capsys, argv
+    ):
+        """Regression (#293): invalid `bui shell` option combinations fail before opening picker or launching."""
+        comp_root = tmp_path / "compartments"
+        create_compartment("coder", policy="ai-cli", base_dir=comp_root)
+
+        with (
+            patch("bui.manager.picker.pick_compartment", side_effect=AssertionError("picker must not open")),
+            patch("bui.cli.run_compartment_command", side_effect=AssertionError("launcher must not run")),
+            pytest.raises(SystemExit) as exc,
+        ):
+            cli.handle_shell_command(argv, ["/bin/true"], base_dir=comp_root)
+
+        assert exc.value.code == 2
+        assert capsys.readouterr().err.strip()

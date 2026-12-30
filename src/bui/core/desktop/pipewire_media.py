@@ -1,27 +1,15 @@
-"""Mediated PipeWire-only media controls via SecurityContext + WirePlumber 0.5 (#209, #268).
+"""Mediated PipeWire-only media controls via SecurityContext + WirePlumber 0.5 (#209, #268, #304).
 
 Backwards-compatible public facade over:
-- ``bui.core.desktop.media_policy`` (policy asset rendering, detection, installer)
-- ``bui.core.desktop.media_metadata`` (live ``pw-metadata`` state store)
+- ``bui.core.desktop.media_discovery`` (read-only host probes, models, and live metadata reader)
+- ``bui.core.desktop.media_policy`` (policy asset rendering, evaluation, and installer)
+- ``bui.core.desktop.media_metadata`` (live ``pw-metadata`` permission writers)
 - ``bui.core.desktop.media_session`` (``PipeWireMediaSession`` / ``pw-container``)
 """
 
 from __future__ import annotations
 
-import shutil
-import subprocess
-
-from bui.core.desktop.media_metadata import (
-    clear_compartment_media_permissions,
-    parse_media_metadata_output,
-    read_media_state,
-    seed_compartment_media_defaults,
-    set_compartment_media_permission,
-    set_global_media_permission,
-    set_media_permission,
-    validate_media_state_for_status,
-)
-from bui.core.desktop.media_policy import (
+from bui.core.desktop.media_discovery import (
     BUI_MEDIA_METADATA_NAME,
     BUI_MEDIA_POLICY_VERSION,
     BUI_MEDIA_VERSION_KEY,
@@ -35,7 +23,6 @@ from bui.core.desktop.media_policy import (
     MediaState,
     PipeWireMediaError,
     _validate_media_class,
-    check_media_policy_status,
     check_wireplumber_access_scripts,
     detect_pipewire_socket,
     detect_wireplumber_version,
@@ -43,6 +30,19 @@ from bui.core.desktop.media_policy import (
     find_pw_container,
     find_pw_metadata,
     get_wireplumber_policy_paths,
+    parse_media_metadata_output,
+    read_media_state,
+    validate_media_state_for_status,
+)
+from bui.core.desktop.media_metadata import (
+    clear_compartment_media_permissions,
+    seed_compartment_media_defaults,
+    set_compartment_media_permission,
+    set_global_media_permission,
+    set_media_permission,
+)
+from bui.core.desktop.media_policy import (
+    check_media_policy_status,
     install_wireplumber_policy,
     render_wireplumber_conf,
     render_wireplumber_lua_script,
@@ -81,7 +81,5 @@ __all__ = [
     "set_compartment_media_permission",
     "set_global_media_permission",
     "set_media_permission",
-    "shutil",
-    "subprocess",
     "validate_media_state_for_status",
 ]

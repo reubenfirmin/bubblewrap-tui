@@ -227,6 +227,7 @@ ModalScreen {
 
 .modal-error {
     color: $error;
+    text-style: bold;
     height: auto;
     margin-top: 1;
 }
@@ -398,6 +399,12 @@ DnsLogPanel {
     max-height: 4;
     margin: 0 2 1 2;
     color: $accent;
+}
+
+#inspector-status.status-error,
+#policy-editor-status.status-error {
+    color: $error;
+    text-style: bold;
 }
 
 .picker-modal {

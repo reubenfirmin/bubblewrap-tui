@@ -238,7 +238,7 @@ def spawn_compartment_launcher(
     Returns ``(ok, status_message)``.
     """
     launcher = shutil.which("bui-launch")
-    base_cmd = [launcher] if launcher else [sys.executable, "-I", "-m", "bui.core.launch"]
+    base_cmd = [launcher] if launcher else [sys.executable, "-I", "-m", "bui.cli.launch_cli"]
     full_cmd = [*base_cmd, compartment]
     if detach:
         full_cmd.append("--detach")

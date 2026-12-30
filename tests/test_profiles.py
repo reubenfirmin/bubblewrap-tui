@@ -942,14 +942,13 @@ class TestLegacyProfileMigrationRegressions:
         monkeypatch.setattr(launch, "BUI_PROFILES_DIR", policies_dir)
         monkeypatch.setattr("bui.core.profiles.BUI_PROFILES_DIR", policies_dir)
 
-        # Simulated rename failure on first and second launch -> exits 1, NEVER seeds policies/
+        # Simulated rename failure on first and second launch -> raises LegacyPolicyMigrationError, NEVER seeds policies/
+        from bui.core.profiles import LegacyPolicyMigrationError
+
         with patch("bui.core.default_profiles.os.rename", side_effect=PermissionError("denied")):
             for _ in range(2):
-                with pytest.raises(SystemExit) as exc:
+                with pytest.raises(LegacyPolicyMigrationError):
                     launch.load_profile("ai-cli", ["/bin/true"])
-                assert exc.value.code == 1
-                err = capsys.readouterr().err
-                assert "Policy directory migration failed" in err
                 assert not policies_dir.exists()
 
         # Retry succeeds -> migrates atomically and preserves share_net=False & bind_cwd=False
@@ -971,10 +970,8 @@ class TestLegacyProfileMigrationRegressions:
         outside.mkdir()
         (cfg2 / "profiles").symlink_to(outside)
         monkeypatch.setattr(launch, "BUI_PROFILES_DIR", cfg2 / "policies")
-        with pytest.raises(SystemExit) as exc:
+        with pytest.raises(LegacyPolicyMigrationError):
             launch.load_profile("ai-cli", ["/bin/true"])
-        assert exc.value.code == 1
-        assert "Policy directory migration failed" in capsys.readouterr().err
         assert not (cfg2 / "policies").exists()
 
     def test_legacy_fallback_repairs_permissions_once_and_refuses_symlinks(
@@ -1017,3 +1014,239 @@ class TestLegacyProfileMigrationRegressions:
         cfg_builtin = launch.load_profile("ai-cli", ["/bin/true"])
         assert cfg_builtin is not None
         assert stat.S_IMODE(target.stat().st_mode) == 0o644
+
+
+class TestProtectedBindPaths321:
+    """#321: Unconditionally refuse host /tmp, /tmp/bui-*, /run, $XDG_RUNTIME_DIR, and bui state/config binds."""
+
+    @pytest.mark.parametrize("desktop_enabled", [False, True])
+    def test_refuses_all_protected_host_paths_for_cli_and_gui_configs(
+        self, tmp_path, monkeypatch, desktop_enabled
+    ):
+        from bui.core.profiles import check_protected_bind_path
+
+        fake_home = tmp_path / "home"
+        fake_home.mkdir()
+        rt_dir = tmp_path / "rt"
+        rt_dir.mkdir(mode=0o700)
+        state_home = fake_home / ".local" / "state"
+        cfg_home = fake_home / ".config"
+        custom_tmp = tmp_path / "custom-tmp"
+        custom_tmp.mkdir()
+
+        monkeypatch.setenv("HOME", str(fake_home))
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(rt_dir))
+        monkeypatch.setenv("XDG_STATE_HOME", str(state_home))
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(cfg_home))
+        monkeypatch.setenv("TMPDIR", str(custom_tmp))
+        monkeypatch.setattr("tempfile.tempdir", None)
+
+        symlink_to_tmp = tmp_path / "link-to-tmp"
+        symlink_to_tmp.symlink_to("/tmp")
+        symlink_to_state = tmp_path / "link-to-bui-state"
+        symlink_to_state.symlink_to(state_home / "bui")
+
+        forbidden_paths = [
+            Path("/"),
+            Path("/tmp"),
+            custom_tmp,
+            Path("/tmp/bui-net-abc123"),
+            Path("/tmp/bui-audit-xyz/wrapper.sh"),
+            custom_tmp / "bui-net-test",
+            Path("/run"),
+            Path("/var/run"),
+            Path("/run/user"),
+            Path(f"/run/user/{os.getuid()}"),
+            rt_dir,
+            rt_dir / "bui",
+            rt_dir / "bui" / "s-deadbeef.sock",
+            rt_dir / "bui" / "demo.net.sock",
+            state_home,
+            state_home / "bui",
+            state_home / "bui" / "compartments" / "other" / "secrets.env",
+            state_home / "bui" / "runtime",
+            state_home / "bui" / "runtime" / "s-1234.sock",
+            cfg_home / "bui",
+            cfg_home / "bui" / "policies",
+            symlink_to_tmp,
+            symlink_to_state,
+        ]
+
+        for bad in forbidden_paths:
+            reason = check_protected_bind_path(bad)
+            assert reason is not None and reason.startswith("Blocked:"), f"Expected block for {bad}"
+            cfg = SandboxConfig(
+                command=["/bin/true"],
+                bound_dirs=[BoundDirectory(path=bad, readonly=True)],
+            )
+            cfg.desktop.allow_dbus = desktop_enabled
+            cfg.desktop.allow_display = desktop_enabled
+            with pytest.raises(ProfileValidationError, match="Blocked:"):
+                validate_config(cfg)
+
+        # Remapped destination targeting /run or $XDG_RUNTIME_DIR/bui is also refused
+        safe_dir = tmp_path / "project"
+        safe_dir.mkdir()
+        for bad_dest in (Path("/"), Path("/run"), rt_dir, rt_dir / "bui"):
+            cfg_dest = SandboxConfig(
+                command=["/bin/true"],
+                bound_dirs=[BoundDirectory(path=safe_dir, dest=bad_dest, readonly=True)],
+            )
+            cfg_dest.desktop.allow_dbus = desktop_enabled
+            with pytest.raises(ProfileValidationError, match="Blocked:"):
+                validate_config(cfg_dest)
+
+    def test_allows_narrow_tmp_subdir_internal_binds_and_warns_on_home_and_xdg_config(
+        self, tmp_path, monkeypatch
+    ):
+        fake_home = tmp_path / "home"
+        fake_home.mkdir()
+        cfg_home = fake_home / ".config"
+        cfg_home.mkdir()
+        state_home = fake_home / ".local" / "state"
+        state_home.mkdir(parents=True)
+        rt_dir = tmp_path / "rt"
+        rt_dir.mkdir(mode=0o700)
+
+        monkeypatch.setenv("HOME", str(fake_home))
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(cfg_home))
+        monkeypatch.setenv("XDG_STATE_HOME", str(state_home))
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(rt_dir))
+
+        # Narrow non-bui subdirectory under /tmp is allowed
+        narrow_tmp = Path("/tmp/my-project")
+        cfg_ok = SandboxConfig(
+            command=["/bin/true"],
+            bound_dirs=[
+                BoundDirectory(path=narrow_tmp, readonly=True),
+                BoundDirectory(path=Path("/run"), readonly=True, internal_system=True),
+                BoundDirectory(path=Path("/tmp"), empty_tmpfs=True),
+            ],
+        )
+        validate_config(cfg_ok)
+
+        # Explicit $HOME bind is allowed with a clear warning (not refused)
+        cfg_home_bind = SandboxConfig(
+            command=["/bin/true"],
+            bound_dirs=[BoundDirectory(path=fake_home, readonly=True)],
+        )
+        home_warnings = validate_config(cfg_home_bind)
+        assert any("entire host home directory" in w for w in home_warnings)
+
+        # Explicit ~/.config bind is allowed with a clear warning (Quick Shortcut compatibility)
+        cfg_xdg_bind = SandboxConfig(
+            command=["/bin/true"],
+            bound_dirs=[BoundDirectory(path=cfg_home, readonly=True)],
+        )
+        xdg_warnings = validate_config(cfg_xdg_bind)
+        assert any("host config directory" in w for w in xdg_warnings)
+
+    @pytest.mark.parametrize("readonly", [True, False])
+    def test_refuses_enclosing_ancestors_for_default_and_custom_xdg_roots_in_saved_policies_and_cli(
+        self, tmp_path, monkeypatch, capsys, readonly
+    ):
+        """Regression (#321): enclosing ancestors such as ~/.local and custom XDG parent dirs are refused
+        across saved Profile.save()/load() and CLI compartment create, while narrow sibling projects remain allowed."""
+        from bui.cli.compartments import handle_compartment_command
+        from bui.core.default_profiles import ensure_profiles_initialized
+
+        # 1. Default XDG layout under temporary HOME: ~/.local encloses ~/.local/state/bui
+        fake_home = tmp_path / "default-home"
+        local_dir = fake_home / ".local"
+        local_dir.mkdir(parents=True)
+        sibling_proj = fake_home / "projects" / "app"
+        sibling_proj.mkdir(parents=True)
+        rt_dir = tmp_path / "rt-default"
+        rt_dir.mkdir(mode=0o700)
+        seeded_dir = tmp_path / "seeded-starters"
+        ensure_profiles_initialized(seeded_dir)
+
+        monkeypatch.setenv("HOME", str(fake_home))
+        monkeypatch.delenv("XDG_STATE_HOME", raising=False)
+        monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(rt_dir))
+
+        for starter_name in ("untrusted", "browser"):
+            starter, _ = Profile(seeded_dir / f"{starter_name}.json").load(["/bin/true"])
+            starter.bound_dirs.append(BoundDirectory(path=local_dir, readonly=readonly))
+            pol_path = tmp_path / f"{starter_name}-{readonly}.json"
+            Profile(pol_path).save(starter)
+            with pytest.raises(ProfileValidationError, match="Blocked:"):
+                Profile(pol_path).load(["/bin/true"])
+
+        # CLI compartment create also refuses ~/.local
+        flag = "--bind" if readonly else "--bind-rw"
+        with pytest.raises(SystemExit) as exc:
+            handle_compartment_command(
+                ["create", f"bad-local-{readonly}", flag, str(local_dir)],
+                base_dir=tmp_path / "comps-default",
+            )
+        assert exc.value.code == 1
+        assert "Blocked:" in capsys.readouterr().err
+
+        # Narrow sibling project under the same home remains allowed
+        ok_cfg = SandboxConfig(
+            command=["/bin/true"],
+            bound_dirs=[BoundDirectory(path=sibling_proj, readonly=readonly)],
+        )
+        ok_pol = tmp_path / f"ok-default-{readonly}.json"
+        Profile(ok_pol).save(ok_cfg)
+        Profile(ok_pol).load(["/bin/true"])
+
+        # 2. Custom multi-level XDG_STATE_HOME and XDG_CONFIG_HOME: every enclosing ancestor is refused
+        custom_root = tmp_path / "custom-env"
+        custom_state_parent = custom_root / "nested-state"
+        custom_cfg_parent = custom_root / "nested-cfg"
+        custom_state_home = custom_state_parent / "state"
+        custom_cfg_home = custom_cfg_parent / "config"
+        custom_sibling = custom_root / "safe-sibling-project"
+        for d in (custom_state_home, custom_cfg_home, custom_sibling):
+            d.mkdir(parents=True)
+
+        monkeypatch.setenv("XDG_STATE_HOME", str(custom_state_home))
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(custom_cfg_home))
+
+        for bad_ancestor in (
+            custom_root,
+            custom_state_parent,
+            custom_state_home,
+            custom_cfg_parent,
+        ):
+            cfg_bad = SandboxConfig(
+                command=["/bin/true"],
+                bound_dirs=[BoundDirectory(path=bad_ancestor, readonly=readonly)],
+            )
+            pol_bad = tmp_path / f"custom-bad-{bad_ancestor.name}-{readonly}.json"
+            Profile(pol_bad).save(cfg_bad)
+            with pytest.raises(ProfileValidationError, match="Blocked:"):
+                Profile(pol_bad).load(["/bin/true"])
+
+        # CLI refuses custom enclosing ancestor too
+        with pytest.raises(SystemExit) as exc2:
+            handle_compartment_command(
+                ["create", f"bad-custom-{readonly}", flag, str(custom_cfg_parent)],
+                base_dir=tmp_path / "comps-custom",
+            )
+        assert exc2.value.code == 1
+        assert "Blocked:" in capsys.readouterr().err
+
+        # Narrow sibling project next to custom XDG roots remains usable
+        cfg_sib = SandboxConfig(
+            command=["/bin/true"],
+            bound_dirs=[BoundDirectory(path=custom_sibling, readonly=readonly)],
+        )
+        pol_sib = tmp_path / f"custom-ok-sibling-{readonly}.json"
+        Profile(pol_sib).save(cfg_sib)
+        Profile(pol_sib).load(["/bin/true"])
+
+        # Explicit custom XDG_CONFIG_HOME remains warning-only when it does not enclose state/runtime
+        cfg_xdg_custom = SandboxConfig(
+            command=["/bin/true"],
+            bound_dirs=[BoundDirectory(path=custom_cfg_home, readonly=readonly)],
+        )
+        assert any("host config directory" in w for w in validate_config(cfg_xdg_custom))
+
+        # If XDG_STATE_HOME overlaps XDG_CONFIG_HOME, it MUST fail closed (state overrides config exception)
+        monkeypatch.setenv("XDG_STATE_HOME", str(custom_cfg_home))
+        with pytest.raises(ProfileValidationError, match="Blocked:"):
+            validate_config(cfg_xdg_custom)

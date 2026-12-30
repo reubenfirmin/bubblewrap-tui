@@ -120,6 +120,12 @@ class StorageTab(Vertical):
         def _on_result(bd: BoundDirectory | None) -> None:
             if bd is None or self._compartment is None:
                 return
+            from bui.core.profiles import check_protected_bind_path
+
+            blocked = check_protected_bind_path(bd.path, bd.dest)
+            if blocked:
+                self.post_message(InspectorStatus(blocked))
+                return
             expected_media_id = self._compartment.media_id
 
             def _add_mount(fresh: Compartment) -> None:

@@ -46,9 +46,10 @@ class TestKeyringOutageAndInterruptedMigration:
         outage_kr = KeyringStatus(available=False, locked=False, ready=False, tool_path="/usr/bin/secret-tool", reason="service unavailable")
 
         with (
-            patch("bui.core.compartments.secrets.detect_keyring_status", return_value=ready_kr),
-            patch("bui.core.compartments.secrets._keyring_store", side_effect=_fake_store),
-            patch("bui.core.compartments.secrets._keyring_lookup", side_effect=_fake_lookup),
+            patch("bui.core.compartments.secrets.journal.detect_keyring_status", return_value=ready_kr),
+            patch("bui.core.compartments.secrets.journal._keyring_store", side_effect=_fake_store),
+            patch("bui.core.compartments.secrets.journal._keyring_lookup", side_effect=_fake_lookup),
+            patch("bui.core.compartments.secrets.keyring_backend._keyring_lookup", side_effect=_fake_lookup),
         ):
             migrate_compartment_secrets("vault", "keyring", base_dir=base)
             set_compartment_secret("vault", "API_KEY", "secret-123", base_dir=base)
@@ -90,19 +91,21 @@ class TestKeyringOutageAndInterruptedMigration:
         outage_kr = KeyringStatus(available=False, locked=False, ready=False, tool_path="/usr/bin/secret-tool", reason="daemon down")
 
         with (
-            patch("bui.core.compartments.secrets.detect_keyring_status", return_value=ready_kr),
-            patch("bui.core.compartments.secrets._keyring_store", side_effect=_fake_store),
-            patch("bui.core.compartments.secrets._keyring_lookup", side_effect=_fake_lookup),
+            patch("bui.core.compartments.secrets.journal.detect_keyring_status", return_value=ready_kr),
+            patch("bui.core.compartments.secrets.journal._keyring_store", side_effect=_fake_store),
+            patch("bui.core.compartments.secrets.journal._keyring_lookup", side_effect=_fake_lookup),
+            patch("bui.core.compartments.secrets.keyring_backend._keyring_lookup", side_effect=_fake_lookup),
         ):
             migrate_compartment_secrets("rev", "keyring", base_dir=base)
             set_compartment_secret("rev", "TOKEN", "tok-999", base_dir=base)
 
         # Force purge failure after plaintext commit
         with (
-            patch("bui.core.compartments.secrets.detect_keyring_status", return_value=ready_kr),
-            patch("bui.core.compartments.secrets._keyring_lookup", side_effect=_fake_lookup),
+            patch("bui.core.compartments.secrets.journal.detect_keyring_status", return_value=ready_kr),
+            patch("bui.core.compartments.secrets.journal._keyring_lookup", side_effect=_fake_lookup),
+            patch("bui.core.compartments.secrets.keyring_backend._keyring_lookup", side_effect=_fake_lookup),
             patch(
-                "bui.core.compartments.secrets.purge_compartment_keyring_secrets",
+                "bui.core.compartments.secrets.journal.purge_compartment_keyring_secrets",
                 side_effect=CompartmentError("transient purge failure"),
             ),
         ):
@@ -122,8 +125,8 @@ class TestKeyringOutageAndInterruptedMigration:
 
         # Retrying migrate_compartment_secrets(..., "plaintext") completes the pending purge!
         with (
-            patch("bui.core.compartments.secrets.detect_keyring_status", return_value=ready_kr),
-            patch("bui.core.compartments.secrets.purge_compartment_keyring_secrets", side_effect=_fake_purge),
+            patch("bui.core.compartments.secrets.journal.detect_keyring_status", return_value=ready_kr),
+            patch("bui.core.compartments.secrets.journal.purge_compartment_keyring_secrets", side_effect=_fake_purge),
         ):
             migrate_compartment_secrets("rev", "plaintext", base_dir=base)
 
@@ -214,8 +217,8 @@ class TestInterruptedMigrationReversalPreservesRetainedKey:
         base = tmp_path / "comps"
         comp = create_compartment("reversal", policy="untrusted", base_dir=base)
         with (
-            patch("bui.core.compartments.secrets.shutil.which", side_effect=lambda b: f"/usr/bin/{b}" if b in ("secret-tool", "busctl") else None),
-            patch("bui.core.compartments.secrets.subprocess.run", side_effect=_fake_run),
+            patch("shutil.which", side_effect=lambda b: f"/usr/bin/{b}" if b in ("secret-tool", "busctl") else None),
+            patch("subprocess.run", side_effect=_fake_run),
         ):
             migrate_compartment_secrets("reversal", "keyring", base_dir=base)
             set_compartment_secret("reversal", "KEEP", "keep-val-123", base_dir=base)
@@ -351,10 +354,10 @@ class TestKeyringCommitFailureRecovery:
             return real_persist(c, base_dir=base_dir)
 
         with (
-            patch("bui.core.compartments.secrets.shutil.which", side_effect=lambda b: f"/usr/bin/{b}" if b in ("secret-tool", "busctl") else None),
-            patch("bui.core.compartments.secrets.subprocess.run", side_effect=_fake_run),
+            patch("shutil.which", side_effect=lambda b: f"/usr/bin/{b}" if b in ("secret-tool", "busctl") else None),
+            patch("subprocess.run", side_effect=_fake_run),
         ):
-            with patch("bui.core.compartments.secrets._persist_compartment_meta", side_effect=_fail_on_keyring_commit):
+            with patch("bui.core.compartments.secrets.journal._persist_compartment_meta", side_effect=_fail_on_keyring_commit):
                 with pytest.raises(CompartmentError, match="simulated metadata commit failure"):
                     migrate_compartment_secrets("commitfail", "keyring", base_dir=base)
 
@@ -472,8 +475,8 @@ class TestKeyringStoreTimeoutRollbackAndRecovery:
         set_compartment_secret("timeout236", "KEEP", "keep-val", base_dir=base)
 
         with (
-            patch("bui.core.compartments.secrets.shutil.which", side_effect=lambda b: f"/usr/bin/{b}" if b in ("secret-tool", "busctl") else None),
-            patch("bui.core.compartments.secrets.subprocess.run", side_effect=_fake_run),
+            patch("shutil.which", side_effect=lambda b: f"/usr/bin/{b}" if b in ("secret-tool", "busctl") else None),
+            patch("subprocess.run", side_effect=_fake_run),
         ):
             with pytest.raises(CompartmentError):
                 migrate_compartment_secrets("timeout236", "keyring", base_dir=base)
@@ -585,8 +588,8 @@ class TestKeyringClearNoMatchAndEmptyLifecycle:
 
         base = tmp_path / "comps"
         with (
-            patch("bui.core.compartments.secrets.shutil.which", side_effect=lambda b: f"/usr/bin/{b}" if b in ("secret-tool", "busctl") else None),
-            patch("bui.core.compartments.secrets.subprocess.run", side_effect=_libsecret_run),
+            patch("shutil.which", side_effect=lambda b: f"/usr/bin/{b}" if b in ("secret-tool", "busctl") else None),
+            patch("subprocess.run", side_effect=_libsecret_run),
         ):
             # 1. Create empty keyring compartment, clone it, destroy both
             create_compartment("empty-kr", policy="untrusted", secrets_backend="keyring", base_dir=base)
@@ -714,8 +717,8 @@ class TestKeyringOrdinaryEditFailureRecovery:
         base = tmp_path / "comps"
         comp = create_compartment("edit236", policy="untrusted", secrets_backend="keyring", base_dir=base)
         with (
-            patch("bui.core.compartments.secrets.shutil.which", side_effect=lambda b: f"/usr/bin/{b}" if b in ("secret-tool", "busctl") else None),
-            patch("bui.core.compartments.secrets.subprocess.run", side_effect=_fake_run),
+            patch("shutil.which", side_effect=lambda b: f"/usr/bin/{b}" if b in ("secret-tool", "busctl") else None),
+            patch("subprocess.run", side_effect=_fake_run),
         ):
             set_compartment_secret("edit236", "KEEP", "keep-v1", base_dir=base)
 
@@ -747,7 +750,7 @@ class TestKeyringOrdinaryEditFailureRecovery:
                     raise CompartmentError("simulated meta commit failure")
                 return real_persist(c, base_dir=base_dir)
 
-            with patch("bui.core.compartments.secrets._persist_compartment_meta", side_effect=_fail_commit_with_other):
+            with patch("bui.core.compartments.secrets.journal._persist_compartment_meta", side_effect=_fail_commit_with_other):
                 with pytest.raises(CompartmentError, match="simulated meta commit failure"):
                     set_compartment_secret("edit236", "OTHER", "other-v1", base_dir=base)
             assert list_compartment_secret_keys("edit236", base_dir=base) == ["KEEP"]
@@ -902,8 +905,8 @@ class TestDbusSearchItemsAndLockedCollectionPurge:
 
         base = tmp_path / "comps"
         with (
-            patch("bui.core.compartments.secrets.shutil.which", side_effect=lambda b: f"/usr/bin/{b}" if b in ("secret-tool", "busctl") else None),
-            patch("bui.core.compartments.secrets.subprocess.run", side_effect=_fake_dbus_and_secret_tool),
+            patch("shutil.which", side_effect=lambda b: f"/usr/bin/{b}" if b in ("secret-tool", "busctl") else None),
+            patch("subprocess.run", side_effect=_fake_dbus_and_secret_tool),
         ):
             comp = create_compartment("locked236", policy="untrusted", secrets_backend="keyring", base_dir=base)
             if scenario == "one_unlocked_one_locked":
@@ -965,9 +968,9 @@ class TestUnresolvedRotationAndPendingDropEditSafety:
 
         base = tmp_path / "comps"
         with (
-            patch("bui.core.compartments.secrets.shutil.which", side_effect=lambda b: f"/usr/bin/{b}" if b in ("secret-tool", "busctl") else None),
-            patch("bui.core.compartments.secrets._has_session_bus", return_value=True),
-            patch("bui.core.compartments.secrets.subprocess.run", side_effect=_wrapped_run),
+            patch("shutil.which", side_effect=lambda b: f"/usr/bin/{b}" if b in ("secret-tool", "busctl") else None),
+            patch("bui.core.compartments.secrets.dbus_probe._has_session_bus", return_value=True),
+            patch("subprocess.run", side_effect=_wrapped_run),
         ):
             create_compartment("rot236", policy="untrusted", secrets_backend="keyring", base_dir=base)
             set_compartment_secret("rot236", "KEEP", "old-val", base_dir=base)
@@ -1005,9 +1008,9 @@ class TestUnresolvedRotationAndPendingDropEditSafety:
         ft = _FakeSecretTool()
         base = tmp_path / "comps"
         with (
-            patch("bui.core.compartments.secrets.shutil.which", side_effect=lambda b: f"/usr/bin/{b}" if b in ("secret-tool", "busctl") else None),
-            patch("bui.core.compartments.secrets._has_session_bus", return_value=True),
-            patch("bui.core.compartments.secrets.subprocess.run", side_effect=ft.run),
+            patch("shutil.which", side_effect=lambda b: f"/usr/bin/{b}" if b in ("secret-tool", "busctl") else None),
+            patch("bui.core.compartments.secrets.dbus_probe._has_session_bus", return_value=True),
+            patch("subprocess.run", side_effect=ft.run),
         ):
             comp = create_compartment("rodir236", policy="untrusted", secrets_backend="keyring", base_dir=base)
             set_compartment_secret("rodir236", "KEEP", "old-val", base_dir=base)
@@ -1056,9 +1059,9 @@ class TestUnresolvedRotationAndPendingDropEditSafety:
 
         base = tmp_path / "comps"
         with (
-            patch("bui.core.compartments.secrets.shutil.which", side_effect=lambda b: f"/usr/bin/{b}" if b in ("secret-tool", "busctl") else None),
-            patch("bui.core.compartments.secrets._has_session_bus", return_value=True),
-            patch("bui.core.compartments.secrets.subprocess.run", side_effect=_wrapped_run),
+            patch("shutil.which", side_effect=lambda b: f"/usr/bin/{b}" if b in ("secret-tool", "busctl") else None),
+            patch("bui.core.compartments.secrets.dbus_probe._has_session_bus", return_value=True),
+            patch("subprocess.run", side_effect=_wrapped_run),
         ):
             comp = create_compartment("finalfail236", policy="untrusted", secrets_backend="keyring", base_dir=base)
             set_compartment_secret("finalfail236", "KEEP", "old-val", base_dir=base)
@@ -1075,7 +1078,7 @@ class TestUnresolvedRotationAndPendingDropEditSafety:
 
             arm_timeout_and_lock["active"] = True
             import io
-            with patch("bui.core.compartments.secrets._persist_compartment_meta", side_effect=_fail_after_prewrite):
+            with patch("bui.core.compartments.secrets.journal._persist_compartment_meta", side_effect=_fail_after_prewrite):
                 with patch("sys.stdin", io.StringIO("new-val\n")):
                     with pytest.raises(SystemExit) as exc_info:
                         handle_secret_command(["set", "finalfail236", "KEEP", "--stdin"], base_dir=base)
@@ -1121,9 +1124,9 @@ class TestUnresolvedRotationAndPendingDropEditSafety:
 
         base = tmp_path / "comps"
         with (
-            patch("bui.core.compartments.secrets.shutil.which", side_effect=lambda b: f"/usr/bin/{b}" if b in ("secret-tool", "busctl") else None),
-            patch("bui.core.compartments.secrets._has_session_bus", return_value=True),
-            patch("bui.core.compartments.secrets.subprocess.run", side_effect=_wrapped_run),
+            patch("shutil.which", side_effect=lambda b: f"/usr/bin/{b}" if b in ("secret-tool", "busctl") else None),
+            patch("bui.core.compartments.secrets.dbus_probe._has_session_bus", return_value=True),
+            patch("subprocess.run", side_effect=_wrapped_run),
         ):
             comp = create_compartment("pend236", policy="untrusted", secrets_backend="keyring", base_dir=base)
             set_compartment_secret("pend236", "KEEP", "v1", base_dir=base)
@@ -1157,3 +1160,51 @@ class TestUnresolvedRotationAndPendingDropEditSafety:
             payload_final, keys_final = prepare_launch_secrets_payload("pend236", base_dir=base)
             assert keys_final == ["KEEP"]
             assert payload_final is not None and "KEEP=v2" in payload_final
+
+
+class TestDirectSecretsCollaboratorsNoFacadeAttr:
+    """Regressions (#303): split secrets modules call direct collaborators with zero `_facade_attr` reverse lookups."""
+
+    def test_patching_journal_atomic_write_json_after_package_import_exercises_recovery(
+        self, tmp_path, fake_keyring
+    ):
+        """Replacing `journal.atomic_write_json` after importing `bui.core.compartments.secrets`
+        reliably triggers the write-failure and rollback/recovery path."""
+        import bui.core.compartments.secrets as secrets_pkg
+        from bui.core.compartments.secrets import journal
+
+        base = tmp_path / "comps"
+        comp = create_compartment("direct303", policy="untrusted", secrets_backend="keyring", base_dir=base)
+        set_compartment_secret("direct303", "EXISTING", "v1", base_dir=base)
+
+        orig_write_json = journal.atomic_write_json
+        calls = {"n": 0}
+
+        def _fail_on_commit(path, payload, *, mode=0o600):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise OSError("simulated metadata write failure on commit")
+            return orig_write_json(path, payload, mode=mode)
+
+        with (
+            patch.object(journal, "atomic_write_json", side_effect=_fail_on_commit),
+            pytest.raises(CompartmentError, match="simulated metadata write failure on commit"),
+        ):
+            set_compartment_secret("direct303", "NEW_KEY", "v2", base_dir=base)
+
+        # Call #1 wrote pre-write recovery metadata, call #2 failed final commit, rollback cleared NEW_KEY
+        assert calls["n"] >= 2
+        reloaded = load_compartment("direct303", base_dir=base)
+        assert reloaded.secret_keys == ["EXISTING"]
+        assert reloaded.pending_keyring_purge is False
+        assert (comp.media_id, "NEW_KEY") not in fake_keyring.store
+        assert (comp.media_id, "EXISTING") in fake_keyring.store
+
+        # Public re-exports remain intact and zero `_facade_attr` lookups remain in secrets package
+        for name in secrets_pkg.__all__:
+            assert hasattr(secrets_pkg, name), f"Missing public export: {name}"
+        secrets_dir = Path(secrets_pkg.__file__).parent
+        for py_file in sorted(secrets_dir.glob("*.py")):
+            assert "_facade_attr" not in py_file.read_text(encoding="utf-8"), (
+                f"Reverse facade lookup still present in {py_file.name}"
+            )

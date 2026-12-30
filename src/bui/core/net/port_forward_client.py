@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 
 from bui.core.net import port_forwarder
 from bui.core.net.port_forwarder import (
+    AmbiguousPortSelectionError,
     PortForwardError,
     PortForwardNotFoundError,
 )
@@ -25,6 +26,7 @@ if TYPE_CHECKING:
     from bui.core.runtime.registry import RunningInstance
 
 __all__ = [
+    "AmbiguousPortSelectionError",
     "PortForwardClient",
     "PortForwardError",
     "PortForwardNotFoundError",
@@ -150,6 +152,10 @@ class PortForwardClient:
             raise PortForwardError(f"Invalid JSON response: {e}") from e
 
         if not resp.get("ok"):
+            if resp.get("ambiguous"):
+                raise AmbiguousPortSelectionError(
+                    resp.get("error") or "Multiple active port forwards match"
+                )
             raise PortForwardError(resp.get("error") or "Port forward command failed")
         return resp
 

@@ -40,6 +40,10 @@ class PortForwardNotFoundError(PortForwardError):
     """Raised when no matching active live port forward exists on an instance (#225)."""
 
 
+class AmbiguousPortSelectionError(PortForwardError):
+    """Raised when a bare port number matches multiple distinct port forwards (#292)."""
+
+
 def _read_pid_starttime(pid: int) -> int | None:
     """Read Linux ``/proc/<pid>/stat`` field 22 (``starttime`` in clock ticks)."""
     if pid <= 0:
@@ -670,21 +674,44 @@ class HostPortForwarderServer:
         host_port = req.get("host_port")
         host_addr = req.get("host_addr")
         sandbox_port = req.get("sandbox_port")
+        allow_multiple = bool(req.get("allow_multiple", False))
+
+        norm_host_addr: str | None = None
+        if host_addr is not None:
+            try:
+                norm_host_addr = str(ipaddress.ip_address(str(host_addr)))
+            except ValueError:
+                return {"ok": False, "error": f"Invalid bind address: {host_addr!r}"}
 
         to_remove: list[tuple[str, int]] = []
         for key, entry in self._forwards.items():
-            if host_port is not None:
-                if entry.host_port != int(host_port):
-                    continue
-                if host_addr is not None and entry.host_addr != str(ipaddress.ip_address(str(host_addr))):
-                    continue
-                to_remove.append(key)
-            elif sandbox_port is not None:
-                if entry.sandbox_port == int(sandbox_port):
-                    to_remove.append(key)
+            if host_port is None and sandbox_port is None:
+                continue
+            if host_port is not None and entry.host_port != int(host_port):
+                continue
+            if sandbox_port is not None and entry.sandbox_port != int(sandbox_port):
+                continue
+            if norm_host_addr is not None and entry.host_addr != norm_host_addr:
+                continue
+            to_remove.append(key)
 
         if not to_remove:
             return {"ok": False, "error": "No matching active port forward found"}
+
+        if len(to_remove) > 1 and not allow_multiple:
+            matches = [self._forwards[k].to_dict() for k in sorted(to_remove)]
+            labels = ", ".join(
+                f"{m['host_label']} -> sandbox:{m['sandbox_port']}" for m in matches
+            )
+            return {
+                "ok": False,
+                "ambiguous": True,
+                "matches": matches,
+                "error": (
+                    f"Multiple active port forwards match ({labels}); specify --bind <addr> "
+                    "or remove individually in the Inspector."
+                ),
+            }
 
         # Track removal and pop entries atomically under _snapshot_lock BEFORE awaiting
         # relay drains so concurrent status/list queries stay responsive and always see

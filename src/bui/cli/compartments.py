@@ -79,6 +79,8 @@ def _create_compartment_parser() -> argparse.ArgumentParser:
 
 
 def _cmd_create(args: argparse.Namespace, base_dir: Path | None) -> None:
+    from bui.core.profiles import check_protected_bind_path
+
     bound_dirs = [
         BoundDirectory(path=Path(p).expanduser().resolve(), readonly=True)
         for p in args.bind
@@ -86,6 +88,11 @@ def _cmd_create(args: argparse.Namespace, base_dir: Path | None) -> None:
         BoundDirectory(path=Path(p).expanduser().resolve(), readonly=False)
         for p in args.bind_rw
     ]
+    for bd in bound_dirs:
+        blocked = check_protected_bind_path(bd.path, bd.dest)
+        if blocked:
+            print(f"Error: {blocked}", file=sys.stderr)
+            sys.exit(1)
     env_vars: dict[str, str] = {}
     for spec in args.bind_env:
         if "=" not in spec:

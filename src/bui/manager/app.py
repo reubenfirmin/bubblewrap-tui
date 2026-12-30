@@ -241,6 +241,7 @@ class CompartmentManagerApp(CompactScreenMixin, App):
         self._poll_coalesced_disk: bool = False
         self._has_confirmed_sample: bool = False
         self._poll_error: str | None = None
+        self._poll_error_status_active: bool = False
 
     @property
     def _cpu_tracker(self):
@@ -384,6 +385,7 @@ class CompartmentManagerApp(CompactScreenMixin, App):
         self._apply_responsive_layout(event.size.width)
 
     def _set_status(self, message: str) -> None:
+        self._poll_error_status_active = False
         bar = self.query_one("#status-bar", Static)
         if not message.strip():
             bar.update("")
@@ -456,6 +458,12 @@ class CompartmentManagerApp(CompactScreenMixin, App):
         if confirmed:
             self._has_confirmed_sample = True
             self._poll_error = None
+            if self._poll_error_status_active:
+                self._set_status(
+                    format_update_status_line(BUI_VERSION, self._update_available)
+                    if self._update_available
+                    else ""
+                )
         prev_selected = self._get_selected_name()
         self._rows = rows
         self._row_order = row_order
@@ -657,9 +665,11 @@ class CompartmentManagerApp(CompactScreenMixin, App):
                 self._update_summary_bar()
                 self._update_action_bar()
                 self._set_status(f"Live status unavailable: {error}")
+                self._poll_error_status_active = True
             else:
                 # Preserve last confirmed state across failed subsequent refreshes (#288).
                 self._set_status(f"Refresh failed (showing last known state): {error}")
+                self._poll_error_status_active = True
         elif result is not None:
             rows, order = result
             self._apply_rows_data(rows, order, generation=generation, confirmed=True)

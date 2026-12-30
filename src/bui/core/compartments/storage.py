@@ -68,12 +68,45 @@ def compartments_inventory_lock(
 
     Always acquire before any per-compartment ``compartment_lock`` to maintain a
     strict lock ordering (inventory -> per-compartment) with zero deadlock risk.
+    Re-verifies inode identity after ``flock`` so waiters retry cleanly if a
+    concurrent uninstall unlinked the previous lock file before releasing it.
     """
-    fd, lock_path = _open_inventory_lock_fd(base_dir=base_dir)
+    root = resolve_base_dir(base_dir)
+    expected_lock_path = (root / ".locks" / ".inventory.lock").resolve(strict=False)
     held = _thread_held_locks()
-    prev = held.get(lock_path)
+    prev = held.get(expected_lock_path)
+    if prev is True or (shared and prev is False):
+        yield
+        return
+
+    while True:
+        fd, lock_path = _open_inventory_lock_fd(base_dir=base_dir)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
+            fd_st = os.fstat(fd)
+            try:
+                path_st = os.lstat(lock_path)
+            except FileNotFoundError:
+                path_st = None
+            if (
+                path_st is not None
+                and stat.S_ISREG(path_st.st_mode)
+                and (fd_st.st_dev, fd_st.st_ino) == (path_st.st_dev, path_st.st_ino)
+            ):
+                break
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(fd)
+
     try:
-        fcntl.flock(fd, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
         held[lock_path] = not shared
         try:
             yield
@@ -529,8 +562,13 @@ def save_compartment(compartment: Compartment, base_dir: Path | None = None) -> 
     atomic_write_json(meta_path, compartment.to_dict())
 
 
-def list_compartments(base_dir: Path | None = None) -> list[Compartment]:
-    """Return all valid compartments sorted by name."""
+def list_compartments(base_dir: Path | None = None, *, migrate: bool = True) -> list[Compartment]:
+    """Return all valid compartments sorted by name.
+
+    When ``migrate=False``, discovers compartments strictly read-only without
+    creating ``.locks/`` or rewriting legacy ``compartment.json`` files lacking
+    ``media_id`` (#261).
+    """
     root = resolve_base_dir(base_dir)
     if not root.exists():
         return []
@@ -543,7 +581,13 @@ def list_compartments(base_dir: Path | None = None) -> list[Compartment]:
         if not meta_path.exists():
             continue
         try:
-            compartments.append(load_compartment(entry.name, base_dir=base_dir))
+            if migrate:
+                compartments.append(load_compartment(entry.name, base_dir=base_dir))
+            else:
+                comp, _ = _load_compartment_unlocked(
+                    entry.name, base_dir=base_dir, migrate_media_id=False
+                )
+                compartments.append(comp)
         except CompartmentError:
             continue
     return compartments

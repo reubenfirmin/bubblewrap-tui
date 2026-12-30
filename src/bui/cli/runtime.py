@@ -196,20 +196,9 @@ def handle_lifecycle_command(
 
 def _create_shell_parser() -> argparse.ArgumentParser:
     """Build the argument parser for ``bui shell`` derived from the shared flag registry (#270)."""
-    from bui.cli.registry import add_common_launch_args
+    from bui.cli.registry import create_shell_parser
 
-    parser = argparse.ArgumentParser(
-        prog="bui shell",
-        description="Open an interactive shell inside a compartment (opens picker if none given).",
-    )
-    parser.add_argument(
-        "compartment",
-        nargs="?",
-        default=None,
-        help="Compartment name (omit for interactive picker)",
-    )
-    add_common_launch_args(parser, shell_only=True)
-    return parser
+    return create_shell_parser()
 
 
 def _resolve_shell_compartment(
@@ -288,7 +277,11 @@ def handle_shell_command(
     searchable compartment picker menu with fuzzy autosuggest and overflow
     scrolling.
     """
-    args = _create_shell_parser().parse_args(argv)
+    from bui.cli.registry import build_launch_request, validate_launch_options
+
+    parser = _create_shell_parser()
+    args = parser.parse_args(argv)
+    validate_launch_options(parser, args, has_compartment=True)
     compartment = _resolve_shell_compartment(
         args.compartment,
         base_dir=base_dir,
@@ -301,30 +294,23 @@ def handle_shell_command(
         base_dir=base_dir,
     )
 
-    bind_paths = [Path(p).expanduser().resolve() for p in args.bind]
-    bind_rw_paths = [Path(p).expanduser().resolve() for p in args.bind_rw]
-
+    from bui.cli.launch_cli import invoke_launch_and_exit
     from bui.core.launch import run_compartment_command as _default_run_compartment
 
     cli_mod = sys.modules.get("bui.cli")
     run_fn = getattr(cli_mod, "run_compartment_command", _default_run_compartment) if cli_mod is not None else _default_run_compartment
 
-    shell_kwargs: dict[str, Any] = {
-        "compartment_name": compartment,
-        "command": shell_cmd,
-        "profile_override": args.profile,
-        "bind_cwd": args.bind_cwd,
-        "bind_paths": bind_paths,
-        "bind_rw_paths": bind_rw_paths,
-        "bind_env": [*shell_env_specs, *args.bind_env],
-        "base_dir": base_dir,
-        "use_pty": not args.no_pty,
-        "no_secrets": args.no_secrets,
-        "secret_names": args.secret,
-    }
-    if args.compact_header is not None:
-        shell_kwargs["compact_header"] = args.compact_header
-    run_fn(**shell_kwargs)
+    request = build_launch_request(
+        args,
+        shell_cmd,
+        compartment_name=compartment,
+        extra_bind_env=shell_env_specs,
+    )
+    shell_kwargs = request.compartment_kwargs()
+    shell_kwargs.pop("detach", None)
+    shell_kwargs.pop("quiet", None)
+    shell_kwargs["base_dir"] = base_dir
+    invoke_launch_and_exit(run_fn, **shell_kwargs)
 
 
 def handle_logs_command(

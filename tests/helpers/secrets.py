@@ -117,7 +117,7 @@ def install_fake_keyring(monkeypatch) -> FakeSecretTool:
             return "/usr/bin/busctl"
         return None
 
-    monkeypatch.setattr("bui.core.compartments.secrets.shutil.which", _which)
-    monkeypatch.setattr("bui.core.compartments.secrets._has_session_bus", lambda: True)
-    monkeypatch.setattr("bui.core.compartments.secrets.subprocess.run", ft.run)
+    monkeypatch.setattr("shutil.which", _which)
+    monkeypatch.setattr("bui.core.compartments.secrets.dbus_probe._has_session_bus", lambda: True)
+    monkeypatch.setattr("subprocess.run", ft.run)
     return ft

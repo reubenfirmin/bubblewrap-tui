@@ -10,9 +10,6 @@ Decomposed into focused submodules behind this backwards-compatible facade:
 
 from __future__ import annotations
 
-import shutil  # noqa: F401 — preserved for facade monkeypatching
-import subprocess  # noqa: F401 — preserved for facade monkeypatching
-
 from bui.core.compartments.secrets.dbus_probe import (
     KEYRING_SERVICE_ATTR,
     KeyringStatus,
@@ -66,10 +63,6 @@ from bui.core.compartments.secrets.plaintext_backend import (
     _write_secrets_atomic,
     get_secrets_path,
     validate_secret_key,
-)
-from bui.core.fileutils import (  # noqa: F401 — preserved for facade monkeypatching
-    atomic_write_json,
-    write_file_atomic,
 )
 
 __all__ = [

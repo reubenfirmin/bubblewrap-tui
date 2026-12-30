@@ -12,11 +12,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from bui.core.desktop.media_policy import (
-    PipeWireMediaError,
-    _facade_attr,
-    find_pw_container,
-)
+from bui.core.desktop import media_discovery
+from bui.core.desktop.media_discovery import PipeWireMediaError
 from bui.core.detection import RuntimeDirError, format_package_install_hint, get_runtime_dir
 
 
@@ -71,7 +68,7 @@ class PipeWireMediaSession:
         startup_timeout: float = 3.0,
     ) -> PipeWireMediaSession:
         """Spawn ``pw-container`` to create an isolated PipeWire SecurityContext socket."""
-        binary = pw_container_bin or _facade_attr("find_pw_container", find_pw_container)()
+        binary = pw_container_bin or media_discovery.find_pw_container()
         if not binary:
             hint = format_package_install_hint("pipewire-utils")
             raise PipeWireMediaError(f"pw-container not found ({hint})")

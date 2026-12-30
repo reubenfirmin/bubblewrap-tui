@@ -1207,17 +1207,16 @@ class TestAuditHardening:
             "    except OSError: pass\n"
             "    time.sleep(0.01)\n",
         ]
-        with pytest.raises(SystemExit) as exc:
-            launch.run_compartment_command(
-                "audit-e2e",
-                py_cmd,
-                bind_cwd=False,
-                use_pty=False,
-                quiet=False,
-                no_secrets=True,
-                base_dir=comp_root,
-            )
-        assert exc.value.code == 0
+        rc = launch.run_compartment_command(
+            "audit-e2e",
+            py_cmd,
+            bind_cwd=False,
+            use_pty=False,
+            quiet=False,
+            no_secrets=True,
+            base_dir=comp_root,
+        )
+        assert rc == 0
         out = capsys.readouterr().out
         assert "256 B" in out
         assert "100.0 MB" not in out
@@ -1308,17 +1307,16 @@ class TestAuditLoopbackRegressions:
 
         monkeypatch.setattr("bui.core.net.pasta_exec.tempfile.mkdtemp", _tracked_mkdtemp)
 
-        with pytest.raises(SystemExit) as exc:
-            launch.run_compartment_command(
-                "audit-nolo-live",
-                ["/usr/bin/true"],
-                bind_cwd=False,
-                use_pty=False,
-                quiet=False,
-                no_secrets=True,
-                base_dir=comp_root,
-            )
-        assert exc.value.code == 0
+        rc = launch.run_compartment_command(
+            "audit-nolo-live",
+            ["/usr/bin/true"],
+            bind_cwd=False,
+            use_pty=False,
+            quiet=False,
+            no_secrets=True,
+            base_dir=comp_root,
+        )
+        assert rc == 0
         out = capsys.readouterr().out
         assert "Network auditing enabled" in out
         assert "NETWORK AUDIT RESULTS" in out

@@ -6,6 +6,7 @@ from bui.manager.tabs.messages import (
     CompartmentUpdated,
     InspectorStatus,
     LivePollRequested,
+    LiveStateMutated,
     RefreshRequested,
     RestartRequired,
 )
@@ -20,6 +21,7 @@ __all__ = [
     "CompartmentUpdated",
     "InspectorStatus",
     "LivePollRequested",
+    "LiveStateMutated",
     "MediaTab",
     "NetworkPollData",
     "NetworkTab",
