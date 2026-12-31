@@ -9,6 +9,8 @@ from textual import events, on
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Vertical
+from textual.geometry import Size
+from textual.message import Message
 from textual.widgets import Input, Label, OptionList, Static
 from textual.widgets.option_list import Option
 
@@ -56,6 +58,22 @@ def _truncate_middle(text: str, max_len: int) -> str:
     if head + 1 + tail > max_len:
         tail = max_len - 1 - head
     return f"{text[:head]}…{text[-tail:]}"
+
+
+class PickerList(OptionList):
+    """Report resizes once Textual has laid out the list at its new width."""
+
+    _last_width = 0
+
+    class WidthChanged(Message):
+        pass
+
+    def on_resize(self) -> None:
+        # A new description may change only the height as the user navigates.
+        width = self.content_size.width
+        if width != self._last_width:
+            self._last_width = width
+            self.post_message(self.WidthChanged())
 
 
 class CompartmentPickerApp(App[str | None]):
@@ -152,7 +170,7 @@ class CompartmentPickerApp(App[str | None]):
         with Vertical(id="picker-box"):
             yield Label(self._title_text, id="picker-title")
             yield Input(placeholder="Filter compartments (fuzzy match)...", id="picker-input")
-            yield OptionList(id="picker-list")
+            yield PickerList(id="picker-list")
             yield Static("", id="picker-desc")
             yield Static("", id="picker-hint")
 
@@ -190,22 +208,25 @@ class CompartmentPickerApp(App[str | None]):
             self._policy_width = 0
             self._name_width = max(6, min(28, max_name, avail - 4))
 
-    def _sync_compact_layout(self) -> None:
+    def _sync_compact_layout(self, size: Size) -> None:
         try:
             box = self.query_one("#picker-box", Vertical)
         except Exception:
             return
-        compact = self.size.width <= 55 or self.size.height <= 24
+        compact = size.width <= 55 or size.height <= 24
         box.set_class(compact, "compact")
 
     def on_mount(self) -> None:
-        self._sync_compact_layout()
+        self._sync_compact_layout(self.size)
         self._update_column_widths()
         self._rebuild_options("")
         self.query_one("#picker-input", Input).focus()
 
-    def on_resize(self, _event: events.Resize) -> None:
-        self._sync_compact_layout()
+    def on_resize(self, event: events.Resize) -> None:
+        self._sync_compact_layout(event.size)
+
+    @on(PickerList.WidthChanged)
+    def _resize_options(self) -> None:
         try:
             inp = self.query_one("#picker-input", Input)
             opt_list = self.query_one("#picker-list", OptionList)

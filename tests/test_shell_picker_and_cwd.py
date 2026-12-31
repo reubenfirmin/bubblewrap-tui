@@ -798,9 +798,10 @@ class TestNarrowPickerLayoutAndSelection:
 
 
 class TestNarrowPickerRenderedScreen:
-    """#235: At 40x22, #picker-list has visible rows and rendered screen shows unclipped identity/policy."""
+    """#235, #421: Keep the selected compartment identifiable across terminal resizes."""
 
-    def test_rendered_screen_at_40x22_shows_visible_rows_and_full_identity_after_nav_filter_resize(self):
+    @pytest.mark.parametrize("start_size", [(40, 22), (80, 26)])
+    def test_rendered_identity_after_navigation_resize_and_filter(self, start_size):
         from textual.widgets import OptionList, Static
 
         from bui.manager.picker import CompartmentPickerApp
@@ -818,36 +819,45 @@ class TestNarrowPickerRenderedScreen:
             description="",
         )
 
-        def _rendered_text(app: CompartmentPickerApp) -> str:
-            # Inspect actual composed screen strips (what the user sees, after layout clipping)
-            lines = []
-            for y in range(app.size.height):
-                strip = app.screen.render_line(y)
-                lines.append(strip.text)
-            return "\n".join(lines)
+        def assert_visible_identity(app: CompartmentPickerApp, *, compact: bool):
+            # Inspect the composed screen so clipping by the parent box is visible.
+            strips = app.screen._compositor.render_strips(app.size)
+
+            def visible_lines(widget):
+                region = widget.content_region
+                return [
+                    strip.crop(region.x, region.right).text.strip()
+                    for strip in strips[region.y:region.bottom]
+                ]
+
+            rows = visible_lines(app.query_one("#picker-list", OptionList))
+            details = "".join(visible_lines(app.query_one("#picker-desc", Static)))
+            assert "abcd" in rows[0] and "ef99" in rows[1]
+            assert c2.name in details
+            assert f"[{c2.policy}]" in details
+            assert app.query_one("#picker-box").has_class("compact") is compact
+            if not compact:
+                assert "stopped" in rows[0] and "running" in rows[1]
 
         async def _run():
             app = CompartmentPickerApp(compartments=[c1, c2], running_names={c2.name})
-            async with app.run_test(size=(40, 22)) as pilot:
-                await pilot.pause()
-                opt_list = app.query_one("#picker-list", OptionList)
-                desc = app.query_one("#picker-desc", Static)
-                # List MUST have visible inner height (never 28x0!)
-                assert opt_list.content_size.height >= 2, f"list collapsed: {opt_list.content_size}"
-                assert desc.content_size.height >= 3, f"desc too short: {desc.content_size}"
-
-                # Navigate down to second compartment & verify rendered widget rows show full identity & policy
+            async with app.run_test(size=start_size) as pilot:
                 await pilot.press("down")
                 await pilot.pause()
-                vis_opt = "\n".join(
-                    opt_list.render_line(row).text for row in range(opt_list.content_size.height)
-                )
-                vis_desc = "".join(
-                    desc.render_line(row).text.strip() for row in range(desc.content_size.height)
-                )
-                assert c2.name in vis_desc, f"Full name clipped on 40x22 screen: {vis_desc!r}"
-                assert c2.policy in vis_desc, f"Full policy clipped on 40x22 screen: {vis_desc!r}"
-                assert "ef99" in vis_opt, f"Suffix missing in rendered option list: {vis_opt!r}"
+                if start_size == (80, 26):
+                    assert_visible_identity(app, compact=False)
+                    await pilot.resize_terminal(40, 22)
+                    await pilot.pause()
+
+                opt_list = app.query_one("#picker-list", OptionList)
+                desc = app.query_one("#picker-desc", Static)
+                assert opt_list.content_size.height >= 2, f"list collapsed: {opt_list.content_size}"
+                assert desc.content_size.height >= 3, f"desc too short: {desc.content_size}"
+                assert_visible_identity(app, compact=True)
+
+                await pilot.resize_terminal(80, 26)
+                await pilot.pause()
+                assert_visible_identity(app, compact=False)
 
                 # Filter & resize check
                 await pilot.press("t", "e", "s", "t")
@@ -855,6 +865,7 @@ class TestNarrowPickerRenderedScreen:
                 await pilot.resize_terminal(44, 22)
                 await pilot.pause()
                 assert opt_list.content_size.height >= 2
+                assert opt_list.option_count == 1
 
                 # Enter selects the exact visible target
                 await pilot.press("enter")
