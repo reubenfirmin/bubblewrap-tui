@@ -357,6 +357,12 @@ def parse_args() -> ParsedArgs:
             open_manager=True,
         )
 
+    # Dispatch shell completion BEFORE split_bui_argv() so raw `--` boundaries
+    # in the user's command line are never altered (#315 / L-04).
+    if argv and argv[0] == "__complete":
+        _resolve("handle_complete_internal")(argv[1:])
+        sys.exit(0)
+
     own_args, command_args, has_sep = split_bui_argv(argv)
     subcmd, sub_args, _leading_yes = extract_leading_subcommand(own_args)
     if subcmd is not None:
@@ -492,6 +498,9 @@ _CLI_SUBCOMMANDS = CLI_SUBCOMMANDS
 
 def _is_tui_invocation(argv: list[str]) -> bool:
     """Return True if ``argv`` will open a full-screen Textual TUI."""
+    if argv and argv[0] == "__complete":
+        return False
+
     own_args, command_args, has_sep = split_bui_argv(argv)
     if any(
         flag in own_args
@@ -544,6 +553,9 @@ def _preflight_invocation(argv: list[str]) -> tuple[bool, bool, bool]:
     via ``argparse`` or ``sys.exit`` on invalid flag combinations, ``--help``,
     ``--version``, or help-only invocations without touching the host.
     """
+    if argv and argv[0] == "__complete":
+        return True, False, True
+
     own_args, command_args, has_sep = split_bui_argv(argv)
     subcmd, sub_args, leading_yes = extract_leading_subcommand(own_args)
 
@@ -601,13 +613,6 @@ def main() -> None:
             setup_kwargs["machine_readable"] = True
         if not _resolve("maybe_run_first_run_setup")(**setup_kwargs):
             sys.exit(0)
-        from bui.core.desktop import ensure_manager_desktop_entry
-        from bui.core.install_lifecycle import HostPaths, is_first_run_setup_needed
-
-        # Defer desktop-entry installation until first-run setup has completed with
-        # explicit consent so non-interactive reads never suppress the next prompt (#261).
-        if not is_first_run_setup_needed(HostPaths.resolve()):
-            ensure_manager_desktop_entry()
 
     is_tui = _is_tui_invocation(argv)
     update_available = (

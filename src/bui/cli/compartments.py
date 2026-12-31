@@ -56,6 +56,12 @@ def _create_compartment_parser() -> argparse.ArgumentParser:
         help="Block intra-compartment 127.0.0.1 / ::1 loopback even if base policy allows it",
     )
     p_create.add_argument("--description", default="", help="Optional description")
+    p_create.add_argument(
+        "--secrets-backend",
+        choices=("auto", "keyring", "plaintext"),
+        default="auto",
+        help="Secrets storage backend (default: auto — encrypted keyring when available, else 0600 plaintext)",
+    )
 
     p_list = sub.add_parser("list", help="List compartments")
     p_list.add_argument("--json", action="store_true", dest="as_json", help="Output as JSON")
@@ -105,6 +111,7 @@ def _cmd_create(args: argparse.Namespace, base_dir: Path | None) -> None:
         if args.allow_loopback is not None
         else None
     )
+    secrets_backend = None if args.secrets_backend == "auto" else args.secrets_backend
     comp = create_compartment(
         args.name,
         policy=args.policy,
@@ -115,10 +122,18 @@ def _cmd_create(args: argparse.Namespace, base_dir: Path | None) -> None:
         env_vars=env_vars,
         network=network,
         description=args.description,
+        secrets_backend=secrets_backend,
         base_dir=base_dir,
     )
+    from bui.core.default_profiles import describe_secret_delivery_default
+
     mode = "disposable (tmpfs)" if comp.disposable else f"persistent ({comp.get_home_dir(base_dir)})"
-    print(f"Created compartment '{comp.name}' [policy={comp.policy}, color={comp.color}, home={mode}]")
+    sec_mode, _sec_desc = describe_secret_delivery_default(comp.policy, disposable=comp.disposable)
+    print(
+        f"Created compartment '{comp.name}' "
+        f"[policy={comp.policy}, color={comp.color}, home={mode}, "
+        f"secrets={sec_mode}, storage={comp.secrets_backend}]"
+    )
 
 
 def _cmd_list(args: argparse.Namespace, base_dir: Path | None) -> None:
@@ -143,10 +158,15 @@ def _cmd_show(args: argparse.Namespace, base_dir: Path | None) -> None:
         payload["secret_keys"] = secret_keys
         print(json.dumps(payload, indent=2))
         return
+    from bui.core.default_profiles import describe_secret_delivery_default
+
+    sec_mode, sec_desc = describe_secret_delivery_default(comp.policy, disposable=comp.disposable)
     print(f"Compartment: {comp.name}")
     print(f"  policy:      {comp.policy}")
     print(f"  color:       {comp.color}")
     print(f"  disposable:  {comp.disposable}")
+    print(f"  secrets:     {sec_mode} ({sec_desc})")
+    print(f"  storage:     {comp.secrets_backend}")
     print(f"  header:      {'compact' if comp.compact_header else 'verbose'}")
     if not comp.disposable:
         print(f"  home:        {comp.get_home_dir(base_dir)}")

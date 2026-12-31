@@ -48,27 +48,36 @@ from bui.core.detection import (
     format_package_install_hint,
     get_runtime_dir,
 )
+from bui.core.fileutils import ensure_private_dir
 
 log = logging.getLogger(__name__)
 
-# Safe default D-Bus bus names allowed to talk to when filtered D-Bus is enabled.
-# Explicitly excludes org.freedesktop.systemd1, org.freedesktop.portal.* wildcard,
-# org.freedesktop.portal.Flatpak, org.freedesktop.portal.Documents, org.gnome.Terminal, dconf, etc.
-DEFAULT_DBUS_TALK: tuple[str, ...] = (
-    "org.freedesktop.Notifications",
-    "org.kde.StatusNotifierWatcher",
-    "org.freedesktop.StatusNotifierWatcher",
-)
+# Unrestricted --talk= names allowed by default. Intentionally EMPTY (#305):
+# xdg-dbus-proxy applies --talk= to the owning unique bus ID (:1.x), which on
+# KDE Plasma, Cinnamon, and GNOME is shared by privileged host desktop shells
+# (plasmashell, kded6, cinnamon, gnome-shell). Notifications and tray watchers
+# are instead granted via interface- and object-path-scoped --call=/--broadcast=.
+DEFAULT_DBUS_TALK: tuple[str, ...] = ()
 
-# Narrow, interface-scoped portal --call= rules allowed by default.
+# Narrow, interface- and object-path-scoped --call= rules allowed by default (#305).
 # Excludes Background, DynamicLauncher, OpenURI, RemoteDesktop, InputCapture,
 # Screenshot, ScreenCast, Secret, Trash, and org.freedesktop.portal.Flatpak/Documents.
 DEFAULT_DBUS_CALL: tuple[str, ...] = (
-    "org.freedesktop.portal.Desktop=org.freedesktop.portal.Settings.*",
-    "org.freedesktop.portal.Desktop=org.freedesktop.portal.FileChooser.*",
-    "org.freedesktop.portal.Desktop=org.freedesktop.portal.Request.*",
-    "org.freedesktop.portal.Desktop=org.freedesktop.DBus.Properties.Get",
-    "org.freedesktop.portal.Desktop=org.freedesktop.DBus.Properties.GetAll",
+    "org.freedesktop.portal.Desktop=org.freedesktop.portal.Settings.*@/org/freedesktop/portal/desktop",
+    "org.freedesktop.portal.Desktop=org.freedesktop.portal.FileChooser.*@/org/freedesktop/portal/desktop",
+    "org.freedesktop.portal.Desktop=org.freedesktop.portal.Request.*@/org/freedesktop/portal/desktop/request/*",
+    "org.freedesktop.portal.Desktop=org.freedesktop.DBus.Properties.Get@/org/freedesktop/portal/desktop",
+    "org.freedesktop.portal.Desktop=org.freedesktop.DBus.Properties.GetAll@/org/freedesktop/portal/desktop",
+    "org.freedesktop.Notifications=org.freedesktop.Notifications.*@/org/freedesktop/Notifications",
+    "org.kde.StatusNotifierWatcher=org.kde.StatusNotifierWatcher.*@/StatusNotifierWatcher",
+    "org.kde.StatusNotifierWatcher=org.freedesktop.DBus.Properties.Get@/StatusNotifierWatcher",
+    "org.kde.StatusNotifierWatcher=org.freedesktop.DBus.Properties.GetAll@/StatusNotifierWatcher",
+    "org.freedesktop.StatusNotifierWatcher=org.freedesktop.StatusNotifierWatcher.*@/StatusNotifierWatcher",
+)
+
+# Narrow, interface- and object-path-scoped --broadcast= signal rules allowed by default (#305).
+DEFAULT_DBUS_BROADCAST: tuple[str, ...] = (
+    "org.freedesktop.Notifications=org.freedesktop.Notifications.*@/org/freedesktop/Notifications",
 )
 
 # Valid D-Bus well-known name or prefix wildcard (e.g., org.freedesktop.Notifications)
@@ -168,7 +177,7 @@ def _verify_upstream_dbus_ready(upstream_address: str) -> None:
 
 
 def validate_dbus_call_rule(rule: str) -> str:
-    """Validate an ``xdg-dbus-proxy --call=RULE`` specification."""
+    """Validate an ``xdg-dbus-proxy --call=RULE`` or ``--broadcast=RULE`` specification."""
     if not isinstance(rule, str):
         raise DBusProxyError(f"Invalid D-Bus call rule: {rule!r}")
     stripped = rule.strip()
@@ -180,11 +189,29 @@ def validate_dbus_call_rule(rule: str) -> str:
     return stripped
 
 
+def validate_dbus_broadcast_rule(rule: str) -> str:
+    """Validate an ``xdg-dbus-proxy --broadcast=RULE`` specification (#305)."""
+    try:
+        return validate_dbus_call_rule(rule)
+    except DBusProxyError as e:
+        raise DBusProxyError(str(e).replace("D-Bus call rule", "D-Bus broadcast rule")) from e
+
+
 def get_effective_call_rules(extra_call: list[str] | None = None) -> list[str]:
     """Combine safe default --call= rules with any user/compartment additions."""
     result: list[str] = list(DEFAULT_DBUS_CALL)
     for rule in extra_call or []:
         validated = validate_dbus_call_rule(rule)
+        if validated not in result:
+            result.append(validated)
+    return result
+
+
+def get_effective_broadcast_rules(extra_broadcast: list[str] | None = None) -> list[str]:
+    """Combine safe default --broadcast= rules with any user/compartment additions (#305)."""
+    result: list[str] = list(DEFAULT_DBUS_BROADCAST)
+    for rule in extra_broadcast or []:
+        validated = validate_dbus_broadcast_rule(rule)
         if validated not in result:
             result.append(validated)
     return result
@@ -206,6 +233,7 @@ def build_dbus_proxy_args(
     *,
     talk: list[str] | None = None,
     call: list[str] | None = None,
+    broadcast: list[str] | None = None,
     own: list[str] | None = None,
     see: list[str] | None = None,
     sync_fd: int | None = None,
@@ -219,12 +247,13 @@ def build_dbus_proxy_args(
         proxy_socket_path: Path where the filtered proxy socket will be created
         talk: Additional D-Bus names allowed with ``--talk=``
         call: Additional scoped interface call rules allowed with ``--call=``
+        broadcast: Additional scoped signal broadcast rules allowed with ``--broadcast=``
         own: D-Bus names allowed with ``--own=``
         see: D-Bus names allowed with ``--see=``
         sync_fd: Optional read-end FD passed via ``--fd=FD`` so the proxy exits
             automatically when the write end is closed
         proxy_bin: Optional explicit path to ``xdg-dbus-proxy``
-        include_defaults: Whether to include ``DEFAULT_DBUS_TALK`` & ``DEFAULT_DBUS_CALL``
+        include_defaults: Whether to include default ``--talk=`` / ``--call=`` / ``--broadcast=`` rules
 
     Returns:
         Argument list suitable for ``subprocess.Popen``.
@@ -239,9 +268,11 @@ def build_dbus_proxy_args(
     if include_defaults:
         talk_names = get_effective_talk_names(talk)
         call_rules = get_effective_call_rules(call)
+        broadcast_rules = get_effective_broadcast_rules(broadcast)
     else:
         talk_names = [validate_dbus_name(n) for n in (talk or [])]
         call_rules = [validate_dbus_call_rule(r) for r in (call or [])]
+        broadcast_rules = [validate_dbus_broadcast_rule(r) for r in (broadcast or [])]
     own_names = [validate_dbus_name(n) for n in (own or [])]
     see_names = [validate_dbus_name(n) for n in (see or [])]
 
@@ -255,6 +286,8 @@ def build_dbus_proxy_args(
         args.append(f"--talk={name}")
     for rule in call_rules:
         args.append(f"--call={rule}")
+    for rule in broadcast_rules:
+        args.append(f"--broadcast={rule}")
     for name in own_names:
         args.append(f"--own={name}")
     for name in see_names:
@@ -266,18 +299,28 @@ def build_dbus_proxy_args(
 
 
 def _create_proxy_dir() -> Path:
-    """Create a private 0o700 directory for the per-sandbox proxy socket."""
+    """Create a verified private 0o700 directory for the per-sandbox proxy socket (#305)."""
     suffix = uuid.uuid4().hex[:10]
     try:
         runtime_dir = get_runtime_dir()
-        base = runtime_dir / "bui"
-        base.mkdir(parents=True, exist_ok=True, mode=0o700)
+    except RuntimeDirError:
+        return ensure_private_dir(Path(tempfile.mkdtemp(prefix="bui-dbus-")))
+
+    base_path = runtime_dir / "bui"
+    if os.path.lexists(base_path):
+        st = os.lstat(base_path)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+            raise DBusProxyError(
+                f"Refusing to create D-Bus proxy directory under untrusted path: {base_path}"
+            )
+    try:
+        base = ensure_private_dir(base_path)
         proxy_dir = base / f"dbus-{suffix}"
         proxy_dir.mkdir(mode=0o700)
-        return proxy_dir
-    except (RuntimeDirError, OSError):
-        # Fallback to private /tmp dir if XDG_RUNTIME_DIR isn't available/writable
-        return Path(tempfile.mkdtemp(prefix="bui-dbus-"))
+        return ensure_private_dir(proxy_dir)
+    except OSError:
+        # Fallback to private /tmp dir if XDG_RUNTIME_DIR isn't writable
+        return ensure_private_dir(Path(tempfile.mkdtemp(prefix="bui-dbus-")))
 
 
 @dataclass
@@ -291,6 +334,7 @@ class DBusProxySession:
     hold_fd: int | None = None
     talk: list[str] = field(default_factory=list)
     call: list[str] = field(default_factory=list)
+    broadcast: list[str] = field(default_factory=list)
     own: list[str] = field(default_factory=list)
     see: list[str] = field(default_factory=list)
     _handed_over: bool = False
@@ -302,6 +346,7 @@ class DBusProxySession:
         *,
         talk: list[str] | None = None,
         call: list[str] | None = None,
+        broadcast: list[str] | None = None,
         own: list[str] | None = None,
         see: list[str] | None = None,
         startup_timeout: float = 3.0,
@@ -322,6 +367,7 @@ class DBusProxySession:
                 socket_path,
                 talk=talk,
                 call=call,
+                broadcast=broadcast,
                 own=own,
                 see=see,
                 sync_fd=r_fd,
@@ -335,12 +381,14 @@ class DBusProxySession:
                 pass_fds=(r_fd,),
             )
         except Exception:
-            os.close(r_fd)
-            os.close(w_fd)
+            try:
+                os.close(w_fd)
+            except OSError:
+                pass
             shutil.rmtree(proxy_dir, ignore_errors=True)
             raise
         finally:
-            # Parent no longer needs the read end once spawned
+            # Parent closes the read end once (both success and exception paths, #338)
             try:
                 os.close(r_fd)
             except OSError:
@@ -353,7 +401,13 @@ class DBusProxySession:
             if rc is not None:
                 stderr_text = ""
                 if proc.stderr:
-                    stderr_text = proc.stderr.read().decode(errors="replace").strip()
+                    try:
+                        stderr_text = proc.stderr.read().decode(errors="replace").strip()
+                    finally:
+                        try:
+                            proc.stderr.close()
+                        except OSError:
+                            pass
                 try:
                     os.close(w_fd)
                 except OSError:
@@ -364,6 +418,11 @@ class DBusProxySession:
                     + (f": {stderr_text}" if stderr_text else "")
                 )
             if time.monotonic() >= deadline:
+                if proc.stderr:
+                    try:
+                        proc.stderr.close()
+                    except OSError:
+                        pass
                 try:
                     os.close(w_fd)
                 except OSError:
@@ -388,6 +447,7 @@ class DBusProxySession:
             hold_fd=w_fd,
             talk=get_effective_talk_names(talk),
             call=get_effective_call_rules(call),
+            broadcast=get_effective_broadcast_rules(broadcast),
             own=list(own or []),
             see=list(see or []),
         )

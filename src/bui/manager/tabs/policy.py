@@ -16,7 +16,10 @@ from bui.core.compartments import (
     CompartmentError,
     update_compartment,
 )
-from bui.core.default_profiles import list_available_profile_names
+from bui.core.default_profiles import (
+    describe_secret_delivery_default,
+    list_available_profile_names,
+)
 from bui.core.net.iptables import is_loopback_cidr
 from bui.core.profiles import (
     ProfileError,
@@ -25,6 +28,7 @@ from bui.core.profiles import (
     resolve_policy_path,
 )
 from bui.manager.inspector_modals import PolicyEditorModal
+from bui.manager.modals import ConfirmActionModal
 from bui.manager.services import ManagerContext
 from bui.manager.tabs.messages import CompartmentUpdated, InspectorStatus, RestartRequired
 
@@ -166,56 +170,90 @@ class PolicyTab(Vertical):
         raw_talk = self.query_one("#insp-dbus-talk", Input).value.strip()
         new_talk = [x.strip() for x in raw_talk.split(",") if x.strip()]
 
-        immutable_changed = False
+        before_sec_mode, _ = describe_secret_delivery_default(
+            old.policy,
+            disposable=old.disposable,
+            profiles_dir=self.ctx.profiles_dir,
+        )
+        after_sec_mode, _ = describe_secret_delivery_default(
+            new_policy,
+            disposable=new_disposable,
+            profiles_dir=self.ctx.profiles_dir,
+        )
 
-        def _apply_policy_edits(fresh: Compartment) -> None:
-            nonlocal immutable_changed
-            before_immutable = (
-                fresh.policy,
-                fresh.disposable,
-                fresh.network.allow_loopback,
-                list(fresh.dbus_talk),
-            )
-            if new_policy != old.policy:
-                fresh.policy = new_policy
-            if new_color != old.color:
-                fresh.color = new_color
-            if new_disposable != old.disposable:
-                fresh.disposable = new_disposable
-            if new_compact_header != old.compact_header:
-                fresh.compact_header = new_compact_header
-            if loopback_touched:
-                base_allows = _profile_allows_loopback(fresh.policy, self.ctx.profiles_dir)
-                fresh.network.allow_loopback = (
-                    None if loopback_checked == base_allows else loopback_checked
+        def _commit_save() -> None:
+            immutable_changed = False
+
+            def _apply_policy_edits(fresh: Compartment) -> None:
+                nonlocal immutable_changed
+                before_immutable = (
+                    fresh.policy,
+                    fresh.disposable,
+                    fresh.network.allow_loopback,
+                    list(fresh.dbus_talk),
                 )
-            if new_desc != old.description:
-                fresh.description = new_desc
-            if new_talk != old.dbus_talk:
-                fresh.dbus_talk = new_talk
-            immutable_changed = (
-                fresh.policy,
-                fresh.disposable,
-                fresh.network.allow_loopback,
-                list(fresh.dbus_talk),
-            ) != before_immutable
+                if new_policy != old.policy:
+                    fresh.policy = new_policy
+                if new_color != old.color:
+                    fresh.color = new_color
+                if new_disposable != old.disposable:
+                    fresh.disposable = new_disposable
+                if new_compact_header != old.compact_header:
+                    fresh.compact_header = new_compact_header
+                if loopback_touched:
+                    base_allows = _profile_allows_loopback(fresh.policy, self.ctx.profiles_dir)
+                    fresh.network.allow_loopback = (
+                        None if loopback_checked == base_allows else loopback_checked
+                    )
+                if new_desc != old.description:
+                    fresh.description = new_desc
+                if new_talk != old.dbus_talk:
+                    fresh.dbus_talk = new_talk
+                immutable_changed = (
+                    fresh.policy,
+                    fresh.disposable,
+                    fresh.network.allow_loopback,
+                    list(fresh.dbus_talk),
+                ) != before_immutable
 
-        try:
-            updated = update_compartment(
-                old.name,
-                _apply_policy_edits,
-                base_dir=self.ctx.base_dir,
-                expected_media_id=old.media_id,
+            try:
+                updated = update_compartment(
+                    old.name,
+                    _apply_policy_edits,
+                    base_dir=self.ctx.base_dir,
+                    expected_media_id=old.media_id,
+                )
+            except CompartmentError as e:
+                self.post_message(InspectorStatus(f"Error: {e}"))
+                return
+
+            self.populate(updated)
+            self.post_message(CompartmentUpdated(recalc_usage=False))
+            if immutable_changed:
+                self.post_message(RestartRequired())
+            self.post_message(InspectorStatus("Saved compartment policy overrides"))
+
+        if before_sec_mode == "explicit" and after_sec_mode == "all":
+            def _on_confirm_widen(confirmed: bool) -> None:
+                if confirmed:
+                    _commit_save()
+
+            self.app.push_screen(
+                ConfirmActionModal(
+                    "Expand managed secret delivery?",
+                    (
+                        f"Saving these changes switches '{old.name}' from explicit secret selection "
+                        "(--secret KEY) to delivering ALL stored compartment secrets automatically "
+                        "on persistent launches.\n\nProceed with expanded credential access?"
+                    ),
+                    confirm_label="Allow All Secrets",
+                    confirm_variant="warning",
+                ),
+                _on_confirm_widen,
             )
-        except CompartmentError as e:
-            self.post_message(InspectorStatus(f"Error: {e}"))
             return
 
-        self.populate(updated)
-        self.post_message(CompartmentUpdated(recalc_usage=False))
-        if immutable_changed:
-            self.post_message(RestartRequired())
-        self.post_message(InspectorStatus("Saved compartment policy overrides"))
+        _commit_save()
 
     @on(Button.Pressed, "#btn-edit-base-profile")
     def _on_edit_base_profile(self) -> None:

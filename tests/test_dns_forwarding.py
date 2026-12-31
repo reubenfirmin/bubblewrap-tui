@@ -129,7 +129,8 @@ def test_launch_mounts_generated_resolver_and_forwards_host_dns(
 
     def _inspect_during_run(cmd, **kwargs):
         resolver = workdir / "resolv.conf"
-        captured["wrapper"] = Path(cmd[-1]).read_text()
+        captured["plan"] = json.loads(Path(cmd[-1]).read_text())
+        captured["shell_files"] = list(workdir.glob("*.sh"))
         captured["resolver_text"] = resolver.read_text()
         captured["resolver_mode"] = resolver.stat().st_mode
         captured["proxy_cfg_exists"] = (workdir / "dns_config.json").exists()
@@ -145,8 +146,11 @@ def test_launch_mounts_generated_resolver_and_forwards_host_dns(
 
     command = run.call_args.args[0]
     assert command[command.index("--dns-host") + 1] == "127.0.0.53"
-    wrapper = str(captured["wrapper"])
-    bwrap = shlex.split(next(line for line in wrapper.splitlines() if line.startswith("exec bwrap")))[1:]
+    assert captured["shell_files"] == []
+    plan = captured["plan"]
+    exec_tokens = plan["exec_argv"]
+    bwrap = exec_tokens[exec_tokens.index("bwrap") :]
+    v4_lines = [" ".join(r) for r in plan["firewall"]["v4_rules"]]
     resolver = workdir / "resolv.conf"
     index = bwrap.index(str(resolver))
     assert bwrap[index - 1:index + 2] == ["--ro-bind", str(resolver), "/etc/resolv.conf"]
@@ -161,14 +165,15 @@ def test_launch_mounts_generated_resolver_and_forwards_host_dns(
     if hostname_filter:
         assert "nameserver 127.0.0.1" in str(captured["resolver_text"])
         assert captured["proxy_cfg"]["upstream_dns"] == address
-        assert "dns_proxy_script.py" in wrapper
-        assert "--sport 53 -m conntrack --ctstate ESTABLISHED -j ACCEPT" in wrapper
+        assert plan["dns_proxy"] is not None
+        assert plan["dns_proxy"]["script_path"].endswith("dns_proxy_script.py")
+        assert any("--sport 53 -m conntrack --ctstate ESTABLISHED -j ACCEPT" in r for r in v4_lines)
         # Direct DNS alias access restricted by kernel SO_MARK 0x53 when proxy is active
-        assert f"-d {address} -p udp --dport 53 -m mark --mark 0x53 -j ACCEPT" in wrapper
+        assert any(f"-d {address} -p udp --dport 53 -m mark --mark 0x53 -j ACCEPT" in r for r in v4_lines)
     else:
         assert f"nameserver {address}" in str(captured["resolver_text"])
         assert captured["proxy_cfg_exists"] is False
-    assert "-A OUTPUT -d 127.0.0.0/8 -j DROP" in wrapper
+    assert "-A OUTPUT -d 127.0.0.0/8 -j DROP" in v4_lines
 
 
 def test_no_dns_forwarding_when_dns_is_disabled(monkeypatch, untrusted_config, launch):

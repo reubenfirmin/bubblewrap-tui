@@ -20,7 +20,9 @@ from bui import BUI_VERSION
 from bui.core.compartments import (
     CompartmentError,
     create_compartment,
+    load_compartment,
 )
+from bui.core.fileutils import sanitize_terminal_text
 from bui.core.model.bound_directory import BoundDirectory
 from bui.core.net import connect_instance_net_control
 from bui.core.default_profiles import list_available_profile_names
@@ -384,14 +386,19 @@ class CompartmentManagerApp(CompactScreenMixin, App):
     def _on_resize(self, event: events.Resize) -> None:
         self._apply_responsive_layout(event.size.width)
 
-    def _set_status(self, message: str) -> None:
+    def _set_status(
+        self,
+        message: str,
+        *,
+        trusted_log_uri: str | None = None,
+    ) -> None:
         self._poll_error_status_active = False
         bar = self.query_one("#status-bar", Static)
         if not message.strip():
             bar.update("")
             bar.add_class("hidden")
             return
-        bar.update(format_status_text(message))
+        bar.update(format_status_text(message, trusted_log_uri=trusted_log_uri))
         bar.remove_class("hidden")
 
     def _get_selected_name(self) -> str | None:
@@ -566,7 +573,7 @@ class CompartmentManagerApp(CompactScreenMixin, App):
                     status_cell = _status_badge(row.status)
                 table.add_row(
                     _color_badge(comp.color),
-                    comp.name,
+                    Text(sanitize_terminal_text(comp.name)),
                     status_cell,
                     media_cell,
                     mem,
@@ -578,8 +585,8 @@ class CompartmentManagerApp(CompactScreenMixin, App):
             else:
                 table.add_row(
                     _color_badge(comp.color),
-                    comp.name,
-                    comp.policy,
+                    Text(sanitize_terminal_text(comp.name)),
+                    Text(sanitize_terminal_text(comp.policy)),
                     _status_badge(row.status),
                     media_cell,
                     procs,
@@ -938,7 +945,10 @@ class CompartmentManagerApp(CompactScreenMixin, App):
             except CompartmentError as e:
                 self._set_status(f"Error: {e}")
 
-        self.push_screen(NewCompartmentModal(available), _handle_result)
+        self.push_screen(
+            NewCompartmentModal(available, profiles_dir=self.profiles_dir),
+            _handle_result,
+        )
 
     def _guard_live_state_ready(self, row: CompartmentRowData) -> bool:
         """Return False and show a status hint if live state is still pending or failed (#288)."""
@@ -1069,9 +1079,13 @@ class CompartmentManagerApp(CompactScreenMixin, App):
         bind_cwd: bool = False,
         no_secrets: bool = False,
         secret_names: list[str] | None = None,
-    ) -> None:
-        """Invoke ``bui-launch`` (detached in background or suspended in foreground)."""
-        _ok, msg = spawn_compartment_launcher(
+    ) -> tuple[bool, str, str | None]:
+        """Invoke ``bui-launch`` (detached in background or suspended in foreground).
+
+        Returns ``(ok, status_message, trusted_log_uri)`` so callers such as
+        ``CompartmentInspectorScreen`` can surface relaunch failures accurately (#341).
+        """
+        ok, msg = spawn_compartment_launcher(
             compartment,
             command,
             detach=detach,
@@ -1081,7 +1095,14 @@ class CompartmentManagerApp(CompactScreenMixin, App):
             suspend_ctx=None if detach else self.suspend(),
         )
         self.refresh_compartments()
-        self._set_status(msg)
+        trusted_log_uri: str | None = None
+        try:
+            comp = load_compartment(compartment, base_dir=self.base_dir)
+            trusted_log_uri = comp.get_log_path(self.base_dir).resolve().as_uri()
+        except (CompartmentError, OSError, ValueError):
+            trusted_log_uri = None
+        self._set_status(msg, trusted_log_uri=trusted_log_uri)
+        return ok, msg, trusted_log_uri
 
     def action_launch_app(self) -> None:
         row = self._get_selected_row()
@@ -1118,6 +1139,7 @@ class CompartmentManagerApp(CompactScreenMixin, App):
                 name,
                 compartment=row.compartment,
                 base_dir=self.base_dir,
+                profiles_dir=self.profiles_dir,
                 applications_dir=self.applications_dir,
                 bin_dir=self.bin_dir,
                 host_desktop_dirs=self.host_desktop_dirs,

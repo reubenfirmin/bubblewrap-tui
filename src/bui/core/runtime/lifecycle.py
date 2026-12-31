@@ -442,9 +442,22 @@ def resume_instance(
             fallback_errors: list[tuple[int, int | None, str]] = []
             for pid in pids:
                 start = read_pid_starttime(pid, proc_root=proc_root)
+                member_check = lambda p=pid: p in get_instance_pids(
+                    instance, proc_root=proc_root, cgroup_root=cgroup_root
+                )
                 try:
-                    os.kill(pid, signal.SIGCONT)
-                    signaled_count += 1
+                    if start is not None:
+                        if signal_verified_pid(
+                            pid,
+                            start,
+                            signal.SIGCONT,
+                            proc_root=proc_root,
+                            extra_check=member_check,
+                        ):
+                            signaled_count += 1
+                    elif proc_root != Path("/proc") and member_check():
+                        os.kill(pid, signal.SIGCONT)
+                        signaled_count += 1
                 except ProcessLookupError:
                     continue
                 except OSError as e:
@@ -600,6 +613,31 @@ def kill_instance(
             if proc_root == Path("/proc"):
                 kill_deadline = time.monotonic() + min(0.5, max(0.1, timeout))
                 while time.monotonic() < kill_deadline:
+                    # Re-enumerate on every pass to catch & SIGKILL newly forked children (#314 / M-11).
+                    for new_pid in get_instance_pids(
+                        instance, proc_root=proc_root, cgroup_root=cgroup_root
+                    ):
+                        if new_pid not in tracked:
+                            new_st = read_pid_starttime(new_pid, proc_root=proc_root)
+                            tracked[new_pid] = new_st
+                            if new_st is not None and _is_tracked_pid_alive(
+                                new_pid, new_st, proc_root=proc_root
+                            ):
+                                member_check = lambda p=new_pid: p in get_instance_pids(
+                                    instance, proc_root=proc_root, cgroup_root=cgroup_root
+                                )
+                                try:
+                                    signal_verified_pid(
+                                        new_pid,
+                                        new_st,
+                                        signal.SIGKILL,
+                                        proc_root=proc_root,
+                                        extra_check=member_check,
+                                    )
+                                except ProcessLookupError:
+                                    pass
+                                except PermissionError:
+                                    failed_kill_pids.append(new_pid)
                     still_alive = [
                         pid for pid, st in sorted(tracked.items())
                         if _is_tracked_pid_alive(pid, st, proc_root=proc_root)
@@ -608,6 +646,17 @@ def kill_instance(
                         break
                     time.sleep(0.02)
 
+                if failed_kill_pids:
+                    raise RuntimeControlError(
+                        f"Failed to terminate instance '{instance.instance_id}'; "
+                        f"permission denied killing PIDs: {sorted(set(failed_kill_pids))}"
+                    )
+
+                for new_pid in get_instance_pids(
+                    instance, proc_root=proc_root, cgroup_root=cgroup_root
+                ):
+                    if new_pid not in tracked:
+                        tracked[new_pid] = read_pid_starttime(new_pid, proc_root=proc_root)
                 final_survivors = [
                     pid for pid, st in sorted(tracked.items())
                     if _is_tracked_pid_alive(pid, st, proc_root=proc_root)

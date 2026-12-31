@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import re
@@ -14,19 +15,24 @@ from typing import Any
 from bui.core.primitives.fs_tree import (
     MAX_OPEN_TREE_FDS as _MAX_OPEN_TREE_FDS,
     chmod_nofollow,
+    open_dir_nofollow as _open_dir_nofollow,
     reopen_dir_chain as _reopen_dir_chain,
     safe_rmtree,
     safe_rmtree_fd as _safe_rmtree_fd,
+    select_eviction_index as _select_eviction_index,
 )
 
 
 _ANSI_ESCAPE_RE = re.compile(
     r"\x1b(?:"
-    r"\[[0-?]*[ -/]*[@-~]"  # CSI sequences
-    r"|\][^\x07\x1b]*(?:\x07|\x1b\\)"  # OSC sequences (BEL or ST terminated)
+    r"\[[0-?]*[ -/]*[@-~]"  # 7-bit CSI sequences
+    r"|\][^\x07\x1b]*(?:\x07|\x1b\\|$)"  # 7-bit OSC sequences (BEL, ST, or unterminated)
     r"|[PX^_].*?(?:\x1b\\|$)"  # DCS/SOS/PM/APC sequences
     r"|[@-Z\\-_]"  # 2-byte Fe/Fp/Fs sequences
-    r")",
+    r")"
+    r"|\x9b[0-?]*[ -/]*[@-~]"  # 8-bit C1 CSI
+    r"|\x9d[^\x07\x9c\x1b]*(?:\x07|\x9c|\x1b\\|$)"  # 8-bit C1 OSC
+    r"|[\x90\x98\x9e\x9f].*?(?:\x9c|\x1b\\|$)",  # 8-bit C1 DCS/SOS/PM/APC
     re.DOTALL,
 )
 _CTRL_KEEP_NL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
@@ -49,37 +55,199 @@ def sanitize_terminal_text(text: str, *, preserve_newlines: bool = False) -> str
     return _CTRL_ALL_RE.sub(" ", cleaned)
 
 
-def dir_usage(path: Path) -> tuple[int, int]:
-    """Return ``(total_bytes, file_count)`` for a directory without following symlinks.
+DEFAULT_DIR_USAGE_MAX_ENTRIES = 200_000
 
-    Uses an iterative ``os.scandir()`` traversal so deep directory trees cannot
-    hit Python's recursion limit and symlink loops are never traversed.
+
+def _read_bounded_dir_entries(dir_fd: int, limit: int) -> list[str]:
+    """Read at most ``limit`` entry names from ``dir_fd`` without materializing a full directory (#317).
+
+    In Python, ``os.scandir(fd)`` duplicates ``fd`` internally and does not
+    close the caller's ``dir_fd`` on exit.
     """
-    if not path.exists():
+    if limit <= 0:
+        return []
+    with os.scandir(dir_fd) as it:
+        return [entry.name for entry in itertools.islice(it, limit)]
+
+
+def dir_usage(path: Path, *, max_entries: int = DEFAULT_DIR_USAGE_MAX_ENTRIES) -> tuple[int, int]:
+    """Return ``(total_bytes, file_count)`` for a directory without following symlinks (#317 / M-13).
+
+    Uses an iterative, bounded-FD ``dir_fd`` + ``O_NOFOLLOW`` traversal and never
+    calls ``follow_symlinks=True``, preventing TOCTOU symlink-swap escapes out of
+    live writable compartment homes, symlink loops, recursion exhaustion, and
+    unbounded host scans (bounding enumeration itself to ``max_entries``).
+    """
+    if max_entries <= 0:
         return 0, 0
+
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+
+    try:
+        root_fd = _open_dir_nofollow(path)
+    except OSError:
+        return 0, 0
+
+    try:
+        root_entries = _read_bounded_dir_entries(root_fd, max_entries)
+    except BaseException as exc:
+        try:
+            os.close(root_fd)
+        except OSError:
+            pass
+        if isinstance(exc, OSError):
+            return 0, 0
+        raise
+
     total_bytes = 0
     file_count = 0
-    stack: list[str] = [os.fspath(path)]
-    while stack:
-        current = stack.pop()
+    scanned = 0
+    max_open = min(_MAX_OPEN_TREE_FDS, 24)
+    window_size = max(4, max_open // 2)
+
+    # Frame: [entry_name, fd_or_None, entries_list, next_idx]
+    stack: list[list[Any]] = [["", root_fd, root_entries, 0]]
+    open_fds = 1
+
+    def _close_frame_fd(idx: int) -> None:
+        nonlocal open_fds
+        fd = stack[idx][1]
+        if fd is not None:
+            stack[idx][1] = None
+            open_fds -= 1
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def _evict_for_budget(target_max: int, *, protect_from: int, exclude: int = -1) -> None:
+        while open_fds > target_max:
+            open_idxs = [j for j in range(len(stack)) if stack[j][1] is not None]
+            victim = _select_eviction_index(
+                open_idxs, len(stack), protect_from=protect_from, exclude=exclude
+            )
+            if victim is None:
+                return
+            _close_frame_fd(victim)
+
+    def _ensure_frame_fd(idx: int) -> int | None:
+        nonlocal open_fds
+        if stack[idx][1] is not None:
+            return stack[idx][1]
+        anchor = idx - 1
+        while anchor > 0 and stack[anchor][1] is None:
+            anchor -= 1
+        cur_fd = stack[anchor][1]
+        if cur_fd is None:
+            return None
+        retain_start = max(anchor + 1, idx - window_size + 1)
+        checkpoint_stride = max(1, (idx - anchor) // max(1, max_open - window_size - 1))
+        cur_owned = False
         try:
-            with os.scandir(current) as entries:
-                for entry in entries:
+            for i in range(anchor + 1, idx + 1):
+                nxt_fd = os.open(stack[i][0], os.O_RDONLY | o_dir | o_nofollow, dir_fd=cur_fd)
+                if cur_owned:
+                    os.close(cur_fd)
+                    cur_owned = False
+                should_cache = (
+                    i >= retain_start
+                    or (i > anchor and ((i - anchor) % checkpoint_stride == 0))
+                )
+                if should_cache:
+                    _evict_for_budget(max_open - 1, protect_from=retain_start, exclude=anchor)
+                    if open_fds < max_open:
+                        stack[i][1] = nxt_fd
+                        open_fds += 1
+                        cur_fd = nxt_fd
+                    else:
+                        cur_fd = nxt_fd
+                        cur_owned = True
+                else:
+                    cur_fd = nxt_fd
+                    cur_owned = True
+            if cur_owned:
+                _evict_for_budget(max_open - 1, protect_from=retain_start)
+                stack[idx][1] = cur_fd
+                open_fds += 1
+                cur_owned = False
+            return cur_fd
+        except BaseException as exc:
+            if cur_owned:
+                try:
+                    os.close(cur_fd)
+                except OSError:
+                    pass
+            if isinstance(exc, OSError):
+                return None
+            raise
+
+    try:
+        while stack and scanned < max_entries:
+            top_idx = len(stack) - 1
+            frame = stack[top_idx]
+            entries: list[str] = frame[2]
+            next_idx: int = frame[3]
+
+            if next_idx >= len(entries):
+                _close_frame_fd(top_idx)
+                stack.pop()
+                continue
+
+            entry = entries[next_idx]
+            frame[3] = next_idx + 1
+            scanned += 1
+
+            cur_fd = _ensure_frame_fd(top_idx)
+            if cur_fd is None:
+                _close_frame_fd(top_idx)
+                stack.pop()
+                continue
+
+            try:
+                est = os.lstat(entry, dir_fd=cur_fd)
+            except OSError:
+                continue
+
+            if stat.S_ISLNK(est.st_mode):
+                # Count symlinks as entries without ever dereferencing targets (#317 / M-13).
+                file_count += 1
+                continue
+
+            if stat.S_ISDIR(est.st_mode):
+                remaining = max_entries - scanned
+                if remaining <= 0:
+                    continue
+                try:
+                    child_fd = os.open(entry, os.O_RDONLY | o_dir | o_nofollow, dir_fd=cur_fd)
+                except OSError:
+                    continue
+                open_fds += 1
+                try:
+                    child_entries = _read_bounded_dir_entries(child_fd, remaining)
+                except BaseException as exc:
+                    open_fds -= 1
                     try:
-                        if entry.is_symlink():
-                            if not entry.is_dir(follow_symlinks=True):
-                                file_count += 1
-                            continue
-                        if entry.is_dir(follow_symlinks=False):
-                            stack.append(entry.path)
-                        else:
-                            st = entry.stat(follow_symlinks=False)
-                            file_count += 1
-                            total_bytes += st.st_size
+                        os.close(child_fd)
                     except OSError:
+                        pass
+                    if isinstance(exc, OSError):
                         continue
-        except OSError:
-            continue
+                    raise
+                stack.append([entry, child_fd, child_entries, 0])
+                _evict_for_budget(max_open, protect_from=max(1, len(stack) - window_size))
+            else:
+                file_count += 1
+                total_bytes += est.st_size
+    finally:
+        for i in range(len(stack) - 1, -1, -1):
+            if stack[i][1] is not None:
+                try:
+                    os.close(stack[i][1])
+                except OSError:
+                    pass
+                stack[i][1] = None
+
     return total_bytes, file_count
 
 
@@ -182,12 +350,12 @@ def write_text_atomic_replace(
 
 def atomic_write_json(path: Path, data: dict[str, Any], mode: int = 0o600) -> None:
     """Atomically write JSON with secure permissions via temp file + ``os.replace``."""
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    ensure_private_dir(path.parent)
     tmp_path = path.parent / f".{path.name}.{uuid.uuid4().hex[:8]}.tmp"
     content = json.dumps(data, indent=2) + "\n"
     try:
         write_file_atomic(tmp_path, content, mode)
         os.replace(tmp_path, path)
-    except Exception:
+    except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise

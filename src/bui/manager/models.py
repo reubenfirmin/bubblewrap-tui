@@ -201,22 +201,36 @@ def color_badge(color: str) -> Text:
     return Text("●", style=f"bold {hex_col}")
 
 
-_TRUSTED_LOG_URI_RE = re.compile(r"\(See log: (file://[^\s)\]>'\"]+)\)")
+def format_status_text(
+    message: str,
+    *,
+    trusted_log_uri: str | None = None,
+) -> Text:
+    """Build Rich ``Text`` for status bars, linkifying ONLY an exact trusted log URI (#306).
 
-
-def format_status_text(message: str) -> Text:
-    """Build Rich ``Text`` for status bars, linkifying only trusted ``(See log: file://...)`` URIs."""
+    When ``trusted_log_uri`` is ``None``, zero ``file://`` hyperlinks are created
+    so sandbox-printed stderr snippets like ``(See log: file:///etc/passwd)`` can
+    never spoof clickable host OSC 8 hyperlinks.
+    """
     from bui.core.fileutils import sanitize_terminal_text
 
     safe_msg = sanitize_terminal_text(message, preserve_newlines=True)
+    if not trusted_log_uri or not trusted_log_uri.startswith("file://"):
+        return Text(safe_msg)
+
+    safe_uri = sanitize_terminal_text(trusted_log_uri)
+    marker = f"(See log: {safe_uri})"
     text = Text()
     pos = 0
-    for match in _TRUSTED_LOG_URI_RE.finditer(safe_msg):
-        uri_start, uri_end = match.span(1)
+    while True:
+        idx = safe_msg.find(marker, pos)
+        if idx == -1:
+            break
+        uri_start = idx + len("(See log: ")
+        uri_end = uri_start + len(safe_uri)
         if uri_start > pos:
             text.append(safe_msg[pos:uri_start])
-        uri = match.group(1)
-        text.append(uri, style=Style(link=uri, underline=True))
+        text.append(safe_uri, style=Style(link=safe_uri, underline=True))
         pos = uri_end
     if pos < len(safe_msg):
         text.append(safe_msg[pos:])

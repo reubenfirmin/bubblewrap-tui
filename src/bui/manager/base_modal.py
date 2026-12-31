@@ -4,10 +4,13 @@ from __future__ import annotations
 
 from typing import Any, Generic, TypeVar
 
+from rich.text import Text
 from textual import on
 from textual.css.query import NoMatches
 from textual.screen import ModalScreen
 from textual.widgets import Button, Static
+
+from bui.core.fileutils import sanitize_terminal_text
 
 T = TypeVar("T")
 
@@ -39,7 +42,7 @@ class BaseFormModal(ModalScreen[T], Generic[T]):
         try:
             err = self.query_one(f"#{self.error_widget_id}", Static)
             err.remove_class("hidden")
-            err.update(message)
+            err.update(Text(sanitize_terminal_text(message, preserve_newlines=True)))
         except NoMatches:
             pass
 

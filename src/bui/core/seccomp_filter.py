@@ -32,10 +32,13 @@ BLOCKED_SYSCALLS_BASE = [
     "uselib",
     "lookup_dcookie",
     "name_to_handle_at",
-    # Legacy x86 / LDT attack surface
+    # Legacy x86 / LDT / raw-port / console-revoke attack surface
     "modify_ldt",
     "vm86",
     "vm86old",
+    "ioperm",
+    "iopl",
+    "vhangup",
     # System clock modification
     "settimeofday",
     "clock_settime",
@@ -58,6 +61,7 @@ BLOCKED_SYSCALLS_BASE = [
     "fsmount",
     "fspick",
     "open_tree",
+    "open_tree_attr",
     "move_mount",
     "quotactl",
     "quotactl_fd",
@@ -99,19 +103,42 @@ BLOCKED_SYSCALLS = BLOCKED_SYSCALLS_BASE + BLOCKED_SYSCALLS_STRICT
 # add_rule() failure on a known syscall still fails closed with SeccompError.
 _OPTIONAL_UNKNOWN_SYSCALLS = frozenset({
     "mount_setattr",
+    "open_tree_attr",
     "quotactl_fd",
     "memfd_secret",
     "pidfd_getfd",
     "process_madvise",
     "vm86",
     "vm86old",
+    "ioperm",
+    "iopl",
     "modify_ldt",
     "uselib",
     "umount",
 })
 
 _MASK_32BIT = 0xFFFFFFFF
+_SOCK_TYPE_MASK = 0xF
 _PERSONALITY_QUERY = 0xFFFFFFFF
+
+SOCK_RAW = 3
+IPPROTO_IP = 0
+IPPROTO_IPV6 = 41
+
+# Legacy netfilter (ip_tables/ip6_tables/arp_tables/ebtables, CVE-2021-22555 class)
+# and XFRM policy setsockopt() options blocked on AF_INET/AF_INET6 sockets (#319).
+BLOCKED_SETSOCKOPT_OPTIONS: tuple[tuple[str, int, int], ...] = (
+    ("IPT_SO_SET_REPLACE", IPPROTO_IP, 64),
+    ("IPT_SO_SET_ADD_COUNTERS", IPPROTO_IP, 65),
+    ("ARPT_SO_SET_REPLACE", IPPROTO_IP, 96),
+    ("ARPT_SO_SET_ADD_COUNTERS", IPPROTO_IP, 97),
+    ("EBT_SO_SET_ENTRIES", IPPROTO_IP, 128),
+    ("EBT_SO_SET_COUNTERS", IPPROTO_IP, 129),
+    ("IP_XFRM_POLICY", IPPROTO_IP, 17),
+    ("IP6T_SO_SET_REPLACE", IPPROTO_IPV6, 64),
+    ("IP6T_SO_SET_ADD_COUNTERS", IPPROTO_IPV6, 65),
+    ("IPV6_XFRM_POLICY", IPPROTO_IPV6, 35),
+)
 
 # Dangerous terminal ioctl request codes blocked on arg 1 of ioctl()
 BLOCKED_IOCTL_REQUESTS: tuple[tuple[str, int], ...] = (
@@ -290,13 +317,15 @@ def build_seccomp_filter(
     # Create filter that allows native-architecture syscalls by default
     f = seccomp.SyscallFilter(seccomp.ALLOW)
 
-    # Explicitly enforce BADARCH -> KILL so 32-bit/compat syscall ABIs cannot bypass rules
+    # Explicitly enforce BADARCH -> KILL_PROCESS (falling back to KILL if older libseccomp)
+    # so 32-bit/compat syscall ABIs terminate the whole process instead of one thread (#319).
     if not (hasattr(seccomp, "Attr") and hasattr(seccomp.Attr, "ACT_BADARCH")):
         raise SeccompError("libseccomp binding lacks Attr.ACT_BADARCH support.")
+    badarch_action = getattr(seccomp, "KILL_PROCESS", seccomp.KILL)
     try:
-        f.set_attr(seccomp.Attr.ACT_BADARCH, seccomp.KILL)
+        f.set_attr(seccomp.Attr.ACT_BADARCH, badarch_action)
     except (OSError, ValueError, RuntimeError) as e:
-        raise SeccompError(f"Failed to set seccomp ACT_BADARCH=KILL: {e}") from e
+        raise SeccompError(f"Failed to set seccomp ACT_BADARCH: {e}") from e
 
     # Block specific syscalls with EPERM (fail closed on rule installation errors)
     for syscall_name in blocked:
@@ -364,6 +393,35 @@ def build_seccomp_filter(
             except (OSError, ValueError, RuntimeError) as e:
                 raise SeccompError(
                     f"Failed to install seccomp {syscall_name}(AF_NETLINK) protocol allowlist rules: {e}"
+                ) from e
+
+            # Block AF_INET / AF_INET6 SOCK_RAW (low 4 bits == 3, ignoring SOCK_NONBLOCK/CLOEXEC)
+            # while keeping AF_NETLINK SOCK_RAW permitted for glibc getifaddrs() (#319).
+            try:
+                for inet_fam in (AF_INET, AF_INET6):
+                    f.add_rule(
+                        seccomp.ERRNO(1),
+                        syscall_name,
+                        seccomp.Arg(0, seccomp.EQ, inet_fam),
+                        seccomp.Arg(1, seccomp.MASKED_EQ, _SOCK_TYPE_MASK, SOCK_RAW),
+                    )
+            except (OSError, ValueError, RuntimeError) as e:
+                raise SeccompError(
+                    f"Failed to install seccomp {syscall_name}(AF_INET*, SOCK_RAW) rules: {e}"
+                ) from e
+
+        # Block legacy netfilter & XFRM setsockopt() table-replacement options (#319).
+        for opt_label, level, optname in BLOCKED_SETSOCKOPT_OPTIONS:
+            try:
+                f.add_rule(
+                    seccomp.ERRNO(1),
+                    "setsockopt",
+                    seccomp.Arg(1, seccomp.MASKED_EQ, _MASK_32BIT, level),
+                    seccomp.Arg(2, seccomp.MASKED_EQ, _MASK_32BIT, optname),
+                )
+            except (OSError, ValueError, RuntimeError) as e:
+                raise SeccompError(
+                    f"Failed to install seccomp setsockopt({opt_label}) rule: {e}"
                 ) from e
 
         # Block execution-domain changes (e.g. ADDR_NO_RANDOMIZE, READ_IMPLIES_EXEC,

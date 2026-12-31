@@ -252,9 +252,10 @@ class TestBoundedLogsLimitsAndAuditCleanup:
 
         def _fake_popen(_cmd):
             if created_tmp_dirs:
-                w = created_tmp_dirs[0] / "audit-wrapper.sh"
-                if w.exists():
-                    wrapper_contents.append(w.read_text(encoding="utf-8"))
+                p = created_tmp_dirs[0] / "launch.json"
+                if p.exists():
+                    wrapper_contents.append(p.read_text(encoding="utf-8"))
+                assert list(created_tmp_dirs[0].glob("*.sh")) == []
             custom_pcap.write_bytes(b"pcap-placeholder")
             return SimpleNamespace(pid=12345, wait=lambda: 0, terminate=lambda: None)
 

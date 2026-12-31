@@ -46,7 +46,11 @@ from bui.core.net import pasta_exec
 from bui.core.net.pasta_exec import execute_with_audit, execute_with_pasta
 from bui.core.net.control import NetControlClient
 from bui.core.net.dns_forward import read_dns_forwarding
-from bui.core.net.filtering import create_wrapper_script, validate_filtering_requirements
+from bui.core.net.filtering import (
+    build_pasta_bootstrap_cmd,
+    create_launch_plan,
+    validate_filtering_requirements,
+)
 from bui.core.net.pasta_args import generate_pasta_args
 from bui.core.process_runner import _read_log_snippet, _run_detached, _run_without_pty
 from bui.core.runtime.detach_holder import _BoundedLogRelay, clear_safe_log, open_safe_log_fd
@@ -239,6 +243,7 @@ class TestRuntimeRegistry:
             compartment="pi",
             command=["pi"],
             root_pid=os.getpid(),
+            root_pid_starttime=read_pid_starttime(os.getpid()),
         )
         dead_inst = RunningInstance(
             instance_id="dead0002",
@@ -668,6 +673,7 @@ class TestExecuteSandboxRuntimeIntegration:
             compartment="guarded",
             command=["sleep", "10"],
             root_pid=os.getpid(),
+            root_pid_starttime=read_pid_starttime(os.getpid()),
         )
         register_running_instance(inst)
         assert [i.instance_id for i in list_running_instances(prune_stale=False, strict=True)] == ["rtmode1"]
@@ -692,13 +698,14 @@ class TestExecuteSandboxRuntimeIntegration:
         assert list_running_instances(prune_stale=False, strict=True) == []
 
     def test_transient_helper_cleanup_manifest_shared_and_preserves_pcap(self, tmp_path):
-        """Regression (#274): process_runner and detach_holder share one 10-entry cleanup manifest and preserve PCAPs."""
+        """Regression (#274, #344): process_runner and detach_holder share one 11-entry cleanup manifest (including launch.json) and preserve PCAPs."""
         from bui.core import process_runner
         from bui.core.runtime import detach_holder, launch_log
 
         assert process_runner._TRANSIENT_HELPER_FILENAMES is detach_holder.TRANSIENT_HELPER_FILENAMES
         assert launch_log.TRANSIENT_HELPER_FILENAMES is detach_holder.TRANSIENT_HELPER_FILENAMES
-        assert len(detach_holder.TRANSIENT_HELPER_FILENAMES) == 10
+        assert "launch.json" in detach_holder.TRANSIENT_HELPER_FILENAMES
+        assert len(detach_holder.TRANSIENT_HELPER_FILENAMES) == 11
 
         # Both host cleanup and detach_holder cleanup remove all 10 helpers while keeping audit.pcap
         for idx, cleaner in enumerate((process_runner._cleanup_transient_launch_path, detach_holder._cleanup_path)):
@@ -807,8 +814,9 @@ class TestDetachedWrapperCleanup:
 
         def _capture_mode(cmd, *args, **kwargs):
             for part in cmd:
-                if str(part).endswith("wrapper.sh") and Path(part).exists():
+                if str(part).endswith("launch.json") and Path(part).exists():
                     observed_modes.append(stat.S_IMODE(Path(part).stat().st_mode))
+                    assert list(Path(part).parent.glob("*.sh")) == []
             if failure_mode == "popen_oserror":
                 raise OSError("simulated spawn failure")
             mock_proc = MagicMock(pid=999999)
@@ -861,7 +869,7 @@ class TestDetachedWrapperCleanup:
                     on_spawn=_on_spawn,
                 )
 
-        assert observed_modes == [0o700]
+        assert observed_modes == [0o600]
         assert created_dirs and all(not d.exists() for d in created_dirs)
         assert not scoped_secret.exists()
         assert unrelated.read_text(encoding="utf-8") == "safe"
@@ -893,8 +901,9 @@ class TestDetachedWrapperCleanup:
 
         def _capture_mode(cmd, *args, **kwargs):
             for part in cmd:
-                if str(part).endswith("audit-wrapper.sh") and Path(part).exists():
+                if str(part).endswith("launch.json") and Path(part).exists():
                     observed_modes.append(stat.S_IMODE(Path(part).stat().st_mode))
+                    assert list(Path(part).parent.glob("*.sh")) == []
             if not external_pcap and created_dirs:
                 (created_dirs[0] / "audit.pcap").write_bytes(b"pcap-in-tmp")
             if failure_mode == "popen_oserror":
@@ -951,7 +960,7 @@ class TestDetachedWrapperCleanup:
                     on_spawn=_on_spawn,
                 )
 
-        assert observed_modes == [0o700]
+        assert observed_modes == [0o600]
         assert not scoped_secret.exists()
         assert unrelated.read_text(encoding="utf-8") == "intact"
         if external_pcap:
@@ -960,6 +969,7 @@ class TestDetachedWrapperCleanup:
         else:
             assert created_dirs and created_dirs[0].exists()
             assert (created_dirs[0] / "audit.pcap").read_bytes() == b"pcap-in-tmp"
+            assert not (created_dirs[0] / "launch.json").exists()
             assert not (created_dirs[0] / "audit-wrapper.sh").exists()
             assert not (created_dirs[0] / "dns_config.json").exists()
 
@@ -1197,9 +1207,9 @@ class TestPastaPidnsClassificationAndPause:
         nf = untrusted_config.network_filter
         iptables, ip6tables, multicall = validate_filtering_requirements(nf)
         work_dir = tmp_path / "work"
-        work_dir.mkdir()
+        work_dir.mkdir(mode=0o700)
         ctrl_sock = tmp_path / "live-ctrl.sock"
-        wrapper = create_wrapper_script(
+        plan_path = create_launch_plan(
             nf,
             untrusted_config.build_command(),
             iptables,
@@ -1209,7 +1219,7 @@ class TestPastaPidnsClassificationAndPause:
             dns_forwarding=dns,
             control_socket_path=ctrl_sock,
         )
-        cmd = generate_pasta_args(nf, dns_forwarding=dns) + ["--", "/bin/sh", str(wrapper)]
+        cmd = generate_pasta_args(nf, dns_forwarding=dns) + ["--", *build_pasta_bootstrap_cmd(plan_path)]
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
             # Wait for inner listener & control_server socket
@@ -1304,7 +1314,7 @@ class TestPidReuseVerification:
                     terminate_pids=(sleeper.pid,),
                     log_path=tmp_path / "launch.log",
                 )
-            assert rc == 0
+            assert rc == 1
             time.sleep(0.15)
             # Bare unverified PID must NOT be signaled (#259)
             assert sleeper.poll() is None

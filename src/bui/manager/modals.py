@@ -19,6 +19,7 @@ from bui.core.compartments import (
     slugify_compartment_name,
     validate_compartment_name,
 )
+from bui.core.fileutils import sanitize_terminal_text
 from bui.manager.base_modal import BaseFormModal
 from bui.manager.launch_suggest import (
     LaunchSuggestion,
@@ -57,8 +58,18 @@ class ConfirmActionModal(BaseFormModal[bool]):
 
     def compose(self) -> ComposeResult:
         with Vertical(classes="manager-modal", id="confirm-modal"):
-            yield Label(self._title, classes="modal-title", id="confirm-title", markup=False)
-            yield Static(self._message, id="confirm-message", markup=False)
+            yield Label(
+                sanitize_terminal_text(self._title),
+                classes="modal-title",
+                id="confirm-title",
+                markup=False,
+            )
+            with VerticalScroll(id="confirm-message-scroll"):
+                yield Static(
+                    sanitize_terminal_text(self._message, preserve_newlines=True),
+                    id="confirm-message",
+                    markup=False,
+                )
             with Horizontal(classes="modal-buttons"):
                 yield Button("Cancel", id="confirm-cancel-btn", variant="default")
                 yield Button(
@@ -84,6 +95,7 @@ class NewCompartmentModal(BaseFormModal[dict[str, Any] | None]):
         available_policies: list[str] | None = None,
         *,
         home_dir: Path | None = None,
+        profiles_dir: Path | None = None,
         debounce_seconds: float = DEFAULT_PATH_SUGGEST_DEBOUNCE,
     ) -> None:
         super().__init__()
@@ -92,6 +104,8 @@ class NewCompartmentModal(BaseFormModal[dict[str, Any] | None]):
             policies = ["untrusted"]
         self._policies = policies
         self._home_dir = home_dir
+        self._profiles_dir = profiles_dir
+        self._keyring_ready: bool = False
         self._mount_suggestions: list[PathSuggestion] = []
         self._path_suggester = PathSuggestController(
             self,
@@ -123,6 +137,7 @@ class NewCompartmentModal(BaseFormModal[dict[str, Any] | None]):
                         yield Select(color_options, value="blue", allow_blank=False, id="new-comp-color")
 
                 yield Checkbox("Disposable (tmpfs home, wiped on exit)", value=False, id="new-comp-disposable")
+                yield Static("", classes="modal-hint", id="new-comp-secrets-hint")
                 yield Checkbox(
                     "Compact shell heading (hide bwrap/pasta commands)",
                     value=False,
@@ -153,9 +168,42 @@ class NewCompartmentModal(BaseFormModal[dict[str, Any] | None]):
         else:
             self.remove_class("narrow")
 
+    def _update_secrets_default_hint(self) -> None:
+        from bui.core.default_profiles import describe_secret_delivery_default
+
+        policy_val = self.query_one("#new-comp-policy", Select).value
+        policy_name = str(policy_val) if policy_val is not Select.NULL else self._policies[0]
+        disposable = bool(self.query_one("#new-comp-disposable", Checkbox).value)
+        _mode, desc = describe_secret_delivery_default(
+            policy_name,
+            disposable=disposable,
+            profiles_dir=self._profiles_dir,
+        )
+        storage = (
+            "encrypted keyring"
+            if self._keyring_ready
+            else "plaintext (0600, keyring unavailable)"
+        )
+        self.query_one("#new-comp-secrets-hint", Static).update(
+            Text(f"Managed secrets: {desc} · Storage: {storage}")
+        )
+
     def on_mount(self) -> None:
+        from bui.core.compartments import detect_keyring_status
+
+        try:
+            self._keyring_ready = detect_keyring_status().ready
+        except Exception:
+            self._keyring_ready = False
         self._fit_scroll_height()
+        self._update_secrets_default_hint()
         super().on_mount()
+
+    @on(Select.Changed, "#new-comp-policy")
+    @on(Checkbox.Changed, "#new-comp-disposable")
+    def _on_policy_or_disposable_changed(self) -> None:
+        if self.is_mounted:
+            self._update_secrets_default_hint()
 
     def on_unmount(self) -> None:
         self._path_suggester.cancel()
@@ -250,7 +298,7 @@ class NewCompartmentModal(BaseFormModal[dict[str, Any] | None]):
         slug = slugify_compartment_name(event.value)
         hint_label = self.query_one("#new-comp-name-hint", Static)
         if raw and slug and slug != raw:
-            hint_label.update(Text(f"Will be saved as: {slug}"))
+            hint_label.update(Text(f"Will be saved as: {sanitize_terminal_text(slug)}"))
             hint_label.remove_class("hidden")
         else:
             hint_label.update("")
@@ -327,6 +375,7 @@ class LaunchCommandModal(BaseFormModal[dict[str, Any] | None]):
         *,
         compartment: Compartment | None = None,
         base_dir: Path | None = None,
+        profiles_dir: Path | None = None,
         applications_dir: Path | None = None,
         bin_dir: Path | None = None,
         host_desktop_dirs: list[Path] | tuple[Path, ...] | None = None,
@@ -336,6 +385,7 @@ class LaunchCommandModal(BaseFormModal[dict[str, Any] | None]):
         self._compartment_name = compartment_name
         self._compartment = compartment
         self._base_dir = base_dir
+        self._profiles_dir = profiles_dir
         self._applications_dir = applications_dir
         self._bin_dir = bin_dir
         self._host_desktop_dirs = host_desktop_dirs
@@ -351,7 +401,11 @@ class LaunchCommandModal(BaseFormModal[dict[str, Any] | None]):
 
     def compose(self) -> ComposeResult:
         with Vertical(classes="manager-modal launch-modal", id="launch-command-modal"):
-            yield Label(f"Launch in '{self._compartment_name}'", classes="modal-title")
+            yield Label(
+                f"Launch in '{sanitize_terminal_text(self._compartment_name)}'",
+                classes="modal-title",
+                markup=False,
+            )
             yield Label("Command or application name:", classes="modal-label")
             yield Input(
                 placeholder="Type command or app name (↑/↓ select, Tab fill, Enter launch)...",
@@ -367,29 +421,94 @@ class LaunchCommandModal(BaseFormModal[dict[str, Any] | None]):
                 placeholder="Optional secrets (--secret KEY, comma/space-separated)...",
                 id="launch-secrets-input",
             )
-            yield Static("", classes="modal-error", id="launch-error")
+            with VerticalScroll(id="launch-permissions-scroll"):
+                yield Static("", id="launch-permissions-preview", markup=False)
+            yield Static("", classes="modal-error hidden", id="launch-error")
             with Horizontal(classes="modal-buttons"):
                 yield Button("Cancel", id="launch-cancel-btn", variant="default")
                 yield Button("Launch", id="launch-ok-btn", variant="primary")
 
     def on_mount(self) -> None:
-        self._local_suggestions = collect_compartment_suggestions(
+        self._rebuild_suggestions("")
+        self._refresh_permissions_preview()
+        super().on_mount()
+        self._load_host_suggestions_bg()
+
+    def _refresh_permissions_preview(self) -> None:
+        """Render resolved pre-launch effective permissions without exposing secret values (#324)."""
+        try:
+            preview_widget = self.query_one("#launch-permissions-preview", Static)
+        except Exception:
+            return
+        if self._compartment is None:
+            preview_widget.update(Text("Effective permissions: compartment metadata unavailable"))
+            return
+
+        from bui.core.launch import preview_compartment_permissions
+
+        bind_cwd = bool(self.query_one("#launch-bind-cwd", Checkbox).value)
+        no_secrets = bool(self.query_one("#launch-no-secrets", Checkbox).value)
+        raw_secrets = self.query_one("#launch-secrets-input", Input).value.strip()
+        secret_names = [
+            tok.strip()
+            for tok in raw_secrets.replace(",", " ").split()
+            if tok.strip()
+        ]
+        if no_secrets and secret_names:
+            preview_widget.update(
+                Text("Effective permissions: clear either --no-secrets or specific secret keys")
+            )
+            return
+        try:
+            preview = preview_compartment_permissions(
+                self._compartment_name,
+                base_dir=self._base_dir,
+                profiles_dir=self._profiles_dir,
+                bind_cwd=bind_cwd,
+                no_secrets=no_secrets,
+                secret_names=secret_names or None,
+            )
+            preview_widget.update(
+                Text(
+                    sanitize_terminal_text(
+                        preview.format_text(compact=True),
+                        preserve_newlines=True,
+                    )
+                )
+            )
+        except Exception as e:
+            preview_widget.update(
+                Text(f"Effective permissions unavailable: {sanitize_terminal_text(str(e))}")
+            )
+
+    @on(Checkbox.Changed, "#launch-bind-cwd")
+    @on(Checkbox.Changed, "#launch-no-secrets")
+    @on(Input.Changed, "#launch-secrets-input")
+    def _on_launch_scope_changed(self) -> None:
+        self._refresh_permissions_preview()
+
+    @work(thread=True, exclusive=True, group="launch-suggest-load")
+    def _load_host_suggestions_bg(self) -> None:
+        # Run compartment home scan off the Textual UI thread as well (#317 / M-13).
+        local_items = collect_compartment_suggestions(
             self._compartment,
             base_dir=self._base_dir,
             applications_dir=self._applications_dir,
             bin_dir=self._bin_dir,
         )
-        self._rebuild_suggestions("")
-        super().on_mount()
-        self._load_host_suggestions_bg()
-
-    @work(thread=True, exclusive=True, group="launch-suggest-load")
-    def _load_host_suggestions_bg(self) -> None:
+        self.app.call_from_thread(self._apply_local_suggestions, local_items)
         host_items = collect_host_suggestions(
             host_desktop_dirs=self._host_desktop_dirs,
             path_env=self._path_env,
         )
         self.app.call_from_thread(self._apply_host_suggestions, host_items)
+
+    def _apply_local_suggestions(self, local_items: list[LaunchSuggestion]) -> None:
+        if not self.is_mounted:
+            return
+        self._local_suggestions = local_items
+        cur_query = self.query_one("#launch-cmd-input", Input).value
+        self._rebuild_suggestions(cur_query)
 
     def _apply_host_suggestions(self, host_items: list[LaunchSuggestion]) -> None:
         if not self.is_mounted:
@@ -404,14 +523,17 @@ class LaunchCommandModal(BaseFormModal[dict[str, Any] | None]):
 
     def _format_suggestion(self, item: LaunchSuggestion) -> Text:
         tag, style = _SOURCE_BADGES.get(item.source, (item.source, "dim"))
+        safe_label = sanitize_terminal_text(item.label)
+        safe_cmd = sanitize_terminal_text(item.command)
+        safe_detail = sanitize_terminal_text(item.detail)
         t = Text()
         t.append(f"[{tag:<7}] ", style=style)
-        t.append(item.label, style="bold")
-        if item.command != item.label:
-            cmd_preview = item.command if len(item.command) <= 36 else item.command[:33] + "..."
+        t.append(safe_label, style="bold")
+        if safe_cmd != safe_label:
+            cmd_preview = safe_cmd if len(safe_cmd) <= 36 else safe_cmd[:33] + "..."
             t.append(f"  ({cmd_preview})", style="cyan")
-        if item.detail and item.detail != item.command:
-            detail_preview = item.detail if len(item.detail) <= 34 else item.detail[:31] + "..."
+        if safe_detail and safe_detail != safe_cmd:
+            detail_preview = safe_detail if len(safe_detail) <= 34 else safe_detail[:31] + "..."
             t.append(f"  — {detail_preview}", style="dim")
         return t
 

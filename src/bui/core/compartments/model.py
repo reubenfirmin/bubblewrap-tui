@@ -243,11 +243,46 @@ class NetworkOverrides:
             raise CompartmentValidationError("network.host_ports must be a list")
         host_ports: list[int] = []
         for raw_hp in raw_host_ports:
-            if isinstance(raw_hp, bool) or not isinstance(raw_hp, int):
+            if isinstance(raw_hp, bool) or not isinstance(raw_hp, int) or not (1 <= raw_hp <= 65535):
                 raise CompartmentValidationError(
-                    f"network.host_ports entries must be integers, got {type(raw_hp).__name__} ({raw_hp!r})"
+                    f"network.host_ports entries must be integers in 1..65535, got {raw_hp!r}"
                 )
             host_ports.append(raw_hp)
+
+        extra_hosts = _require_str_list(data.get("extra_hosts", []), "network.extra_hosts")
+        deny_hosts = _require_str_list(data.get("deny_hosts", []), "network.deny_hosts")
+        extra_cidrs = _require_str_list(data.get("extra_cidrs", []), "network.extra_cidrs")
+
+        from bui.core.net.control_server import _validate_host as _validate_dns_host_pattern
+        import ipaddress as _ipaddress
+
+        for h in extra_hosts:
+            if h != h.strip() or any(ord(ch) < 32 or ord(ch) == 127 for ch in h):
+                raise CompartmentValidationError(
+                    f"Invalid network.extra_hosts entry {h!r}: must not contain surrounding whitespace or control characters"
+                )
+            try:
+                _validate_dns_host_pattern(h)
+            except ValueError as e:
+                raise CompartmentValidationError(f"Invalid network.extra_hosts entry {h!r}: {e}") from e
+        for h in deny_hosts:
+            if h != h.strip() or any(ord(ch) < 32 or ord(ch) == 127 for ch in h):
+                raise CompartmentValidationError(
+                    f"Invalid network.deny_hosts entry {h!r}: must not contain surrounding whitespace or control characters"
+                )
+            try:
+                _validate_dns_host_pattern(h)
+            except ValueError as e:
+                raise CompartmentValidationError(f"Invalid network.deny_hosts entry {h!r}: {e}") from e
+        for c in extra_cidrs:
+            if c != c.strip() or any(ord(ch) < 32 or ord(ch) == 127 for ch in c):
+                raise CompartmentValidationError(
+                    f"Invalid network.extra_cidrs entry {c!r}: must not contain surrounding whitespace or control characters"
+                )
+            try:
+                _ipaddress.ip_network(c, strict=False)
+            except ValueError as e:
+                raise CompartmentValidationError(f"Invalid network.extra_cidrs entry {c!r}: {e}") from e
 
         replace_hosts = data.get("replace_hosts", False)
         if not isinstance(replace_hosts, bool):
@@ -273,12 +308,12 @@ class NetworkOverrides:
             share_net=share_net,
             network_mode=network_mode,
             hostname_mode=hostname_mode,
-            extra_hosts=_require_str_list(data.get("extra_hosts", []), "network.extra_hosts"),
+            extra_hosts=extra_hosts,
             extra_hosts_mode=extra_hosts_mode,
-            deny_hosts=_require_str_list(data.get("deny_hosts", []), "network.deny_hosts"),
+            deny_hosts=deny_hosts,
             replace_hosts=replace_hosts,
             ip_mode=ip_mode,
-            extra_cidrs=_require_str_list(data.get("extra_cidrs", []), "network.extra_cidrs"),
+            extra_cidrs=extra_cidrs,
             extra_cidrs_mode=extra_cidrs_mode,
             replace_cidrs=replace_cidrs,
             allow_loopback=allow_loopback,

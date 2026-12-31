@@ -14,6 +14,17 @@ from typing import Any
 from bui.core.detection import RuntimeDirError, get_runtime_dir
 
 _UNIT_SAFE_RE = re.compile(r"[^a-zA-Z0-9_-]+")
+_ALLOWED_RESOURCE_LIMIT_PROPS: frozenset[str] = frozenset({"TasksMax", "MemoryMax", "CPUQuota"})
+
+
+def _is_valid_scope_unit_local(unit_name: str | None) -> bool:
+    from bui.core.runtime.registry import is_valid_scope_unit
+
+    return is_valid_scope_unit(unit_name)
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
 
 
 def find_systemd_run() -> str | None:
@@ -75,11 +86,29 @@ def wrap_with_systemd_scope(
     delegate: bool = False,
 ) -> list[str]:
     """Wrap a command in ``systemd-run --user --scope`` with optional cgroup limits."""
+    if not _is_valid_scope_unit_local(unit_name):
+        raise ValueError(f"Invalid systemd scope unit name: {unit_name!r}")
+
+    desc = description or f"bui sandbox ({unit_name})"
+    if not isinstance(desc, str) or _has_control_chars(desc):
+        raise ValueError(f"Invalid systemd scope description: {desc!r}")
+
+    validated_limits: list[tuple[str, str]] = []
+    for prop, value in (resource_limits or {}).items():
+        if prop not in _ALLOWED_RESOURCE_LIMIT_PROPS:
+            raise ValueError(
+                f"Disallowed systemd resource limit property {prop!r} "
+                f"(allowed: {sorted(_ALLOWED_RESOURCE_LIMIT_PROPS)})"
+            )
+        if value:
+            if not isinstance(value, str) or _has_control_chars(value):
+                raise ValueError(f"Invalid systemd resource limit value for {prop}: {value!r}")
+            validated_limits.append((prop, value))
+
     binary = systemd_run_bin or find_systemd_run()
     if not binary:
         return cmd
 
-    desc = description or f"bui sandbox ({unit_name})"
     args = [
         binary,
         "--user",
@@ -91,9 +120,8 @@ def wrap_with_systemd_scope(
     ]
     if delegate:
         args.extend(["-p", "Delegate=yes"])
-    for prop, value in (resource_limits or {}).items():
-        if value:
-            args.extend(["-p", f"{prop}={value}"])
+    for prop, value in validated_limits:
+        args.extend(["-p", f"{prop}={value}"])
     args.append("--")
     args.extend(cmd)
     return args
@@ -107,6 +135,8 @@ def find_scope_cgroup_path(
     proc_root: Path = Path("/proc"),
 ) -> Path | None:
     """Resolve the cgroup v2 directory for a running scope unit or PID."""
+    if unit_name is not None and not _is_valid_scope_unit_local(unit_name):
+        return None
     # 1. Most exact & fastest: inspect /proc/<pid>/cgroup directly
     if pid is not None:
         cgroup_file = proc_root / str(pid) / "cgroup"

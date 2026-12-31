@@ -158,6 +158,7 @@ class TestUninstall:
         stale_tmp = paths.tmp_dir / "bui-net-stale1"
         stale_tmp.mkdir(mode=0o700)
         (stale_tmp / "dns_config.json").write_text("{}")
+        os.utime(stale_tmp, (1_000_000, 1_000_000))
         unrelated_tmp = paths.tmp_dir / "bui-net-notes"
         unrelated_tmp.mkdir(mode=0o700)
         (unrelated_tmp / "notes.txt").write_text("personal notes")
@@ -282,8 +283,16 @@ class TestUninstall:
 
         ensure_private_dir(paths.runtime_bui_dir)
         rdir = ensure_private_dir(paths.runtime_bui_dir / "running")
+        from bui.core.runtime.registry import read_pid_starttime
+
         register_running_instance(
-            RunningInstance(instance_id="live1", compartment="work", command=["bash"], root_pid=os.getpid()),
+            RunningInstance(
+                instance_id="live1",
+                compartment="work",
+                command=["bash"],
+                root_pid=os.getpid(),
+                root_pid_starttime=read_pid_starttime(os.getpid()),
+            ),
             running_dir=rdir,
         )
         with pytest.raises(UninstallError, match="still running"):
@@ -391,8 +400,16 @@ class TestUninstall:
         ensure_private_dir(paths.state_dir)
         ensure_private_dir(paths.state_dir / "runtime")
         fallback_rdir = ensure_private_dir(paths.state_dir / "runtime" / "running")
+        from bui.core.runtime.registry import read_pid_starttime
+
         register_running_instance(
-            RunningInstance(instance_id="fb1", compartment="work", command=["bash"], root_pid=os.getpid()),
+            RunningInstance(
+                instance_id="fb1",
+                compartment="work",
+                command=["bash"],
+                root_pid=os.getpid(),
+                root_pid_starttime=read_pid_starttime(os.getpid()),
+            ),
             running_dir=fallback_rdir,
         )
         with pytest.raises(UninstallError, match="still running"):
@@ -547,7 +564,7 @@ class TestUninstall:
             )
             assert rc_dry == 0
             dry_text = "\n".join(dry_lines)
-            assert "will run `uv tool uninstall bubblewrap-tui` after cleanup" in dry_text
+            assert "will run `/usr/bin/uv tool uninstall bubblewrap-tui` after cleanup" in dry_text
             assert ran_present == []
             assert paths_present.config_dir.exists()
 

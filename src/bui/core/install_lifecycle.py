@@ -21,7 +21,7 @@ import stat
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TextIO
@@ -61,7 +61,22 @@ from bui.core.paths import (
     get_xdg_data_home,
 )
 from bui.core.primitives.fs_tree import safe_rmtree
-from bui.core.runtime.launch_log import TRANSIENT_HELPER_FILENAMES
+from bui.core.runtime.cleanup import (
+    DEFAULT_CLEANUP_MIN_AGE_SECONDS,
+    _BUI_AUDIT_PROOF_FILES,
+    _BUI_AUDIT_TMP_FILES,
+    _BUI_DBUS_TMP_FILES,
+    _BUI_NET_PROOF_FILES,
+    _BUI_NET_TMP_FILES,
+    _BUI_VFILES_PROOF_FILES,
+    _BUI_VFILES_TMP_FILES,
+    _GENERIC_TMP_FILES,
+    _classify_bui_tmp_dir,
+    _classify_bui_tmp_dir_with_stat,
+    _is_bui_proof_tmp_entry,
+    _is_recognized_tmp_entry,
+    plan_temp_cleanup,
+)
 from bui.core.runtime.registry import (
     RegistryStateError,
     _validate_private_registry_subdir,
@@ -70,58 +85,6 @@ from bui.core.runtime.registry import (
 
 SETUP_SENTINEL_NAME = ".setup-done"
 DESKTOP_SENTINEL_NAME = ".desktop-installed"
-
-# Strict allowlists of known filenames created by bui inside /tmp/bui-*-* dirs.
-# Any directory containing unrecognized entries or lacking positive bui-specific
-# proof artifacts is skipped rather than recursively deleted (#261).
-# Generic names like `resolv.conf`, `passwd`, `group`, `run.sh`, or `secrets.env`
-# are allowed alongside a bui-specific artifact, never sufficient proof on their own.
-_GENERIC_TMP_FILES = frozenset({
-    "resolv.conf",
-    "passwd",
-    "group",
-    "run.sh",
-    "secrets.env",
-})
-_BUI_NET_PROOF_FILES = (frozenset(TRANSIENT_HELPER_FILENAMES) - _GENERIC_TMP_FILES) | frozenset({
-    "dns_config.json",
-    "dns_rules.json",
-    "dns_rules.json.tmp",
-    "dns_log.jsonl",
-    "dns.pid",
-    "dns.ready",
-    "dns.ack",
-    "dns.ack.tmp",
-    "net_control.sock",
-    "secrets_handoff.sock",
-    "iptables.rules",
-    "ip6tables.rules",
-})
-_BUI_NET_TMP_FILES = _BUI_NET_PROOF_FILES | frozenset({
-    "run.sh",
-    "resolv.conf",
-    "secrets.env",
-})
-_BUI_AUDIT_PROOF_FILES = _BUI_NET_PROOF_FILES | frozenset({
-    "audit.pcap",
-    "audit.log",
-})
-_BUI_AUDIT_TMP_FILES = _BUI_NET_TMP_FILES | frozenset({
-    "audit.pcap",
-    "audit.log",
-})
-_BUI_VFILES_PROOF_FILES = frozenset({
-    "seccomp.bpf",
-})
-_BUI_VFILES_TMP_FILES = _BUI_VFILES_PROOF_FILES | frozenset({
-    "passwd",
-    "group",
-    "resolv.conf",
-})
-_BUI_DBUS_TMP_FILES = frozenset({
-    "bus",
-    "proxy.sock",
-})
 
 
 class UninstallError(BuiError):
@@ -357,79 +320,6 @@ def _is_bui_manager_desktop_file(path: Path, my_uid: int) -> bool:
 def _is_bui_wireplumber_file(path: Path, my_uid: int) -> bool:
     verified = _read_owned_regular_file_verified(path, my_uid, capture_bytes=True)
     return verified is not None and _is_bui_wireplumber_bytes(verified[1])
-
-
-def _is_recognized_tmp_entry(dir_name: str, entry_name: str) -> bool:
-    if dir_name.startswith("bui-net-"):
-        return entry_name in _BUI_NET_TMP_FILES or entry_name.startswith("bui-seccomp-")
-    if dir_name.startswith("bui-audit-"):
-        return entry_name in _BUI_AUDIT_TMP_FILES or entry_name.startswith("bui-seccomp-")
-    if dir_name.startswith("bui-vfiles-"):
-        return entry_name in _BUI_VFILES_TMP_FILES or entry_name.startswith("bui-seccomp-")
-    if dir_name.startswith("bui-dbus-"):
-        return entry_name in _BUI_DBUS_TMP_FILES
-    return False
-
-
-def _is_bui_proof_tmp_entry(dir_name: str, entry_name: str, entry_mode: int) -> bool:
-    """Return True only for bui-specific artifacts (not generic files like ``resolv.conf``)."""
-    if dir_name.startswith("bui-net-"):
-        return entry_name in _BUI_NET_PROOF_FILES or entry_name.startswith("bui-seccomp-")
-    if dir_name.startswith("bui-audit-"):
-        return entry_name in _BUI_AUDIT_PROOF_FILES or entry_name.startswith("bui-seccomp-")
-    if dir_name.startswith("bui-vfiles-"):
-        return entry_name in _BUI_VFILES_PROOF_FILES or entry_name.startswith("bui-seccomp-")
-    if dir_name.startswith("bui-dbus-"):
-        return entry_name in _BUI_DBUS_TMP_FILES and stat.S_ISSOCK(entry_mode)
-    return False
-
-
-def _classify_bui_tmp_dir(item: Path, my_uid: int) -> str:
-    """Verify positive ``bui`` ownership evidence for a ``/tmp/bui-*-*`` candidate (#261).
-
-    Returns one of:
-    - ``"remove"``: private 0o700 user-owned directory containing only recognized
-      ``bui`` artifacts and at least one ``bui``-specific proof artifact.
-    - ``"preserve_audit"``: verified ``bui-audit-*`` directory containing ``audit.pcap``.
-    - ``"untrusted"``: symlink, wrong owner/mode, empty/ambiguous, lacks a
-      ``bui``-specific proof artifact, or contains any unrecognized entry.
-    """
-    try:
-        st = os.lstat(item)
-    except OSError:
-        return "untrusted"
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-        return "untrusted"
-    if st.st_uid != my_uid or (st.st_mode & 0o077) != 0:
-        return "untrusted"
-
-    has_proof = False
-    has_audit_pcap = False
-    try:
-        with os.scandir(item) as it:
-            for entry in it:
-                try:
-                    est = entry.stat(follow_symlinks=False)
-                except OSError:
-                    return "untrusted"
-                if stat.S_ISLNK(est.st_mode) or stat.S_ISDIR(est.st_mode):
-                    return "untrusted"
-                if est.st_uid != my_uid:
-                    return "untrusted"
-                if not _is_recognized_tmp_entry(item.name, entry.name):
-                    return "untrusted"
-                if _is_bui_proof_tmp_entry(item.name, entry.name, est.st_mode):
-                    has_proof = True
-                if item.name.startswith("bui-audit-") and entry.name == "audit.pcap":
-                    has_audit_pcap = True
-    except OSError:
-        return "untrusted"
-
-    if not has_proof:
-        return "untrusted"
-    if has_audit_pcap:
-        return "preserve_audit"
-    return "remove"
 
 
 # ---------------------------------------------------------------------------
@@ -687,7 +577,7 @@ class PackageRemovalAction:
 
     def format_preview_line(self) -> str | None:
         if self.will_run_automatically:
-            cmd_str = self.manual_hint or " ".join(self.auto_cmd or ())
+            cmd_str = shlex.join(self.auto_cmd) if self.auto_cmd else self.manual_hint
             return f"Package removal: will run `{cmd_str}` after cleanup."
         if not self.uninstall_package:
             if self.manual_hint:
@@ -788,6 +678,16 @@ def _check_no_live_sandboxes_strict_readonly(
             if running_dir is None:
                 if eff_paths.runtime_bui_dir is not None and os.path.lexists(eff_paths.runtime_bui_dir):
                     _validate_private_registry_subdir(eff_paths.runtime_bui_dir)
+                if os.path.lexists(eff_paths.state_dir):
+                    st_state = os.lstat(eff_paths.state_dir)
+                    if (
+                        stat.S_ISLNK(st_state.st_mode)
+                        or not stat.S_ISDIR(st_state.st_mode)
+                        or st_state.st_uid != os.getuid()
+                    ):
+                        raise RegistryStateError(
+                            f"Untrusted state directory for runtime registry check: {eff_paths.state_dir}"
+                        )
                 state_rt = eff_paths.state_dir / "runtime"
                 if os.path.lexists(state_rt):
                     _validate_private_registry_subdir(state_rt)
@@ -1015,6 +915,7 @@ def plan_uninstall(
     keep_data: bool = False,
     running_dir: Path | None = None,
     proc_root: Path = Path("/proc"),
+    min_age_seconds: float = DEFAULT_CLEANUP_MIN_AGE_SECONDS,
 ) -> UninstallPlan:
     """Scan and verify all ``bui``-managed host artifacts to remove without writing.
 
@@ -1120,23 +1021,49 @@ def plan_uninstall(
                         plan.keyring_compartments.append(comp)
             plan.state_dir = eff_paths.state_dir
 
-    # 8. Runtime & temporary directories (positive ownership evidence required for /tmp/bui-*)
+    # 8. Runtime & temporary directories (shared planner ensures agreement with bui --clean, #308, #314)
+    helper_roots: list[Path] = []
+    if eff_paths.runtime_bui_dir is not None:
+        rt_helpers = eff_paths.runtime_bui_dir / "helpers"
+        if _is_owned_dir(rt_helpers, my_uid):
+            helper_roots.append(rt_helpers)
+    state_helpers = eff_paths.state_dir / "runtime" / "helpers"
+    if _is_owned_dir(state_helpers, my_uid):
+        helper_roots.append(state_helpers)
+
+    eff_running_dir = running_dir
+    if eff_running_dir is None and not using_default_paths:
+        if eff_paths.runtime_bui_dir is not None and _is_owned_dir(
+            eff_paths.runtime_bui_dir / "running", my_uid
+        ):
+            eff_running_dir = eff_paths.runtime_bui_dir / "running"
+        else:
+            eff_running_dir = eff_paths.state_dir / "runtime" / "running"
+
+    tmp_plan = plan_temp_cleanup(
+        tmp_dir=eff_paths.tmp_dir,
+        running_dir=eff_running_dir,
+        proc_root=proc_root,
+        min_age_seconds=min_age_seconds,
+        extra_helper_dirs=helper_roots,
+    )
+    plan.tmp_dirs.extend(tmp_plan.to_remove)
+    plan.preserved_audit_dirs.extend(tmp_plan.audit_retained)
+    plan.skipped_untrusted.extend(tmp_plan.untrusted)
+
     if eff_paths.runtime_bui_dir is not None and os.path.lexists(eff_paths.runtime_bui_dir):
         if _is_owned_dir(eff_paths.runtime_bui_dir, my_uid):
-            plan.runtime_dir = eff_paths.runtime_bui_dir
+            has_retained_in_runtime = any(
+                p.is_relative_to(eff_paths.runtime_bui_dir)
+                for p in (*tmp_plan.audit_retained, *tmp_plan.active_retained)
+            )
+            if not has_retained_in_runtime:
+                plan.runtime_dir = eff_paths.runtime_bui_dir
+                plan.tmp_dirs = [
+                    p for p in plan.tmp_dirs if not p.is_relative_to(eff_paths.runtime_bui_dir)
+                ]
         else:
             plan.skipped_untrusted.append(eff_paths.runtime_bui_dir)
-
-    if eff_paths.tmp_dir.is_dir():
-        for pattern in ("bui-net-*", "bui-audit-*", "bui-vfiles-*", "bui-dbus-*"):
-            for item in sorted(eff_paths.tmp_dir.glob(pattern)):
-                verdict = _classify_bui_tmp_dir(item, my_uid)
-                if verdict == "remove":
-                    plan.tmp_dirs.append(item)
-                elif verdict == "preserve_audit":
-                    plan.preserved_audit_dirs.append(item)
-                else:
-                    plan.skipped_untrusted.append(item)
 
     if keep_data:
         _check_keep_data_conflicts_or_raise(plan, eff_paths)
@@ -1287,54 +1214,114 @@ def _safe_unlink_owned_file(
 
 
 def _safe_remove_owned_dir(path: Path, my_uid: int) -> bool:
-    if not _is_owned_dir(path, my_uid):
+    try:
+        st = os.lstat(path)
+    except OSError:
         return False
-    safe_rmtree(path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != my_uid:
+        return False
+    safe_rmtree(path, expected_uid=my_uid, expected_dev_ino=(st.st_dev, st.st_ino))
     return True
+
+
+def _safe_remove_dir_preserving(
+    target_dir: Path,
+    preserved_exact: frozenset[Path],
+    preserved_ancestors: frozenset[Path],
+    my_uid: int,
+    *,
+    skip_entry_name: str | None = None,
+) -> None:
+    """Recursively remove ``target_dir`` entries while preserving specified subtrees (#314)."""
+    if not _is_owned_dir(target_dir, my_uid):
+        return
+    try:
+        with os.scandir(target_dir) as it:
+            entries = list(it)
+    except FileNotFoundError:
+        return
+
+    for entry in entries:
+        if skip_entry_name is not None and entry.name == skip_entry_name:
+            continue
+        ep = Path(entry.path)
+        ep_res = ep.resolve(strict=False)
+        if ep_res in preserved_exact:
+            continue
+        try:
+            est = os.lstat(ep)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISDIR(est.st_mode) and not stat.S_ISLNK(est.st_mode):
+            if ep_res in preserved_ancestors:
+                _safe_remove_dir_preserving(ep, preserved_exact, preserved_ancestors, my_uid)
+                try:
+                    os.rmdir(ep)
+                except OSError as e:
+                    if e.errno not in (errno.ENOENT, errno.ENOTEMPTY, errno.EEXIST):
+                        raise
+            else:
+                safe_rmtree(ep)
+        else:
+            ep.unlink(missing_ok=True)
 
 
 def _safe_remove_state_dir_under_lock(
     state_dir: Path,
     compartments_dir: Path,
     my_uid: int,
+    *,
+    preserved_paths: Sequence[Path] = (),
 ) -> bool:
-    """Remove ``state_dir`` while keeping ``compartments/.locks/.inventory.lock`` linked until empty (#261).
+    """Remove ``state_dir`` while keeping ``compartments/.locks/.inventory.lock`` linked until empty (#261, #314).
 
     Removes confirmed entries first while the inventory lock file remains linked
-    on disk (blocking concurrent ``create_compartment()`` calls), then removes
-    the lock files and containing directories using non-recursive ``os.rmdir()``
-    so no newly created compartment can ever be deleted recursively.
+    on disk (blocking concurrent ``create_compartment()`` calls), preserves any
+    retained Audit capture directories located under the state fallback tree,
+    then removes the lock files and containing directories using non-recursive
+    ``os.rmdir()`` so no newly created compartment or preserved capture is ever
+    deleted recursively.
     """
     if not _is_owned_dir(state_dir, my_uid):
         return False
 
+    preserved_exact = frozenset(p.resolve(strict=False) for p in preserved_paths)
+    preserved_ancestors = frozenset(anc for p in preserved_exact for anc in p.parents)
+    state_res = state_dir.resolve(strict=False)
+    has_preserved_inside = state_res in preserved_exact or state_res in preserved_ancestors
+
     try:
         rel_comp = compartments_dir.relative_to(state_dir)
     except ValueError:
+        if has_preserved_inside:
+            _safe_remove_dir_preserving(state_dir, preserved_exact, preserved_ancestors, my_uid)
+            try:
+                os.rmdir(state_dir)
+            except OSError as e:
+                if e.errno not in (errno.ENOENT, errno.ENOTEMPTY, errno.EEXIST):
+                    raise
+            return True
         return _safe_remove_owned_dir(state_dir, my_uid)
 
     if len(rel_comp.parts) != 1:
+        if has_preserved_inside:
+            _safe_remove_dir_preserving(state_dir, preserved_exact, preserved_ancestors, my_uid)
+            try:
+                os.rmdir(state_dir)
+            except OSError as e:
+                if e.errno not in (errno.ENOENT, errno.ENOTEMPTY, errno.EEXIST):
+                    raise
+            return True
         return _safe_remove_owned_dir(state_dir, my_uid)
 
     comp_name = rel_comp.parts[0]
-    try:
-        with os.scandir(state_dir) as it:
-            state_entries = list(it)
-    except FileNotFoundError:
-        return False
-
-    for entry in state_entries:
-        if entry.name == comp_name:
-            continue
-        ep = Path(entry.path)
-        try:
-            est = os.lstat(ep)
-        except FileNotFoundError:
-            continue
-        if stat.S_ISDIR(est.st_mode) and not stat.S_ISLNK(est.st_mode):
-            safe_rmtree(ep)
-        else:
-            ep.unlink(missing_ok=True)
+    _safe_remove_dir_preserving(
+        state_dir,
+        preserved_exact,
+        preserved_ancestors,
+        my_uid,
+        skip_entry_name=comp_name,
+    )
 
     if _is_owned_dir(compartments_dir, my_uid):
         try:
@@ -1476,71 +1463,85 @@ def run_uninstall(
             skipped_changed.append(p)
         return removed
 
-    # Coordinate final live-sandbox check + compartment inventory verification +
-    # state deletion with compartment creation/cloning (inventory lock) and launch
-    # registration (per-compartment locks) even when compartments/ did not exist
-    # at preview time, holding the lock through state removal (#261).
+    # Coordinate final live-sandbox check, WirePlumber/runtime teardown, and
+    # state deletion with ALL concurrent launches (compartment AND ephemeral)
+    # under BOTH full and --keep-data uninstalls (#261, #314 / M-09).
     with contextlib.ExitStack() as lock_stack:
-        holding_inventory_lock = False
-        if not keep_data and plan.state_dir is not None:
-            if os.path.lexists(eff_paths.compartments_dir) and not _is_owned_dir(
-                eff_paths.compartments_dir, my_uid
-            ):
-                raise UninstallError(
-                    f"Untrusted compartments directory {eff_paths.compartments_dir}; "
-                    "refusing to uninstall state data (use `--keep-data` to preserve it)."
-                )
-            compartments_dir_existed = os.path.lexists(eff_paths.compartments_dir)
-            lock_stack.enter_context(
-                compartments_inventory_lock(
-                    base_dir=eff_paths.compartments_dir, shared=False
-                )
+        if os.path.lexists(eff_paths.state_dir) and not _is_owned_dir(
+            eff_paths.state_dir, my_uid
+        ):
+            raise UninstallError(
+                f"Untrusted state directory {eff_paths.state_dir}; "
+                "refusing to uninstall."
             )
-            holding_inventory_lock = True
+        if os.path.lexists(eff_paths.compartments_dir) and not _is_owned_dir(
+            eff_paths.compartments_dir, my_uid
+        ):
+            raise UninstallError(
+                f"Untrusted compartments directory {eff_paths.compartments_dir}; "
+                "refusing to uninstall (inspect it before retrying)."
+            )
 
-            def _cleanup_temp_lock_dir_on_abort() -> None:
-                if state_removed or compartments_dir_existed:
-                    return
-                try:
-                    with os.scandir(eff_paths.compartments_dir) as it:
-                        has_non_lock_entries = any(e.name != ".locks" for e in it)
-                except OSError:
-                    return
-                if has_non_lock_entries:
-                    return
-                locks_dir = eff_paths.compartments_dir / ".locks"
+        state_dir_existed = os.path.lexists(eff_paths.state_dir)
+        compartments_dir_existed = os.path.lexists(eff_paths.compartments_dir)
+        locks_dir_existed = os.path.lexists(eff_paths.compartments_dir / ".locks")
+
+        lock_stack.enter_context(
+            compartments_inventory_lock(
+                base_dir=eff_paths.compartments_dir, shared=False
+            )
+        )
+        holding_inventory_lock = True
+
+        def _cleanup_temp_lock_dirs() -> None:
+            if state_removed:
+                return
+            locks_dir = eff_paths.compartments_dir / ".locks"
+            if not locks_dir_existed:
                 try:
                     (locks_dir / ".inventory.lock").unlink(missing_ok=True)
                 except OSError:
                     pass
-                for d in (locks_dir, eff_paths.compartments_dir):
-                    try:
-                        os.rmdir(d)
-                    except OSError:
-                        pass
+                try:
+                    os.rmdir(locks_dir)
+                except OSError:
+                    pass
+            if not compartments_dir_existed:
+                try:
+                    os.rmdir(eff_paths.compartments_dir)
+                except OSError:
+                    pass
+            if not state_dir_existed:
+                try:
+                    os.rmdir(eff_paths.state_dir)
+                except OSError:
+                    pass
 
-            lock_stack.callback(_cleanup_temp_lock_dir_on_abort)
+        lock_stack.callback(_cleanup_temp_lock_dirs)
 
-            def _verify_inventory_unchanged() -> list[Compartment]:
-                scanned = _scan_compartments_strict_readonly(
-                    eff_paths.compartments_dir, my_uid
+        verify_compartment_inventory = bool(not keep_data and plan.state_dir is not None)
+
+        def _verify_inventory_unchanged() -> list[Compartment]:
+            scanned = _scan_compartments_strict_readonly(
+                eff_paths.compartments_dir, my_uid
+            )
+            final_identities = frozenset((c.name, c.media_id) for c in scanned)
+            final_keyring_targets = frozenset(
+                (c.name, c.media_id, tuple(SecretsRecoveryState.all_keys_to_purge(c)))
+                for c in scanned
+                if SecretsRecoveryState.needs_destroy_purge(c)
+            )
+            if (
+                final_identities != previewed_comp_identities
+                or final_keyring_targets != previewed_keyring_targets
+            ):
+                raise UninstallError(
+                    "Compartment inventory or keyring purge targets changed after preview; "
+                    "aborting without removing any files. Re-run `bui --uninstall` to review a fresh preview."
                 )
-                final_identities = frozenset((c.name, c.media_id) for c in scanned)
-                final_keyring_targets = frozenset(
-                    (c.name, c.media_id, tuple(SecretsRecoveryState.all_keys_to_purge(c)))
-                    for c in scanned
-                    if SecretsRecoveryState.needs_destroy_purge(c)
-                )
-                if (
-                    final_identities != previewed_comp_identities
-                    or final_keyring_targets != previewed_keyring_targets
-                ):
-                    raise UninstallError(
-                        "Compartment inventory or keyring purge targets changed after preview; "
-                        "aborting without removing any files. Re-run `bui --uninstall` to review a fresh preview."
-                    )
-                return scanned
+            return scanned
 
+        if verify_compartment_inventory:
             locked_comps = _verify_inventory_unchanged()
             for comp in sorted(locked_comps, key=lambda c: c.name):
                 lock_stack.enter_context(
@@ -1554,7 +1555,7 @@ def run_uninstall(
                 c for c in final_comps if SecretsRecoveryState.needs_destroy_purge(c)
             ]
 
-        # Final strict read-only live-sandbox check under exclusive inventory & compartment locks
+        # Final strict read-only live-sandbox check under exclusive inventory (& compartment) locks
         _check_no_live_sandboxes_strict_readonly(
             eff_paths,
             using_default_host_paths=using_default_paths,
@@ -1567,7 +1568,7 @@ def run_uninstall(
             _check_keep_data_conflicts_or_raise(plan, eff_paths)
 
         # Re-verify inventory after the live-sandbox check before touching keyring or disk
-        if holding_inventory_lock:
+        if verify_compartment_inventory:
             final_comps = _verify_inventory_unchanged()
             plan.compartments_to_remove = final_comps
             plan.keyring_compartments = [
@@ -1605,32 +1606,66 @@ def run_uninstall(
             if _unlink_verified(p, _is_bui_shim_bytes):
                 removed_count += 1
 
+        # Remove WirePlumber policy AND restart WirePlumber BEFORE deleting
+        # runtime_dir / state_dir / .locks so racing launches cannot observe a
+        # partially removed media policy (#314 / M-09).
         for p in plan.wireplumber_files:
             if _unlink_verified(p, _is_bui_wireplumber_bytes):
                 removed_count += 1
                 removed_wp = True
 
+        if removed_wp:
+            systemctl = shutil.which("systemctl")
+            if systemctl:
+                try:
+                    runner(
+                        [systemctl, "--user", "restart", "wireplumber"],
+                        capture_output=True,
+                        text=True,
+                        timeout=5.0,
+                        check=False,
+                    )
+                except (OSError, subprocess.SubprocessError):
+                    pass
+
+        # Remove runtime_dir and verified /tmp dirs BEFORE unlinking state_dir/.locks (#314 / M-09).
+        if plan.runtime_dir is not None and _safe_remove_owned_dir(plan.runtime_dir, my_uid):
+            removed_count += 1
+        for p in plan.tmp_dirs:
+            verdict, verified_st = _classify_bui_tmp_dir_with_stat(p, my_uid)
+            if verdict == "remove" and verified_st is not None:
+                try:
+                    safe_rmtree(
+                        p,
+                        expected_uid=my_uid,
+                        expected_dev_ino=(verified_st.st_dev, verified_st.st_ino),
+                    )
+                    removed_count += 1
+                except OSError:
+                    pass
+
         if plan.config_dir is not None and _safe_remove_owned_dir(plan.config_dir, my_uid):
             removed_count += 1
         if plan.cache_dir is not None and _safe_remove_owned_dir(plan.cache_dir, my_uid):
             removed_count += 1
+        for p in plan.state_non_data_files:
+            if _unlink_verified(p, None):
+                removed_count += 1
+
+        # Finally remove state_dir (keeping .locks/.inventory.lock linked until the very end
+        # and preserving any retained Audit captures under the state fallback tree, #314).
         if plan.state_dir is not None:
             if holding_inventory_lock:
                 if _safe_remove_state_dir_under_lock(
-                    plan.state_dir, eff_paths.compartments_dir, my_uid
+                    plan.state_dir,
+                    eff_paths.compartments_dir,
+                    my_uid,
+                    preserved_paths=plan.preserved_audit_dirs,
                 ):
                     state_removed = True
                     removed_count += 1
             elif _safe_remove_owned_dir(plan.state_dir, my_uid):
                 state_removed = True
-                removed_count += 1
-        for p in plan.state_non_data_files:
-            if _unlink_verified(p, None):
-                removed_count += 1
-        if plan.runtime_dir is not None and _safe_remove_owned_dir(plan.runtime_dir, my_uid):
-            removed_count += 1
-        for p in plan.tmp_dirs:
-            if _classify_bui_tmp_dir(p, my_uid) == "remove" and _safe_remove_owned_dir(p, my_uid):
                 removed_count += 1
 
     if skipped_changed:
@@ -1638,27 +1673,13 @@ def run_uninstall(
         for p in skipped_changed:
             out(f"  - {p}")
 
-    if removed_wp:
-        systemctl = shutil.which("systemctl")
-        if systemctl:
-            try:
-                runner(
-                    [systemctl, "--user", "restart", "wireplumber"],
-                    capture_output=True,
-                    text=True,
-                    timeout=5.0,
-                    check=False,
-                )
-            except (OSError, subprocess.SubprocessError):
-                pass
-
     out(f"\nRemoved {removed_count} bui-managed host item(s).")
 
     if pkg_action.will_run_automatically and pkg_action.auto_cmd:
         cmd_list = list(pkg_action.auto_cmd)
-        out(f"Running: {' '.join(cmd_list)}")
+        out(f"Running: {shlex.join(cmd_list)}")
         try:
-            res = runner(cmd_list, capture_output=True, text=True, check=False)
+            res = runner(cmd_list, capture_output=True, text=True, check=False, timeout=60.0)
             if res.returncode != 0:
                 err = (res.stderr or res.stdout or "").strip()
                 out(f"Warning: package uninstall returned exit {res.returncode}: {err}")

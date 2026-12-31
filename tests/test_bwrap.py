@@ -135,12 +135,18 @@ class TestNetworkIsolation:
 
     @patch("bui.core.detection.find_dns_paths")
     def test_bind_resolv_conf(self, mock_dns):
-        """bind_resolv_conf binds DNS paths."""
-        mock_dns.return_value = ["/etc/resolv.conf", "/run/systemd/resolve"]
-        config = make_config(network={"bind_resolv_conf": True})
-        args = BubblewrapSerializer(config).serialize()
-        # Should bind the DNS paths
-        assert "/etc/resolv.conf" in args or "/run/systemd/resolve" in args
+        """bind_resolv_conf binds DNS paths ONLY when share_net=True (never when offline, #313)."""
+        mock_dns.return_value = ["/etc/resolv.conf", "/etc/nsswitch.conf"]
+        config_online = make_config(network={"share_net": True, "bind_resolv_conf": True})
+        args_online = BubblewrapSerializer(config_online).serialize()
+        assert "/etc/resolv.conf" in args_online
+        assert "/etc/nsswitch.conf" in args_online
+
+        config_offline = make_config(network={"share_net": False, "bind_resolv_conf": True})
+        args_offline = BubblewrapSerializer(config_offline).serialize()
+        assert "--unshare-net" in args_offline
+        assert "/etc/resolv.conf" not in args_offline
+        assert "/etc/nsswitch.conf" not in args_offline
 
     @patch("bui.core.ssl_certs.find_ssl_cert_paths")
     def test_bind_ssl_certs(self, mock_certs):

@@ -36,7 +36,11 @@ import sys
 from unittest.mock import patch
 from bui.core.model import SandboxConfig
 from bui.core.net.dns_proxy import DNS_PROXY_SCRIPT_PATH, get_dns_proxy_init_commands
-from bui.core.net.filtering import _build_control_server_setup
+from bui.core.net.filtering import (
+    _build_control_server_plan,
+    build_pasta_bootstrap_cmd,
+    resolve_pasta_python_executable,
+)
 from bui.core.net.port_forwarder import ensure_port_forwarder
 from bui.core.runtime.detach_holder import spawn_detach_holder
 from bui.core.runtime.registry import RunningInstance
@@ -398,22 +402,25 @@ def test_starter_requires_ipv6_backend(monkeypatch, untrusted_config):
 
 
 def test_default_bus_grants_are_scoped():
-    from bui.core.desktop.dbus_proxy import build_dbus_proxy_args
+    from bui.core.desktop.dbus_proxy import (
+        DEFAULT_DBUS_BROADCAST,
+        DEFAULT_DBUS_CALL,
+        build_dbus_proxy_args,
+    )
 
     args = build_dbus_proxy_args("unix:path=/fixture", "/proxy", proxy_bin="proxy")
     assert "--filter" in args
-    assert {arg for arg in args if arg.startswith("--talk=")} == {
-        "--talk=org.freedesktop.Notifications",
-        "--talk=org.kde.StatusNotifierWatcher",
-        "--talk=org.freedesktop.StatusNotifierWatcher",
-    }
+    assert {arg for arg in args if arg.startswith("--talk=")} == set()
     assert {arg for arg in args if arg.startswith("--call=")} == {
-        "--call=org.freedesktop.portal.Desktop=org.freedesktop.portal.Settings.*",
-        "--call=org.freedesktop.portal.Desktop=org.freedesktop.portal.FileChooser.*",
-        "--call=org.freedesktop.portal.Desktop=org.freedesktop.portal.Request.*",
-        "--call=org.freedesktop.portal.Desktop=org.freedesktop.DBus.Properties.Get",
-        "--call=org.freedesktop.portal.Desktop=org.freedesktop.DBus.Properties.GetAll",
+        f"--call={rule}" for rule in DEFAULT_DBUS_CALL
     }
+    assert {arg for arg in args if arg.startswith("--broadcast=")} == {
+        f"--broadcast={rule}" for rule in DEFAULT_DBUS_BROADCAST
+    }
+    # Every default --call= and --broadcast= rule MUST pin an explicit object path (@/) (#305)
+    for arg in args:
+        if arg.startswith(("--call=", "--broadcast=")):
+            assert "@/" in arg, f"Unpinned D-Bus rule: {arg}"
     assert not any("DBus.Properties.Set" in arg or "DBus.Properties.*" in arg for arg in args)
     assert not any(arg.startswith(("--own=", "--see=")) for arg in args)
 
@@ -754,17 +761,22 @@ def test_compartment_name_colliding_with_other_instance_id(tmp_path):
     )
 
     rdir = tmp_path / "running"
+    from bui.core.runtime.registry import read_pid_starttime
+
+    my_st = read_pid_starttime(os.getpid())
     other = RunningInstance(
         instance_id="deadbeef",
         compartment="unrelated",
         command=["sleep", "10"],
         root_pid=os.getpid(),
+        root_pid_starttime=my_st,
     )
     own = RunningInstance(
         instance_id="abcd1234",
         compartment="deadbeef",
         command=["sleep", "10"],
         root_pid=os.getpid(),
+        root_pid_starttime=my_st,
     )
     register_running_instance(other, running_dir=rdir)
     register_running_instance(own, running_dir=rdir)
@@ -936,7 +948,7 @@ def test_detach_holder_rejects_unverified_or_stale_terminate_pid():
 async def test_manager_stop_destroy_reset_error_and_running_dir(tmp_path, monkeypatch):
     """#191: Manager catches RuntimeControlError, refuses destroy on kill failure, passes running_dir."""
     from bui.core.runtime.lifecycle import RuntimeControlError
-    from bui.core.runtime.registry import RunningInstance, register_running_instance
+    from bui.core.runtime.registry import RunningInstance, read_pid_starttime, register_running_instance
     from bui.manager.app import CompartmentManagerApp
     from bui.manager.inspector import CompartmentInspectorScreen
 
@@ -948,6 +960,7 @@ async def test_manager_stop_destroy_reset_error_and_running_dir(tmp_path, monkey
         compartment="demo",
         command=["sleep", "10"],
         root_pid=os.getpid(),
+        root_pid_starttime=read_pid_starttime(os.getpid()),
     )
     register_running_instance(inst, running_dir=rdir)
 
@@ -1290,11 +1303,14 @@ def test_registry_fallback_path_and_unreadable_dir_strict(tmp_path, monkeypatch)
     fallback_dir = get_running_dir()
     assert fallback_dir == state_home / "bui" / "runtime" / "running"
 
+    from bui.core.runtime.registry import read_pid_starttime
+
     inst = RunningInstance(
         instance_id="fbinst01",
         compartment="demo",
         command=["sleep", "10"],
         root_pid=os.getpid(),
+        root_pid_starttime=read_pid_starttime(os.getpid()),
     )
     register_running_instance(inst)
     found = list_running_instances(prune_stale=False, strict=True)
@@ -1376,19 +1392,24 @@ class TestPrivilegedHelpersIsolatedMode:
     """#217: Verify all four privileged helper launchers pass -I and ignore CWD shadows."""
 
     def test_all_four_helpers_include_isolated_flag(self, tmp_path):
-        # 1. dns_proxy_script.py
+        # 1. pasta_bootstrap.py & dns_proxy_script.py
+        pasta_py = resolve_pasta_python_executable()
+        boot_cmd = build_pasta_bootstrap_cmd(tmp_path / "launch.json")
+        assert boot_cmd[:2] == [pasta_py, "-I"]
+        assert boot_cmd[2].endswith("pasta_bootstrap.py")
         dns_cmd = get_dns_proxy_init_commands(str(tmp_path / "dns.json"))
         assert f"{shlex.quote(sys.executable)} -I {shlex.quote(str(DNS_PROXY_SCRIPT_PATH))}" in dns_cmd
 
-        # 2. control_server.py
+        # 2. control_server.py (launched via pasta_bootstrap.start_control_server)
         from bui.core.net.filtering import _DnsProxyFiles
+        from bui.core.net.pasta_bootstrap import start_control_server
 
         cfg = SandboxConfig(command=["/bin/true"])
         cfg.network.share_net = True
         cfg.network.network_mode = "filter"
         cfg.network.ip_mode = "blacklist"
         cfg.network.ip_cidrs = ["10.0.0.0/8"]
-        ctrl_cmd = _build_control_server_setup(
+        ctrl_plan = _build_control_server_plan(
             cfg.network_filter,
             tmp_path,
             control_socket_path=tmp_path / "net.sock",
@@ -1398,8 +1419,16 @@ class TestPrivilegedHelpersIsolatedMode:
             dns_files=_DnsProxyFiles(),
             dns_forwarding=None,
         )
-        assert f"{shlex.quote(sys.executable)} -I " in ctrl_cmd
-        assert "control_server.py" in ctrl_cmd
+        assert ctrl_plan is not None
+        captured_ctrl: list[list[str]] = []
+        start_control_server(
+            ctrl_plan,
+            [],
+            watch_pid=os.getpid(),
+            popen_fn=lambda cmd, **_kw: captured_ctrl.append(list(cmd)) or None,  # type: ignore[arg-type]
+        )
+        assert captured_ctrl and captured_ctrl[0][:2] == [pasta_py, "-I"]
+        assert captured_ctrl[0][2].endswith("control_server.py")
 
         # 3. port_forwarder.py
         inst = RunningInstance(

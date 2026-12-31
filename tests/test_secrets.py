@@ -86,9 +86,10 @@ class TestCompartmentSecretsCore:
             validate_secret_key(bad_key)
 
     def test_one_shot_secrets_fd_and_wrapper_unsets_env_and_unlinks(self, tmp_path):
-        """Regression (#169): secrets use --perms 0600 --file FD, unset ENV/BASH_ENV, and rm -f."""
+        """Regression (#169, #344): secrets use --perms 0600 --file FD, unset ENV/BASH_ENV, and rm -f."""
+        import json
         from bui.core.model.network_filter import NetworkFilter
-        from bui.core.net.filtering import create_wrapper_script
+        from bui.core.net.filtering import create_launch_plan
         from bui.core.process_runner import prepare_secrets_fd
 
         create_compartment("one-shot", base_dir=tmp_path)
@@ -111,12 +112,10 @@ class TestCompartmentSecretsCore:
         finally:
             os.close(sfd)
 
-        # Pasta mode: wrapper.sh opens FD 9 (single-digit for dash) and uses --perms 0600 --file 9
-        import re
-
+        # Pasta mode: launch.json records secrets_file_path for FD 9 and uses --perms 0600 --file 9
         pasta_dir = tmp_path / "pasta-sec"
-        pasta_dir.mkdir()
-        wrapper = create_wrapper_script(
+        pasta_dir.mkdir(mode=0o700)
+        plan_path = create_launch_plan(
             NetworkFilter(),
             list(cmd),
             "/sbin/iptables",
@@ -124,10 +123,14 @@ class TestCompartmentSecretsCore:
             False,
             tmp_path=pasta_dir,
         )
-        wtext = wrapper.read_text()
-        assert "exec 9<" in wtext
-        assert "--perms 0600 --file 9 /run/bui-secrets.env" in wtext
-        assert not re.search(r"\bexec\s+[1-9][0-9]+[<>]", wtext)
+        assert list(pasta_dir.glob("*.sh")) == []
+        raw_plan = plan_path.read_text(encoding="utf-8")
+        assert "tok_secret_xyz" not in raw_plan
+        plan = json.loads(raw_plan)
+        assert plan["secrets_file_path"] == str(spath)
+        exec_argv = plan["exec_argv"]
+        idx9 = exec_argv.index("--file")
+        assert exec_argv[idx9 - 2 : idx9 + 3] == ["--perms", "0600", "--file", "9", SANDBOX_SECRETS_PATH]
 
     def test_clone_does_not_copy_secrets_and_destroy_removes_them(self, tmp_path):
         create_compartment("src", policy="ai-cli", base_dir=tmp_path)

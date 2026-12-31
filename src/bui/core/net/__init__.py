@@ -21,7 +21,12 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "check_iptables": ("bui.core.net.iptables", "check_iptables"),
     "find_iptables": ("bui.core.net.iptables", "find_iptables"),
     "generate_init_script": ("bui.core.net.iptables", "generate_init_script"),
+    "generate_iptables_arg_lists": ("bui.core.net.iptables", "generate_iptables_arg_lists"),
     "generate_iptables_rules": ("bui.core.net.iptables", "generate_iptables_rules"),
+    # bootstrap & launch plans
+    "PASTA_BOOTSTRAP_SCRIPT": ("bui.core.net.filtering", "PASTA_BOOTSTRAP_SCRIPT"),
+    "build_pasta_bootstrap_cmd": ("bui.core.net.filtering", "build_pasta_bootstrap_cmd"),
+    "create_launch_plan": ("bui.core.net.filtering", "create_launch_plan"),
     # live control
     "NetControlClient": ("bui.core.net.control", "NetControlClient"),
     "NetControlError": ("bui.core.net.control", "NetControlError"),

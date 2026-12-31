@@ -296,6 +296,35 @@ def _parse_with_dpkt(
     result = AuditResult()
     trusted_set = _normalize_trusted_dns_ips(trusted_dns_ips)
     pending_queries: dict[tuple[str, str, int, int], set[str]] = {}
+    guest_mac: bytes | None = None
+
+    def _maybe_learn_guest_mac(
+        eth_obj: object,
+        transport_obj: object,
+        *,
+        src_priv: bool,
+        dst_priv: bool,
+        is_ipv4: bool,
+    ) -> None:
+        nonlocal guest_mac
+        if guest_mac is not None:
+            return
+        src_mac = getattr(eth_obj, "src", None)
+        dst_mac = getattr(eth_obj, "dst", None)
+        if not isinstance(src_mac, (bytes, bytearray)) or src_mac == dst_mac:
+            return
+        # Restrict the private->public heuristic to IPv4 TCP/UDP so pasta's fe80::/10
+        # ICMPv6 link-local gateway messages can never poison guest_mac (#343).
+        if is_ipv4 and src_priv and not dst_priv and isinstance(transport_obj, (dpkt.tcp.TCP, dpkt.udp.UDP)):
+            guest_mac = bytes(src_mac)
+            return
+        if isinstance(transport_obj, dpkt.tcp.TCP):
+            flags = getattr(transport_obj, "flags", 0)
+            if (flags & dpkt.tcp.TH_SYN) and not (flags & dpkt.tcp.TH_ACK):
+                guest_mac = bytes(src_mac)
+                return
+        if isinstance(transport_obj, (dpkt.udp.UDP, dpkt.tcp.TCP)) and getattr(transport_obj, "dport", 0) == 53:
+            guest_mac = bytes(src_mac)
 
     with _open_regular_pcap(pcap_path) as f:
         for buf in _iter_pcap_frames(
@@ -307,7 +336,7 @@ def _parse_with_dpkt(
 
             try:
                 eth = dpkt.ethernet.Ethernet(buf)
-            except (dpkt.dpkt.NeedData, dpkt.dpkt.UnpackError):
+            except (dpkt.dpkt.Error, ValueError, struct.error, IndexError, OSError):
                 continue
 
             # Handle IP packets
@@ -316,9 +345,12 @@ def _parse_with_dpkt(
                 src_ip = socket.inet_ntoa(ip.src)
                 dst_ip = socket.inet_ntoa(ip.dst)
                 pkt_len = len(ip)
+                src_priv = _is_private_ip(src_ip)
+                dst_priv = _is_private_ip(dst_ip)
+                _maybe_learn_guest_mac(eth, ip.data, src_priv=src_priv, dst_priv=dst_priv, is_ipv4=True)
 
                 # Outbound destination (track both public and local/private/metadata)
-                if _is_private_ip(dst_ip):
+                if dst_priv:
                     _record_ip_traffic(
                         result.local_dest_ips,
                         result.local_bytes_sent,
@@ -338,7 +370,7 @@ def _parse_with_dpkt(
                     )
 
                 # Inbound source
-                if _is_private_ip(src_ip):
+                if src_priv:
                     _record_recv_bytes(
                         result.local_bytes_recv, src_ip, pkt_len, max_entries, result
                     )
@@ -365,36 +397,71 @@ def _parse_with_dpkt(
                 src_ip = socket.inet_ntop(socket.AF_INET6, ip6.src)
                 dst_ip = socket.inet_ntop(socket.AF_INET6, ip6.dst)
                 pkt_len = len(ip6)
+                src_priv = _is_private_ipv6(src_ip)
+                dst_priv = _is_private_ipv6(dst_ip)
+                _maybe_learn_guest_mac(eth, ip6.data, src_priv=src_priv, dst_priv=dst_priv, is_ipv4=False)
 
-                # Outbound destination (track both public and local/private)
-                if _is_private_ipv6(dst_ip):
-                    _record_ip_traffic(
-                        result.local_dest_ips,
-                        result.local_bytes_sent,
-                        dst_ip,
-                        pkt_len,
-                        max_entries,
-                        result,
-                    )
+                # When both IPv6 endpoints are global unicast and guest_mac is known,
+                # classify packet direction by Ethernet MAC so the sandbox's own global
+                # IPv6 address is not misattributed as an external peer (#316).
+                if not src_priv and not dst_priv and guest_mac is not None:
+                    eth_src = bytes(getattr(eth, "src", b""))
+                    eth_dst = bytes(getattr(eth, "dst", b""))
+                    if eth_src == guest_mac:
+                        _record_ip_traffic(
+                            result.dest_ips,
+                            result.bytes_sent,
+                            dst_ip,
+                            pkt_len,
+                            max_entries,
+                            result,
+                        )
+                    elif eth_dst == guest_mac:
+                        _record_recv_bytes(
+                            result.bytes_recv, src_ip, pkt_len, max_entries, result
+                        )
+                    else:
+                        _record_ip_traffic(
+                            result.dest_ips,
+                            result.bytes_sent,
+                            dst_ip,
+                            pkt_len,
+                            max_entries,
+                            result,
+                        )
+                        _record_recv_bytes(
+                            result.bytes_recv, src_ip, pkt_len, max_entries, result
+                        )
                 else:
-                    _record_ip_traffic(
-                        result.dest_ips,
-                        result.bytes_sent,
-                        dst_ip,
-                        pkt_len,
-                        max_entries,
-                        result,
-                    )
+                    # Outbound destination (track both public and local/private)
+                    if dst_priv:
+                        _record_ip_traffic(
+                            result.local_dest_ips,
+                            result.local_bytes_sent,
+                            dst_ip,
+                            pkt_len,
+                            max_entries,
+                            result,
+                        )
+                    else:
+                        _record_ip_traffic(
+                            result.dest_ips,
+                            result.bytes_sent,
+                            dst_ip,
+                            pkt_len,
+                            max_entries,
+                            result,
+                        )
 
-                # Inbound source
-                if _is_private_ipv6(src_ip):
-                    _record_recv_bytes(
-                        result.local_bytes_recv, src_ip, pkt_len, max_entries, result
-                    )
-                else:
-                    _record_recv_bytes(
-                        result.bytes_recv, src_ip, pkt_len, max_entries, result
-                    )
+                    # Inbound source
+                    if src_priv:
+                        _record_recv_bytes(
+                            result.local_bytes_recv, src_ip, pkt_len, max_entries, result
+                        )
+                    else:
+                        _record_recv_bytes(
+                            result.bytes_recv, src_ip, pkt_len, max_entries, result
+                        )
 
                 # Check for IPv6 UDP or TCP DNS queries/responses
                 _extract_dns_from_transport(
@@ -514,7 +581,11 @@ def _parse_dns_response(
     max_entries: int = DEFAULT_MAX_ENTRIES,
     expected_qnames: set[str] | None = None,
 ) -> None:
-    """Parse DNS response to extract hostname -> IP mappings."""
+    """Parse DNS response to extract verified hostname -> IP mappings (#316).
+
+    Enforces ``rcode == 0``, CNAME-chain ownership from the matched question name,
+    and strict per-RR ``len(rdata)`` checks (4 bytes for A, 16 bytes for AAAA).
+    """
     try:
         import dpkt
     except ImportError:
@@ -523,39 +594,67 @@ def _parse_dns_response(
     try:
         dns = dpkt.dns.DNS(data)
 
-        if dns.qr == dpkt.dns.DNS_R:  # Response
-            for q in dns.qd:
-                hostname = str(q.name)
-                norm_hostname = hostname.lower().rstrip(".")
-                if expected_qnames is not None and norm_hostname not in expected_qnames:
-                    continue
-                ips: list[str] = []
+        if dns.qr != dpkt.dns.DNS_R:
+            return
+        if getattr(dns, "rcode", 0) != getattr(dpkt.dns, "DNS_RCODE_NOERR", 0):
+            return
 
+        for q in dns.qd:
+            hostname = str(q.name)
+            norm_hostname = hostname.lower().rstrip(".")
+            if not norm_hostname:
+                continue
+            if expected_qnames is not None and norm_hostname not in expected_qnames:
+                continue
+
+            # Build CNAME chain strictly rooted at norm_hostname so unrelated RRs cannot poison attribution
+            authorized_names: set[str] = {norm_hostname}
+            changed = True
+            while changed:
+                changed = False
                 for rr in dns.an:
-                    if rr.type == dpkt.dns.DNS_A:
-                        ip = socket.inet_ntoa(rr.rdata)
-                    elif rr.type == dpkt.dns.DNS_AAAA:
-                        ip = socket.inet_ntop(socket.AF_INET6, rr.rdata)
-                    else:
+                    if rr.type != dpkt.dns.DNS_CNAME:
                         continue
-                    ips.append(ip)
-                    if ip not in result.ip_to_hostname:
-                        if len(result.ip_to_hostname) < max_entries:
-                            result.ip_to_hostname[ip] = hostname
-                        else:
-                            _mark_truncated(
-                                result,
-                                f"exceeded max DNS mapping limit ({max_entries:,})",
-                            )
+                    rr_owner = str(getattr(rr, "name", "") or "").lower().rstrip(".")
+                    cname_target = str(getattr(rr, "cname", "") or "").lower().rstrip(".")
+                    if rr_owner in authorized_names and cname_target and cname_target not in authorized_names:
+                        authorized_names.add(cname_target)
+                        changed = True
 
-                if ips:
-                    if hostname in result.dns_queries or len(result.dns_queries) < max_entries:
-                        result.dns_queries[hostname] = ips
+            ips: list[str] = []
+            for rr in dns.an:
+                rr_owner = str(getattr(rr, "name", "") or "").lower().rstrip(".")
+                if rr_owner not in authorized_names:
+                    continue
+                rdata = getattr(rr, "rdata", b"") or b""
+                if rr.type == dpkt.dns.DNS_A:
+                    if len(rdata) != 4:
+                        continue
+                    ip = socket.inet_ntoa(rdata)
+                elif rr.type == dpkt.dns.DNS_AAAA:
+                    if len(rdata) != 16:
+                        continue
+                    ip = socket.inet_ntop(socket.AF_INET6, rdata)
+                else:
+                    continue
+                ips.append(ip)
+                if ip not in result.ip_to_hostname:
+                    if len(result.ip_to_hostname) < max_entries:
+                        result.ip_to_hostname[ip] = hostname
                     else:
                         _mark_truncated(
                             result,
-                            f"exceeded max DNS query limit ({max_entries:,})",
+                            f"exceeded max DNS mapping limit ({max_entries:,})",
                         )
+
+            if ips:
+                if hostname in result.dns_queries or len(result.dns_queries) < max_entries:
+                    result.dns_queries[hostname] = ips
+                else:
+                    _mark_truncated(
+                        result,
+                        f"exceeded max DNS query limit ({max_entries:,})",
+                    )
 
     except (dpkt.dpkt.Error, OSError, ValueError, IndexError, KeyError, struct.error):
         pass  # DNS parsing is best-effort on arbitrary captured packets
@@ -681,16 +780,26 @@ def _format_bytes(num_bytes: int) -> str:
 
 
 def _reverse_dns_lookup(ip: str, timeout: float = 1.5) -> str | None:
-    """Attempt reverse DNS lookup for an IP address with a bounded timeout."""
-    import concurrent.futures
+    """Attempt reverse DNS lookup for an IP address without hanging interpreter exit (#316, #343).
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        future = pool.submit(socket.gethostbyaddr, ip)
+    Uses a single daemon thread rather than ``ThreadPoolExecutor`` so a stalled
+    ``gethostbyaddr()`` cannot block Python's ``concurrent.futures`` atexit join.
+    """
+    import threading
+
+    result_box: list[str | None] = [None]
+
+    def _worker() -> None:
         try:
-            hostname, _, _ = future.result(timeout=timeout)
-            return hostname
-        except (socket.herror, socket.gaierror, OSError, concurrent.futures.TimeoutError):
-            return None
+            hostname, _, _ = socket.gethostbyaddr(ip)
+            result_box[0] = hostname
+        except (socket.herror, socket.gaierror, OSError):
+            pass
+
+    thread = threading.Thread(target=_worker, daemon=True)
+    thread.start()
+    thread.join(timeout=timeout)
+    return result_box[0]
 
 
 def _resolve_unknown_ips(result: AuditResult) -> None:

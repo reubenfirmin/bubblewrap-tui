@@ -18,6 +18,7 @@ from bui.core.desktop import (
     remove_desktop_entry,
     remove_shim,
 )
+from bui.core.fileutils import sanitize_terminal_text
 
 
 def handle_desktop_command(
@@ -78,7 +79,10 @@ def handle_desktop_command(
                 print("No host desktop applications found")
                 return
             for entry in entries:
-                print(f"  {entry.desktop_id:<36} {entry.name}")
+                print(
+                    f"  {sanitize_terminal_text(entry.desktop_id):<36} "
+                    f"{sanitize_terminal_text(entry.name)}"
+                )
 
         elif args.action == "add":
             if args.no_secrets and args.secret:
@@ -98,11 +102,11 @@ def handle_desktop_command(
                 icons_dir=icons_dir,
                 search_dirs=search_dirs,
             )
-            print(f"Created launcher: {created.path}")
-            print(f"  Name: {created.name}")
-            print(f"  Exec: {created.exec_line}")
+            print(f"Created launcher: {sanitize_terminal_text(str(created.path))}")
+            print(f"  Name: {sanitize_terminal_text(created.name)}")
+            print(f"  Exec: {sanitize_terminal_text(created.exec_line)}")
             if created.icon_path:
-                print(f"  Icon: {created.icon_path}")
+                print(f"  Icon: {sanitize_terminal_text(str(created.icon_path))}")
 
         elif args.action == "list":
             managed = list_managed_desktop_entries(
@@ -116,7 +120,11 @@ def handle_desktop_command(
                 print("No managed desktop launchers found")
                 return
             for item in managed:
-                print(f"  {item.entry_id:<36} [{item.compartment}]  {item.name}")
+                print(
+                    f"  {sanitize_terminal_text(item.entry_id):<36} "
+                    f"[{sanitize_terminal_text(item.compartment)}]  "
+                    f"{sanitize_terminal_text(item.name)}"
+                )
 
         elif args.action == "remove":
             removed = remove_desktop_entry(
@@ -126,10 +134,10 @@ def handle_desktop_command(
                 icons_dir=icons_dir,
             )
             for item in removed:
-                print(f"Removed: {item}")
+                print(f"Removed: {sanitize_terminal_text(str(item))}")
 
     except DesktopEntryError as e:
-        print(f"Error: {e}", file=sys.stderr)
+        print(f"Error: {sanitize_terminal_text(str(e))}", file=sys.stderr)
         sys.exit(1)
 
 
@@ -185,9 +193,9 @@ def handle_shim_command(
                 base_dir=base_dir,
                 bin_dir=bin_dir,
             )
-            print(f"Created shim: {shim.path}")
-            print(f"  Compartment: {shim.compartment}")
-            print(f"  Target:      {shim.target_binary}")
+            print(f"Created shim: {sanitize_terminal_text(str(shim.path))}")
+            print(f"  Compartment: {sanitize_terminal_text(shim.compartment)}")
+            print(f"  Target:      {sanitize_terminal_text(shim.target_binary)}")
             print(f"  Bind CWD:    {shim.bind_cwd}")
 
         elif args.action == "list":
@@ -200,12 +208,16 @@ def handle_shim_command(
                 return
             for s in shims:
                 cwd_tag = "bind-cwd" if s.bind_cwd else "no-cwd"
-                print(f"  {s.name:<24} [{s.compartment}]  ({cwd_tag})  -> {s.target_binary}")
+                print(
+                    f"  {sanitize_terminal_text(s.name):<24} "
+                    f"[{sanitize_terminal_text(s.compartment)}]  ({cwd_tag})  -> "
+                    f"{sanitize_terminal_text(s.target_binary)}"
+                )
 
         elif args.action == "remove":
             removed = remove_shim(args.shim_name, base_dir=base_dir, bin_dir=bin_dir)
-            print(f"Removed: {removed}")
+            print(f"Removed: {sanitize_terminal_text(str(removed))}")
 
     except ShimError as e:
-        print(f"Error: {e}", file=sys.stderr)
+        print(f"Error: {sanitize_terminal_text(str(e))}", file=sys.stderr)
         sys.exit(1)

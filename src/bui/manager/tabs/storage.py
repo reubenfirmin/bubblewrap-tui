@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from rich.text import Text
 from textual import on, work
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical
@@ -15,7 +16,7 @@ from bui.core.compartments import (
     reset_compartment,
     update_compartment,
 )
-from bui.core.fileutils import dir_usage
+from bui.core.fileutils import dir_usage, sanitize_terminal_text
 from bui.core.model.bound_directory import BoundDirectory
 from bui.core.runtime import format_bytes
 from bui.manager.inspector_modals import AddMountModal
@@ -96,24 +97,27 @@ class StorageTab(Vertical):
             return
         usage_widget = self.query_one("#home-usage", Static)
         if comp.disposable:
-            usage_widget.update("Home directory: Disposable (tmpfs in RAM — wiped on exit)")
+            usage_widget.update(Text("Home directory: Disposable (tmpfs in RAM — wiped on exit)"))
         else:
             home_dir = comp.get_home_dir(self.ctx.base_dir)
+            safe_home = sanitize_terminal_text(str(home_dir))
             if calculating and self._cached_usage is None:
-                usage_widget.update(f"Persistent home: {home_dir}   (calculating...)")
+                usage_widget.update(Text(f"Persistent home: {safe_home}   (calculating...)"))
             else:
                 total_bytes, file_count = (
                     self._cached_usage if self._cached_usage is not None else dir_usage(home_dir)
                 )
                 usage_widget.update(
-                    f"Persistent home: {home_dir}   ({format_bytes(total_bytes)}, {file_count} file(s))"
+                    Text(
+                        f"Persistent home: {safe_home}   ({format_bytes(total_bytes)}, {file_count} file(s))"
+                    )
                 )
 
         table = self.query_one("#mounts-table", DataTable)
         table.clear(columns=False)
         for bd in comp.bound_dirs:
             mode = "dev" if bd.device else ("ro" if bd.readonly else "rw")
-            table.add_row(mode, str(bd.path))
+            table.add_row(Text(mode), Text(sanitize_terminal_text(str(bd.path))))
 
     @on(Button.Pressed, "#btn-add-mount")
     def _on_add_mount(self) -> None:

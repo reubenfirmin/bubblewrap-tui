@@ -176,6 +176,28 @@ def _candidate_running_dirs(
     from bui.core.paths import get_state_dir
 
     state_dir = get_state_dir()
+    if strict:
+        # Validate fallback state registry dirs without falsely failing on 0o755 legacy state_dir (#314 / M-09).
+        try:
+            st_state = os.lstat(state_dir)
+        except FileNotFoundError:
+            st_state = None
+        except OSError as e:
+            raise RegistryStateError(
+                f"Cannot inspect state directory {state_dir}: {e}"
+            ) from e
+        if st_state is not None:
+            if stat.S_ISLNK(st_state.st_mode):
+                raise RegistryStateError(f"Runtime state directory {state_dir} is a symlink")
+            if not stat.S_ISDIR(st_state.st_mode):
+                raise RegistryStateError(f"Runtime state directory {state_dir} is not a directory")
+            if st_state.st_uid != os.getuid():
+                raise RegistryStateError(
+                    f"Runtime state directory {state_dir} is not owned by uid {os.getuid()} (found {st_state.st_uid})"
+                )
+        _validate_private_registry_subdir(state_dir / "runtime")
+        _validate_private_registry_subdir(state_dir / "runtime" / "running")
+        _validate_private_registry_subdir(state_dir / "running")
     _add(state_dir / "runtime" / "running")
     _add(state_dir / "running")
     return candidates
@@ -217,6 +239,11 @@ class RunningInstance:
     namespaces: dict[str, int] = field(default_factory=dict)
     paused_mode: str | None = None
     paused_pids: list[dict[str, int | None]] = field(default_factory=list)
+    # Non-sensitive launch options for safe Inspector Restart Now (#310, #324)
+    no_secrets: bool = False
+    secret_names: list[str] = field(default_factory=list)
+    has_custom_overrides: bool = False
+    custom_override_reasons: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if not is_valid_instance_id(self.instance_id):
@@ -250,6 +277,10 @@ class RunningInstance:
             "namespaces": dict(self.namespaces),
             "paused_mode": self.paused_mode,
             "paused_pids": list(self.paused_pids),
+            "no_secrets": bool(self.no_secrets),
+            "secret_names": list(self.secret_names),
+            "has_custom_overrides": bool(self.has_custom_overrides),
+            "custom_override_reasons": list(self.custom_override_reasons),
         }
 
     @classmethod
@@ -273,6 +304,20 @@ class RunningInstance:
                         continue
         raw_paused_mode = data.get("paused_mode")
         paused_mode = str(raw_paused_mode) if raw_paused_mode in ("cgroup.freeze", "sigstop") else None
+        raw_secret_names = data.get("secret_names") or []
+        secret_names: list[str] = []
+        if isinstance(raw_secret_names, list):
+            for item in raw_secret_names:
+                key = str(item).strip()
+                if key and "=" not in key and not any(ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F for ch in key):
+                    secret_names.append(key)
+        raw_override_reasons = data.get("custom_override_reasons") or []
+        override_reasons: list[str] = []
+        if isinstance(raw_override_reasons, list):
+            for r in raw_override_reasons:
+                reason = str(r).strip()
+                if reason and not any(ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F for ch in reason):
+                    override_reasons.append(reason)
 
         return cls(
             instance_id=str(data["instance_id"]),
@@ -299,6 +344,10 @@ class RunningInstance:
             namespaces={str(k): int(v) for k, v in (data.get("namespaces") or {}).items()},
             paused_mode=paused_mode,
             paused_pids=paused_pids,
+            no_secrets=bool(data.get("no_secrets", False)),
+            secret_names=secret_names,
+            has_custom_overrides=bool(data.get("has_custom_overrides", False)),
+            custom_override_reasons=override_reasons,
         )
 
 
@@ -355,6 +404,12 @@ def unregister_running_instance(
                 fwd_sock.unlink(missing_ok=True)
         (rdir / f"{instance_id}.json").unlink(missing_ok=True)
         (rdir / f"{instance_id}.net.sock").unlink(missing_ok=True)
+        try:
+            from bui.core.net.port_forwarder import get_net_control_token_path
+
+            get_net_control_token_path(rdir / f"{instance_id}.net.sock").unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _is_pid_alive(
@@ -437,14 +492,24 @@ def is_instance_alive(
             return True
         return False
 
-    # Fallback: check recorded host PIDs with starttime anti-reuse guard
-    if instance.child_pid is not None and _is_pid_alive(
-        instance.child_pid,
-        proc_root=proc_root,
-        expected_starttime=instance.child_pid_starttime,
-        strict=strict,
+    # Fallback: check recorded host PIDs with starttime anti-reuse guard.
+    # On real /proc, fail closed when neither cgroup_path nor any PID starttime
+    # is available so recycled host PIDs can never masquerade as live (#314 / M-11).
+    require_starttime = proc_root == Path("/proc")
+    if require_starttime and instance.root_pid_starttime is None and instance.child_pid_starttime is None:
+        return False
+    if instance.child_pid is not None and (
+        not require_starttime or instance.child_pid_starttime is not None
     ):
-        return True
+        if _is_pid_alive(
+            instance.child_pid,
+            proc_root=proc_root,
+            expected_starttime=instance.child_pid_starttime,
+            strict=strict,
+        ):
+            return True
+    if require_starttime and instance.root_pid_starttime is None:
+        return False
     return _is_pid_alive(
         instance.root_pid,
         proc_root=proc_root,
@@ -514,6 +579,17 @@ def list_running_instances(
                     live.append(inst)
             elif prune_stale:
                 entry.unlink(missing_ok=True)
+                # Also prune orphaned per-instance control/forwarder sockets & auth tokens (#318, #343).
+                (rdir / f"{inst.instance_id}.net.sock").unlink(missing_ok=True)
+                (rdir / f"{inst.instance_id}.fwd.sock").unlink(missing_ok=True)
+                try:
+                    from bui.core.net.port_forwarder import get_net_control_token_path
+
+                    get_net_control_token_path(rdir / f"{inst.instance_id}.net.sock").unlink(
+                        missing_ok=True
+                    )
+                except OSError:
+                    pass
 
     live.sort(key=lambda i: (i.started_at, i.instance_id))
     return live

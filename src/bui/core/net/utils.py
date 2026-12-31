@@ -260,7 +260,7 @@ _PRIVATE_LAN_MARKER_CIDRS = frozenset({
 
 
 def _parse_ip_addr_json(raw_json: str) -> tuple[list[ipaddress.IPv4Network], list[ipaddress.IPv6Network]]:
-    """Extract non-loopback/non-link-local host interface IPs as /32 and /128 networks."""
+    """Extract non-loopback/non-link-local host interface IPs (incl. ``lo`` aliases & P2P peers, #316)."""
     v4: list[ipaddress.IPv4Network] = []
     v6: list[ipaddress.IPv6Network] = []
     try:
@@ -271,24 +271,26 @@ def _parse_ip_addr_json(raw_json: str) -> tuple[list[ipaddress.IPv4Network], lis
         return v4, v6
 
     for iface in data:
-        if not isinstance(iface, dict) or iface.get("ifname") == "lo":
+        if not isinstance(iface, dict):
             continue
         for addr in iface.get("addr_info") or ():
             if not isinstance(addr, dict):
                 continue
-            local = addr.get("local")
-            if not isinstance(local, str):
-                continue
-            try:
-                ip_obj = ipaddress.ip_address(local)
-            except ValueError:
-                continue
-            if ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_unspecified:
-                continue
-            if isinstance(ip_obj, ipaddress.IPv4Address):
-                v4.append(ipaddress.IPv4Network((ip_obj, 32)))
-            else:
-                v6.append(ipaddress.IPv6Network((ip_obj, 128)))
+            # Inspect both local interface IP and P2P remote peer IP ('address') (#316)
+            for field_name in ("local", "address"):
+                raw_ip = addr.get(field_name)
+                if not isinstance(raw_ip, str):
+                    continue
+                try:
+                    ip_obj = ipaddress.ip_address(raw_ip)
+                except ValueError:
+                    continue
+                if ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_unspecified:
+                    continue
+                if isinstance(ip_obj, ipaddress.IPv4Address):
+                    v4.append(ipaddress.IPv4Network((ip_obj, 32)))
+                else:
+                    v6.append(ipaddress.IPv6Network((ip_obj, 128)))
     return v4, v6
 
 
@@ -297,7 +299,7 @@ def _parse_ip_route_json(
     *,
     ipv6: bool,
 ) -> tuple[list[ipaddress.IPv4Network], list[ipaddress.IPv6Network]]:
-    """Extract directly-connected on-link prefixes (no gateway, never default /0)."""
+    """Extract directly-connected on-link, VPN table, and non-loopback ``local`` prefixes (#316)."""
     v4: list[ipaddress.IPv4Network] = []
     v6: list[ipaddress.IPv6Network] = []
     try:
@@ -311,19 +313,22 @@ def _parse_ip_route_json(
         if not isinstance(route, dict):
             continue
         rtype = str(route.get("type", "")).lower()
-        if rtype and rtype != "unicast":
+        if rtype and rtype not in ("unicast", "local"):
             continue
         dev = route.get("dev")
-        if not dev or dev == "lo" or route.get("gateway") or route.get("nexthops"):
+        if not dev or route.get("gateway") or route.get("nexthops"):
+            continue
+        if dev == "lo" and rtype != "local":
             continue
         dst = route.get("dst")
         if not isinstance(dst, str) or dst == "default":
             continue
         scope = str(route.get("scope", "")).lower()
         proto = str(route.get("protocol", "")).lower()
-        if scope and scope not in ("link", "global", "universe", "site"):
+        allowed_scopes = ("link", "global", "universe", "site", "host") if rtype == "local" else ("link", "global", "universe", "site")
+        if scope and scope not in allowed_scopes:
             continue
-        if scope != "link" and proto not in ("", "kernel", "ra", "static", "boot", "dhcp", "none"):
+        if rtype != "local" and scope != "link" and proto not in ("", "kernel", "ra", "static", "boot", "dhcp", "none"):
             continue
         try:
             net = ipaddress.ip_network(dst, strict=False)
@@ -385,12 +390,12 @@ def discover_host_and_lan_cidrs_with_status() -> tuple[list[str], list[str]]:
         v4_nets.extend(a4)
         v6_nets.extend(a6)
 
-    r4_out = _run_ip(["-4", "-d", "-j", "route", "show"], "IPv4 routes")
+    r4_out = _run_ip(["-4", "-d", "-j", "route", "show", "table", "all"], "IPv4 routes")
     if r4_out:
         rt4, _ = _parse_ip_route_json(r4_out, ipv6=False)
         v4_nets.extend(rt4)
 
-    r6_out = _run_ip(["-6", "-d", "-j", "route", "show"], "IPv6 routes")
+    r6_out = _run_ip(["-6", "-d", "-j", "route", "show", "table", "all"], "IPv6 routes")
     if r6_out:
         _, rt6 = _parse_ip_route_json(r6_out, ipv6=True)
         v6_nets.extend(rt6)

@@ -1250,3 +1250,100 @@ class TestProtectedBindPaths321:
         monkeypatch.setenv("XDG_STATE_HOME", str(custom_cfg_home))
         with pytest.raises(ProfileValidationError, match="Blocked:"):
             validate_config(cfg_xdg_custom)
+
+    def test_deserialize_strips_internal_flags_and_validates_overlays_308(
+        self, tmp_path, monkeypatch
+    ):
+        """Regression (#308 / H-04): policy JSON cannot spoof internal_system or
+        internal_compartment_storage, serialize() excludes both, and overlays are checked."""
+        fake_home = tmp_path / "home308"
+        state_home = fake_home / ".local" / "state"
+        cfg_home = fake_home / ".config"
+        rt_dir = tmp_path / "rt308"
+        for d in (state_home, cfg_home, rt_dir):
+            d.mkdir(parents=True, mode=0o700)
+        monkeypatch.setenv("HOME", str(fake_home))
+        monkeypatch.setenv("XDG_STATE_HOME", str(state_home))
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(cfg_home))
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(rt_dir))
+
+        # 1. serialize() must never persist internal_system or internal_compartment_storage
+        internal_cfg = SandboxConfig(
+            command=["/bin/true"],
+            bound_dirs=[BoundDirectory(path=Path("/run"), readonly=True, internal_system=True)],
+            overlays=[
+                OverlayConfig(
+                    source="",
+                    dest="/home/sandbox",
+                    mode="persistent",
+                    write_dir=str(state_home / "bui" / "compartments" / "c1" / "home"),
+                    internal_compartment_storage=True,
+                )
+            ],
+        )
+        validate_config(internal_cfg)
+        raw = serialize(internal_cfg)
+        assert "internal_system" not in raw["bound_dirs"][0]
+        assert "internal_compartment_storage" not in raw["overlays"][0]
+
+        # 2. Saved JSON smuggling internal_system=True on /run/user/<uid> is stripped and refused
+        spoof_bd_path = tmp_path / "spoof-bd.json"
+        spoof_bd_path.write_text(
+            json.dumps({
+                "bound_dirs": [
+                    {
+                        "path": str(rt_dir),
+                        "readonly": True,
+                        "internal_system": True,
+                    }
+                ]
+            }),
+            encoding="utf-8",
+        )
+        with pytest.raises(ProfileValidationError, match="Blocked:"):
+            Profile(spoof_bd_path).load(["/bin/true"])
+
+        # 3. Saved JSON smuggling internal_compartment_storage=True on state_dir / rt_dir is stripped and refused
+        for bad_write in (str(rt_dir), "/tmp", str(state_home / "bui")):
+            spoof_ov_path = tmp_path / f"spoof-ov-{abs(hash(bad_write))}.json"
+            spoof_ov_path.write_text(
+                json.dumps({
+                    "overlays": [
+                        {
+                            "source": "",
+                            "dest": "/mnt/stolen",
+                            "mode": "persistent",
+                            "write_dir": bad_write,
+                            "internal_compartment_storage": True,
+                        }
+                    ]
+                }),
+                encoding="utf-8",
+            )
+            with pytest.raises(ProfileValidationError, match="Blocked:"):
+                Profile(spoof_ov_path).load(["/bin/true"])
+
+        # 4. Dangerous overlay source, work_dir, and runtime dest are refused
+        bad_overlays = [
+            OverlayConfig(source=str(rt_dir), dest="/mnt/rt", mode="overlay"),
+            OverlayConfig(source="/tmp", dest="/mnt/t", mode="overlay"),
+            OverlayConfig(source=str(state_home / "bui"), dest="/mnt/st", mode="overlay"),
+            OverlayConfig(source="/opt/src", dest="/mnt/w", mode="persistent", write_dir=str(tmp_path / "okw"), work_dir=str(rt_dir)),
+            OverlayConfig(source="", dest=str(rt_dir), mode="tmpfs"),
+            OverlayConfig(source="", dest=str(rt_dir / "bui"), mode="tmpfs"),
+            OverlayConfig(source="", dest="/", mode="tmpfs"),
+        ]
+        for ov in bad_overlays:
+            with pytest.raises(ProfileValidationError, match="Blocked:"):
+                validate_config(SandboxConfig(command=["/bin/true"], overlays=[ov]))
+
+        # 5. Legitimate empty tmpfs at /tmp and /home/sandbox remain allowed
+        validate_config(
+            SandboxConfig(
+                command=["/bin/true"],
+                overlays=[
+                    OverlayConfig(source="", dest="/tmp", mode="tmpfs"),
+                    OverlayConfig(source="", dest="/home/sandbox", mode="tmpfs"),
+                ],
+            )
+        )

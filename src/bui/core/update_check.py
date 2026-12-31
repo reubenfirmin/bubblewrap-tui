@@ -9,8 +9,10 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import sys
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Callable, Mapping, Sequence, TextIO
@@ -26,7 +28,7 @@ UPDATE_CHECK_TIMEOUT = 2.0  # seconds
 UPDATE_CHECK_DISABLED_ENV = "BUI_NO_UPDATE_CHECK"
 CACHE_FILENAME = "update_check.json"
 
-_VERSION_RE = re.compile(r"^v?(\d+(?:\.\d+){1,3})$")
+_VERSION_RE = re.compile(r"^v?([0-9]{1,8}(?:\.[0-9]{1,8}){1,3})$", re.ASCII)
 _TRUTHY_ENV = frozenset({"1", "true", "yes", "on"})
 _SKIP_SUBCOMMANDS = frozenset({"__complete", "completion"})
 _SKIP_FLAGS = frozenset({
@@ -96,9 +98,23 @@ def should_skip_update_check(
 
 
 def _read_cache(cache_path: Path) -> tuple[float | None, str | None]:
-    """Read ``(checked_at, latest_version)`` from the JSON cache file."""
+    """Read ``(checked_at, latest_version)`` from the JSON cache file without following symlinks (#315 / L-03)."""
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
     try:
-        raw = json.loads(cache_path.read_text(encoding="utf-8"))
+        fd = os.open(str(cache_path), flags)
+    except OSError:
+        return None, None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None, None
+        raw_bytes = os.read(fd, 65536)
+        raw = json.loads(raw_bytes.decode("utf-8"))
         if not isinstance(raw, dict):
             return None, None
         checked_at = raw.get("checked_at")
@@ -108,6 +124,11 @@ def _read_cache(cache_path: Path) -> tuple[float | None, str | None]:
         return ts, ver
     except (OSError, ValueError, TypeError):
         return None, None
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
 def _write_cache(cache_path: Path, checked_at: float, latest_version: str | None) -> None:
@@ -123,8 +144,17 @@ def _write_cache(cache_path: Path, checked_at: float, latest_version: str | None
         pass
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse all 3xx redirects so update checks cannot be redirected or downgraded (#315 / L-03)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        raise urllib.error.HTTPError(
+            req.full_url, code, f"Redirects disabled for update check ({msg})", headers, fp
+        )
+
+
 def _fetch_latest_release_tag(timeout: float = UPDATE_CHECK_TIMEOUT) -> str | None:
-    """Fetch the latest GitHub release tag over HTTPS. Returns None on any error."""
+    """Fetch the latest GitHub release tag over HTTPS without following redirects. Returns None on any error."""
     try:
         req = urllib.request.Request(
             BUI_RELEASES_API_URL,
@@ -133,7 +163,8 @@ def _fetch_latest_release_tag(timeout: float = UPDATE_CHECK_TIMEOUT) -> str | No
                 "User-Agent": "bui-update-check",
             },
         )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        opener = urllib.request.build_opener(_NoRedirectHandler())
+        with opener.open(req, timeout=timeout) as resp:
             data = json.loads(resp.read(65536).decode("utf-8", errors="replace"))
         if not isinstance(data, dict) or data.get("draft") or data.get("prerelease"):
             return None

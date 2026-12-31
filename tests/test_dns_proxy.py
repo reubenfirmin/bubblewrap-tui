@@ -48,7 +48,11 @@ from bui.core.net.dns_proxy_script import (
     _parse_response_answers,
     matches_pattern,
 )
-from bui.core.net.filtering import create_wrapper_script, validate_filtering_requirements
+from bui.core.net.filtering import (
+    build_pasta_bootstrap_cmd,
+    create_launch_plan,
+    validate_filtering_requirements,
+)
 from bui.core.net.iptables import generate_iptables_rules
 from bui.core.net.pasta_args import generate_pasta_args
 from helpers.dns import encode_qname as _encode_qname
@@ -187,7 +191,8 @@ class TestGetDnsProxyInitCommands:
         expected = (
             f"{shlex.quote(sys.executable)} -I {shlex.quote(str(DNS_PROXY_SCRIPT_PATH))} "
             "--config '/tmp/dir with space/dns_config.json' "
-            "--ready-file '/tmp/dir with space/dns_config.json.ready' &"
+            "--ready-file '/tmp/dir with space/dns_config.json.ready' "
+            "--daemon </dev/null >/dev/null &"
         )
         assert expected in commands
         assert "> '/tmp/my pid.pid'" in commands
@@ -347,8 +352,8 @@ class TestDnsProxyHardening:
         with patch.object(dns_proxy_script.subprocess, "run", side_effect=lambda cmd, **kw: calls.append(cmd)):
             proxy.allow_resolved_ips(ipv4s, ipv6s)
 
-        assert ["/sbin/iptables", "-A", "BUI_DNS_ALLOW", "-d", "140.82.121.4/32", "-j", "ACCEPT"] in calls
-        assert ["/sbin/ip6tables", "-A", "BUI_DNS_ALLOW", "-d", "2606:50c0:8000::153/128", "-j", "ACCEPT"] in calls
+        assert ["/sbin/iptables", "-w", "5", "-A", "BUI_DNS_ALLOW", "-d", "140.82.121.4/32", "-j", "ACCEPT"] in calls
+        assert ["/sbin/ip6tables", "-w", "5", "-A", "BUI_DNS_ALLOW", "-d", "2606:50c0:8000::153/128", "-j", "ACCEPT"] in calls
         assert not any("127.0.0.1" in arg for cmd in calls for arg in cmd)
 
     def test_validate_response_checks_txid_qr_and_question(self):
@@ -501,8 +506,8 @@ class TestDnsProxyHardening:
                 now=1000.0,
             )
 
-        assert ["/sbin/iptables", "-A", "BUI_DNS_ALLOW", "-d", "140.82.121.4/32", "-j", "ACCEPT"] in calls
-        assert ["/sbin/ip6tables", "-A", "BUI_DNS_ALLOW", "-d", "2606:50c0:8000::153/128", "-j", "ACCEPT"] in calls
+        assert ["/sbin/iptables", "-w", "5", "-A", "BUI_DNS_ALLOW", "-d", "140.82.121.4/32", "-j", "ACCEPT"] in calls
+        assert ["/sbin/ip6tables", "-w", "5", "-A", "BUI_DNS_ALLOW", "-d", "2606:50c0:8000::153/128", "-j", "ACCEPT"] in calls
         for forbidden in ("169.254.169.254", "192.168.1.1", "127.0.0.1", "fc00::1"):
             assert not any(forbidden in arg for cmd in calls for arg in cmd)
 
@@ -510,7 +515,7 @@ class TestDnsProxyHardening:
         calls.clear()
         with patch.object(dns_proxy_script.subprocess, "run", side_effect=fake_run):
             proxy.allow_resolved_ips(["140.82.121.5"], [], v4_ttls={"140.82.121.5": 60}, now=1025.0)
-        assert ["/sbin/iptables", "-D", "BUI_DNS_ALLOW", "-d", "140.82.121.4/32", "-j", "ACCEPT"] in calls
+        assert ["/sbin/iptables", "-w", "5", "-D", "BUI_DNS_ALLOW", "-d", "140.82.121.4/32", "-j", "ACCEPT"] in calls
 
         # Failed iptables invocation (returncode != 0) must NOT cache the IP
         with patch.object(
@@ -941,8 +946,28 @@ class TestDnsProxyHardening:
         assert "example.com" in log_file.read_text(encoding="utf-8")
 
     def test_tcp_worker_bounds_state_lock_wait_and_cache_eviction(self, tmp_path):
-        """Regression (#201): held state lock and slow eviction helper both respect TCP deadline."""
+        """Regression (#201, #327): held state lock and slow eviction helper both respect TCP deadline.
+
+        Synchronization & scheduling margin (#327):
+        - Part 1 holds ``_state_lock`` on a helper thread until *after*
+          ``handle_tcp_client()`` returns (with a 2.0 s watchdog release so an
+          unbounded wait would fail deterministically instead of hanging CI).
+          The worker must return with ``lock_released_early is False`` and well
+          below the 2.0 s watchdog (permitted scheduling margin: 0.50 s for a
+          0.05 s deadline under ``--cov-branch`` instrumentation).
+        - Part 2 uses a single-process slow ``-D`` eviction helper that sleeps
+          2.0 s before writing a completion marker. With ``total_timeout=0.05``,
+          the worker must kill the helper before it finishes (marker absent),
+          leave the new IP uncached, and finish within the 0.50 s scheduling
+          margin (4x shorter than the 2.0 s helper sleep so a missed deadline
+          fails both on the marker check and elapsed time).
+        - Part 3 (negative control) verifies that when ``total_timeout`` covers
+          a short eviction helper (0.04 s vs 0.50 s budget), the helper runs to
+          completion and writes its marker, confirming the marker check detects
+          an unaborted helper.
+        """
         import stat
+        import sys
         import threading
         import time
         from bui.core.net.dns_proxy_script import MAX_DYNAMIC_ALLOW_IPS
@@ -955,18 +980,24 @@ class TestDnsProxyHardening:
 
         q = build_dns_query("example.com")
 
-        # 1. State lock held for 150ms -> worker exits near 50ms budget with no response
+        # 1. Held state lock (controlled Event synchronization + 2.0s watchdog)
         proxy_lock = DnsProxy(upstream_dns="127.0.0.1", mode="whitelist", hosts=["example.com"])
-        proxy_lock._state_lock.acquire()
-        released = threading.Event()
+        lock_acquired = threading.Event()
+        release_lock = threading.Event()
+        watchdog_fired = threading.Event()
 
-        def _release_later():
-            time.sleep(0.15)
-            proxy_lock._state_lock.release()
-            released.set()
+        def _hold_state_lock() -> None:
+            proxy_lock._state_lock.acquire()
+            lock_acquired.set()
+            try:
+                if not release_lock.wait(timeout=2.0):
+                    watchdog_fired.set()
+            finally:
+                proxy_lock._state_lock.release()
 
-        t = threading.Thread(target=_release_later, daemon=True)
+        t = threading.Thread(target=_hold_state_lock, daemon=True)
         t.start()
+        assert lock_acquired.wait(timeout=1.0)
         c_left, c_right = socket.socketpair()
         try:
             c_right.sendall(struct.pack("!H", len(q)) + q)
@@ -974,22 +1005,26 @@ class TestDnsProxyHardening:
             start = time.monotonic()
             proxy_lock.handle_tcp_client(c_left, total_timeout=0.05)
             elapsed = time.monotonic() - start
+            lock_held_at_return = not watchdog_fired.is_set() and proxy_lock._state_lock.locked()
             c_right.settimeout(0.1)
             assert c_right.recv(4096) == b""
-            assert elapsed < 0.10, f"held state lock stalled worker for {elapsed:.3f}s"
+            assert lock_held_at_return, "worker waited until watchdog released _state_lock (missed deadline)"
+            # 0.05s deadline + 0.45s documented scheduling margin under branch coverage
+            assert elapsed < 0.50, f"held state lock stalled worker for {elapsed:.3f}s"
         finally:
+            release_lock.set()
             c_right.close()
-            released.wait(timeout=1.0)
             t.join(timeout=1.0)
 
-        # 2. Full cache (1024 entries) + slow 150ms -D helper -> exits near 50ms, new grant NOT cached
+        # 2. Full cache (1024 entries) + slow 2.0s -D helper -> aborted on 50ms deadline, new grant NOT cached
+        evict_marker = tmp_path / "evict-completed.marker"
         evict_ipt = tmp_path / "slow-evict-ipt"
         evict_ipt.write_text(
-            "#!/bin/sh\n"
-            "for a in \"$@\"; do\n"
-            "  if [ \"$a\" = \"-D\" ]; then sleep 0.15; fi\n"
-            "done\n"
-            "exit 0\n",
+            f"#!{sys.executable}\n"
+            "import pathlib, sys, time\n"
+            "if '-D' in sys.argv:\n"
+            "    time.sleep(2.0)\n"
+            f"    pathlib.Path({str(evict_marker)!r}).write_text('done')\n",
             encoding="utf-8",
         )
         evict_ipt.chmod(evict_ipt.stat().st_mode | stat.S_IXUSR)
@@ -1015,10 +1050,50 @@ class TestDnsProxyHardening:
             elapsed = time.monotonic() - start
             c_right2.settimeout(0.1)
             assert c_right2.recv(4096) == b""
-            assert elapsed < 0.12, f"slow eviction stalled worker for {elapsed:.3f}s"
+            assert not evict_marker.exists(), "slow eviction helper ran to completion (missed deadline)"
+            # 0.05s deadline + 0.45s documented scheduling margin under branch coverage (4x < 2.0s helper)
+            assert elapsed < 0.50, f"slow eviction stalled worker for {elapsed:.3f}s"
             assert "93.184.216.34" not in proxy_evict._allowed_v4
         finally:
             c_right2.close()
+
+        # 3. Negative control: when deadline permits completion (0.50s > 0.02s helper), marker IS written & IP cached
+        fast_marker = tmp_path / "fast-evict-completed.marker"
+        fast_ipt = tmp_path / "fast-evict-ipt"
+        fast_ipt.write_text(
+            f"#!{sys.executable}\n"
+            "import pathlib, sys, time\n"
+            "if '-D' in sys.argv:\n"
+            "    time.sleep(0.02)\n"
+            f"    pathlib.Path({str(fast_marker)!r}).write_text('done')\n",
+            encoding="utf-8",
+        )
+        fast_ipt.chmod(fast_ipt.stat().st_mode | stat.S_IXUSR)
+
+        proxy_fast = DnsProxy(
+            upstream_dns="127.0.0.1",
+            mode="whitelist",
+            hosts=["example.com"],
+            iptables_path=str(fast_ipt),
+        )
+        now_fast = time.monotonic()
+        for idx in range(MAX_DYNAMIC_ALLOW_IPS):
+            ip = f"198.51.{(idx >> 8) & 0xff}.{idx & 0xff}"
+            proxy_fast._allowed_v4[ip] = now_fast + 300.0
+        proxy_fast.forward_tcp = lambda data, deadline=None: _make_synthetic_a_resp(data, "93.184.216.35")  # type: ignore[method-assign]
+
+        c_left3, c_right3 = socket.socketpair()
+        try:
+            c_right3.sendall(struct.pack("!H", len(q)) + q)
+            assert proxy_fast._tcp_inflight_sem.acquire(blocking=False)
+            proxy_fast.handle_tcp_client(c_left3, total_timeout=0.50)
+            c_right3.settimeout(0.2)
+            resp_frame = c_right3.recv(4096)
+            assert len(resp_frame) > 2
+            assert fast_marker.exists()
+            assert "93.184.216.35" in proxy_fast._allowed_v4
+        finally:
+            c_right3.close()
 
     def test_dns_proxy_init_waits_for_delayed_readiness_and_fails_on_crash_or_timeout(self, tmp_path):
         """Regression (#207): init waits past 100ms for ready-file; fails on early exit or timeout."""
@@ -1036,6 +1111,7 @@ class TestDnsProxyHardening:
             "p = argparse.ArgumentParser()\n"
             "p.add_argument('--config')\n"
             "p.add_argument('--ready-file')\n"
+            "p.add_argument('--daemon', action='store_true')\n"
             "a = p.parse_args()\n"
             "time.sleep(0.25)\n"
             "pathlib.Path(a.ready_file).write_text('udp+tcp\\n')\n"
@@ -1321,7 +1397,7 @@ class TestDnsTunnelingBlockedInWhitelistModes:
             hostname_filter=HostnameFilter(mode=FilterMode.WHITELIST, hosts=[]),
         )
         bwrap_cmd = ["bwrap", "--unshare-user", "--cap-drop", "ALL", "--", "/bin/true"]
-        wrapper = create_wrapper_script(
+        plan_path = create_launch_plan(
             nf,
             bwrap_cmd,
             "/sbin/iptables",
@@ -1331,8 +1407,9 @@ class TestDnsTunnelingBlockedInWhitelistModes:
             dns_forwarding=dns_fwd,
             control_socket_path=None,
         )
-        script = wrapper.read_text(encoding="utf-8")
-        assert "dns_proxy_script.py" in script
+        plan = json.loads(plan_path.read_text(encoding="utf-8"))
+        assert plan["dns_proxy"] is not None
+        assert plan["dns_proxy"]["script_path"].endswith("dns_proxy_script.py")
         cfg = json.loads((tmp_path / "dns_config.json").read_text(encoding="utf-8"))
         assert cfg["mode"] == "whitelist"
         assert cfg["hosts"] == []
@@ -1707,9 +1784,9 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
 """
         untrusted_config.command = ["python3", "-c", probe_script]
         work_dir = tmp_path / f"{case}_{with_control}"
-        work_dir.mkdir()
+        work_dir.mkdir(mode=0o700)
         ctrl_sock = (tmp_path / f"ctrl_{case}_{with_control}.sock") if with_control else None
-        wrapper = create_wrapper_script(
+        plan_path = create_launch_plan(
             nf,
             untrusted_config.build_command(),
             iptables,
@@ -1719,7 +1796,7 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
             dns_forwarding=dns,
             control_socket_path=ctrl_sock,
         )
-        inner = generate_pasta_args(nf, dns_forwarding=dns) + ["--", "/bin/sh", str(wrapper)]
+        inner = generate_pasta_args(nf, dns_forwarding=dns) + ["--", *build_pasta_bootstrap_cmd(plan_path)]
         fixture = Path(__file__).parent / "helpers" / "dns_server.py"
         outer = [
             "pasta", "--config-net", "--quiet",
@@ -1833,3 +1910,201 @@ class TestReloadCoordinatorAckFailureRetry:
         assert proxy._pending_flush_retry is False
         assert proxy._pending_ack_generation is None
         assert ack_file.read_text(encoding="utf-8") == "9"
+
+
+class TestDnsWireParserCnameRaceAndValidation311:
+    """Regressions (#311 / H-05, M-03, M-06, L-02): DNS wire parser, CNAME revocation, domain patterns, IPv4-mapped IPv6."""
+
+    def test_embedded_dot_label_smuggling_and_invalid_label_bytes_rejected(self):
+        # Craft raw wire query with 3 labels: ["attacker.tenant", "shared-zone", "example"]
+        raw_labels = [b"attacker.tenant", b"shared-zone", b"example"]
+        qname_wire = b"".join(bytes([len(lbl)]) + lbl for lbl in raw_labels) + b"\x00"
+        header = struct.pack("!HHHHHH", 0x1234, 0x0100, 1, 0, 0, 0)
+        pkt = header + qname_wire + struct.pack("!HH", 1, 1)
+
+        assert parse_qname(pkt, 12)[2] is False
+        assert parse_query(pkt) == ("", False)
+
+        proxy = DnsProxy(
+            upstream_dns="127.0.0.1",
+            mode="whitelist",
+            hosts=["tenant.shared-zone.example"],
+        )
+        # Proxy must reject with FORMERR (RCODE=1) and never forward upstream
+        with patch.object(proxy, "forward", side_effect=AssertionError("must not forward")):
+            resp = proxy._process_query(pkt)
+        assert resp and (struct.unpack("!H", resp[2:4])[0] & 0x000F) == 1
+
+        # Other disallowed punctuation in raw wire labels is also rejected
+        for bad_lbl in (b"foo/bar", b"foo\\bar", b"foo*bar", b"foo:bar", b"foo bar"):
+            bad_pkt = header + bytes([len(bad_lbl)]) + bad_lbl + b"\x03com\x00" + struct.pack("!HH", 1, 1)
+            assert parse_qname(bad_pkt, 12)[2] is False
+
+        # Valid RFC 1035 / SRV labels with underscores and hyphens remain accepted
+        good_pkt = build_dns_query("_dmarc.sub-1.example.com")
+        assert parse_query(good_pkt) == ("_dmarc.sub-1.example.com", True)
+
+    def test_header_and_forward_compression_pointers_and_nonzero_query_counts_rejected(self):
+        # 1. Pointer into 12-byte DNS header (offset 4) rejected in parse_qname
+        hdr_ptr_pkt = struct.pack("!HHHHHH", 0x1234, 0x8180, 1, 0, 0, 0) + b"\x03foo\x00\x00\x01\x00\x01" + b"\xc0\x04"
+        assert parse_qname(hdr_ptr_pkt, len(hdr_ptr_pkt) - 2)[2] is False
+
+        # 2. Forward pointer (pointing ahead of current offset) rejected in parse_qname
+        fwd_pkt = struct.pack("!HHHHHH", 0x1234, 0x8180, 1, 0, 0, 0) + b"\xc0\x10\x00\x00\x03foo\x00"
+        assert parse_qname(fwd_pkt, 12)[2] is False
+
+        # 3. Valid backward pointer in response (pointing to offset 12) STILL works
+        resp_pkt = (
+            struct.pack("!HHHHHH", 0x1234, 0x8180, 1, 1, 0, 0)
+            + b"\x07example\x03com\x00"
+            + struct.pack("!HH", 1, 1)
+            + b"\xc0\x0c"  # points back to offset 12 ("example.com")
+        )
+        name, _, ok = parse_qname(resp_pkt, len(resp_pkt) - 2)
+        assert ok is True and name == "example.com"
+
+        # 4. Compression pointer inside an incoming query is rejected
+        query_with_ptr = struct.pack("!HHHHHH", 0x1234, 0x0100, 1, 0, 0, 0) + b"\xc0\x0c" + struct.pack("!HH", 1, 1)
+        assert parse_query(query_with_ptr) == ("", False)
+
+        # 5. Non-zero ancount or nscount on incoming query rejected; EDNS0 arcount=1 allowed
+        q_body = b"\x07example\x03com\x00" + struct.pack("!HH", 1, 1)
+        q_ancount = struct.pack("!HHHHHH", 0x1234, 0x0100, 1, 1, 0, 0) + q_body
+        q_nscount = struct.pack("!HHHHHH", 0x1234, 0x0100, 1, 0, 1, 0) + q_body
+        q_edns = struct.pack("!HHHHHH", 0x1234, 0x0100, 1, 0, 0, 1) + q_body
+        assert parse_query(q_ancount) == ("", False)
+        assert parse_query(q_nscount) == ("", False)
+        assert parse_query(q_edns) == ("example.com", True)
+
+    def test_live_cname_revocation_race_blocks_newly_denied_cname_target(self, tmp_path):
+        """M-03: In-flight query for a.example -> CNAME b.example must NOT insert b.example's IP
+        if b.example is denied while the upstream lookup is in flight."""
+        rules_file = tmp_path / "dns_rules.json"
+        rules_file.write_text(
+            json.dumps({
+                "generation": 1,
+                "mode": "whitelist",
+                "ip_mode": "off",
+                "hosts": ["a.example"],
+                "deny_hosts": [],
+                "blocked_cidrs": [],
+                "allowed_cidrs": [],
+            }),
+            encoding="utf-8",
+        )
+        proxy = DnsProxy(
+            upstream_dns="127.0.0.1",
+            mode="whitelist",
+            hosts=["a.example"],
+            rules_file=str(rules_file),
+            iptables_path="/sbin/iptables",
+        )
+        proxy.reload_rules()
+        inserted: list[str] = []
+
+        def fake_run_ipt(is_v6: bool, args: list[str], timeout: float | None = None) -> bool:
+            if args[0] == "-A":
+                inserted.append(args[3])
+            return True
+
+        proxy._run_ipt = fake_run_ipt  # type: ignore[method-assign]
+        proxy._grants._run_ipt = fake_run_ipt
+        proxy._rule_exists = lambda *_a, **_kw: False  # type: ignore[method-assign]
+        proxy._grants._rule_exists = lambda *_a, **_kw: False
+        proxy.flush_dynamic_allowlist = lambda: True  # type: ignore[method-assign]
+
+        def _enc(name: str) -> bytes:
+            return b"".join(bytes([len(p)]) + p.encode("ascii") for p in name.split(".")) + b"\x00"
+
+        q = build_dns_query("a.example")
+        # Build response: a.example CNAME b.example, b.example A 93.184.216.34
+        cname_rdata = _enc("b.example")
+        cname_rr = _enc("a.example") + struct.pack("!HHIH", 5, 1, 60, len(cname_rdata)) + cname_rdata
+        a_rr = _enc("b.example") + struct.pack("!HHIH", 1, 1, 60, 4) + socket.inet_aton("93.184.216.34")
+        resp = (
+            q[0:2]
+            + struct.pack("!HHHHH", 0x8180, 1, 2, 0, 0)
+            + q[12:]
+            + cname_rr
+            + a_rr
+        )
+
+        # Simulate concurrent reload denying b.example WHILE upstream forward() is in flight!
+        def _forward_with_concurrent_revoke(_query: bytes) -> bytes:
+            rules_file.write_text(
+                json.dumps({
+                    "generation": 2,
+                    "mode": "whitelist",
+                    "ip_mode": "off",
+                    "hosts": ["a.example"],
+                    "deny_hosts": ["b.example"],
+                    "blocked_cidrs": [],
+                    "allowed_cidrs": [],
+                }),
+                encoding="utf-8",
+            )
+            proxy.reload_rules()
+            return resp
+
+        with patch.object(proxy, "forward", side_effect=_forward_with_concurrent_revoke):
+            out = proxy._process_query(q)
+        # Must fail closed (NXDOMAIN) and NEVER insert 93.184.216.34 into BUI_DNS_ALLOW!
+        assert (struct.unpack("!H", out[2:4])[0] & 0x000F) == 3
+        assert inserted == []
+
+        # Also test direct allow_resolved_ips() generation mismatch with authorized_names
+        assert proxy.allow_resolved_ips(
+            ["93.184.216.34"],
+            [],
+            expected_generation=1,
+            qname="a.example",
+            authorized_names=frozenset({"a.example", "b.example"}),
+        ) is False
+        assert inserted == []
+
+    @pytest.mark.parametrize("bad_pattern", [".evil.com", "..evil.com", "foo..bar.com", "*", "*.", "a.*.com", "*evil.com", "evil.com.."])
+    def test_leading_dot_and_malformed_domain_patterns_rejected(self, bad_pattern):
+        """M-06: leading-dot and malformed wildcard patterns rejected in control_server, dns_proxy, and validate_config."""
+        from bui.core.model import SandboxConfig
+        from bui.core.net.control_server import _validate_host
+        from bui.core.profiles import ProfileValidationError, validate_config
+
+        assert dns_proxy_script._normalize_domain_pattern(bad_pattern) == ""
+        with pytest.raises(ValueError):
+            _validate_host(bad_pattern)
+
+        cfg = SandboxConfig(command=["/bin/true"])
+        cfg.network.hostname_hosts = [bad_pattern]
+        with pytest.raises(ProfileValidationError):
+            validate_config(cfg)
+
+        cfg2 = SandboxConfig(command=["/bin/true"])
+        cfg2.network.hostname_deny_hosts = [bad_pattern]
+        with pytest.raises(ProfileValidationError):
+            validate_config(cfg2)
+
+    def test_ipv4_mapped_ipv6_blocked_as_non_public_and_checked_against_v4_blocklist(self):
+        """L-02: ::ffff:<public-v4> is non-public and checked against IPv4 blocklists."""
+        import ipaddress
+
+        mapped_pub = ipaddress.ip_address("::ffff:93.184.216.34")
+        assert dns_proxy_script._is_non_public_ip(mapped_pub) is True
+
+        # Blocked by default (non-public)
+        proxy = DnsProxy(
+            upstream_dns="127.0.0.1",
+            mode="whitelist",
+            hosts=["example.com"],
+            blocked_cidrs=["93.184.216.0/24"],
+        )
+        assert proxy._is_ip_blacklisted(mapped_pub) is True
+
+        # Even if an IPv6 whitelist tries to allow ::ffff:0:0/96, IPv4 blocklist STILL blocks it!
+        proxy2 = DnsProxy(
+            upstream_dns="127.0.0.1",
+            mode="whitelist",
+            hosts=["example.com"],
+            blocked_cidrs=["93.184.216.0/24"],
+            allowed_cidrs=["::ffff:0:0/96"],
+        )
+        assert proxy2._is_ip_blacklisted(mapped_pub) is True

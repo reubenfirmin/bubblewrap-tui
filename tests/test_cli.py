@@ -307,10 +307,15 @@ class TestLegacySandboxRemoval:
         assert out_overlays == [tmp_path / "data"]
 
     def test_clean_temp_files_removes_runtime_dirs_and_leaves_legacy_state_untouched(self, tmp_path, capsys):
+        import os
+
         fake_tmp = tmp_path / "tmp"
         fake_tmp.mkdir()
         stale_net = fake_tmp / "bui-net-abc123"
-        stale_net.mkdir()
+        stale_net.mkdir(mode=0o700)
+        os.chmod(stale_net, 0o700)
+        (stale_net / "wrapper.sh").write_text("#!/bin/sh\n")
+        os.utime(stale_net, (1_000_000, 1_000_000))
 
         fake_home = tmp_path / "home"
         legacy_dir = fake_home / ".local" / "state" / "bui" / "sandboxes" / "old-claude"
@@ -570,7 +575,7 @@ class TestManagerFlagsOnBui:
             with pytest.raises(SystemExit) as exc:
                 main()
             assert exc.value.code == 0
-        mock_ensure.assert_called_once_with()
+        mock_ensure.assert_not_called()
         mock_app_cls.assert_called_once_with(refresh_interval=1.5)
         mock_app_cls.return_value.run.assert_called_once_with()
 
@@ -772,16 +777,24 @@ class TestAlpha4CliValidationDryRunAndYesRouting:
         running_dir = ensure_private_dir(env_paths["runtime"] / "bui" / "running")
 
         stale_net = tmp_root / "bui-net-stale1"
+        from bui.core.runtime.registry import read_pid_starttime
+
         stale_net.mkdir(mode=0o700)
+        os.chmod(stale_net, 0o700)
         (stale_net / "dns_config.json").write_text("{}", encoding="utf-8")
+        os.utime(stale_net, (1_000_000, 1_000_000))
 
         active_net = tmp_root / "bui-net-active1"
         active_net.mkdir(mode=0o700)
+        os.chmod(active_net, 0o700)
         (active_net / "dns_config.json").write_text("{}", encoding="utf-8")
+        os.utime(active_net, (1_000_000, 1_000_000))
 
         audit_dir = tmp_root / "bui-audit-retained1"
         audit_dir.mkdir(mode=0o700)
+        os.chmod(audit_dir, 0o700)
         (audit_dir / "audit.pcap").write_bytes(b"pcap")
+        os.utime(audit_dir, (1_000_000, 1_000_000))
 
         register_running_instance(
             RunningInstance(
@@ -789,6 +802,7 @@ class TestAlpha4CliValidationDryRunAndYesRouting:
                 compartment="work",
                 command=["bash"],
                 root_pid=os.getpid(),
+                root_pid_starttime=read_pid_starttime(os.getpid()),
                 net_control_socket=str(active_net / "net_control.sock"),
             ),
             running_dir=running_dir,

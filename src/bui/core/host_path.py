@@ -30,6 +30,7 @@ from bui.core.primitives.path_policy import (
     SENSITIVE_HOME_EXACT as _BLOCKED_HOME_EXACT,
     SENSITIVE_HOME_SUBDIRS as _BLOCKED_HOME_SUBDIRS,
     STANDARD_SYSTEM_ROOTS as _SYSTEM_ROOTS,
+    canonical_posix_path,
     is_within_path as _is_within,
 )
 
@@ -167,12 +168,29 @@ def _narrow_target_bind(
 
 
 def _parse_shebang_interpreter(file_path: Path) -> Path | None:
-    """Return absolute interpreter path if ``file_path`` has a non-env shebang."""
+    """Return absolute interpreter path if ``file_path`` is a regular file with a non-env shebang."""
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
     try:
-        with file_path.open("rb") as f:
-            head = f.read(256)
+        fd = os.open(str(file_path), flags)
     except OSError:
         return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        head = os.read(fd, 256)
+    except OSError:
+        return None
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
     if not head.startswith(b"#!"):
         return None
     first_line = head.splitlines()[0][2:].decode("utf-8", errors="ignore").strip()
@@ -236,9 +254,13 @@ def _discover_host_path_details(
         entry_str = raw_entry.strip()
         if not entry_str:
             continue
-        p = Path(entry_str)
-        if not p.is_absolute():
+        if not os.path.isabs(entry_str):
             continue
+        # Canonicalize lexical traversal/redundant slashes in $PATH entries (#317 / M-15).
+        norm_entry = os.path.normpath(entry_str)
+        if norm_entry.startswith("//"):
+            norm_entry = "/" + norm_entry.lstrip("/")
+        p = Path(norm_entry)
         try:
             if not p.is_dir():
                 continue
@@ -263,9 +285,9 @@ def _discover_host_path_details(
         if resolved_dir != p:
             _add_ro_bind(resolved_dir)
 
-        if entry_str not in path_seen:
-            path_seen.add(entry_str)
-            path_entries.append(entry_str)
+        if norm_entry not in path_seen:
+            path_seen.add(norm_entry)
+            path_entries.append(norm_entry)
 
         # Inspect direct entries for symlinks and venv shebangs so wrapped tools work.
         # Mask bui-managed shims with /dev/null so they never leak other compartments'
@@ -286,6 +308,13 @@ def _discover_host_path_details(
                             continue
                         if item.is_symlink():
                             target = item_path.resolve()
+                            if is_bui_shim(target):
+                                for candidate_dir in (p, resolved_dir):
+                                    mask_dest = candidate_dir / item.name
+                                    if mask_dest not in masked_seen:
+                                        masked_seen.add(mask_dest)
+                                        masked_shims.append(mask_dest)
+                                continue
                             if target.exists():
                                 bind_target = _narrow_target_bind(
                                     target,
@@ -297,15 +326,46 @@ def _discover_host_path_details(
                                     _add_ro_bind(bind_target)
                         elif item.is_file(follow_symlinks=False):
                             interp = _parse_shebang_interpreter(item_path)
-                            if interp is not None and interp.exists():
-                                bind_target = _narrow_target_bind(
-                                    interp,
-                                    home_dir,
-                                    dynamic_subtrees=dynamic_subtrees,
-                                    dynamic_exact=dynamic_exact,
+                            if interp is not None:
+                                # Block if lexical, parent-resolved, or symlink-resolved interpreter
+                                # hits any blocked path (#317 / M-15, #339).
+                                lexical_interp = canonical_posix_path(interp, abspath=False)
+                                resolved_interp = lexical_interp.resolve()
+                                parent_resolved_interp = (
+                                    (lexical_interp.parent.resolve() / lexical_interp.name)
+                                    if lexical_interp.parent.exists()
+                                    else lexical_interp
                                 )
-                                if bind_target is not None:
-                                    _add_ro_bind(bind_target)
+                                if any(
+                                    _is_blocked_path(
+                                        cand,
+                                        home_dir,
+                                        dynamic_subtrees=dynamic_subtrees,
+                                        dynamic_exact=dynamic_exact,
+                                    )
+                                    for cand in (lexical_interp, parent_resolved_interp, resolved_interp)
+                                ):
+                                    continue
+                                # Preserve lexical interpreter path binding (e.g. symlinked venv/pipx/uv
+                                # tool python) and also bind resolved target when distinct (#339).
+                                if lexical_interp.exists():
+                                    interp_bind = _narrow_target_bind(
+                                        lexical_interp,
+                                        home_dir,
+                                        dynamic_subtrees=dynamic_subtrees,
+                                        dynamic_exact=dynamic_exact,
+                                    )
+                                    if interp_bind is not None:
+                                        _add_ro_bind(interp_bind)
+                                if resolved_interp != lexical_interp and resolved_interp.exists():
+                                    resolved_bind = _narrow_target_bind(
+                                        resolved_interp,
+                                        home_dir,
+                                        dynamic_subtrees=dynamic_subtrees,
+                                        dynamic_exact=dynamic_exact,
+                                    )
+                                    if resolved_bind is not None:
+                                        _add_ro_bind(resolved_bind)
                     except OSError:
                         continue
         except OSError:

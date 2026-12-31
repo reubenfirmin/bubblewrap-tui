@@ -1,7 +1,10 @@
 """Overlay filesystem configuration model."""
 
-from dataclasses import dataclass
+from __future__ import annotations
+
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 
 @dataclass
@@ -19,6 +22,31 @@ class OverlayConfig:
     mode: str = "tmpfs"  # "tmpfs", "overlay", or "persistent"
     write_dir: str = ""  # For persistent mode - where changes are stored
     work_dir: str = ""  # Explicit work dir (overrides auto-generated)
+    # Trusted internal origin flag for compartment-managed home/overlay storage
+    # under bui's state dir (NEVER deserialized from user/saved policy JSON, #308)
+    internal_compartment_storage: bool = field(default=False, repr=False, compare=False)
+
+    @classmethod
+    def from_dict(cls, entry: Any) -> OverlayConfig:
+        """Strictly deserialize an ``OverlayConfig`` from JSON, ignoring internal flags (#308)."""
+        if not isinstance(entry, dict) or "dest" not in entry:
+            raise ValueError(f"Invalid overlays entry: {entry!r}")
+
+        def _req_str(key: str, default: str = "") -> str:
+            val = entry.get(key, default)
+            if not isinstance(val, str) or "\x00" in val:
+                raise ValueError(
+                    f"overlays entry '{key}' must be a string without NUL bytes, got {val!r}"
+                )
+            return val
+
+        return cls(
+            source=_req_str("source", ""),
+            dest=_req_str("dest", ""),
+            mode=_req_str("mode", "tmpfs"),
+            write_dir=_req_str("write_dir", ""),
+            work_dir=_req_str("work_dir", ""),
+        )
 
     def get_work_dir(self) -> str:
         """Get work directory, using explicit value if set, otherwise auto-generate."""

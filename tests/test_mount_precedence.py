@@ -305,15 +305,22 @@ class TestMountValidationAndCanonicalOverlays:
         with pytest.raises(ProfileValidationError, match="non-canonical"):
             validate_config(cfg)
 
-    def test_root_and_canonical_overlay_dest_accepted(self):
+    def test_canonical_overlay_dest_accepted_and_root_rejected(self):
         cfg = SandboxConfig(
             command=["/bin/true"],
             overlays=[
-                OverlayConfig(source="", dest="/", mode="persistent"),
+                OverlayConfig(source="", dest="/alpha", mode="persistent"),
                 OverlayConfig(source="", dest="/alpha/beta", mode="persistent"),
             ],
         )
         validate_config(cfg)
+
+        cfg_root = SandboxConfig(
+            command=["/bin/true"],
+            overlays=[OverlayConfig(source="", dest="/", mode="persistent")],
+        )
+        with pytest.raises(ProfileValidationError, match="Blocked:"):
+            validate_config(cfg_root)
 
 
 class TestCanonicalBindDestMountOrder:

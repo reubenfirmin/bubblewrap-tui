@@ -157,6 +157,11 @@ def detect_keyring_status(*, timeout: float = 2.0) -> KeyringStatus:
     )
 
 
+def default_secrets_backend(*, timeout: float = 2.0) -> str:
+    """Return ``'keyring'`` when host Secret Service is available and unlocked, else ``'plaintext'`` (#345)."""
+    return "keyring" if detect_keyring_status(timeout=timeout).ready else "plaintext"
+
+
 def _parse_busctl_search_items(stdout: str) -> tuple[list[str], list[str]] | None:
     """Parse ``busctl`` ``SearchItems`` output (JSON or ``ao N ... ao M ...`` text)."""
     text = stdout.strip()

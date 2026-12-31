@@ -97,7 +97,7 @@ class TestKeyringBackendAndMigration:
             prepare_launch_secrets_payload("lockedcomp", keys=["TOK"], base_dir=tmp_path)
 
     def test_migrate_roundtrip_and_rollback_on_readback_failure(self, tmp_path, fake_keyring):
-        create_compartment("mig", policy="ai-cli", base_dir=tmp_path)
+        create_compartment("mig", policy="ai-cli", secrets_backend="plaintext", base_dir=tmp_path)
         set_compartment_secret("mig", "K1", "v1", base_dir=tmp_path)
         set_compartment_secret("mig", "K2", "v2'quote", base_dir=tmp_path)
         assert get_secrets_path("mig", base_dir=tmp_path).exists()
@@ -235,7 +235,7 @@ class TestSecretsCliAndInspectorUI:
     """Verify `bui secret status|migrate` CLI and Inspector SecretsTab migration UI (#236)."""
 
     def test_cli_status_and_migrate_json(self, tmp_path, fake_keyring, capsys):
-        create_compartment("c1", policy="ai-cli", base_dir=tmp_path)
+        create_compartment("c1", policy="ai-cli", secrets_backend="plaintext", base_dir=tmp_path)
         set_compartment_secret("c1", "GH_TOKEN", "ghp_xyz", base_dir=tmp_path)
 
         handle_secret_command(["status", "c1", "--json"], base_dir=tmp_path)
@@ -262,7 +262,7 @@ class TestSecretsCliAndInspectorUI:
         comp_root = tmp_path / "compartments"
         profiles_dir = tmp_path / "profiles"
         profiles_dir.mkdir(mode=0o700)
-        create_compartment("web", policy="ai-cli", base_dir=comp_root)
+        create_compartment("web", policy="ai-cli", secrets_backend="plaintext", base_dir=comp_root)
         set_compartment_secret("web", "K", "v1", base_dir=comp_root)
 
         app = CompartmentManagerApp(
@@ -458,7 +458,7 @@ class TestBatch3SecurityReviewRegressions:
         assert (c.media_id, "ORPHAN") not in fake_keyring.store
 
         # Empty compartment refuses migration to keyring when unavailable
-        create_compartment("empty-c", policy="ai-cli", base_dir=tmp_path)
+        create_compartment("empty-c", policy="ai-cli", secrets_backend="plaintext", base_dir=tmp_path)
         fake_keyring.service_unavailable = True
         with pytest.raises(CompartmentError, match="Cannot migrate"):
             migrate_compartment_secrets("empty-c", "keyring", base_dir=tmp_path)
@@ -892,10 +892,14 @@ class TestSecretsHandoffHardening320:
             "assert not os.path.exists('/run/bui-secrets.env')"
         )
 
+        # Use system /usr/bin/python3 (mounted via /usr) rather than sys.executable, which on
+        # GitHub Actions points into /opt/hostedtoolcache and needs libpython outside /usr.
+        sandbox_py = "/usr/bin/python3" if os.path.exists("/usr/bin/python3") else sys.executable
+
         # 1. Filter mode: --secret delivers key; --no-secrets & default explicit withholding omit it
         rc_f_sec = run_compartment_command(
             "livefilter",
-            [sys.executable, "-c", check_present_py, "synth_live_ok_320"],
+            [sandbox_py, "-c", check_present_py, "synth_live_ok_320"],
             bind_cwd=False,
             use_pty=False,
             quiet=True,
@@ -906,7 +910,7 @@ class TestSecretsHandoffHardening320:
 
         rc_f_nosec = run_compartment_command(
             "livefilter",
-            [sys.executable, "-c", check_absent_py],
+            [sandbox_py, "-c", check_absent_py],
             bind_cwd=False,
             use_pty=False,
             quiet=True,
@@ -917,7 +921,7 @@ class TestSecretsHandoffHardening320:
 
         rc_f_withheld = run_compartment_command(
             "livefilter",
-            [sys.executable, "-c", check_absent_py],
+            [sandbox_py, "-c", check_absent_py],
             bind_cwd=False,
             use_pty=False,
             quiet=True,
@@ -928,7 +932,7 @@ class TestSecretsHandoffHardening320:
         # 2. Audit mode: --secret delivers key; --no-secrets omits it
         rc_a_sec = run_compartment_command(
             "liveaudit",
-            [sys.executable, "-c", check_present_py, "synth_audit_ok_320"],
+            [sandbox_py, "-c", check_present_py, "synth_audit_ok_320"],
             bind_cwd=False,
             use_pty=False,
             quiet=True,
@@ -939,7 +943,7 @@ class TestSecretsHandoffHardening320:
 
         rc_a_nosec = run_compartment_command(
             "liveaudit",
-            [sys.executable, "-c", check_absent_py],
+            [sandbox_py, "-c", check_absent_py],
             bind_cwd=False,
             use_pty=False,
             quiet=True,
@@ -1081,3 +1085,102 @@ class TestSecretsHandoffHardening320:
             if srv_proc.poll() is None:
                 srv_proc.terminate()
                 srv_proc.wait(timeout=2.0)
+
+
+class TestKeyringDefaultBackend345:
+    """Verify new compartments default to Secret Service keyring when ready (#345)."""
+
+    def test_create_compartment_defaults_to_keyring_when_ready_and_falls_back_otherwise(
+        self, tmp_path, fake_keyring, monkeypatch
+    ):
+        # 1. Keyring ready -> defaults to keyring with no plaintext file created
+        c_ready = create_compartment("auto-kr", policy="ai-cli", base_dir=tmp_path)
+        assert c_ready.secrets_backend == "keyring"
+        assert load_compartment("auto-kr", base_dir=tmp_path).secrets_backend == "keyring"
+        loc = set_compartment_secret("auto-kr", "API_KEY", "kr-val", base_dir=tmp_path)
+        assert str(loc).startswith("keyring:")
+        assert not get_secrets_path("auto-kr", base_dir=tmp_path).exists()
+
+        # 2. Explicit plaintext override wins even when keyring is ready
+        c_plain_opt = create_compartment(
+            "opt-plain", policy="ai-cli", secrets_backend="plaintext", base_dir=tmp_path
+        )
+        assert c_plain_opt.secrets_backend == "plaintext"
+
+        # 3. Locked keyring -> falls back to plaintext on auto-create
+        fake_keyring.locked = True
+        c_locked = create_compartment("auto-locked", policy="ai-cli", base_dir=tmp_path)
+        assert c_locked.secrets_backend == "plaintext"
+        # Explicit keyring override still records keyring
+        c_force_kr = create_compartment(
+            "force-kr", policy="ai-cli", secrets_backend="keyring", base_dir=tmp_path
+        )
+        assert c_force_kr.secrets_backend == "keyring"
+
+        # 4. Unavailable Secret Service -> falls back to plaintext
+        fake_keyring.locked = False
+        fake_keyring.service_unavailable = True
+        c_unavail = create_compartment("auto-unavail", policy="ai-cli", base_dir=tmp_path)
+        assert c_unavail.secrets_backend == "plaintext"
+
+        # 5. Missing secret-tool -> falls back to plaintext
+        fake_keyring.service_unavailable = False
+        monkeypatch.setattr("shutil.which", lambda _name: None)
+        c_notool = create_compartment("auto-notool", policy="ai-cli", base_dir=tmp_path)
+        assert c_notool.secrets_backend == "plaintext"
+
+    def test_cli_compartment_create_and_show_expose_keyring_default_and_override(
+        self, tmp_path, fake_keyring, capsys
+    ):
+        from bui.cli.compartments import handle_compartment_command
+
+        handle_compartment_command(["create", "cli-auto", "--policy", "ai-cli"], base_dir=tmp_path)
+        out = capsys.readouterr().out
+        assert "storage=keyring" in out
+        assert load_compartment("cli-auto", base_dir=tmp_path).secrets_backend == "keyring"
+
+        handle_compartment_command(["show", "cli-auto"], base_dir=tmp_path)
+        show_out = capsys.readouterr().out
+        assert "storage:     keyring" in show_out
+
+        handle_compartment_command(
+            ["create", "cli-plain", "--policy", "ai-cli", "--secrets-backend", "plaintext"],
+            base_dir=tmp_path,
+        )
+        out_plain = capsys.readouterr().out
+        assert "storage=plaintext" in out_plain
+        assert load_compartment("cli-plain", base_dir=tmp_path).secrets_backend == "plaintext"
+
+    @pytest.mark.asyncio
+    async def test_new_compartment_modal_displays_keyring_vs_plaintext_storage(
+        self, tmp_path, fake_keyring
+    ):
+        from textual.widgets import Static
+        from bui.manager.app import CompartmentManagerApp
+        from bui.manager.modals import NewCompartmentModal
+
+        profiles_dir = tmp_path / "profiles"
+        ensure_profiles_initialized(profiles_dir)
+
+        app = CompartmentManagerApp(
+            base_dir=tmp_path / "compartments",
+            running_dir=tmp_path / "running",
+            proc_root=tmp_path / "proc",
+            profiles_dir=profiles_dir,
+            refresh_interval=0,
+        )
+        async with app.run_test(size=(110, 36)) as pilot:
+            await pilot.pause()
+            app.push_screen(NewCompartmentModal(["untrusted", "ai-cli"], profiles_dir=profiles_dir))
+            await pilot.pause()
+            hint_ready = str(app.screen.query_one("#new-comp-secrets-hint", Static).render())
+            assert "Storage: encrypted keyring" in hint_ready
+            await pilot.click("#new-comp-cancel-btn")
+            await pilot.pause()
+
+            fake_keyring.service_unavailable = True
+            app.push_screen(NewCompartmentModal(["untrusted", "ai-cli"], profiles_dir=profiles_dir))
+            await pilot.pause()
+            hint_unavail = str(app.screen.query_one("#new-comp-secrets-hint", Static).render())
+            assert "Storage: plaintext (0600, keyring unavailable)" in hint_unavail
+

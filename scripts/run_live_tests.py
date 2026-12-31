@@ -27,6 +27,7 @@ LIVE_TEST_TARGETS: tuple[str, ...] = (
     "tests/test_final_audit_cleanup.py",
     "tests/test_live_network.py",
     "tests/test_live_dns.py",
+    "tests/test_pasta_bootstrap.py",
     "tests/test_executable_binding.py",
     "tests/test_seccomp_filter.py",
     "tests/test_audit.py",
@@ -72,6 +73,10 @@ REQUIRED_LIVE_NODEIDS: tuple[str, ...] = (
     "tests/test_live_network.py::test_offline_profile_blocks_host_listeners[ipv6-off]",
     "tests/test_live_network.py::test_offline_profile_blocks_host_listeners[abstract-off]",
     "tests/test_live_network.py::test_pasta_scoped_auto_binds_after_host_port_released",
+    "tests/test_live_network.py::test_live_a14_filter_and_audit_controlled_endpoints",
+    # Live packaged pasta_bootstrap.py tests (#344)
+    "tests/test_pasta_bootstrap.py::TestLivePastaBootstrap344::test_live_filter_unusual_argv_unlink_and_cut_restore_zero_shell_scripts",
+    "tests/test_pasta_bootstrap.py::TestLivePastaBootstrap344::test_live_failed_startup_writes_zero_shell_scripts",
     # Live seccomp netlink, pasta/audit hardening, GPU sysfs, and static port forwarding tests
     "tests/test_seccomp_filter.py::TestNetlinkExpansionAndSummary::test_live_bwrap_blocks_expanded_netlink_protocols",
     "tests/test_audit.py::TestAuditHardening::test_live_pasta_audit_enforces_recording_byte_cap_and_private_modes",

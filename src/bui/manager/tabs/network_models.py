@@ -9,6 +9,7 @@ from typing import Any
 from rich.text import Text
 
 from bui.core.compartments import Compartment
+from bui.core.fileutils import sanitize_terminal_text
 from bui.core.net import (
     ExposePortSpec,
     NetControlError,
@@ -353,15 +354,23 @@ def format_network_summary(
         if any_unresolved and (all_cut or partial_cut):
             text.append(" [POLICY UNRESOLVED]", style="bold #F59E0B")
         text.append(
-            f"   |   DNS Filter: {dns_desc}   |   IP/CIDR Filter: {ip_desc}"
-            f"   |   Ports: {listening_count} listening, {exposed_count} exposed"
-            f"{traffic_line}"
+            sanitize_terminal_text(
+                f"   |   DNS Filter: {dns_desc}   |   IP/CIDR Filter: {ip_desc}"
+                f"   |   Ports: {listening_count} listening, {exposed_count} exposed"
+                f"{traffic_line}",
+                preserve_newlines=True,
+            )
         )
         return text, all_cut
 
     if has_paused_ctrl:
         return (
-            f"⏸ Compartment is paused — resume to query or modify live network rules.{traffic_line}",
+            Text(
+                sanitize_terminal_text(
+                    f"⏸ Compartment is paused — resume to query or modify live network rules.{traffic_line}",
+                    preserve_newlines=True,
+                )
+            ),
             False,
         )
 
@@ -383,9 +392,19 @@ def format_network_summary(
             else (net.ip_mode or "policy")
         )
         return (
-            f"○ Live network controller inactive (requires running pasta filter)   |   "
-            f"Configured: mode={mode_str}, DNS={dns_str}, IP={ip_str}{traffic_line}",
+            Text(
+                sanitize_terminal_text(
+                    f"○ Live network controller inactive (requires running pasta filter)   |   "
+                    f"Configured: mode={mode_str}, DNS={dns_str}, IP={ip_str}{traffic_line}",
+                    preserve_newlines=True,
+                )
+            ),
             False,
         )
 
-    return f"○ Live network controller inactive.{traffic_line}", False
+    return Text(
+        sanitize_terminal_text(
+            f"○ Live network controller inactive.{traffic_line}",
+            preserve_newlines=True,
+        )
+    ), False

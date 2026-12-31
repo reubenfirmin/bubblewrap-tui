@@ -96,7 +96,13 @@ def validate_desktop_value(value: str, label: str) -> str:
 
 
 def quote_desktop_exec_arg(arg: str) -> str:
-    """Quote an argument according to the Freedesktop Desktop Entry Exec spec (#205, #249)."""
+    """Quote an argument according to the Freedesktop Desktop Entry Exec spec (#205, #249, #315).
+
+    Applies both layers required by the Freedesktop spec:
+    1. Exec double-quoted escaping (``\\`` -> ``\\\\``, ``"`` -> ``\\"``, `` ` `` -> ``\\` ``, ``$`` -> ``\\$``)
+    2. Desktop Entry ``string``-value backslash doubling (so every backslash written
+       into the ``.desktop`` file survives first-pass string unescaping before Exec parsing).
+    """
     validate_desktop_value(arg, "Exec argument")
     if arg in _FILE_URL_CODES:
         return arg
@@ -105,11 +111,13 @@ def quote_desktop_exec_arg(arg: str) -> str:
     needs_quote = any(c in escaped_pct for c in ' \t"\'\\><~|&;$*?#()`')
     if not needs_quote and escaped_pct:
         return escaped_pct
+    # Layer 1 (Exec double-quote escaping) followed by Layer 2 (.desktop string backslash doubling):
+    #   \ -> \\\\, " -> \\", ` -> \\`, $ -> \\$
     escaped = (
-        escaped_pct.replace("\\", "\\\\")
-        .replace('"', '\\"')
-        .replace("`", "\\`")
-        .replace("$", "\\$")
+        escaped_pct.replace("\\", "\\\\\\\\")
+        .replace('"', '\\\\"')
+        .replace("`", "\\\\`")
+        .replace("$", "\\\\$")
     )
     return f'"{escaped}"'
 

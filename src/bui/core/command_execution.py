@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import os
 import shlex
@@ -148,6 +149,10 @@ class ExecutionOptions:
     on_registered: Callable[[], None] | None = None
     acquire_registration_lock: bool = True
     compact_header: bool = False
+    no_secrets: bool = False
+    requested_secret_names: tuple[str, ...] = ()
+    has_custom_overrides: bool = False
+    custom_override_reasons: tuple[str, ...] = ()
 
 
 @dataclass
@@ -441,6 +446,10 @@ def _make_runtime_callbacks(
     sessions: _DesktopSessions,
     net_control_socket_path: Path | None,
     on_registered: Callable[[], None] | None = None,
+    no_secrets: bool = False,
+    requested_secret_names: Sequence[str] = (),
+    has_custom_overrides: bool = False,
+    custom_override_reasons: Sequence[str] = (),
 ) -> tuple[_InstanceHandle, Callable[[int], None], Callable[[dict[str, Any]], None]]:
     """Build ``on_spawn`` and ``on_bwrap_info`` callbacks for runtime registration."""
     from bui.core.runtime import (
@@ -476,6 +485,10 @@ def _make_runtime_callbacks(
                 str(sessions.dbus_session.socket_path) if sessions.dbus_session else None
             ),
             net_control_socket=str(net_control_socket_path) if net_control_socket_path else None,
+            no_secrets=bool(no_secrets),
+            secret_names=list(requested_secret_names),
+            has_custom_overrides=bool(has_custom_overrides),
+            custom_override_reasons=list(custom_override_reasons),
         )
         try:
             register_running_instance(inst)
@@ -676,7 +689,7 @@ def run_sandbox(
 ) -> int:
     """Execute a sandboxed command, manage helper daemons/cleanup, and return exit code (#273)."""
     from bui.core.compartments.secrets import cleanup_scoped_secrets_file, is_scoped_secrets_path
-    from bui.core.compartments.storage import compartment_lock
+    from bui.core.compartments.storage import compartment_lock, compartments_inventory_lock
     from bui.core.net import execute_with_audit, execute_with_pasta
     from bui.core.runtime import (
         RuntimeRegistrationError,
@@ -715,16 +728,14 @@ def run_sandbox(
     run_config = copy.copy(config)
     run_config.process = copy.copy(config.process)
     exit_code = 1
-    local_lock_cm: Any = None
-    local_lock_held = False
+    local_lock_stack: contextlib.ExitStack | None = None
 
     def _release_local_lock() -> None:
-        nonlocal local_lock_cm, local_lock_held
-        if local_lock_held and local_lock_cm is not None:
-            local_lock_held = False
-            cm = local_lock_cm
-            local_lock_cm = None
-            cm.__exit__(None, None, None)
+        nonlocal local_lock_stack
+        if local_lock_stack is not None:
+            stack = local_lock_stack
+            local_lock_stack = None
+            stack.close()
 
     def _handle_registered() -> None:
         _release_local_lock()
@@ -740,16 +751,30 @@ def run_sandbox(
         hold_fds_closed = True
 
     try:
-        # Serialize launch registration with reset/destroy/clone (#191) unless caller
-        # explicitly owns the compartment lock (acquire_registration_lock=False).
-        if sandbox_name and should_acquire_lock:
-            local_lock_cm = compartment_lock(
-                sandbox_name,
-                base_dir=compartment_base_dir,
-                shared=True,
-            )
-            local_lock_cm.__enter__()
-            local_lock_held = True
+        # Serialize launch registration (including ephemeral launches, #314 / M-09)
+        # against concurrent uninstalls and compartment reset/destroy/clone (#191)
+        # using strict inventory -> per-compartment lock order.
+        if should_acquire_lock:
+            stack = contextlib.ExitStack()
+            try:
+                stack.enter_context(
+                    compartments_inventory_lock(
+                        base_dir=compartment_base_dir,
+                        shared=True,
+                    )
+                )
+                if sandbox_name:
+                    stack.enter_context(
+                        compartment_lock(
+                            sandbox_name,
+                            base_dir=compartment_base_dir,
+                            shared=True,
+                        )
+                    )
+            except BaseException:
+                stack.close()
+                raise
+            local_lock_stack = stack
 
         if detach:
             run_config.process.die_with_parent = False
@@ -796,6 +821,10 @@ def run_sandbox(
             sessions=sessions,
             net_control_socket_path=net_control_socket_path,
             on_registered=_handle_registered,
+            no_secrets=opts.no_secrets,
+            requested_secret_names=opts.requested_secret_names,
+            has_custom_overrides=opts.has_custom_overrides,
+            custom_override_reasons=opts.custom_override_reasons,
         )
 
         resource_limits = _extract_resource_limits(run_config)
@@ -931,6 +960,7 @@ def run_sandbox(
                     pass
         if not detach and getattr(config, "git_protection_snapshot", None) is not None:
             from bui.core.commandoutput import print_notice_box
+            from bui.core.fileutils import sanitize_terminal_text
             from bui.core.git_protect import GitProtectionSnapshot, quarantine_new_git_entries
 
             snapshot = config.git_protection_snapshot
@@ -944,8 +974,12 @@ def run_sandbox(
                         "",
                     ]
                     for orig, q_path, notes in quarantined:
-                        suffix = f"  [{'; '.join(notes)}]" if notes else ""
-                        lines.append(f"  • {orig} -> {q_path.name}{suffix}")
+                        safe_notes = [sanitize_terminal_text(n) for n in notes]
+                        suffix = f"  [{'; '.join(safe_notes)}]" if safe_notes else ""
+                        lines.append(
+                            f"  • {sanitize_terminal_text(str(orig))} -> "
+                            f"{sanitize_terminal_text(q_path.name)}{suffix}"
+                        )
                     lines.extend([
                         "",
                         "Inspect before restoring (e.g., `mv <quarantined> .git`) if you intentionally ran `git init`.",
@@ -953,11 +987,12 @@ def run_sandbox(
                     if scan_diags:
                         lines.extend(["", "Incomplete scan warning(s):"])
                         for diag in scan_diags:
-                            lines.append(f"  • {diag}")
+                            lines.append(f"  • {sanitize_terminal_text(diag)}")
                     if quiet:
                         for orig, q_path, _ in quarantined:
                             print(
-                                f"Warning: quarantined new .git entry created in sandbox: {orig} -> {q_path}",
+                                f"Warning: quarantined new .git entry created in sandbox: "
+                                f"{sanitize_terminal_text(str(orig))} -> {sanitize_terminal_text(str(q_path))}",
                                 file=sys.stderr,
                             )
                     else:
@@ -967,7 +1002,7 @@ def run_sandbox(
                         "Incomplete .git quarantine scan",
                         "Post-exit .git quarantine scan could not inspect every directory:",
                         "",
-                        *(f"  • {diag}" for diag in scan_diags),
+                        *(f"  • {sanitize_terminal_text(diag)}" for diag in scan_diags),
                     )
 
     return exit_code
@@ -992,6 +1027,10 @@ def execute_sandbox(
     on_registered: Callable[[], None] | None = None,
     acquire_registration_lock: bool = True,
     compact_header: bool = False,
+    no_secrets: bool = False,
+    requested_secret_names: Sequence[str] | None = None,
+    has_custom_overrides: bool = False,
+    custom_override_reasons: Sequence[str] | None = None,
 ) -> int:
     """Execute a sandbox and return its exit code (no ``sys.exit()`` in core, #273)."""
     return run_sandbox(
@@ -1013,6 +1052,10 @@ def execute_sandbox(
             on_registered=on_registered,
             acquire_registration_lock=acquire_registration_lock,
             compact_header=compact_header,
+            no_secrets=no_secrets,
+            requested_secret_names=tuple(requested_secret_names or ()),
+            has_custom_overrides=has_custom_overrides,
+            custom_override_reasons=tuple(custom_override_reasons or ()),
         ),
     )
 
@@ -1102,10 +1145,13 @@ def _execute_direct(
             print_execution_header(cmd, **hdr_kwargs)
 
         def _combined_on_spawn(pid: int) -> None:
+            nonlocal info_r_fd
             if on_spawn is not None:
                 on_spawn(pid)
             if info_r_fd is not None:
-                info = read_info_fd(info_r_fd)
+                rfd = info_r_fd
+                info_r_fd = None  # read_info_fd() takes ownership and closes rfd in finally
+                info = read_info_fd(rfd)
                 if on_info is not None and info:
                     on_info(info)
 
@@ -1120,19 +1166,47 @@ def _execute_direct(
         if effective_on_spawn is not None:
             run_kwargs["on_spawn"] = effective_on_spawn
 
-        if eff_detach is not None:
-            if child_pass_fds:
-                run_kwargs["child_pass_fds"] = child_pass_fds
-            run_kwargs.update(eff_detach.to_runner_kwargs())
-            return _run_detached(cmd, seccomp_fd, **run_kwargs)
-        if not use_pty:
-            return _run_without_pty(cmd, seccomp_fd, **run_kwargs)
-        return _run_with_pty(cmd, seccomp_fd, **run_kwargs)
-    except BaseException:
+        # Snapshot (st_dev, st_ino) for pass-through FDs before handoff to _run_*, then clear
+        # local ownership so we NEVER double-close FDs closed by _run_* while still closing
+        # any FD left open if a runner fails before taking ownership (#314 / M-19).
+        handed_seccomp_fd = seccomp_fd
+        handed_identities: dict[int, tuple[int, int]] = {}
+        for hfd in (seccomp_fd, secrets_fd, info_w_fd):
+            if hfd is not None:
+                try:
+                    hst = os.fstat(hfd)
+                    handed_identities[hfd] = (hst.st_dev, hst.st_ino)
+                except OSError:
+                    pass
+        seccomp_fd = None
+        secrets_fd = None
+        info_w_fd = None
+
+        try:
+            if eff_detach is not None:
+                if child_pass_fds:
+                    run_kwargs["child_pass_fds"] = child_pass_fds
+                run_kwargs.update(eff_detach.to_runner_kwargs())
+                return _run_detached(cmd, handed_seccomp_fd, **run_kwargs)
+            if not use_pty:
+                return _run_without_pty(cmd, handed_seccomp_fd, **run_kwargs)
+            return _run_with_pty(cmd, handed_seccomp_fd, **run_kwargs)
+        except BaseException:
+            for hfd, expected_id in handed_identities.items():
+                try:
+                    cur_st = os.fstat(hfd)
+                except OSError:
+                    continue
+                if (cur_st.st_dev, cur_st.st_ino) == expected_id:
+                    try:
+                        os.close(hfd)
+                    except OSError:
+                        pass
+            raise
+    finally:
         for fd in (seccomp_fd, secrets_fd, info_r_fd, info_w_fd):
             if fd is not None:
                 try:
                     os.close(fd)
                 except OSError:
                     pass
-        raise

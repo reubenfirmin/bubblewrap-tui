@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import shutil
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -12,40 +11,67 @@ if TYPE_CHECKING:
 
 
 def resolve_command_executable(command: list[str]) -> Path | None:
-    """Resolve a command to its absolute executable path.
+    """Resolve a command to its absolute executable path, skipping ``bui``-managed shims (#317 / M-15).
 
     Args:
         command: Command list where command[0] is the executable
 
     Returns:
-        Resolved Path to executable, or None if not found
+        Resolved Path to executable, or None if not found (or only a bui shim)
     """
+    from bui.core.desktop.shims import is_bui_shim
+
     if not command:
         return None
 
     cmd = command[0]
-
-    if os.path.isabs(cmd):
-        if os.path.isfile(cmd) and os.access(cmd, os.X_OK):
-            return Path(cmd).resolve()
+    if not cmd:
         return None
 
-    # Search PATH
-    resolved = shutil.which(cmd)
-    return Path(resolved).resolve() if resolved else None
+    if os.path.isabs(cmd) or os.sep in cmd:
+        if os.path.isfile(cmd) and os.access(cmd, os.X_OK):
+            cand = Path(cmd)
+            resolved = cand.resolve()
+            if is_bui_shim(cand) or is_bui_shim(resolved):
+                return None
+            return resolved
+        return None
+
+    # Search host PATH, skipping any bui-managed shim so cross-compartment shim
+    # scripts (which embed --bind/--bind-env metadata) are never bound into another sandbox.
+    raw_path = os.environ.get("PATH")
+    if raw_path is None:
+        raw_path = os.defpath
+    for entry in raw_path.split(os.pathsep):
+        if not entry:
+            continue
+        candidate = Path(entry) / cmd
+        try:
+            if not candidate.is_file() or not os.access(candidate, os.X_OK):
+                continue
+            resolved = candidate.resolve()
+            if is_bui_shim(candidate) or is_bui_shim(resolved):
+                continue
+            return resolved
+        except OSError:
+            continue
+    return None
 
 
 def is_path_covered(path: Path, bound_dirs: list[BoundDirectory]) -> bool:
-    """Check if a path is already covered by existing binds.
+    """Check if ``path`` is already covered read-only at its own destination (#317 / M-15).
 
-    Args:
-        path: Path to check
-        bound_dirs: Bound files and directories (including system path shortcuts)
-
-    Returns:
-        True if path is covered by an existing bind
+    Requires ``bd.readonly and not bd.empty_tmpfs`` and matching destination
+    (``bd.dest is None`` or canonical ``bd.dest == bd.path``) so writable,
+    empty-tmpfs, or remapped binds never suppress the narrow read-only executable bind.
     """
+    from bui.core.primitives.path_policy import canonical_posix_path
+
     for bd in bound_dirs:
+        if not bd.readonly or bd.empty_tmpfs:
+            continue
+        if bd.dest is not None and canonical_posix_path(bd.dest) != canonical_posix_path(bd.path):
+            continue
         try:
             path.relative_to(bd.path)
             return True
@@ -129,6 +155,7 @@ def bind_command_executable(
     the host and are left unchanged.
     """
     from bui.core.model import BoundDirectory
+    from bui.core.profiles import ProfileValidationError, check_protected_bind_path
 
     resolved_path = resolve_command_executable(config.command)
     if resolved_path is None:
@@ -139,6 +166,12 @@ def bind_command_executable(
         bundle_dir = resolve_opt_app_bundle(resolved_path)
         if bundle_dir is not None:
             bind_target = bundle_dir
+
+    blocked_reason = check_protected_bind_path(bind_target)
+    if blocked_reason is not None:
+        raise ProfileValidationError(
+            f"Refusing to auto-bind command executable '{bind_target}': {blocked_reason}"
+        )
 
     if not is_path_covered(bind_target, config.bound_dirs):
         config.bound_dirs.append(

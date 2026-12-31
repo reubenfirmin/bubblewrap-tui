@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import shutil
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -43,15 +44,20 @@ def get_runtime_dir() -> Path:
 
     if runtime_dir:
         path = Path(runtime_dir)
-        if not path.exists():
+        try:
+            stat_info = os.lstat(path)
+        except FileNotFoundError:
             raise RuntimeDirError(
                 f"XDG_RUNTIME_DIR '{runtime_dir}' does not exist"
             )
-        try:
-            stat_info = path.stat()
         except OSError as e:
             raise RuntimeDirError(
                 f"Cannot stat XDG_RUNTIME_DIR '{runtime_dir}': {e}"
+            )
+
+        if stat.S_ISLNK(stat_info.st_mode) or not stat.S_ISDIR(stat_info.st_mode):
+            raise RuntimeDirError(
+                f"XDG_RUNTIME_DIR '{runtime_dir}' must be a real directory (not a symlink)"
             )
 
         if stat_info.st_uid != uid:
@@ -351,28 +357,37 @@ def find_font_paths() -> list[str]:
     return [c for c in candidates if Path(c).exists()]
 
 
+def _is_regular_dns_file(path: Path) -> bool:
+    """Return True if ``path`` resolves to a regular file (never a directory or socket, #313)."""
+    import stat
+
+    try:
+        st = path.stat()
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode)
+
+
 def find_dns_paths() -> list[str]:
-    """Dynamically find DNS configuration paths on this system."""
-    paths = []
+    """Dynamically find regular DNS configuration files on this system (#313).
+
+    Never binds directories such as ``/run/systemd/resolve`` (which on modern
+    systemd hosts contain the world-connectable ``0666`` ``io.systemd.Resolve``
+    Varlink socket) or non-regular files.
+    """
+    paths: list[str] = []
     resolv = Path("/etc/resolv.conf")
     if resolv.exists():
         try:
-            # Get the real path (might be symlink to /run/systemd/resolve/stub-resolv.conf etc)
             resolved = resolv.resolve()
-            paths.append(str(resolved))
-            # Also bind the symlink itself if different
-            if resolv.is_symlink():
-                paths.append("/etc/resolv.conf")
-            # On systemd, we might also need the parent dir for related files
-            if "systemd" in str(resolved):
-                parent = resolved.parent
-                if parent.exists() and str(parent) not in paths:
-                    paths.append(str(parent))
+            if _is_regular_dns_file(resolved):
+                paths.append(str(resolved))
+                if resolv.is_symlink() and str(resolv) not in paths:
+                    paths.append("/etc/resolv.conf")
         except OSError as e:
             log.debug(f"Failed to resolve {resolv}: {e}")
-    # Also check nsswitch.conf for name resolution config
     nsswitch = Path("/etc/nsswitch.conf")
-    if nsswitch.exists():
+    if nsswitch.exists() and _is_regular_dns_file(nsswitch):
         paths.append(str(nsswitch))
     return paths
 

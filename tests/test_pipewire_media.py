@@ -87,23 +87,40 @@ class TestWirePlumberPolicyAndState:
     def test_rendered_wireplumber_policy_enforces_classes_blocks_monitors_and_metadata_writes(self):
         conf = render_wireplumber_conf()
         assert "client/bui-media-access.lua" in conf
+        assert "before = [ support.standard-event-source ]" in conf
         assert "script.bui.media-access = required" in conf
 
         lua = render_wireplumber_lua_script()
         # Strict ALLOWLIST PermissionManager (Perm.NONE default, Perm.RX core)
         assert "bui_pm:set_default_permissions (Perm.NONE)" in lua
         assert "bui_pm:set_core_permissions (Perm.RX)" in lua
-        # Allowlist ONLY client-node factory (blocks adapter and link-factory, #209)
+        # Allowlist ONLY client-node factory dynamically (blocks adapter, link-factory, and muted clients, #209, #309)
         assert 'Constraint { "factory.name", "=", "client-node" }' in lua
         assert '"adapter"' not in lua
         assert '"link-factory"' not in lua
+        # Access hook runs AFTER all built-in finders, BEFORE apply-access, clears default-permissions,
+        # and retroactively attaches bui_pm to existing clients (#309)
+        assert '"client/find-config-access"' in lua
+        assert 'before = "client/apply-access"' in lua
+        assert 'event:set_data ("default-permissions", nil)' in lua
+        assert "attach_existing_bui_clients ()" in lua
+        # Blocks WirePlumber audio-group loopback creation and stream-state poisoning (#309)
+        assert 'name = "node/bui-block-audio-group-and-state"' in lua
+        assert '"lib/audio-group-utils/create-audio-group-loopback"' in lua
+        assert '"node/restore-stream"' in lua
+        assert '"node/store-stream-props"' in lua
+        assert '"node/store-stream-target-metadata-changed"' in lua
+        assert 'obj_prop (node, "session.audio-group")' in lua
         # Default-node guard excludes all bui-owned nodes and destroys non-Stream nodes
         assert 'name = "default-nodes/bui-exclude-sandbox-nodes"' in lua
         assert '"default-nodes/find-selected-default-node"' in lua
         assert 'node:request_destroy ()' in lua
-        # Bidirectional linking guard + immediate links_om object-added enforcement
+        assert 'node:connect ("notify::properties"' in lua
+        # Bidirectional linking guard + immediate links_om object-added enforcement + port.monitor check
         assert "target_is_bui" in lua
         assert 'links_om:connect ("object-added"' in lua
+        assert '"linking/get-filter-from-target"' in lua
+        assert 'find_port_by_id (lp["link.output.port"])' in lua
         # Readiness VERSION_KEY coupled to BOTH bui_meta and bui_pm activation
         assert "meta_ready and pm_ready and not policy_failed" in lua
         # Single non-overlapping metadata allowlist (default/settings only; bui-media & sm-objects stay Perm.NONE)
@@ -249,6 +266,99 @@ class TestWirePlumberPolicyAndState:
         assert len(systemctl_calls) == 2
         assert systemctl_calls[0] == ["/usr/bin/systemctl", "--user", "restart", "wireplumber.service"]
         assert systemctl_calls[1] == ["/usr/bin/systemctl", "--user", "restart", "wireplumber.service"]
+
+    def test_install_wireplumber_policy_atomic_upgrade_rollback_over_existing_and_symlink_refusal_309(
+        self, tmp_path
+    ):
+        """Regression (#309 / H-03): upgrading existing policy files succeeds atomically,
+        rollback restores prior contents instead of failing with FileExistsError, and symlinks are refused."""
+        cfg_home = tmp_path / "cfg-upg"
+        data_home = tmp_path / "data-upg"
+        conf_path = cfg_home / "wireplumber" / "wireplumber.conf.d" / "50-bui-media.conf"
+        lua_path = data_home / "wireplumber" / "scripts" / "client" / "bui-media-access.lua"
+        conf_path.parent.mkdir(parents=True)
+        lua_path.parent.mkdir(parents=True)
+        conf_path.write_text("# old-conf-v2\n", encoding="utf-8")
+        lua_path.write_text("-- old-lua-v2\n", encoding="utf-8")
+
+        # 1. In-place atomic upgrade over pre-existing files succeeds (no O_EXCL FileExistsError)
+        c_out, l_out, _ = install_wireplumber_policy(
+            config_home=cfg_home, data_home=data_home, restart_service=False
+        )
+        assert c_out == conf_path and l_out == lua_path
+        assert "before = [ support.standard-event-source ]" in conf_path.read_text(encoding="utf-8")
+        assert f'POLICY_VERSION = "{BUI_MEDIA_POLICY_VERSION}"' in lua_path.read_text(encoding="utf-8")
+
+        # 2. Failed upgrade over pre-existing files rolls back cleanly to previous content
+        conf_path.write_text("# previous-known-good-conf\n", encoding="utf-8")
+        lua_path.write_text("-- previous-known-good-lua\n", encoding="utf-8")
+        with (
+            patch("bui.core.desktop.media_policy.check_media_policy_status", return_value=_needs_setup_status()),
+            patch("shutil.which", return_value="/usr/bin/systemctl"),
+            patch(
+                "subprocess.run",
+                return_value=subprocess.CompletedProcess([], 0, stdout="", stderr=""),
+            ),
+            pytest.raises(PipeWireMediaError, match="rolled back"),
+        ):
+            install_wireplumber_policy(
+                config_home=cfg_home, data_home=data_home, restart_service=True, verify_timeout=0.5
+            )
+        assert conf_path.read_text(encoding="utf-8") == "# previous-known-good-conf\n"
+        assert lua_path.read_text(encoding="utf-8") == "-- previous-known-good-lua\n"
+
+        # 3. Symlinked target path is refused without touching target
+        victim = tmp_path / "victim.txt"
+        victim.write_text("DO_NOT_TOUCH", encoding="utf-8")
+        conf_path.unlink()
+        conf_path.symlink_to(victim)
+        with pytest.raises(PipeWireMediaError, match="symlink"):
+            install_wireplumber_policy(
+                config_home=cfg_home, data_home=data_home, restart_service=False
+            )
+        assert victim.read_text(encoding="utf-8") == "DO_NOT_TOUCH"
+
+    def test_media_session_rejects_symlink_and_non_socket_without_leaking_process_309(
+        self, tmp_path, monkeypatch
+    ):
+        """Regression (#309 / M-08): PipeWireMediaSession.start() rejects symlinks/non-sockets
+        and terminates pw-container instead of leaking the helper process."""
+        rt = tmp_path / "rt-sym"
+        rt.mkdir(mode=0o700)
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(rt))
+
+        victim = tmp_path / "victim-file"
+        victim.write_text("secret", encoding="utf-8")
+        sym_sock = rt / "sym-pw.sock"
+        sym_sock.symlink_to(victim)
+        pid_file = tmp_path / "helper.pid"
+
+        fake_bin = tmp_path / "fake-pw-sym"
+        fake_bin.write_text(
+            f"#!{sys.executable}\n"
+            f"import os, pathlib, time\n"
+            f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()))\n"
+            f"print({str(sym_sock)!r}, flush=True)\n"
+            "time.sleep(30)\n",
+            encoding="utf-8",
+        )
+        fake_bin.chmod(0o755)
+
+        with pytest.raises(PipeWireMediaError, match="symlink"):
+            PipeWireMediaSession.start(app_id="chrome", instance_id="i1", pw_container_bin=str(fake_bin))
+
+        helper_pid = int(pid_file.read_text(encoding="utf-8"))
+        # Process must be terminated (no leaked pw-container!)
+        deadline = time.monotonic() + 2.0
+        exited = False
+        while time.monotonic() < deadline:
+            try:
+                os.kill(helper_pid, 0)
+            except ProcessLookupError:
+                exited = True
+                break
+            time.sleep(0.05)
+        assert exited, f"pw-container PID {helper_pid} leaked after symlink refusal"
 
     def test_set_media_permission_rejects_inactive_policy_and_updates_when_ready(self):
         with patch("bui.core.desktop.media_policy.check_media_policy_status", return_value=_needs_setup_status()):
@@ -451,7 +561,7 @@ class TestPipeWireSessionAndSandboxWiring:
                     terminate_pids=(f"{sleeper.pid}:{st}",),
                     log_path=tmp_path / "launch.log",
                 )
-            assert rc == 0
+            assert rc == 1
             sleeper.wait(timeout=3.0)
             assert sleeper.poll() is not None
         finally:
@@ -693,12 +803,16 @@ class TestManagerAndInspectorMixerUI:
         )
 
         # Register mixed raw + mediated instances on 'global'
+        from bui.core.runtime.registry import read_pid_starttime
+
+        my_st = read_pid_starttime(os.getpid())
         register_running_instance(
             RunningInstance(
                 instance_id="rawinst1",
                 compartment="global",
                 command=["app1"],
                 root_pid=os.getpid(),
+                root_pid_starttime=my_st,
                 media_mode="raw",
             ),
             running_dir=rdir,
@@ -709,6 +823,7 @@ class TestManagerAndInspectorMixerUI:
                 compartment="global",
                 command=["app2"],
                 root_pid=os.getpid(),
+                root_pid_starttime=my_st,
                 media_mode="mediated",
             ),
             running_dir=rdir,
@@ -1047,12 +1162,22 @@ class TestLivePipeWireWirePlumberEnforcement:
         monkeypatch.setenv("XDG_CONFIG_HOME", str(cfg))
         monkeypatch.setenv("XDG_DATA_HOME", str(data))
         monkeypatch.setenv("XDG_STATE_HOME", str(state))
-        monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "")
+        # Isolate BOTH session and system D-Bus so host Avahi/RAOP/hardware discovery
+        # can never inject external outputs into the synthetic test inventory (#318 / A23).
+        monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", f"unix:path={rt / 'no-session-bus.sock'}")
+        monkeypatch.setenv("DBUS_SYSTEM_BUS_ADDRESS", f"unix:path={rt / 'no-system-bus.sock'}")
 
         pw_conf_dir = cfg / "pipewire" / "pipewire.conf.d"
         pw_conf_dir.mkdir(parents=True)
         (pw_conf_dir / "99-test-nodes.conf").write_text(
             """
+context.properties = {
+  module.raop = false
+  module.portal = false
+  module.x11.bell = false
+  module.jackdbus-detect = false
+}
+
 context.objects = [
   { factory = adapter
     args = {
@@ -1116,6 +1241,20 @@ context.objects = [
         wp_conf_dir = cfg / "wireplumber" / "wireplumber.conf.d"
         (wp_conf_dir / "99-test-minimal.conf").write_text(
             """
+# Adversarial access.rules attempting to override bui_pm via default_permissions (#309 / H-02)
+access.rules = [
+  {
+    matches = [
+      { application.name = "~.*" }
+    ]
+    actions = {
+      update-props = {
+        default_permissions = "all"
+      }
+    }
+  }
+]
+
 wireplumber.profiles = {
   main = {
     support.dbus = disabled
@@ -1194,11 +1333,12 @@ wireplumber.profiles = {
             sess_eph = PipeWireMediaSession.start(app_id="ephemeral:e1", instance_id="e1")
             assert (sess_chrome.socket_path.stat().st_mode & 0o777) == 0o600
 
-            # 1. All OFF => strict allowlist: zero nodes, ONLY client-node factory (no adapter),
-            #    no link-factory, no bui-media/sm-objects metadata, zero monitor ports, only own client
+            # 1. All OFF => strict allowlist: zero nodes, ZERO factories (client-node gated on enabled media, #309),
+            #    no adapter/link-factory, no bui-media/sm-objects metadata, zero monitor ports, only own client,
+            #    and adversarial access.rules default_permissions="all" MUST NOT override bui_pm (#309 / H-02).
             view = _client_view(sess_chrome.socket_path)
             assert view["nodes"] == []
-            assert view["factories"] == ["client-node"]
+            assert view["factories"] == []
             assert "adapter" not in view["factories"]
             assert "link-factory" not in view["factories"]
             assert "bui-media" not in view["metas"]
@@ -1206,6 +1346,23 @@ wireplumber.profiles = {
             assert view["monitor_ports"] == []
             assert len(view["clients"]) == 1
             assert view["links"] == []
+
+            # 1b. WirePlumber restart while pw-container is ALREADY connected must retroactively
+            #     re-attach bui_pm and keep the client locked down (#309 / H-02).
+            wp_proc.terminate()
+            wp_proc.wait(timeout=3)
+            wp_proc = subprocess.Popen(["wireplumber"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            deadline = time.monotonic() + 5.0
+            status_re = check_media_policy_status(config_home=cfg, data_home=data)
+            while not status_re.policy_active and time.monotonic() < deadline:
+                time.sleep(0.1)
+                status_re = check_media_policy_status(config_home=cfg, data_home=data)
+            assert status_re.ready is True, status_re.reason
+            time.sleep(0.2)
+            view_after_restart = _client_view(sess_chrome.socket_path)
+            assert view_after_restart["nodes"] == []
+            assert view_after_restart["factories"] == []
+            assert "bui-media" not in view_after_restart["metas"]
 
             # Helper to read PipeWire default.audio.sink / default.audio.source from host view
             def _default_meta(key: str) -> str:
@@ -1287,13 +1444,15 @@ wireplumber.profiles = {
             time.sleep(0.15)
             assert _client_view(sess_chrome.socket_path)["nodes"] == []
 
-            # 3. Global Speaker ON => chrome sees speaker sinks + duplex; ephemeral client sees nothing
+            # 3. Global Speaker ON => chrome sees speaker sinks + duplex and client-node factory; ephemeral client sees nothing
             set_media_permission("global", "speaker", True)
             time.sleep(0.15)
             view_spk = _client_view(sess_chrome.socket_path)
             assert view_spk["nodes"] == ["test-duplex", "test-speaker", "test-virtual-sink"]
+            assert view_spk["factories"] == ["client-node"]
             assert view_spk["monitor_ports"] == []
             assert _client_view(sess_eph.socket_path)["nodes"] == []
+            assert _client_view(sess_eph.socket_path)["factories"] == []
 
             # 4. Sink-monitor eavesdropping attempt while Speaker ON & Mic OFF must NOT link
             mon_env = {**os.environ, "PIPEWIRE_REMOTE": str(sess_chrome.socket_path)}
@@ -1348,11 +1507,63 @@ wireplumber.profiles = {
             stream_proc = None
 
             # 6. Mic ON => sees mic + duplex only, real mic capture links and severs live on Mic OFF;
+            #    spoofed pw-audio-namespace --target-object <speaker_serial> MUST NOT spawn audio-group
+            #    loopback or eavesdrop on test-speaker monitor ports (#309 / H-01);
             #    Camera ON => sees camera + virtual camera only
             set_media_permission("global", "mic", True)
             set_media_permission("chrome", "mic", True)
             time.sleep(0.15)
             assert _client_view(sess_chrome.socket_path)["nodes"] == ["test-duplex", "test-mic"]
+
+            host_objs = _pw_dump()
+            spk_serial = next(
+                o.get("info", {}).get("props", {}).get("object.serial")
+                for o in host_objs
+                if o.get("type") == "PipeWire:Interface:Node"
+                and o.get("info", {}).get("props", {}).get("node.name") == "test-speaker"
+            )
+            assert spk_serial is not None
+            spoof_ns = tmp_path / "pw-audio-namespace"
+            spoof_ns.write_text(
+                "#!/bin/sh\n"
+                'exec pw-cat --record --raw --rate=48000 --channels=2 /dev/null\n',
+                encoding="utf-8",
+            )
+            spoof_ns.chmod(0o755)
+            spoof_proc = subprocess.Popen(
+                [str(spoof_ns), "--target-object", str(spk_serial)],
+                env=mon_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            try:
+                time.sleep(0.5)
+                dump_ag = _pw_dump()
+                ag_nodes = [
+                    o for o in dump_ag
+                    if o.get("type") == "PipeWire:Interface:Node"
+                    and o.get("info", {}).get("props", {}).get("session.audio-group")
+                ]
+                assert ag_nodes == [], f"WirePlumber spawned audio-group loopback for bui client: {ag_nodes}"
+                # Ensure no link connects test-speaker to any node
+                spk_id = next(
+                    o["id"] for o in dump_ag
+                    if o.get("type") == "PipeWire:Interface:Node"
+                    and o.get("info", {}).get("props", {}).get("node.name") == "test-speaker"
+                )
+                spk_links = [
+                    o for o in dump_ag
+                    if o.get("type") == "PipeWire:Interface:Link"
+                    and o.get("info", {}).get("output-node-id") == spk_id
+                ]
+                assert spk_links == [], f"Audio-group spoof linked to test-speaker monitor: {spk_links}"
+            finally:
+                if spoof_proc.poll() is None:
+                    spoof_proc.terminate()
+                    try:
+                        spoof_proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        spoof_proc.kill()
 
             mic_proc = subprocess.Popen(
                 ["pw-cat", "--record", "--raw", "--rate=48000", "--channels=2", "/dev/null"],
@@ -1410,6 +1621,254 @@ wireplumber.profiles = {
             for sess in (sess_chrome, sess_eph):
                 if sess is not None:
                     sess.stop()
+            if pw_proc.poll() is None:
+                pw_proc.terminate()
+                try:
+                    pw_proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    pw_proc.kill()
+
+    def test_live_per_class_matrix_upgrade_rollback_and_dynamic_discovery(
+        self, tmp_path, monkeypatch
+    ):
+        """Verify A07 per-class grant/revocation + running-client upgrade/rollback and A23 dynamic discovery."""
+        rt = tmp_path / "rt"
+        cfg = tmp_path / "cfg"
+        data = tmp_path / "data"
+        state = tmp_path / "state"
+        for d in (rt, cfg, data, state):
+            d.mkdir(mode=0o700)
+
+        conf_path, script_path, _ = install_wireplumber_policy(
+            config_home=cfg, data_home=data, restart_service=False
+        )
+
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(rt))
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(cfg))
+        monkeypatch.setenv("XDG_DATA_HOME", str(data))
+        monkeypatch.setenv("XDG_STATE_HOME", str(state))
+        monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", f"unix:path={rt / 'no-session-bus.sock'}")
+        monkeypatch.setenv("DBUS_SYSTEM_BUS_ADDRESS", f"unix:path={rt / 'no-system-bus.sock'}")
+
+        pw_conf_dir = cfg / "pipewire" / "pipewire.conf.d"
+        pw_conf_dir.mkdir(parents=True)
+        (pw_conf_dir / "99-test-nodes.conf").write_text(
+            """
+context.properties = {
+  module.raop = false
+  module.portal = false
+  module.x11.bell = false
+  module.jackdbus-detect = false
+}
+
+context.objects = [
+  { factory = adapter
+    args = {
+      factory.name     = support.null-audio-sink
+      node.name        = "synth-speaker"
+      media.class      = Audio/Sink
+      audio.position   = [ FL FR ]
+    }
+  }
+  { factory = adapter
+    args = {
+      factory.name     = support.null-audio-sink
+      node.name        = "synth-mic"
+      media.class      = Audio/Source/Virtual
+      audio.position   = [ FL FR ]
+    }
+  }
+  { factory = adapter
+    args = {
+      factory.name     = support.null-audio-sink
+      node.name        = "synth-camera"
+      media.class      = Video/Source
+    }
+  }
+]
+""",
+            encoding="utf-8",
+        )
+
+        wp_conf_dir = cfg / "wireplumber" / "wireplumber.conf.d"
+        (wp_conf_dir / "99-test-minimal.conf").write_text(
+            """
+wireplumber.profiles = {
+  main = {
+    support.dbus = disabled
+    support.portal-permissionstore = disabled
+    support.logind = disabled
+    support.reserve-device = disabled
+    hardware.audio = disabled
+    hardware.bluetooth = disabled
+    hardware.video-capture = disabled
+    monitor.alsa = disabled
+    monitor.bluez = disabled
+    monitor.v4l2 = disabled
+    monitor.libcamera = disabled
+  }
+}
+""",
+            encoding="utf-8",
+        )
+
+        def _client_visible_classes(sock: Path) -> list[str]:
+            res = subprocess.run(
+                ["pw-dump", "-r", str(sock)],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=True,
+            )
+            objs = json.loads(res.stdout)
+            return sorted(
+                o.get("info", {}).get("props", {}).get("media.class", "")
+                for o in objs
+                if o.get("type") == "PipeWire:Interface:Node"
+            )
+
+        def _wait_wp_ready() -> None:
+            deadline = time.monotonic() + 5.0
+            st = check_media_policy_status(config_home=cfg, data_home=data)
+            while not st.policy_active and time.monotonic() < deadline:
+                time.sleep(0.1)
+                st = check_media_policy_status(config_home=cfg, data_home=data)
+            assert st.ready is True, st.reason
+
+        pw_proc = subprocess.Popen(["pipewire"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        wp_proc = None
+        sess = None
+        try:
+            deadline = time.monotonic() + 5.0
+            while not (rt / "pipewire-0").exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert (rt / "pipewire-0").exists()
+
+            wp_proc = subprocess.Popen(["wireplumber"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            _wait_wp_ready()
+
+            sess = PipeWireMediaSession.start(app_id="matrix-comp", instance_id="m1")
+
+            # 1. Per-class A07 contract: default OFF, global-only OFF, comp-only OFF,
+            #    both ON -> granted, revoke comp -> OFF, re-enable -> ON, revoke global -> OFF.
+            class_matrix = (
+                ("speaker", ["Audio/Sink"]),
+                ("mic", ["Audio/Source/Virtual"]),
+                ("camera", ["Video/Source"]),
+            )
+            for media_cls, expected_classes in class_matrix:
+                assert _client_visible_classes(sess.socket_path) == [], f"{media_cls}: expected default denial"
+
+                set_media_permission("global", media_cls, True)
+                time.sleep(0.15)
+                assert _client_visible_classes(sess.socket_path) == [], f"{media_cls}: global-only must stay denied"
+
+                set_media_permission("global", media_cls, False)
+                set_media_permission("matrix-comp", media_cls, True)
+                time.sleep(0.15)
+                assert _client_visible_classes(sess.socket_path) == [], f"{media_cls}: compartment-only must stay denied"
+
+                set_media_permission("global", media_cls, True)
+                time.sleep(0.15)
+                assert _client_visible_classes(sess.socket_path) == expected_classes, f"{media_cls}: dual-switch grant failed"
+
+                set_media_permission("matrix-comp", media_cls, False)
+                time.sleep(0.15)
+                assert _client_visible_classes(sess.socket_path) == [], f"{media_cls}: compartment revoke failed"
+
+                set_media_permission("matrix-comp", media_cls, True)
+                time.sleep(0.15)
+                assert _client_visible_classes(sess.socket_path) == expected_classes, f"{media_cls}: re-grant failed"
+
+                set_media_permission("global", media_cls, False)
+                time.sleep(0.15)
+                assert _client_visible_classes(sess.socket_path) == [], f"{media_cls}: global revoke failed"
+
+                set_media_permission("matrix-comp", media_cls, False)
+                time.sleep(0.1)
+
+            # 2. Running-client enforcement through policy upgrade and rollback restart (#309 / A07)
+            set_media_permission("global", "speaker", True)
+            set_media_permission("matrix-comp", "speaker", True)
+            time.sleep(0.15)
+            assert _client_visible_classes(sess.socket_path) == ["Audio/Sink"]
+
+            orig_conf = conf_path.read_text(encoding="utf-8")
+            orig_script = script_path.read_text(encoding="utf-8")
+
+            # Upgrade in-place + restart WirePlumber while client remains connected
+            install_wireplumber_policy(config_home=cfg, data_home=data, restart_service=False)
+            wp_proc.terminate()
+            wp_proc.wait(timeout=3)
+            wp_proc = subprocess.Popen(["wireplumber"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            _wait_wp_ready()
+            time.sleep(0.2)
+            assert _client_visible_classes(sess.socket_path) == [], "Upgrade restart must fail closed to default-OFF"
+
+            set_media_permission("global", "speaker", True)
+            set_media_permission("matrix-comp", "speaker", True)
+            time.sleep(0.15)
+            assert _client_visible_classes(sess.socket_path) == ["Audio/Sink"]
+
+            # Rollback policy pair + restart WirePlumber while client remains connected
+            conf_path.write_text(orig_conf, encoding="utf-8")
+            script_path.write_text(orig_script, encoding="utf-8")
+            wp_proc.terminate()
+            wp_proc.wait(timeout=3)
+            wp_proc = subprocess.Popen(["wireplumber"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            _wait_wp_ready()
+            time.sleep(0.2)
+            assert _client_visible_classes(sess.socket_path) == [], "Rollback restart must fail closed to default-OFF"
+
+            # 3. Dynamic node discovery by media class: hidden before grant, visible after grant, hidden after revoke (#318 / A23)
+            import shutil as _shutil
+
+            pw_cli = _shutil.which("pw-cli")
+            assert pw_cli is not None
+            dynamic_nodes = (
+                ("speaker", "dyn-speaker", "Audio/Sink", ["Audio/Sink", "Audio/Sink"]),
+                ("mic", "dyn-mic", "Audio/Source/Virtual", ["Audio/Source/Virtual", "Audio/Source/Virtual"]),
+                ("camera", "dyn-camera", "Video/Source", ["Video/Source", "Video/Source"]),
+            )
+            for media_cls, node_name, pw_class, expected_after in dynamic_nodes:
+                res_cn = subprocess.run(
+                    [
+                        pw_cli,
+                        "create-node",
+                        "adapter",
+                        f'{{ factory.name=support.null-audio-sink node.name="{node_name}" media.class={pw_class} object.linger=true }}',
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                )
+                assert res_cn.returncode == 0, f"pw-cli create-node failed for {media_cls}: {res_cn.stderr}"
+                time.sleep(0.2)
+                assert _client_visible_classes(sess.socket_path) == [], (
+                    f"{media_cls}: dynamically discovered node must stay hidden before grant"
+                )
+                set_media_permission("global", media_cls, True)
+                set_media_permission("matrix-comp", media_cls, True)
+                time.sleep(0.2)
+                assert _client_visible_classes(sess.socket_path) == expected_after, (
+                    f"{media_cls}: dynamically discovered node must be visible after grant"
+                )
+                set_media_permission("global", media_cls, False)
+                set_media_permission("matrix-comp", media_cls, False)
+                time.sleep(0.2)
+                assert _client_visible_classes(sess.socket_path) == [], (
+                    f"{media_cls}: dynamically discovered node must be hidden after revoke"
+                )
+        finally:
+            if wp_proc is not None and wp_proc.poll() is None:
+                wp_proc.terminate()
+                try:
+                    wp_proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    wp_proc.kill()
+            if sess is not None:
+                sess.stop()
             if pw_proc.poll() is None:
                 pw_proc.terminate()
                 try:
@@ -1648,7 +2107,7 @@ class TestAcyclicMediaDiscoveryAndPolicySeparation:
             patch.object(media_discovery, "detect_wireplumber_version", return_value=(0, 5, 19)),
             patch.object(
                 media_policy,
-                "write_file_atomic",
+                "write_text_atomic_replace",
                 side_effect=AssertionError("read-only check must never write files"),
             ),
         ):
@@ -1723,3 +2182,81 @@ class TestAcyclicMediaDiscoveryAndPolicySeparation:
             "set_global_media_permission",
         ):
             assert hasattr(desktop_pkg, sym), f"Missing bui.core.desktop export: {sym}"
+
+
+class TestWirePlumberUpgradeRollbackAndHookOrdering:
+    """Verify #309 atomic pair rollback/error reporting and #337 Lua hook ordering."""
+
+    def test_failed_second_write_restores_previous_conf_and_reports_rollback(self, tmp_path):
+        from bui.core.desktop import media_policy
+        from bui.core.fileutils import write_text_atomic_replace as real_write
+
+        cfg = tmp_path / "cfg"
+        data = tmp_path / "data"
+        conf_path, script_path = media_policy.media_discovery.get_wireplumber_policy_paths(
+            config_home=cfg, data_home=data
+        )
+        conf_path.parent.mkdir(parents=True, exist_ok=True)
+        script_path.parent.mkdir(parents=True, exist_ok=True)
+        conf_path.write_text("# old-conf\n", encoding="utf-8")
+        script_path.write_text("-- old-script\n", encoding="utf-8")
+
+        calls = {"n": 0}
+
+        def fail_second_write(path, content, mode, *, private_dir=True):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise OSError("disk full on script write")
+            return real_write(path, content, mode, private_dir=private_dir)
+
+        with (
+            patch.object(media_policy, "write_text_atomic_replace", side_effect=fail_second_write),
+            pytest.raises(PipeWireMediaError, match="rolled back WirePlumber policy files"),
+        ):
+            install_wireplumber_policy(config_home=cfg, data_home=data, restart_service=False)
+
+        assert conf_path.read_text(encoding="utf-8") == "# old-conf\n"
+        assert script_path.read_text(encoding="utf-8") == "-- old-script\n"
+
+    def test_failed_rollback_is_reported_accurately_instead_of_claiming_success(self, tmp_path):
+        from bui.core.desktop import media_policy
+        from bui.core.fileutils import write_text_atomic_replace as real_write
+
+        cfg = tmp_path / "cfg"
+        data = tmp_path / "data"
+        conf_path, script_path = media_policy.media_discovery.get_wireplumber_policy_paths(
+            config_home=cfg, data_home=data
+        )
+        conf_path.parent.mkdir(parents=True, exist_ok=True)
+        script_path.parent.mkdir(parents=True, exist_ok=True)
+        conf_path.write_text("# old-conf\n", encoding="utf-8")
+        script_path.write_text("-- old-script\n", encoding="utf-8")
+
+        calls = {"n": 0}
+
+        def fail_second_and_restore(path, content, mode, *, private_dir=True):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return real_write(path, content, mode, private_dir=private_dir)
+            raise OSError("read-only filesystem")
+
+        with (
+            patch.object(media_policy, "write_text_atomic_replace", side_effect=fail_second_and_restore),
+            pytest.raises(PipeWireMediaError) as exc_info,
+        ):
+            install_wireplumber_policy(config_home=cfg, data_home=data, restart_service=False)
+
+        msg = str(exc_info.value)
+        assert "WARNING: rollback failed" in msg
+        assert "rolled back WirePlumber policy files" not in msg
+
+    def test_lua_policy_preserves_user_stream_rescan_and_severs_on_om_installed(self):
+        lua = render_wireplumber_lua_script()
+        idx = lua.index('name = "node/bui-block-store-stream-target"')
+        hook_block = lua[idx : idx + 250]
+        assert 'after = "linking/rescan-trigger-on-target-metadata-changed"' in hook_block
+        assert 'before = "node/store-stream-target-metadata-changed"' in hook_block
+        assert 'clients_om:connect ("installed"' in lua
+        assert 'nodes_om:connect ("installed"' in lua
+        assert 'links_om:connect ("installed"' in lua
+        assert "enforce_existing_bui_nodes ()" in lua

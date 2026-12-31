@@ -682,7 +682,12 @@ class TestPortForwarderAndControlServerLifecycle:
         cleanup_dir = tmp_path / "cleanup-me"
         cleanup_dir.mkdir()
         init_state = tmp_path / "init.json"
-        init_state.write_text(json.dumps({"dns_servers": [["169.254.53.53", 53]]}))
+        init_state.write_text(
+            json.dumps({
+                "dns_servers": [["169.254.53.53", 53]],
+                "auth_token": "test-lifecycle-token-123",
+            })
+        )
         csock = tmp_path / "main.net.sock"
         child = subprocess.Popen(["/bin/sleep", "0.2"])
         reaper = threading.Thread(target=child.wait, daemon=True)

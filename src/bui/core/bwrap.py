@@ -194,7 +194,9 @@ class BubblewrapSerializer:
             return _canonical_posix_path(bd.dest if bd.dest is not None else bd.path)
 
         def _bind_sort_key(bd: Any) -> tuple[int, int]:
-            return (len(_bind_dest_path(bd).parts), 1 if (bd.readonly or bd.empty_tmpfs) else 0)
+            # Order same-depth mounts: RW (0) < readonly (1) < empty_tmpfs (2) (#315 / L-05).
+            rank = 2 if bd.empty_tmpfs else (1 if bd.readonly else 0)
+            return (len(_bind_dest_path(bd).parts), rank)
 
         pre_binds = [bd for bd in self.config.bound_dirs if not bd.layer_after_overlays]
         post_binds = [bd for bd in self.config.bound_dirs if bd.layer_after_overlays]
@@ -226,9 +228,12 @@ class BubblewrapSerializer:
         if pre_dir_args:
             groups.append(("pre_binds", pre_dir_args))
 
-        # Overlays (override bound directories for specific subdirectories)
+        # Overlays (depth-sorted so shallower overlays cannot shadow deeper overlays, #315 / L-05)
         overlay_args: list[str] = []
-        for overlay in self.config.overlays:
+        for overlay in sorted(
+            self.config.overlays,
+            key=lambda ov: len(_canonical_posix_path(ov.dest).parts) if getattr(ov, "dest", None) else 0,
+        ):
             overlay_args.extend(overlay.to_args())
         if overlay_args:
             groups.append(("overlays", overlay_args))
@@ -291,6 +296,7 @@ class BubblewrapSerializer:
                     f'unset ENV BASH_ENV; set -a; . "{SANDBOX_SECRETS_PATH}"; set +a; '
                     f'command -p rm -f "{SANDBOX_SECRETS_PATH}" && [ ! -e "{SANDBOX_SECRETS_PATH}" ] '
                     f'|| {{ echo "bui: failed to remove secrets file" >&2; exit 1; }}; '
+                    'case "$1" in ""|-*) echo "bui: invalid command name" >&2; exit 126 ;; esac; '
                     'exec "$@"'
                 ),
                 "bui-secrets",

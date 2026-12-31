@@ -10,6 +10,8 @@ from typing import Any
 
 from rich.text import Text
 
+from bui.core.fileutils import sanitize_terminal_text
+
 MAX_PATH_SUGGESTIONS = 30
 _MAX_SCANDIR_ENTRIES = 2000
 DEFAULT_PATH_SUGGEST_DEBOUNCE = 0.05
@@ -26,14 +28,15 @@ class PathSuggestion:
 
 
 def format_path_suggestion(item: PathSuggestion) -> Text:
-    """Render a directory/file suggestion with a distinct visual badge."""
+    """Render a directory/file suggestion with a distinct visual badge (terminal-sanitized, #306)."""
+    safe_path = sanitize_terminal_text(item.display_path)
     t = Text()
     if item.is_dir:
         t.append("[dir ] ", style="bold #38BDF8")
-        t.append(item.display_path, style="bold")
+        t.append(safe_path, style="bold")
     else:
         t.append("[file] ", style="dim")
-        t.append(item.display_path)
+        t.append(safe_path)
     return t
 
 

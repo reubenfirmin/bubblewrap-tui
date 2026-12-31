@@ -141,7 +141,7 @@ class TestExecutionModeDispatch:
     def test_pasta_detach_and_no_pty_dispatch(self, untrusted_config):
         with patch("bui.core.net.pasta_exec.validate_filtering_requirements", return_value=("/sbin/iptables", "/sbin/ip6tables", False)), \
              patch("bui.core.net.pasta_exec.read_dns_forwarding", return_value=None), \
-             patch("bui.core.net.pasta_exec.create_wrapper_script", return_value=Path("/tmp/fake-wrapper.sh")), \
+             patch("bui.core.net.pasta_exec.create_launch_plan", return_value=Path("/tmp/fake-launch.json")), \
              patch("bui.core.net.pasta_exec._check_port_availability"), \
              patch("bui.core.net.pasta_exec._run_detached", return_value=0) as mock_det, \
              patch("bui.core.net.pasta_exec._run_without_pty", return_value=0) as mock_nopty, \
@@ -375,10 +375,10 @@ assert not bad, f"Unexpected UI imports: {bad}"
         assert rc == 42
         mock_lock.assert_not_called()
 
-    def test_wrap_bwrap_fds_for_shell_and_secrets_handoff_context(self, tmp_path, monkeypatch):
-        """Regression (#273, #320): wrap_bwrap_fds_for_shell handles seccomp FD 8 + secrets FD 9 + token file; SecretsHandoffContext uses runtime dir & cleans up."""
+    def test_prepare_pasta_bwrap_fds_and_secrets_handoff_context(self, tmp_path, monkeypatch):
+        """Regression (#273, #320, #344): prepare_pasta_bwrap_fds handles seccomp FD 8 + secrets FD 9 + token file; SecretsHandoffContext uses runtime dir & cleans up."""
         from bui.core.compartments.secrets import SANDBOX_SECRETS_MEMFD_SENTINEL, SANDBOX_SECRETS_PATH
-        from bui.core.net.filtering import wrap_bwrap_fds_for_shell
+        from bui.core.net.filtering import prepare_pasta_bwrap_fds
         from bui.core.net.secrets_handoff import SecretsHandoffContext
 
         rt_dir = tmp_path / "rt"
@@ -398,18 +398,19 @@ assert not bad, f"Unexpected UI imports: {bad}"
         ]
         sock_path = rt_dir / "bui" / "s-test.sock"
         tok_path = rt_dir / "bui" / "s-test.tok"
-        wrapped = wrap_bwrap_fds_for_shell(
+        prepared = prepare_pasta_bwrap_fds(
             base_cmd,
             str(tmp_path / "seccomp.bpf"),
             secrets_handoff_socket=sock_path,
             secrets_handoff_token_file=tok_path,
         )
-        assert wrapped.use_memfd_handoff is True
-        assert "--seccomp" in wrapped.bwrap_cmd and "8" in wrapped.bwrap_cmd
-        assert "--file" in wrapped.bwrap_cmd and "9" in wrapped.bwrap_cmd
-        assert "exec 8<" in wrapped.seccomp_setup
-        assert "--recv-exec" in wrapped.exec_cmd and str(sock_path) in wrapped.exec_cmd
-        assert "--token-file" in wrapped.exec_cmd and str(tok_path) in wrapped.exec_cmd
+        assert prepared.use_memfd_handoff is True
+        assert "--seccomp" in prepared.bwrap_cmd and "8" in prepared.bwrap_cmd
+        assert "--file" in prepared.bwrap_cmd and "9" in prepared.bwrap_cmd
+        assert prepared.seccomp_filter_path == str(tmp_path / "seccomp.bpf")
+        assert prepared.secrets_file_path is None
+        assert "--recv-exec" in prepared.exec_argv and str(sock_path) in prepared.exec_argv
+        assert "--token-file" in prepared.exec_argv and str(tok_path) in prepared.exec_argv
 
         # SecretsHandoffContext places socket & token under $XDG_RUNTIME_DIR/bui (not tmp_path) and cleans up
         with SecretsHandoffContext(tmp_path, "KEY='val'\n") as ctx:
@@ -1024,3 +1025,54 @@ class TestManagerLaunchFallbackCliEntrypoint:
         err = capsys.readouterr().err
         assert "Warning:" in err
         assert "entire host home directory" in err
+
+    def test_run_profile_command_revalidates_cli_bind_overrides_308(
+        self, tmp_path, monkeypatch
+    ):
+        """Regression (#308 / H-04): run_profile_command() must re-run validate_config()
+        after applying CLI --bind, --bind-rw, and --bind-cwd overrides."""
+        import copy
+        from bui.core.profiles import ProfileValidationError
+
+        fake_home = tmp_path / "home308"
+        rt_dir = tmp_path / "rt308"
+        state_home = fake_home / ".local" / "state"
+        for d in (state_home, rt_dir):
+            d.mkdir(parents=True, mode=0o700)
+        monkeypatch.setenv("HOME", str(fake_home))
+        monkeypatch.setenv("XDG_STATE_HOME", str(state_home))
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(rt_dir))
+
+        base_cfg = SandboxConfig(command=["/bin/true"])
+        mock_exec = MagicMock(return_value=0)
+
+        with patch("bui.core.launch.load_profile", return_value=copy.deepcopy(base_cfg)):
+            with pytest.raises(ProfileValidationError, match="Blocked:"):
+                launch.run_profile_command(
+                    "untrusted",
+                    ["/bin/true"],
+                    bind_paths=[rt_dir],
+                    execute_fn=mock_exec,
+                )
+        mock_exec.assert_not_called()
+
+        with patch("bui.core.launch.load_profile", return_value=copy.deepcopy(base_cfg)):
+            with pytest.raises(ProfileValidationError, match="Blocked:"):
+                launch.run_profile_command(
+                    "untrusted",
+                    ["/bin/true"],
+                    bind_rw_paths=[Path("/tmp")],
+                    execute_fn=mock_exec,
+                )
+        mock_exec.assert_not_called()
+
+        monkeypatch.chdir(state_home)
+        with patch("bui.core.launch.load_profile", return_value=copy.deepcopy(base_cfg)):
+            with pytest.raises(ProfileValidationError, match="Blocked:"):
+                launch.run_profile_command(
+                    "untrusted",
+                    ["/bin/true"],
+                    bind_cwd=True,
+                    execute_fn=mock_exec,
+                )
+        mock_exec.assert_not_called()

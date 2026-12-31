@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import array
 from concurrent.futures import ThreadPoolExecutor
+import hmac
 import ipaddress
 import json
 import os
@@ -22,6 +23,7 @@ import select
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -109,21 +111,54 @@ def _overlaps_loopback(cidr: str, ipv6: bool) -> bool:
         return False
 
 
+_VALID_DNS_LABEL_BYTES = frozenset(
+    b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
+)
+
+
 def _normalize_domain_pattern(raw: str) -> str:
-    """Normalize a hostname or ``*.domain`` pattern to lowercase IDNA ASCII (punycode)."""
-    cleaned = str(raw).strip().lower().rstrip(".")
-    if not cleaned:
+    """Normalize and strictly validate a hostname or ``*.domain`` pattern to lowercase IDNA ASCII (#311)."""
+    if not isinstance(raw, str):
         return ""
-    wildcard = cleaned.startswith("*.")
-    body = cleaned[2:] if wildcard else cleaned
-    if not body:
+    cleaned = raw.strip().lower()
+    if not cleaned or any(c.isspace() for c in cleaned) or "/" in cleaned:
         return ""
-    if any(ord(ch) > 0x7F for ch in body):
-        try:
-            body = body.encode("idna").decode("ascii").lower().rstrip(".")
-        except UnicodeError:
+    if cleaned.endswith(".."):
+        return ""
+    if cleaned.endswith("."):
+        cleaned = cleaned[:-1]
+    if not cleaned or cleaned.startswith("."):
+        return ""
+    wildcard = False
+    if cleaned.startswith("*."):
+        wildcard = True
+        body = cleaned[2:]
+    else:
+        body = cleaned
+    if not body or body.startswith(".") or "*" in body or ".." in body:
+        return ""
+    ascii_labels: list[str] = []
+    for lbl in body.split("."):
+        if not lbl:
             return ""
-    return f"*.{body}" if wildcard else body
+        if any(ord(ch) > 0x7F for ch in lbl):
+            try:
+                lbl = lbl.encode("idna").decode("ascii").lower()
+            except UnicodeError:
+                return ""
+        if len(lbl) > 63:
+            return ""
+        try:
+            raw_b = lbl.encode("ascii")
+        except UnicodeEncodeError:
+            return ""
+        if not all(b in _VALID_DNS_LABEL_BYTES for b in raw_b):
+            return ""
+        ascii_labels.append(lbl)
+    norm_body = ".".join(ascii_labels)
+    if len(norm_body) > 253:
+        return ""
+    return f"*.{norm_body}" if wildcard else norm_body
 
 
 def _validate_host(host: Any) -> str:
@@ -132,14 +167,13 @@ def _validate_host(host: Any) -> str:
     raw = host.strip()
     if not raw or any(c.isspace() for c in raw) or "/" in raw:
         raise ValueError(f"Invalid hostname: {host!r}")
+    if raw.startswith(".") or ".." in raw:
+        raise ValueError(
+            f"Invalid hostname pattern {host!r} (leading dots and empty labels are not allowed; use '*.domain')"
+        )
     cleaned = _normalize_domain_pattern(raw)
-    if (
-        not cleaned
-        or any(c.isspace() for c in cleaned)
-        or "/" in cleaned
-        or any(ord(c) <= 0x20 or ord(c) >= 0x7F for c in cleaned)
-    ):
-        raise ValueError(f"Invalid hostname: {host!r}")
+    if not cleaned:
+        raise ValueError(f"Invalid hostname pattern: {host!r}")
     return cleaned
 
 
@@ -196,9 +230,17 @@ def _is_local_netns_address(addr: str) -> bool:
     Binding a temporary UDP socket without ``IP_FREEBIND`` succeeds only for
     loopback or addresses configured on a local interface inside this netns,
     preventing ``port.dial`` (which carries ``SO_MARK 0x54``) from ever being
-    used to reach external IPs.
+    used to reach external IPs. Explicitly rejects multicast, unspecified,
+    IPv4-mapped IPv6, and limited broadcast addresses (#316).
     """
     ip = ipaddress.ip_address(addr)
+    if (
+        ip.is_multicast
+        or ip.is_unspecified
+        or getattr(ip, "ipv4_mapped", None) is not None
+        or str(ip) == "255.255.255.255"
+    ):
+        return False
     if ip.is_loopback:
         return True
     family = socket.AF_INET6 if ip.version == 6 else socket.AF_INET
@@ -262,7 +304,7 @@ class _FirewallExecutor:
             return None
         tool = "ip6tables" if ipv6 else "iptables"
         base = [path, tool] if self.is_multicall else [path]
-        return [*base, *args]
+        return [*base, "-w", "5", *args]
 
     def ipt_restore_cmd(self, ipv6: bool) -> list[str] | None:
         path = self.ip6tables_path if ipv6 else self.iptables_path
@@ -270,12 +312,12 @@ class _FirewallExecutor:
             return None
         restore_name = "ip6tables-restore" if ipv6 else "iptables-restore"
         if self.is_multicall:
-            return [path, restore_name]
+            return [path, restore_name, "-w", "5"]
         sibling = Path(path).with_name(restore_name)
         if sibling.exists():
-            return [str(sibling)]
+            return [str(sibling), "-w", "5"]
         found = shutil.which(restore_name)
-        return [found] if found else None
+        return [found, "-w", "5"] if found else None
 
     def _record_applied_command(self, cmd: list[str]) -> None:
         self.applied_commands.append(cmd)
@@ -497,15 +539,16 @@ class _FirewallExecutor:
         if allow_loopback is True:
             rules.append(["-A", "OUTPUT", "-o", "lo", "-j", "ACCEPT"])
         elif allow_loopback is False:
-            has_pure_lo = False
+            covers_all_lo = False
             for c in loopback_blocks:
                 try:
-                    if ipaddress.ip_network(c, strict=False).subnet_of(lo_net):
-                        has_pure_lo = True
+                    net = ipaddress.ip_network(c, strict=False)
+                    if net.version == lo_net.version and lo_net.subnet_of(net):
+                        covers_all_lo = True
                         break
                 except ValueError:
                     pass
-            if not has_pure_lo:
+            if not covers_all_lo:
                 rules.append(["-A", "OUTPUT", "-d", lo_dst, "-j", "DROP"])
 
         for cidr in loopback_blocks:
@@ -983,6 +1026,7 @@ class LiveNetController:
         self._dns_log = _DnsLogReader(dns_log_file=dns_log_file)
         self._dialer = _NetnsDialer()
         self._policy_tx = _PolicyTransaction(self)
+        self._state_lock = threading.RLock()
 
         self.applied_commands = self._firewall.applied_commands
         self.applied_restore_rules = self._firewall.applied_restore_rules
@@ -1378,54 +1422,201 @@ class LiveNetController:
     def handle_request(self, req: dict[str, Any]) -> dict[str, Any]:
         cmd = req.get("cmd")
         try:
-            if cmd == "status":
-                resp = self.status_dict()
-                if req.get("include_log"):
+            with self._state_lock:
+                if cmd == "status":
+                    resp = self.status_dict()
+                    if req.get("include_log"):
+                        limit = int(req.get("limit", 100))
+                        since_ts = float(req.get("since_ts", 0.0))
+                        resp["entries"] = self._read_dns_log(limit=limit, since_ts=since_ts)
+                    return resp
+
+                if cmd == "policy.reconcile":
+                    self._reconcile_policy()
+                    return self.status_dict()
+
+                if cmd == "network.cut":
+                    return self._handle_network_cut()
+
+                if cmd == "network.restore":
+                    return self._handle_network_restore()
+
+                if cmd in ("firewall.reload", "dns.reload", "dns.allow", "dns.block") and self._policy_unresolved:
+                    return {
+                        "ok": False,
+                        "error": (
+                            f"Policy is unresolved ({self._policy_unresolved_reason}); "
+                            "reconcile via policy.reconcile or network.restore before making edits"
+                        ),
+                    }
+
+                if cmd == "firewall.reload":
+                    return self._handle_firewall_reload(req)
+                if cmd == "dns.reload":
+                    return self._handle_dns_reload(req)
+                if cmd == "dns.allow":
+                    return self._handle_dns_allow(req)
+                if cmd == "dns.block":
+                    return self._handle_dns_block(req)
+
+                if cmd == "dns.log":
                     limit = int(req.get("limit", 100))
                     since_ts = float(req.get("since_ts", 0.0))
-                    resp["entries"] = self._read_dns_log(limit=limit, since_ts=since_ts)
-                return resp
+                    return {"ok": True, "entries": self._read_dns_log(limit=limit, since_ts=since_ts)}
 
-            if cmd == "policy.reconcile":
-                self._reconcile_policy()
-                return self.status_dict()
-
-            if cmd == "network.cut":
-                return self._handle_network_cut()
-
-            if cmd == "network.restore":
-                return self._handle_network_restore()
-
-            if cmd in ("firewall.reload", "dns.reload", "dns.allow", "dns.block") and self._policy_unresolved:
-                return {
-                    "ok": False,
-                    "error": (
-                        f"Policy is unresolved ({self._policy_unresolved_reason}); "
-                        "reconcile via policy.reconcile or network.restore before making edits"
-                    ),
-                }
-
-            if cmd == "firewall.reload":
-                return self._handle_firewall_reload(req)
-            if cmd == "dns.reload":
-                return self._handle_dns_reload(req)
-            if cmd == "dns.allow":
-                return self._handle_dns_allow(req)
-            if cmd == "dns.block":
-                return self._handle_dns_block(req)
-
-            if cmd == "dns.log":
-                limit = int(req.get("limit", 100))
-                since_ts = float(req.get("since_ts", 0.0))
-                return {"ok": True, "entries": self._read_dns_log(limit=limit, since_ts=since_ts)}
-
-            return {"ok": False, "error": f"Unknown command: {cmd!r}"}
+                return {"ok": False, "error": f"Unknown command: {cmd!r}"}
         except Exception as e:
             return {"ok": False, "error": str(e)}
 
     def dial_local_port(self, req: dict[str, Any]) -> socket.socket:
         """Open a TCP connection to a local sandbox listener inside this netns."""
-        return self._dialer.dial_local_port(req, is_cut=self.is_any_family_cut())
+        with self._state_lock:
+            is_cut = self.is_any_family_cut()
+        return self._dialer.dial_local_port(req, is_cut=is_cut)
+
+
+def _read_root_mount_identity(pid: int | str) -> tuple[str, str, str, str] | None:
+    """Return ``(maj:min, root, fstype, source)`` for the active ``/`` mount of ``pid``."""
+    try:
+        text = Path(f"/proc/{pid}/mountinfo").read_text(encoding="utf-8")
+    except OSError:
+        return None
+    identity: tuple[str, str, str, str] | None = None
+    for line in text.splitlines():
+        if " - " not in line:
+            continue
+        left, right = line.split(" - ", 1)
+        lfields = left.split()
+        rfields = right.split()
+        if len(lfields) >= 5 and len(rfields) >= 2 and lfields[4] == "/":
+            identity = (lfields[2], lfields[3], rfields[0], rfields[1])
+    return identity
+
+
+def _read_proc_comm_and_ppid(pid: int) -> tuple[str, int] | None:
+    """Read ``(comm, ppid)`` from ``/proc/<pid>/stat``."""
+    try:
+        text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except OSError:
+        return None
+    lparen = text.find("(")
+    rparen = text.rfind(")")
+    if lparen == -1 or rparen == -1 or rparen <= lparen:
+        return None
+    comm = text[lparen + 1 : rparen]
+    fields = text[rparen + 2 :].split()
+    if len(fields) < 2:
+        return None
+    try:
+        return comm, int(fields[1])
+    except ValueError:
+        return None
+
+
+def _has_bwrap_ancestor(pid: int, *, max_depth: int = 64) -> bool:
+    """Return True if ``pid`` or any nearby parent process is ``bwrap``."""
+    cur = pid
+    seen: set[int] = set()
+    for _ in range(max_depth):
+        if cur <= 1 or cur in seen:
+            return False
+        seen.add(cur)
+        info = _read_proc_comm_and_ppid(cur)
+        if info is None:
+            return False
+        comm, ppid = info
+        if comm == "bwrap":
+            return True
+        cur = ppid
+    return False
+
+
+def _read_bui_cgroup_scopes(pid: int | str) -> set[str] | None:
+    """Return ``bui-*.scope`` cgroup path segments for ``pid``, or None if unreadable."""
+    try:
+        lines = Path(f"/proc/{pid}/cgroup").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    scopes: set[str] = set()
+    for line in lines:
+        parts = line.split(":", 2)
+        if len(parts) != 3:
+            continue
+        for seg in parts[2].split("/"):
+            if seg.startswith("bui-") and seg.endswith(".scope"):
+                scopes.add(seg)
+    return scopes
+
+
+def _in_unprivileged_userns() -> bool:
+    """Return True when running inside an unprivileged user namespace (e.g. ``pasta``)."""
+    try:
+        lines = Path("/proc/self/uid_map").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return False
+    for line in lines:
+        parts = line.split()
+        if len(parts) >= 3:
+            try:
+                inside_id, outside_id = int(parts[0]), int(parts[1])
+            except ValueError:
+                continue
+            if inside_id == 0 and outside_id != 0:
+                return True
+    return False
+
+
+def _verify_control_peer(conn: socket.socket) -> bool:
+    """Fail-closed ``SO_PEERCRED`` + namespace/bwrap verification for control clients (#308).
+
+    - Rejects connections if ``SO_PEERCRED`` is unavailable or peer UID mismatches.
+    - When ``control_server.py`` runs inside ``pasta``'s nested PID+user namespace,
+      host clients (``bui net``, ``port_forwarder.py``) have ``pid == 0`` and
+      ``uid == os.getuid()``, while the inner ``bwrap`` sandbox has ``pid > 0``
+      in a child userns with a ``tmpfs /newroot`` and ``bwrap`` ancestor.
+    - In the host PID namespace (e.g. unit tests), ``pid == 0`` is rejected and
+      ``pid > 0`` peers must share our userns, root mount, and have no ``bwrap`` ancestor.
+    """
+    so_peercred = getattr(socket, "SO_PEERCRED", None)
+    if so_peercred is None:
+        return False
+    try:
+        creds = conn.getsockopt(socket.SOL_SOCKET, so_peercred, struct.calcsize("3i"))
+        pid, uid, _gid = struct.unpack("3i", creds)
+    except OSError:
+        return False
+    if uid != os.getuid() or pid < 0:
+        return False
+    if pid == 0:
+        return _in_unprivileged_userns()
+
+    try:
+        self_userns = os.readlink("/proc/self/ns/user")
+    except OSError:
+        return False
+    try:
+        peer_userns = os.readlink(f"/proc/{pid}/ns/user")
+    except OSError:
+        return False
+    if peer_userns != self_userns:
+        return False
+
+    self_root = _read_root_mount_identity("self")
+    if self_root is None:
+        return False
+    peer_root = _read_root_mount_identity(pid)
+    if peer_root is None or peer_root != self_root:
+        return False
+
+    if _has_bwrap_ancestor(pid):
+        return False
+
+    peer_scopes = _read_bui_cgroup_scopes(pid)
+    self_scopes = _read_bui_cgroup_scopes("self") or set()
+    if peer_scopes is not None and (peer_scopes - self_scopes):
+        return False
+
+    return True
 
 
 def _pid_alive(pid: int) -> bool:
@@ -1472,6 +1663,28 @@ def _handle_dial_connection(
             sem.release()
 
 
+def _detach_daemon_session() -> None:
+    """Detach daemon into its own session with ``/dev/null`` stdio and ``SIGINT`` ignored (#307)."""
+    try:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+    except (OSError, ValueError, AttributeError):
+        pass
+    try:
+        os.setsid()
+    except PermissionError:
+        pass
+    try:
+        devnull = os.open(os.devnull, os.O_RDWR)
+        try:
+            for fd in (0, 1, 2):
+                os.dup2(devnull, fd)
+        finally:
+            if devnull > 2:
+                os.close(devnull)
+    except OSError:
+        pass
+
+
 def serve_control_socket(
     socket_path: Path,
     controller: LiveNetController,
@@ -1480,6 +1693,9 @@ def serve_control_socket(
     cleanup_dir: Path | None = None,
     max_dial_workers: int = MAX_DIAL_WORKERS,
     max_pending_dials: int = MAX_PENDING_DIALS,
+    ignore_sigint: bool = False,
+    auth_token: str | None = None,
+    auth_token_file: Path | None = None,
 ) -> None:
     """Bind ``socket_path`` (mode 0600) and serve JSON-line requests until ``watch_pid`` exits."""
     socket_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -1502,7 +1718,10 @@ def serve_control_socket(
 
     if threading.current_thread() is threading.main_thread():
         signal.signal(signal.SIGTERM, _stop)
-        signal.signal(signal.SIGINT, _stop)
+        if ignore_sigint:
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+        else:
+            signal.signal(signal.SIGINT, _stop)
 
     dial_sem = threading.Semaphore(max(1, max_pending_dials))
     dial_pool = ThreadPoolExecutor(max_workers=max(1, max_dial_workers))
@@ -1524,6 +1743,8 @@ def serve_control_socket(
 
             close_conn = True
             try:
+                if not _verify_control_peer(conn):
+                    continue
                 conn.settimeout(2.0)
                 data = b""
                 while b"\n" not in data and len(data) < 65536:
@@ -1540,6 +1761,16 @@ def serve_control_socket(
                     resp = {"ok": False, "error": f"Invalid JSON: {e}"}
                     conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
                     continue
+
+                if auth_token is not None:
+                    req_token = req.get("auth_token") if isinstance(req, dict) else None
+                    if not isinstance(req_token, str) or not hmac.compare_digest(req_token, auth_token):
+                        err_resp = {"ok": False, "error": "Unauthorized control request"}
+                        try:
+                            conn.sendall((json.dumps(err_resp) + "\n").encode("utf-8"))
+                        except OSError:
+                            pass
+                        continue
 
                 if isinstance(req, dict) and req.get("cmd") == "port.dial":
                     # Bounded thread pool prevents TasksMax exhaustion during connection floods
@@ -1575,6 +1806,11 @@ def serve_control_socket(
         dial_pool.shutdown(wait=False, cancel_futures=True)
         srv.close()
         socket_path.unlink(missing_ok=True)
+        if auth_token_file is not None:
+            try:
+                auth_token_file.unlink(missing_ok=True)
+            except OSError:
+                pass
         # Clean up DNS proxy child only after verifying its PID identity (#191)
         if controller.dns_pid_file and controller.dns_pid_file.exists():
             controller._signal_dns_proxy(signal.SIGTERM, best_effort=True)
@@ -1597,18 +1833,59 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--init-state", default=None)
     parser.add_argument("--cleanup-dir", default=None, help="Temp directory to remove on daemon exit")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument(
+        "--daemon",
+        action="store_true",
+        help="Detach into a new session, redirect stdio to /dev/null, and ignore SIGINT (#307)",
+    )
+    parser.add_argument(
+        "--allow-unauthenticated-for-tests",
+        action="store_true",
+        help="Test-only opt-in allowing startup without a per-instance auth_token (never used by managed launches, #343)",
+    )
     args = parser.parse_args(argv)
+
+    if args.daemon:
+        _detach_daemon_session()
 
     init_state: dict[str, Any] = {}
     dns_aliases: list[str] = []
-    if args.init_state and Path(args.init_state).exists():
-        init_state = json.loads(Path(args.init_state).read_text())
+    if args.init_state:
+        init_path = Path(args.init_state)
+        try:
+            loaded = json.loads(init_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            print(
+                f"bui control_server: refusing to start — failed to read --init-state {init_path}: {e}",
+                file=sys.stderr,
+            )
+            raise SystemExit(2) from e
+        if not isinstance(loaded, dict):
+            print(
+                f"bui control_server: refusing to start — --init-state {init_path} must be a JSON object",
+                file=sys.stderr,
+            )
+            raise SystemExit(2)
+        init_state = loaded
         for entry in init_state.get("dns_aliases", []):
             dns_aliases.append(str(entry))
         if not dns_aliases:
             for pair in init_state.get("dns_servers", []):
                 if isinstance(pair, (list, tuple)) and pair:
                     dns_aliases.append(str(pair[0]))
+
+    raw_auth_token = init_state.get("auth_token")
+    auth_token = (
+        raw_auth_token
+        if isinstance(raw_auth_token, str) and raw_auth_token.strip()
+        else None
+    )
+    if auth_token is None and not args.allow_unauthenticated_for_tests:
+        print(
+            "bui control_server: refusing to start without a non-empty per-instance auth_token in --init-state",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
 
     controller = LiveNetController(
         iptables_path=args.iptables,
@@ -1621,11 +1898,16 @@ def main(argv: list[str] | None = None) -> None:
         initial_state=init_state,
         dry_run=args.dry_run,
     )
+    raw_token_file = init_state.get("auth_token_file")
+    auth_token_file = Path(raw_token_file) if isinstance(raw_token_file, str) and raw_token_file else None
     serve_control_socket(
         Path(args.socket),
         controller,
         watch_pid=args.watch_pid,
         cleanup_dir=Path(args.cleanup_dir) if args.cleanup_dir else None,
+        ignore_sigint=args.daemon,
+        auth_token=auth_token,
+        auth_token_file=auth_token_file,
     )
 
 

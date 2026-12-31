@@ -87,6 +87,24 @@ def is_pure_loopback_cidr(cidr: str) -> bool:
         return False
 
 
+def _covers_loopback_v4(cidr: str) -> bool:
+    """Return True iff ``cidr`` covers the entire IPv4 loopback range ``127.0.0.0/8`` (#316)."""
+    try:
+        net = ipaddress.ip_network(cidr if "/" in cidr else f"{cidr}/32", strict=False)
+        return isinstance(net, ipaddress.IPv4Network) and IPV4_LOOPBACK.subnet_of(net)
+    except ValueError:
+        return False
+
+
+def _covers_loopback_v6(cidr: str) -> bool:
+    """Return True iff ``cidr`` covers IPv6 loopback ``::1/128`` (#316)."""
+    try:
+        net = ipaddress.ip_network(cidr if "/" in cidr else f"{cidr}/128", strict=False)
+        return isinstance(net, ipaddress.IPv6Network) and IPV6_LOOPBACK.subnet_of(net)
+    except ValueError:
+        return False
+
+
 def find_iptables() -> tuple[str | None, str | None, bool]:
     """Find iptables/ip6tables and determine if they're multi-call binaries.
 
@@ -317,11 +335,13 @@ def _add_filter_policy_rules(
         v4_rules.append("iptables -A OUTPUT -o lo -j ACCEPT")
         v6_rules.append("ip6tables -A OUTPUT -o lo -j ACCEPT")
 
-    # 3c. Loopback-overlapping blacklist DROP rules (after loopback established replies)
+    # 3c. Loopback-overlapping blacklist DROP rules (after loopback established replies).
+    # Only skip emitting 127.0.0.0/8 or ::1/128 DROP when an existing blacklist entry
+    # covers the ENTIRE loopback range (not merely a narrower subnet like 127.0.0.1/32, #316).
     if allow_lo is False:
-        if not any(_overlaps_loopback_v4(c) and is_pure_loopback_cidr(c) for c in v4_loopback_blocks):
+        if not any(_covers_loopback_v4(c) for c in v4_loopback_blocks):
             v4_rules.append("iptables -A OUTPUT -d 127.0.0.0/8 -j DROP")
-        if not any(_overlaps_loopback_v6(c) and is_pure_loopback_cidr(c) for c in v6_loopback_blocks):
+        if not any(_covers_loopback_v6(c) for c in v6_loopback_blocks):
             v6_rules.append("ip6tables -A OUTPUT -d ::1/128 -j DROP")
     for validated in v4_loopback_blocks:
         v4_rules.append(f"iptables -A OUTPUT -d {validated} -j DROP")
@@ -398,6 +418,38 @@ def _render_rule_line(rule: str, tool_name: str, tool_cmd: str) -> str:
     if rule.startswith(prefix):
         return f"{tool_cmd} {rule[len(prefix):]}"
     return rule
+
+
+def generate_iptables_arg_lists(
+    nf: NetworkFilter,
+    dns_forwarding: "DNSForwarding | None" = None,
+    *,
+    force_dns_proxy: bool = False,
+) -> tuple[list[list[str]], list[list[str]]]:
+    """Generate structured iptables/ip6tables argument lists for ``pasta_bootstrap.py`` (#344).
+
+    Reuses :func:`generate_iptables_rules` so rule ordering, killswitch/DNS chain
+    jumps, loopback coverage, and whitelist/blacklist semantics stay identical while
+    removing shell-script generation and shell quoting entirely.
+    """
+    v4_lines, v6_lines = generate_iptables_rules(
+        nf,
+        dns_forwarding,
+        force_dns_proxy=force_dns_proxy,
+    )
+
+    def _to_args(lines: list[str], tool_name: str) -> list[list[str]]:
+        prefix = f"{tool_name} "
+        out: list[list[str]] = []
+        for line in lines:
+            body = line[len(prefix) :] if line.startswith(prefix) else line
+            tokens = shlex.split(body)
+            if any("\x00" in tok or "\n" in tok or "\r" in tok for tok in tokens):
+                raise ValueError(f"Unsafe control character in iptables rule: {line!r}")
+            out.append(tokens)
+        return out
+
+    return _to_args(v4_lines, "iptables"), _to_args(v6_lines, "ip6tables")
 
 
 def generate_init_script(

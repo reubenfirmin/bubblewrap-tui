@@ -937,7 +937,7 @@ class TestDiscoveryWarningsInQuietMode:
                 "validate_filtering_requirements",
                 return_value=("/sbin/iptables", "/sbin/ip6tables", False),
             ),
-            patch.object(pasta_exec, "create_wrapper_script", return_value=tmp_path / "wrap.sh"),
+            patch.object(pasta_exec, "create_launch_plan", return_value=tmp_path / "launch.json"),
             patch.object(pasta_exec, "pasta_supports_scoped_auto", return_value=False),
             patch.object(pasta_exec, "_check_port_availability", return_value=set()),
             patch.object(pasta_exec, "_run_pasta_detached", side_effect=_fake_detached),
@@ -1003,7 +1003,7 @@ class TestDiscoveryWarningsInQuietMode:
                 "validate_filtering_requirements",
                 return_value=("/sbin/iptables", "/sbin/ip6tables", False),
             ),
-            patch.object(pasta_exec, "create_wrapper_script", return_value=tmp_path / "wrap.sh"),
+            patch.object(pasta_exec, "create_launch_plan", return_value=tmp_path / "launch.json"),
             patch.object(pasta_exec, "pasta_supports_scoped_auto", return_value=False),
             patch.object(pasta_exec, "_check_port_availability", return_value=set()),
             patch.object(pasta_exec, "_run_pasta_detached", side_effect=_fake_detached),
@@ -1088,8 +1088,8 @@ class TestVpnAndTunnelRouteDiscovery:
             cidrs, warnings = discover_host_and_lan_cidrs_with_status()
         assert cidrs == []
         assert warnings == []
-        assert ["/sbin/ip", "-4", "-d", "-j", "route", "show"] in seen_cmds
-        assert ["/sbin/ip", "-6", "-d", "-j", "route", "show"] in seen_cmds
+        assert ["/sbin/ip", "-4", "-d", "-j", "route", "show", "table", "all"] in seen_cmds
+        assert ["/sbin/ip", "-6", "-d", "-j", "route", "show", "table", "all"] in seen_cmds
 
 
 # ---------------------------------------------------------------------------

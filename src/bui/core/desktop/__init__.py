@@ -7,6 +7,8 @@ from typing import Any
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     # dbus_proxy
+    "DEFAULT_DBUS_BROADCAST": ("bui.core.desktop.dbus_proxy", "DEFAULT_DBUS_BROADCAST"),
+    "DEFAULT_DBUS_CALL": ("bui.core.desktop.dbus_proxy", "DEFAULT_DBUS_CALL"),
     "DEFAULT_DBUS_TALK": ("bui.core.desktop.dbus_proxy", "DEFAULT_DBUS_TALK"),
     "DBusProxyError": ("bui.core.desktop.dbus_proxy", "DBusProxyError"),
     "DBusProxySession": ("bui.core.desktop.dbus_proxy", "DBusProxySession"),

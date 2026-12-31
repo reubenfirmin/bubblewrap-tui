@@ -150,25 +150,52 @@ class PipeWireMediaSession:
         if not sock_path.is_absolute():
             sock_path = runtime_dir / sock_path
 
-        deadline = time.monotonic() + 1.0
-        while not sock_path.exists() and time.monotonic() < deadline:
-            if proc.poll() is not None:
-                break
-            time.sleep(0.02)
+        def _terminate_proc() -> None:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
 
         try:
-            st = sock_path.stat()
+            deadline = time.monotonic() + 1.0
+            while not os.path.lexists(sock_path) and time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    break
+                time.sleep(0.02)
+
+            st = os.lstat(sock_path)
+            if stat.S_ISLNK(st.st_mode):
+                raise PipeWireMediaError(f"Refusing symlinked pw-container socket path: {sock_path}")
             if not stat.S_ISSOCK(st.st_mode):
                 raise PipeWireMediaError(f"pw-container path is not a Unix socket: {sock_path}")
-            os.chmod(sock_path, 0o600)
+            if st.st_uid != os.getuid():
+                raise PipeWireMediaError(
+                    f"Refusing pw-container socket owned by another UID ({st.st_uid}): {sock_path}"
+                )
+            if stat.S_IMODE(st.st_mode) != 0o600:
+                # Re-verify non-symlink immediately before tightening mode
+                st2 = os.lstat(sock_path)
+                if stat.S_ISLNK(st2.st_mode) or not stat.S_ISSOCK(st2.st_mode) or st2.st_uid != os.getuid():
+                    raise PipeWireMediaError(f"Unsafe pw-container socket state: {sock_path}")
+                os.chmod(sock_path, 0o600)
+        except PipeWireMediaError:
+            _terminate_proc()
+            raise
         except OSError as e:
-            proc.terminate()
-            try:
-                proc.wait(timeout=1.0)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
+            _terminate_proc()
             raise PipeWireMediaError(f"PipeWire SecurityContext socket unavailable: {e}") from e
+        except BaseException:
+            _terminate_proc()
+            raise
 
         from bui.core.runtime.registry import read_pid_starttime
 

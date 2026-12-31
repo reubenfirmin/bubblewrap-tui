@@ -322,6 +322,12 @@ def _sync_single_profile(profile_path: Path, baseline_path: Path, defaults: dict
     else:
         merged = merge_profile_defaults(previous, current, defaults)
 
+    # Never silently widen an existing policy's secret delivery from 'explicit' to 'all' on upgrade (#325).
+    cur_env = current.get("_environment_group", {}).get("_values", {}) if isinstance(current.get("_environment_group"), dict) else {}
+    mrg_env = merged.get("_environment_group", {}).get("_values", {}) if isinstance(merged.get("_environment_group"), dict) else {}
+    if cur_env.get("secrets_delivery") == "explicit" and mrg_env.get("secrets_delivery") != "explicit":
+        merged.setdefault("_environment_group", {}).setdefault("_values", {})["secrets_delivery"] = "explicit"
+
     try:
         if merged != current:
             write_text_atomic_replace(profile_path, json.dumps(merged, indent=2), 0o600)
@@ -329,6 +335,55 @@ def _sync_single_profile(profile_path: Path, baseline_path: Path, defaults: dict
     except OSError:
         return False
     return True
+
+
+def describe_secret_delivery_default(
+    policy_name: str,
+    *,
+    disposable: bool = False,
+    profiles_dir: Path | None = None,
+) -> tuple[str, str]:
+    """Return ``(effective_mode, summary)`` for managed secret delivery (#325).
+
+    ``effective_mode`` is ``"explicit"`` or ``"all"``:
+    - Disposable compartments always default to ``"explicit"`` (``--secret KEY`` required).
+    - Persistent compartments inherit the policy's ``environment.secrets_delivery``
+      (``"explicit"`` on ``untrusted``; ``"all"`` on ``ai-cli``, ``ai-gui-electron``, ``browser``).
+    """
+    if disposable:
+        return (
+            "explicit",
+            "Explicit only (--secret KEY required on disposable launches)",
+        )
+
+    delivery = "all"
+    try:
+        from bui.core.profiles import resolve_policy
+
+        resolved = resolve_policy(
+            policy_name,
+            command=["/bin/true"],
+            profiles_dir=profiles_dir,
+            initialize=False,
+            validate=False,
+        )
+        delivery = getattr(resolved.config.environment, "secrets_delivery", "all")
+    except Exception:
+        starters = build_starter_profiles()
+        starter = starters.get(policy_name)
+        if starter is not None:
+            delivery = (
+                starter.get("_environment_group", {})
+                .get("_values", {})
+                .get("secrets_delivery", "all")
+            )
+
+    if delivery == "explicit":
+        return ("explicit", "Explicit only (--secret KEY required)")
+    return (
+        "all",
+        "All stored compartment keys on persistent launches (explicit only if disposable)",
+    )
 
 
 def detect_legacy_starter_security_regressions(
@@ -359,6 +414,8 @@ def detect_legacy_starter_security_regressions(
             issues.append("disable_userns is false (shipped default: true)")
         if not config.namespace.seccomp_strict:
             issues.append("seccomp_strict is false (shipped default: true)")
+        if getattr(config.environment, "secrets_delivery", "all") != "explicit":
+            issues.append("secrets_delivery is 'all' (shipped default: 'explicit')")
         if config.network.share_net and config.network.ip_mode == "off":
             issues.append("ip_mode is 'off' (shipped default: private/LAN blacklist)")
     elif stem == "browser":
@@ -577,16 +634,23 @@ def list_available_profile_names(
 
 
 def materialize_builtin_profile(name: str, profiles_dir: Path | None = None) -> Path | None:
-    """Ensure a built-in starter profile exists as a JSON file on disk (without clobbering)."""
+    """Ensure a built-in starter profile exists as a private 0o600 JSON file without clobbering or following symlinks (#317 / M-16)."""
+    import os
+
     stem = name[:-5] if name.endswith(".json") else name
     data = get_builtin_profile_data(stem)
     if data is None:
         return None
     target_dir = profiles_dir if profiles_dir is not None else BUI_PROFILES_DIR
     target_path = target_dir / f"{stem}.json"
-    if not target_path.exists():
-        target_dir.mkdir(parents=True, exist_ok=True)
-        target_path.write_text(json.dumps(data, indent=2))
+    if os.path.lexists(target_path):
+        if target_path.is_symlink():
+            raise PermissionError(
+                f"Refusing to materialize built-in profile through symlink: {target_path}"
+            )
+        return target_path
+    ensure_private_dir(target_dir)
+    write_text_atomic_replace(target_path, json.dumps(data, indent=2), 0o600)
     return target_path
 
 

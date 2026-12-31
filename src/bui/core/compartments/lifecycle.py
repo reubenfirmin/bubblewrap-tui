@@ -10,15 +10,62 @@ from __future__ import annotations
 from pathlib import Path
 
 from bui.core.compartments import secrets as compartment_secrets
-from bui.core.compartments.model import CompartmentError
+from bui.core.compartments.model import Compartment, CompartmentError, NetworkOverrides
 from bui.core.compartments.secrets.journal import SecretsRecoveryState
 from bui.core.compartments.storage import (
     _load_compartment_unlocked,
     _stop_running_compartment_instances,
     compartment_lock,
+    create_compartment as _storage_create_compartment,
 )
+from bui.core.model.bound_directory import BoundDirectory
 from bui.core.paths import get_applications_dir, get_bin_dir, get_icons_dir
 from bui.core.primitives.fs_tree import safe_rmtree
+
+
+def create_compartment(
+    name: str,
+    *,
+    policy: str = "untrusted",
+    color: str = "blue",
+    disposable: bool = False,
+    compact_header: bool = False,
+    bound_dirs: list[BoundDirectory] | None = None,
+    env_vars: dict[str, str] | None = None,
+    network: NetworkOverrides | None = None,
+    dbus_talk: list[str] | None = None,
+    dbus_own: list[str] | None = None,
+    dbus_see: list[str] | None = None,
+    description: str = "",
+    secrets_backend: str | None = None,
+    base_dir: Path | None = None,
+) -> Compartment:
+    """Create and persist a new compartment, defaulting to keyring when Secret Service is ready (#345).
+
+    Lives in ``lifecycle.py`` above both ``storage.py`` and ``secrets/`` so
+    low-level storage persistence remains completely independent of secrets.
+    """
+    resolved_backend = (
+        compartment_secrets.default_secrets_backend()
+        if secrets_backend is None
+        else secrets_backend
+    )
+    return _storage_create_compartment(
+        name,
+        policy=policy,
+        color=color,
+        disposable=disposable,
+        compact_header=compact_header,
+        bound_dirs=bound_dirs,
+        env_vars=env_vars,
+        network=network,
+        dbus_talk=dbus_talk,
+        dbus_own=dbus_own,
+        dbus_see=dbus_see,
+        description=description,
+        secrets_backend=resolved_backend,
+        base_dir=base_dir,
+    )
 
 
 def destroy_compartment(
@@ -38,6 +85,18 @@ def destroy_compartment(
     with compartment_lock(name, base_dir=base_dir, shared=False):
         compartment, _ = _load_compartment_unlocked(name, base_dir=base_dir)
         _stop_running_compartment_instances(compartment.name, running_dir=running_dir)
+
+        # Preflight keyring readiness BEFORE deleting shims, .desktop launchers, or state
+        # so a locked/unavailable keyring fails closed without partially dismantling launchers (#315 / L-01).
+        needs_kr_purge = SecretsRecoveryState.needs_destroy_purge(compartment)
+        if needs_kr_purge:
+            kr = compartment_secrets.detect_keyring_status()
+            if not kr.ready:
+                raise CompartmentError(
+                    f"Cannot purge keyring secrets for compartment '{name}': {kr.reason}. "
+                    "Restore/unlock the keyring before destroying this compartment."
+                )
+
         bin_root = bin_dir if bin_dir is not None else get_bin_dir()
         apps_root = applications_dir if applications_dir is not None else get_applications_dir()
         icons_root = icons_dir if icons_dir is not None else get_icons_dir()
@@ -84,14 +143,8 @@ def destroy_compartment(
                 removed_icons.append(str(icon_path))
 
         # Purge keyring secrets BEFORE deleting comp_dir (so media_id & pending purge
-        # state are preserved if the keyring is locked or unavailable during an outage, #236).
-        if SecretsRecoveryState.needs_destroy_purge(compartment):
-            kr = compartment_secrets.detect_keyring_status()
-            if not kr.ready:
-                raise CompartmentError(
-                    f"Cannot purge keyring secrets for compartment '{name}': {kr.reason}. "
-                    "Restore/unlock the keyring before destroying this compartment."
-                )
+        # state are preserved if purging fails during an outage, #236).
+        if needs_kr_purge:
             keys_to_purge = SecretsRecoveryState.all_keys_to_purge(compartment)
             compartment_secrets.purge_compartment_keyring_secrets(
                 compartment.media_id, keys_to_purge

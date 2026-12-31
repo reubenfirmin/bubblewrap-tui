@@ -57,11 +57,27 @@ def prepare_secrets_fd(
         SANDBOX_SECRETS_PATH,
         create_secrets_memfd,
     )
+    from bui.core.primitives.bwrap_argv import BwrapOption, ParsedBwrapArgv, parse_bwrap_argv
 
-    sep = cmd.index("--") if "--" in cmd else len(cmd)
-    for i in range(sep - 2):
-        if cmd[i] == "--ro-bind" and cmd[i + 2] == SANDBOX_SECRETS_PATH:
-            host_path = cmd[i + 1]
+    if not cmd or (not cmd[0].startswith("-") and "bwrap" not in Path(cmd[0]).name):
+        return cmd, None
+
+    parsed = parse_bwrap_argv(cmd)
+    # Match only the trailing internal secrets --ro-bind so an earlier bind can never hijack FD rewrite (#343).
+    secrets_opt_idx: int | None = None
+    for idx in range(len(parsed.options) - 1, -1, -1):
+        opt = parsed.options[idx]
+        if opt.flag == "--ro-bind" and len(opt.args) == 2 and opt.args[1] == SANDBOX_SECRETS_PATH:
+            secrets_opt_idx = idx
+            break
+    if secrets_opt_idx is None:
+        return cmd, None
+
+    rewritten_opts: list[BwrapOption] = []
+    fd: int | None = None
+    for idx, opt in enumerate(parsed.options):
+        if idx == secrets_opt_idx:
+            host_path = opt.args[0]
             if host_path == SANDBOX_SECRETS_MEMFD_SENTINEL or secrets_payload is not None:
                 if secrets_payload is None:
                     raise ValueError("Missing in-memory secrets payload for memfd sentinel")
@@ -69,17 +85,20 @@ def prepare_secrets_fd(
             else:
                 fd = os.open(host_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
                 os.set_inheritable(fd, True)
-            new_cmd = [
-                *cmd[:i],
-                "--perms",
-                "0600",
-                "--file",
-                str(fd),
-                SANDBOX_SECRETS_PATH,
-                *cmd[i + 3 :],
-            ]
-            return new_cmd, fd
-    return cmd, None
+            rewritten_opts.append(BwrapOption("--perms", ("0600",)))
+            rewritten_opts.append(BwrapOption("--file", (str(fd), SANDBOX_SECRETS_PATH)))
+        else:
+            rewritten_opts.append(opt)
+
+    if fd is None:
+        return cmd, None
+
+    new_cmd = ParsedBwrapArgv(
+        binary=parsed.binary,
+        options=tuple(rewritten_opts),
+        tail=parsed.tail,
+    ).to_argv()
+    return new_cmd, fd
 
 
 _WRAPPER_BINARIES = frozenset({"systemd-run", "pasta", "bwrap", "bui-launch", "bui"})
@@ -241,6 +260,7 @@ def _run_with_pty(
     *,
     extra_pass_fds: tuple[int, ...] = (),
     on_spawn: Callable[[int], None] | None = None,
+    ignore_sigint: bool = False,
 ) -> int:
     """Run command in a PTY with descendant cleanup and SIGWINCH forwarding."""
     keep_fds: set[int] = {0, 1, 2}
@@ -250,10 +270,26 @@ def _run_with_pty(
         if extra_fd is not None:
             keep_fds.add(extra_fd)
 
-    pid, fd = pty.fork()
+    try:
+        pid, fd = pty.fork()
+    except BaseException:
+        for inherited_fd in ((seccomp_fd,) if seccomp_fd is not None else ()) + extra_pass_fds:
+            if inherited_fd is not None:
+                try:
+                    os.close(inherited_fd)
+                except OSError:
+                    pass
+        raise
 
     if pid == 0:
         _close_stray_child_fds(keep_fds)
+        if ignore_sigint:
+            # Keep pasta itself alive on foreground PTY Ctrl-C while pasta_bootstrap.py
+            # restores SIG_DFL immediately before exec'ing bwrap (#307, #344).
+            try:
+                signal.signal(signal.SIGINT, signal.SIG_IGN)
+            except (OSError, ValueError):
+                pass
         try:
             os.execvp(cmd[0], cmd)
         except OSError as e:
@@ -703,6 +739,14 @@ def _run_detached(
             except OSError:
                 pass
             log_pipe_w = None
+        # Close child pass-through FDs (seccomp, secrets, --info-fd write end) immediately
+        # after Popen so on_spawn()/read_info_fd() does not block waiting for parent EOF (#314 / M-19).
+        for fd in proc_pass_fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        proc_pass_fds = ()
 
         # Register instance BEFORE spawning detach_holder or handing off cleanup
         # ownership so a registration failure aborts and reaps the child cleanly (#191).
@@ -740,9 +784,10 @@ def _run_detached(
                 holder_confirmed = True
                 if on_cleanup_handoff is not None:
                     on_cleanup_handoff()
-            elif hold_fds or require_detach_holder:
-                # Required desktop/media lifecycle resources cannot stay alive without
-                # a detach holder; fail closed, reap the child, and clean up (#262).
+            else:
+                # Required desktop/media/cleanup/quarantine/log-pipe resources cannot stay alive
+                # or be safely torn down while the child is still running without a detach holder;
+                # closing log_pipe_r in finally would also trigger SIGPIPE on the running child (#262, #314, #338).
                 _reap_detached_proc(proc)
                 _cleanup_failed_handoff()
                 _terminate_helpers()
@@ -753,26 +798,11 @@ def _run_detached(
                         pass
                 err = (
                     "Error: could not start the detached lifecycle holder for required "
-                    "desktop/media session resources; terminated detached sandbox child."
+                    "sandbox cleanup/session/logging resources; terminated detached sandbox child."
                 )
                 _append_log_line(log_path, f"[bui] {err}")
                 print(err, file=sys.stderr)
                 return 1
-            else:
-                _cleanup_failed_handoff()
-                _terminate_helpers()
-                if git_snapshot_path:
-                    try:
-                        Path(git_snapshot_path).unlink(missing_ok=True)
-                    except OSError:
-                        pass
-                    warn = (
-                        "Warning: could not start the detached lifecycle holder; newly created "
-                        ".git entries will NOT be quarantined when this sandbox exits (#188). "
-                        "Inspect writable mounts for unexpected .git directories before running git there."
-                    )
-                    _append_log_line(log_path, f"[bui] {warn}")
-                    print(warn, file=sys.stderr)
         else:
             holder_confirmed = True
     except FileNotFoundError as e:

@@ -62,6 +62,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "DashboardSampler",
+    "InstanceActionOutcome",
     "ManagerContext",
     "ServiceResult",
     "apply_dns_rule",
@@ -114,6 +115,16 @@ class ManagerContext:
 
 
 @dataclass(frozen=True)
+class InstanceActionOutcome:
+    """Per-instance outcome for live compartment control operations (#311 / A13)."""
+
+    instance_id: str
+    status: str  # "pending" | "confirmed" | "failed" | "unmanaged"
+    detail: str = ""
+    dns_mode: str | None = None
+
+
+@dataclass(frozen=True)
 class ServiceResult:
     """Outcome of a headless Manager action."""
 
@@ -123,6 +134,7 @@ class ServiceResult:
     updated_compartment: Compartment | None = None
     live_changed: bool = False
     persisted: bool | None = None
+    instance_outcomes: tuple[InstanceActionOutcome, ...] = ()
 
 
 class DashboardSampler:
@@ -457,28 +469,68 @@ def apply_dns_rule(
     seen_dns_states: set[tuple[str, tuple[str, ...], tuple[str, ...]]] = set()
     applied = 0
     errors: list[str] = []
+    outcomes: list[InstanceActionOutcome] = []
+    verb = "Allowed" if action == "allow" else "Blocked"
+    controllable_ids = {s.instance.instance_id for s in controllable}
+
+    for snap in online_snaps:
+        if snap.instance.instance_id not in controllable_ids:
+            outcomes.append(
+                InstanceActionOutcome(
+                    instance_id=snap.instance.instance_id,
+                    status="unmanaged",
+                    detail="no live network controller",
+                )
+            )
+
     for snap in controllable:
+        inst_id = snap.instance.instance_id
         try:
             client = connect(snap.instance)
             last_status = client.allow_host(hostname) if action == "allow" else client.block_host(hostname)
             dns_info = last_status.get("dns", {}) if isinstance(last_status, dict) else {}
+            dns_mode = str(dns_info.get("mode", "off"))
             seen_dns_states.add((
-                str(dns_info.get("mode", "off")),
+                dns_mode,
                 tuple(sorted(str(h) for h in dns_info.get("hosts", []))),
                 tuple(sorted(str(h) for h in dns_info.get("deny_hosts", []))),
             ))
             applied += 1
+            outcomes.append(
+                InstanceActionOutcome(
+                    instance_id=inst_id,
+                    status="confirmed",
+                    detail=f"{verb.lower()} '{hostname}'",
+                    dns_mode=dns_mode,
+                )
+            )
         except NetControlError as e:
-            errors.append(str(e))
+            err_text = str(e)
+            errors.append(err_text)
+            outcomes.append(
+                InstanceActionOutcome(
+                    instance_id=inst_id,
+                    status="failed",
+                    detail=err_text,
+                )
+            )
 
+    outcomes_tuple = tuple(outcomes)
     total = len(online_snaps) or len(controllable)
     full_success = last_status is not None and applied == total and not errors and unmanaged == 0
     if last_status is None:
+        failed_parts = [
+            f"{o.instance_id}: {o.detail}" if o.detail else o.instance_id
+            for o in outcomes_tuple
+            if o.status == "failed"
+        ]
+        err_summary = "; ".join(failed_parts) if failed_parts else (errors[0] if errors else "Network control failed")
         return ServiceResult(
             ok=False,
-            status_message=f"Error: {errors[0] if errors else 'Network control failed'}",
+            status_message=f"Error: {err_summary}",
             live_changed=False,
             persisted=False if persist else None,
+            instance_outcomes=outcomes_tuple,
         )
 
     persisted: bool | None = False if persist else None
@@ -499,13 +551,13 @@ def apply_dns_rule(
                     updated_compartment=compartment,
                     live_changed=True,
                     persisted=False,
+                    instance_outcomes=outcomes_tuple,
                 )
         elif dns_disagree:
             persist_note = "; NOT persisted (running instances have differing DNS rules)"
         else:
             persist_note = "; NOT persisted (partial update)"
 
-    verb = "Allowed" if action == "allow" else "Blocked"
     if full_success and not dns_disagree:
         suffix = " (persisted)" if persisted else " (live)"
         return ServiceResult(
@@ -514,6 +566,7 @@ def apply_dns_rule(
             updated_compartment=updated_comp,
             live_changed=True,
             persisted=persisted,
+            instance_outcomes=outcomes_tuple,
         )
     if full_success and dns_disagree:
         return ServiceResult(
@@ -522,21 +575,32 @@ def apply_dns_rule(
             updated_compartment=updated_comp,
             live_changed=True,
             persisted=persisted,
+            instance_outcomes=outcomes_tuple,
         )
-    details: list[str] = []
-    if unmanaged:
-        details.append(f"{unmanaged} unmanaged")
-    if errors:
-        details.append(f"{len(errors)} failed")
+    outcome_parts: list[str] = []
+    confirmed_ids = [o.instance_id for o in outcomes_tuple if o.status == "confirmed"]
+    failed_items = [
+        f"{o.instance_id} ({o.detail})" if o.detail else o.instance_id
+        for o in outcomes_tuple
+        if o.status == "failed"
+    ]
+    unmanaged_ids = [o.instance_id for o in outcomes_tuple if o.status == "unmanaged"]
+    if confirmed_ids:
+        outcome_parts.append(f"confirmed: {', '.join(confirmed_ids)}")
+    if failed_items:
+        outcome_parts.append(f"failed: {', '.join(failed_items)}")
+    if unmanaged_ids:
+        outcome_parts.append(f"unmanaged: {', '.join(unmanaged_ids)}")
     return ServiceResult(
-        ok=True,
+        ok=False,
         status_message=(
             f"Partial: {verb.lower()} '{hostname}' on {applied}/{total} running instance(s) "
-            f"({', '.join(details)}{persist_note})"
+            f"({'; '.join(outcome_parts)}{persist_note})"
         ),
         updated_compartment=updated_comp,
         live_changed=True,
         persisted=persisted,
+        instance_outcomes=outcomes_tuple,
     )
 
 

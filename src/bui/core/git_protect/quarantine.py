@@ -11,10 +11,13 @@ import sys
 import tempfile
 from pathlib import Path
 
+from bui.core.fileutils import sanitize_terminal_text
 from bui.core.git_protect.config_parser import _SUSPICIOUS_GIT_KEYS
 from bui.core.primitives.fs_tree import open_dir_fd_relaxing_mode, reopen_dir_chain
 
 _MAX_SCAN_DIRS = 200_000
+_MAX_INSPECT_CONFIG_BYTES = 65_536
+_MAX_INSPECT_HOOK_ENTRIES = 256
 
 
 @dataclass(frozen=True)
@@ -64,35 +67,114 @@ def load_git_snapshot_file(path: Path) -> GitProtectionSnapshot:
     return GitProtectionSnapshot.from_dict(data)
 
 
-def _inspect_quarantined_git_notes(quarantined_path: Path) -> list[str]:
-    """Return short risk notes describing suspicious artifacts inside a newly created ``.git``."""
+def _inspect_quarantined_git_notes_fd(dir_fd: int, dst_name: str) -> list[str]:
+    """Inspect a quarantined ``.git`` strictly via ``(dir_fd, dst_name)`` with bounded reads (#312).
+
+    Uses ``O_NOFOLLOW | O_NONBLOCK`` and ``S_ISREG`` verification with a 64 KiB read
+    cap so sparse multi-GiB files, FIFOs, or concurrent symlink swaps can never OOM,
+    hang, or escape the pinned directory.
+    """
     notes: list[str] = []
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_nonblock = getattr(os, "O_NONBLOCK", 0)
+
     try:
-        if quarantined_path.is_symlink():
-            return ["symlinked .git"]
-        if quarantined_path.is_file():
-            return ["gitdir pointer file"]
-        if not quarantined_path.is_dir():
-            return notes
-        if (quarantined_path / "commondir").exists() or (quarantined_path / "commondir").is_symlink():
+        st = os.lstat(dst_name, dir_fd=dir_fd)
+    except OSError:
+        return notes
+
+    if stat.S_ISLNK(st.st_mode):
+        return ["symlinked .git"]
+    if stat.S_ISREG(st.st_mode):
+        return ["gitdir pointer file"]
+    if not stat.S_ISDIR(st.st_mode):
+        return notes
+
+    qfd: int | None = None
+    try:
+        qfd = os.open(dst_name, os.O_RDONLY | o_dir | o_nofollow, dir_fd=dir_fd)
+        try:
+            os.lstat("commondir", dir_fd=qfd)
             notes.append("has commondir")
-        cfg = quarantined_path / "config"
-        if cfg.is_file() and not cfg.is_symlink():
-            lower = cfg.read_text(encoding="utf-8", errors="replace").lower()
-            found_keys = [k for k in _SUSPICIOUS_GIT_KEYS if k in lower]
-            if found_keys:
-                notes.append(f"config sets {', '.join(found_keys)}")
-        hooks_dir = quarantined_path / "hooks"
-        if hooks_dir.is_dir() and not hooks_dir.is_symlink():
-            hook_files = [
-                e.name for e in os.scandir(hooks_dir)
-                if not e.name.endswith(".sample")
-            ]
+        except OSError:
+            pass
+
+        cfd: int | None = None
+        try:
+            cfd = os.open("config", os.O_RDONLY | o_nofollow | o_nonblock, dir_fd=qfd)
+            cst = os.fstat(cfd)
+            if stat.S_ISREG(cst.st_mode):
+                chunks: list[bytes] = []
+                remaining = _MAX_INSPECT_CONFIG_BYTES
+                while remaining > 0:
+                    chunk = os.read(cfd, min(8192, remaining))
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    remaining -= len(chunk)
+                lower = b"".join(chunks).decode("utf-8", errors="replace").lower()
+                found_keys = [k for k in _SUSPICIOUS_GIT_KEYS if k in lower]
+                if found_keys:
+                    notes.append(f"config sets {', '.join(found_keys)}")
+                if cst.st_size > _MAX_INSPECT_CONFIG_BYTES:
+                    notes.append("oversized config (truncated)")
+        except OSError:
+            pass
+        finally:
+            if cfd is not None:
+                try:
+                    os.close(cfd)
+                except OSError:
+                    pass
+
+        hfd: int | None = None
+        try:
+            hfd = os.open("hooks", os.O_RDONLY | o_dir | o_nofollow, dir_fd=qfd)
+            hook_files: list[str] = []
+            with os.scandir(hfd) as it:
+                for idx, entry in enumerate(it):
+                    if idx >= _MAX_INSPECT_HOOK_ENTRIES:
+                        break
+                    if not entry.name.endswith(".sample"):
+                        hook_files.append(sanitize_terminal_text(entry.name))
             if hook_files:
                 notes.append(f"hooks: {', '.join(sorted(hook_files)[:4])}")
+        except OSError:
+            pass
+        finally:
+            if hfd is not None:
+                try:
+                    os.close(hfd)
+                except OSError:
+                    pass
     except OSError:
         pass
+    finally:
+        if qfd is not None:
+            try:
+                os.close(qfd)
+            except OSError:
+                pass
     return notes
+
+
+def _inspect_quarantined_git_notes(quarantined_path: Path) -> list[str]:
+    """Return short risk notes describing suspicious artifacts inside a newly created ``.git``."""
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    parent_fd: int | None = None
+    try:
+        parent_fd = os.open(str(quarantined_path.parent), os.O_RDONLY | o_dir | o_nofollow)
+        return _inspect_quarantined_git_notes_fd(parent_fd, quarantined_path.name)
+    except OSError:
+        return []
+    finally:
+        if parent_fd is not None:
+            try:
+                os.close(parent_fd)
+            except OSError:
+                pass
 
 
 def _open_dir_fd_for_scan(
@@ -127,9 +209,10 @@ def quarantine_new_git_entries(
     known_strs = {str(p) for p in snapshot.known_git_entries}
 
     def _record_diag(message: str) -> None:
+        safe_msg = sanitize_terminal_text(message)
         if diagnostics is not None:
-            diagnostics.append(message)
-        print(f"Warning: {message}", file=sys.stderr)
+            diagnostics.append(safe_msg)
+        print(f"Warning: {safe_msg}", file=sys.stderr)
 
     for root in snapshot.rw_roots:
         if not root.exists() or not root.is_dir():
@@ -260,7 +343,7 @@ def quarantine_new_git_entries(
                         seen_new.add(norm_str)
                         try:
                             pst = os.fstat(dir_fd)
-                            if pst.st_uid == my_uid and (pst.st_mode & 0o200) == 0:
+                            if pst.st_uid == my_uid and (pst.st_mode & 0o700) != 0o700:
                                 cur_mode = stat.S_IMODE(pst.st_mode)
                                 modes_to_restore.append((rel_parts, cur_mode))
                                 os.fchmod(dir_fd, cur_mode | 0o700)
@@ -275,7 +358,10 @@ def quarantine_new_git_entries(
                                     break
                             os.rename(".git", dst_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
                             q_path = current_path / dst_name
-                            notes = _inspect_quarantined_git_notes(q_path)
+                            try:
+                                notes = _inspect_quarantined_git_notes_fd(dir_fd, dst_name)
+                            except Exception:
+                                notes = ["inspection failed"]
                             quarantined.append((git_path, q_path, notes))
                         except OSError as e:
                             _record_diag(
@@ -291,12 +377,15 @@ def quarantine_new_git_entries(
                 except OSError:
                     pass
             fd_cache.clear()
-            # Restore any relaxed directory modes deepest-first using O_DIRECTORY|O_NOFOLLOW
-            restored_seen: set[tuple[str, ...]] = set()
-            for rel_parts, orig_mode in reversed(modes_to_restore):
-                if rel_parts in restored_seen:
-                    continue
-                restored_seen.add(rel_parts)
+            # Restore any relaxed directory modes deepest-first (preserving earliest original mode)
+            # using O_DIRECTORY|O_NOFOLLOW so parent modes are never re-tightened before children (#312).
+            first_orig_by_rel: dict[tuple[str, ...], int] = {}
+            for rel_parts, orig_mode in modes_to_restore:
+                if rel_parts not in first_orig_by_rel:
+                    first_orig_by_rel[rel_parts] = orig_mode
+            for rel_parts, orig_mode in sorted(
+                first_orig_by_rel.items(), key=lambda item: len(item[0]), reverse=True
+            ):
                 if not rel_parts:
                     try:
                         os.fchmod(root_fd, orig_mode)

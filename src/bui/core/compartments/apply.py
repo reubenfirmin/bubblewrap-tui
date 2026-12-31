@@ -47,6 +47,7 @@ def apply_compartment_to_config(
     compartment: Compartment,
     *,
     base_dir: Path | None = None,
+    create_dirs: bool = True,
 ) -> Path | None:
     """Apply a compartment's home mount and overrides onto a SandboxConfig.
 
@@ -70,14 +71,19 @@ def apply_compartment_to_config(
         # Disposable compartments must not auto-mount the host working directory RW (#186);
         # users can still opt in explicitly via `--bind-cwd`.
         config.process.bind_cwd = False
+        # Disposable compartments default to explicit secret delivery so stored compartment
+        # keys are never auto-injected unless requested via `--secret KEY` (#325).
+        config.environment.secrets_delivery = "explicit"
     else:
         host_home_dir = compartment.get_home_dir(base_dir)
-        host_home_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if create_dirs:
+            host_home_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         home_overlay = OverlayConfig(
             source="",
             dest=home_dest,
             mode="persistent",
             write_dir=str(host_home_dir),
+            internal_compartment_storage=True,
         )
 
     config.overlays = [home_overlay, *remaining_overlays]

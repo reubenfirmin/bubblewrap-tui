@@ -558,12 +558,40 @@ def install_manager_desktop_entry(
 ) -> Path:
     """Create a ``.desktop`` launcher so the Compartment Manager TUI opens from desktop menus."""
     import os
+    import stat
     import uuid
     from bui.core.fileutils import write_file_atomic
 
+    if not isinstance(exec_cmd, str) or not exec_cmd.strip():
+        raise ValueError("Manager desktop entry exec_cmd must be a non-empty string")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in exec_cmd):
+        raise ValueError(f"Manager desktop entry exec_cmd contains control characters: {exec_cmd!r}")
+
+    my_uid = os.getuid()
     apps_dir = applications_dir if applications_dir is not None else get_applications_dir()
-    apps_dir.mkdir(parents=True, exist_ok=True, mode=0o755)
+    if os.path.lexists(apps_dir):
+        dir_st = os.lstat(apps_dir)
+        if stat.S_ISLNK(dir_st.st_mode) or not stat.S_ISDIR(dir_st.st_mode):
+            raise OSError(f"Refusing to install desktop entry into non-directory or symlink: {apps_dir}")
+        if dir_st.st_uid != my_uid:
+            raise PermissionError(
+                f"Refusing to install desktop entry into directory not owned by uid {my_uid}: {apps_dir}"
+            )
+    else:
+        apps_dir.mkdir(parents=True, exist_ok=True, mode=0o755)
+
     desktop_path = apps_dir / "bui.desktop"
+    if os.path.lexists(desktop_path):
+        dest_st = os.lstat(desktop_path)
+        if stat.S_ISLNK(dest_st.st_mode) or not stat.S_ISREG(dest_st.st_mode):
+            raise OSError(
+                f"Refusing to overwrite symlink or non-regular desktop entry: {desktop_path}"
+            )
+        if dest_st.st_uid != my_uid:
+            raise PermissionError(
+                f"Refusing to overwrite desktop entry not owned by uid {my_uid}: {desktop_path}"
+            )
+
     content = (
         "[Desktop Entry]\n"
         "Version=1.0\n"
@@ -592,15 +620,19 @@ def ensure_manager_desktop_entry(
     state_dir: Path | None = None,
     exec_cmd: str = "bui",
 ) -> Path | None:
-    """Silently install ``bui.desktop`` once on first launch if ``~/Desktop`` exists.
+    """Install ``bui.desktop`` once during interactive first-run setup if ``~/Desktop`` exists.
 
-    Records a sentinel file (``.desktop-installed``) in bui's state directory so
-    subsequent launches do a single ``stat()`` and deleted shortcuts are never
-    recreated. Fails silently on read-only or headless environments.
+    Records a private ``0o600`` sentinel file (``.desktop-installed``) in bui's
+    state directory atomically without following symlinks so deleted shortcuts
+    are never recreated (#314 / M-10). Fails silently on read-only or headless
+    environments.
     """
+    import os
+    from bui.core.fileutils import ensure_private_dir, write_text_atomic_replace
+
     state_root = state_dir if state_dir is not None else get_state_dir()
     sentinel = state_root / ".desktop-installed"
-    if sentinel.exists():
+    if os.path.lexists(sentinel):
         return None
 
     home = home_dir if home_dir is not None else Path.home()
@@ -612,8 +644,8 @@ def ensure_manager_desktop_entry(
             applications_dir=applications_dir,
             exec_cmd=exec_cmd,
         )
-        state_root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        sentinel.write_text(f"{desktop_path}\n", encoding="utf-8")
+        ensure_private_dir(state_root)
+        write_text_atomic_replace(sentinel, f"{desktop_path}\n", 0o600)
         return desktop_path
-    except OSError:
+    except (OSError, ValueError):
         return None

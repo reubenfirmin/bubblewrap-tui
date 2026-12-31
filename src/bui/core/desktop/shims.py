@@ -6,6 +6,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -67,15 +68,35 @@ def validate_shim_name(name: str) -> str:
 
 
 def is_bui_shim(path: Path) -> bool:
-    """Return True if ``path`` is a regular text script carrying the bui shim marker."""
-    if not path.exists() or path.is_dir():
+    """Return True if ``path`` is a non-symlink regular text file carrying the bui shim marker (#317 / M-15, #315 / L-03).
+
+    Opens with ``O_NOFOLLOW | O_NONBLOCK`` and verifies ``stat.S_ISREG`` via
+    ``os.fstat(fd)`` before reading so symlinks, FIFOs, sockets, devices, or
+    directories are never followed and can never block.
+    """
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        fd = os.open(str(path), flags)
+    except OSError:
         return False
     try:
-        with path.open("rb") as f:
-            head = f.read(512)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        head = os.read(fd, 512)
         text = head.decode("utf-8", errors="ignore")
     except OSError:
         return False
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
     return SHIM_MARKER_PREFIX in text
 
 
@@ -191,11 +212,14 @@ def resolve_target_binary(
         if candidate.is_file() and os.access(candidate, os.X_OK):
             if bin_dir is not None:
                 try:
-                    if candidate.resolve().parent == bin_dir.resolve() and is_bui_shim(candidate):
+                    resolved_cand = candidate.resolve()
+                    if resolved_cand.parent == bin_dir.resolve() and (
+                        is_bui_shim(candidate) or is_bui_shim(resolved_cand)
+                    ):
                         continue
                 except OSError:
                     pass
-            elif is_bui_shim(candidate):
+            elif is_bui_shim(candidate) or is_bui_shim(candidate.resolve()):
                 continue
             resolved_host = candidate.resolve()
             break
@@ -302,9 +326,16 @@ def add_shim(
     target_bin_dir.mkdir(parents=True, exist_ok=True)
     shim_path = target_bin_dir / final_name
 
-    # Collision protection: never overwrite an unmanaged binary or another compartment's shim unless --force (#205)
+    # Collision protection: never follow symlinks or overwrite an unmanaged binary or
+    # another compartment's shim unless --force (#205, #315 / L-03)
     previous_owner: str | None = None
-    if shim_path.exists() or shim_path.is_symlink():
+    if shim_path.is_symlink():
+        if not force:
+            raise ShimError(
+                f"Refusing to overwrite existing symlink at {shim_path}. "
+                "Choose a different name with --as <name> or pass --force."
+            )
+    elif shim_path.exists():
         existing = _parse_shim_metadata(shim_path)
         if existing is None:
             if not force:
@@ -385,7 +416,7 @@ def list_shims(
 
     shims: list[ManagedShim] = []
     for entry in sorted(target_bin_dir.iterdir()):
-        if not entry.is_file():
+        if entry.is_symlink() or not entry.is_file():
             continue
         parsed = _parse_shim_metadata(entry)
         if parsed is None:
@@ -410,7 +441,9 @@ def remove_shim(
     target_bin_dir = bin_dir if bin_dir is not None else BUI_BIN_DIR
     shim_path = target_bin_dir / shim_name
 
-    if not shim_path.exists() and not shim_path.is_symlink():
+    if shim_path.is_symlink():
+        raise ShimError(f"Refusing to remove symlink instead of regular shim: {shim_path}")
+    if not shim_path.exists():
         raise ShimError(f"Shim not found: {shim_path}")
 
     parsed = _parse_shim_metadata(shim_path)

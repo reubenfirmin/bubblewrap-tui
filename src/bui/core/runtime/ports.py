@@ -171,18 +171,26 @@ def parse_proc_net_file(path: Path, *, proto: str) -> list[tuple[str, int, int]]
     return results
 
 
+MAX_FDS_PER_PROC = 4096
+MAX_TOTAL_FD_SCANS = 32768
+
+
 def _collect_process_socket_inodes(
     processes: list[ProcessInfo],
     *,
     proc_root: Path,
     host_netns: str | None = None,
     inner_pids: set[int] | None = None,
+    max_fds_per_proc: int = MAX_FDS_PER_PROC,
+    max_total_fds: int = MAX_TOTAL_FD_SCANS,
 ) -> tuple[dict[int, ProcessInfo], set[int]]:
     """Map socket inodes to owning ``ProcessInfo`` and track internal DNS proxy inodes.
 
     Skips host/pasta-layer ``pasta``, ``control_server.py``, and ``bwrap`` so
     user-facing ports map cleanly to sandboxed application processes without
     letting sandboxed processes spoof ``comm``/``cmdline`` to hide sockets (#200, #246).
+    Streams ``/proc/<pid>/fd`` with strict per-process and total scan caps so a
+    sandbox holding huge FD tables cannot DoS host inspection (#317 / M-20).
     """
     if inner_pids is None:
         inner_pids = classify_inner_sandbox_pids(
@@ -190,8 +198,11 @@ def _collect_process_socket_inodes(
         )
     inode_to_proc: dict[int, ProcessInfo] = {}
     dns_proxy_inodes: set[int] = set()
+    total_scanned = 0
 
     for proc in sorted(processes, key=lambda p: p.pid):
+        if total_scanned >= max_total_fds:
+            break
         if is_pasta_proc(proc, proc_root=proc_root, host_netns=host_netns, inner_pids=inner_pids):
             continue
         is_dns_proxy = is_dns_proxy_proc(proc, inner_pids=inner_pids)
@@ -202,26 +213,30 @@ def _collect_process_socket_inodes(
             continue
 
         fd_dir = proc_root / str(proc.pid) / "fd"
+        proc_scanned = 0
         try:
-            entries = list(fd_dir.iterdir())
+            with os.scandir(fd_dir) as entries:
+                for entry in entries:
+                    if proc_scanned >= max_fds_per_proc or total_scanned >= max_total_fds:
+                        break
+                    proc_scanned += 1
+                    total_scanned += 1
+                    try:
+                        target = os.readlink(entry.path)
+                    except OSError:
+                        continue
+                    if not (target.startswith("socket:[") and target.endswith("]")):
+                        continue
+                    inode_part = target[8:-1]
+                    if not inode_part.isdigit():
+                        continue
+                    inode = int(inode_part)
+                    if is_dns_proxy:
+                        dns_proxy_inodes.add(inode)
+                    elif inode not in inode_to_proc:
+                        inode_to_proc[inode] = proc
         except OSError:
             continue
-
-        for entry in entries:
-            try:
-                target = os.readlink(entry)
-            except OSError:
-                continue
-            if not (target.startswith("socket:[") and target.endswith("]")):
-                continue
-            inode_part = target[8:-1]
-            if not inode_part.isdigit():
-                continue
-            inode = int(inode_part)
-            if is_dns_proxy:
-                dns_proxy_inodes.add(inode)
-            elif inode not in inode_to_proc:
-                inode_to_proc[inode] = proc
 
     return inode_to_proc, dns_proxy_inodes
 

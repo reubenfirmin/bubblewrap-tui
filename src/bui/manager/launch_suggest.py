@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import os
 import shlex
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 
 from bui.core.compartments import Compartment
+from bui.core.fileutils import sanitize_terminal_text
+from bui.core.primitives.fs_tree import open_dir_nofollow
 from bui.core.desktop import (
     DesktopEntryError,
     ShimError,
@@ -76,14 +79,18 @@ def _extract_managed_desktop_command(exec_line: str) -> str:
     return clean_desktop_exec(exec_line)
 
 
+MAX_COMPARTMENT_HOME_SUGGESTION_ENTRIES = 2_000
+
+
 def collect_compartment_suggestions(
     compartment: Compartment | None,
     *,
     base_dir: Path | None = None,
     applications_dir: Path | None = None,
     bin_dir: Path | None = None,
+    max_home_entries: int = MAX_COMPARTMENT_HOME_SUGGESTION_ENTRIES,
 ) -> list[LaunchSuggestion]:
-    """Collect fast compartment-local suggestions (managed launchers + persistent $HOME bins)."""
+    """Collect compartment-local suggestions (managed launchers + capped persistent $HOME bins)."""
     if compartment is None:
         return []
 
@@ -111,7 +118,7 @@ def collect_compartment_suggestions(
             label = label[: -len(badge)].strip()
         suggestions.append(
             LaunchSuggestion(
-                label=label or app.entry_id,
+                label=sanitize_terminal_text(label or app.entry_id),
                 command=cmd,
                 source="compartment",
                 detail="compartment app",
@@ -135,61 +142,115 @@ def collect_compartment_suggestions(
         seen_commands.add(cmd)
         suggestions.append(
             LaunchSuggestion(
-                label=shim.name,
+                label=sanitize_terminal_text(shim.name),
                 command=cmd,
                 source="compartment",
-                detail=f"shim → {raw_bin}",
+                detail=sanitize_terminal_text(f"shim → {raw_bin}"),
                 terminal=True,
             )
         )
 
     # 2. Executables installed inside the compartment's persistent $HOME
-    # Never follow symlinks escaping the compartment's home directory.
-    if not compartment.disposable:
+    # Traverse strictly via dir_fd + O_NOFOLLOW and cap scanned entries (#317 / M-13).
+    if not compartment.disposable and max_home_entries > 0:
         home_dir = compartment.get_home_dir(base_dir)
-        if not home_dir.is_symlink() and home_dir.is_dir():
-            home_resolved = home_dir.resolve()
-            for rel in _HOME_BIN_RELDIRS:
-                # Reject any symlink component along the relative path
-                cur = home_dir
-                symlinked = False
-                for part in Path(rel).parts:
-                    cur = cur / part
-                    if cur.is_symlink():
-                        symlinked = True
+        try:
+            home_fd = open_dir_nofollow(home_dir)
+        except OSError:
+            home_fd = None
+        if home_fd is not None:
+            try:
+                home_resolved = home_dir.resolve()
+                inspected = 0
+                for rel in _HOME_BIN_RELDIRS:
+                    if inspected >= max_home_entries:
                         break
-                if symlinked or not cur.is_dir():
-                    continue
-                try:
-                    if not cur.resolve().is_relative_to(home_resolved):
-                        continue
-                    children = sorted(cur.iterdir(), key=lambda p: p.name.lower())
-                except OSError:
-                    continue
-                for child in children:
+                    cur_fd = home_fd
+                    cur_owned = False
+                    opened_ok = True
                     try:
-                        if child.is_symlink():
-                            resolved_child = child.resolve()
-                            if not resolved_child.is_relative_to(home_resolved):
-                                continue
-                        if child.is_dir() or not os.access(child, os.X_OK):
-                            continue
+                        for part in Path(rel).parts:
+                            nxt_fd = open_dir_nofollow(part, dir_fd=cur_fd)
+                            if cur_owned:
+                                os.close(cur_fd)
+                            cur_fd = nxt_fd
+                            cur_owned = True
                     except OSError:
+                        opened_ok = False
+                    if not opened_ok or not cur_owned:
+                        if cur_owned:
+                            try:
+                                os.close(cur_fd)
+                            except OSError:
+                                pass
                         continue
-                    sandbox_path = f"/home/sandbox/{rel}/{child.name}"
-                    quoted_cmd = shlex.quote(sandbox_path)
-                    if quoted_cmd in seen_commands:
-                        continue
-                    seen_commands.add(quoted_cmd)
-                    suggestions.append(
-                        LaunchSuggestion(
-                            label=child.name,
-                            command=quoted_cmd,
-                            source="home",
-                            detail=f"~/{rel}/{child.name}",
-                            terminal=True,
-                        )
-                    )
+                    try:
+                        names: list[str] = []
+                        with os.scandir(cur_fd) as it:
+                            for de in it:
+                                inspected += 1
+                                names.append(de.name)
+                                if inspected >= max_home_entries:
+                                    break
+                        names.sort(key=str.lower)
+                        for name in names:
+                            try:
+                                est = os.lstat(name, dir_fd=cur_fd)
+                            except OSError:
+                                continue
+                            is_exec_file = False
+                            if stat.S_ISREG(est.st_mode):
+                                is_exec_file = bool(est.st_mode & 0o111)
+                            elif stat.S_ISLNK(est.st_mode):
+                                # Allow internal symlinks only if target stays strictly inside home_resolved
+                                try:
+                                    raw_target = os.readlink(name, dir_fd=cur_fd)
+                                except OSError:
+                                    continue
+                                target_path = Path(raw_target)
+                                if not target_path.is_absolute():
+                                    target_path = home_resolved / rel / target_path
+                                try:
+                                    resolved_child = target_path.resolve()
+                                except OSError:
+                                    continue
+                                if not resolved_child.is_relative_to(home_resolved):
+                                    continue
+                                try:
+                                    tst = os.lstat(resolved_child)
+                                except OSError:
+                                    continue
+                                is_exec_file = stat.S_ISREG(tst.st_mode) and bool(tst.st_mode & 0o111)
+                            if not is_exec_file:
+                                continue
+                            sandbox_path = f"/home/sandbox/{rel}/{name}"
+                            quoted_cmd = shlex.quote(sandbox_path)
+                            if quoted_cmd in seen_commands:
+                                continue
+                            seen_commands.add(quoted_cmd)
+                            suggestions.append(
+                                LaunchSuggestion(
+                                    label=sanitize_terminal_text(name),
+                                    command=quoted_cmd,
+                                    source="home",
+                                    detail=sanitize_terminal_text(f"~/{rel}/{name}"),
+                                    terminal=True,
+                                )
+                            )
+                    except OSError:
+                        pass
+                    finally:
+                        try:
+                            os.close(cur_fd)
+                        except OSError:
+                            pass
+            except OSError:
+                pass
+            finally:
+                try:
+                    os.close(home_fd)
+                except OSError:
+                    pass
 
     return suggestions
 
@@ -215,10 +276,10 @@ def collect_host_suggestions(
         detail = entry.comment or entry.desktop_id
         suggestions.append(
             LaunchSuggestion(
-                label=entry.name,
+                label=sanitize_terminal_text(entry.name),
                 command=cmd,
                 source="desktop",
-                detail=detail,
+                detail=sanitize_terminal_text(detail),
                 terminal=entry.terminal,
             )
         )
@@ -248,10 +309,10 @@ def collect_host_suggestions(
                     seen_bins.add(name)
                     suggestions.append(
                         LaunchSuggestion(
-                            label=name,
+                            label=sanitize_terminal_text(name),
                             command=shlex.quote(name),
                             source="path",
-                            detail=de.path,
+                            detail=sanitize_terminal_text(de.path),
                             terminal=True,
                         )
                     )

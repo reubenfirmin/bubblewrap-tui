@@ -415,12 +415,16 @@ class TestParseDnsResponse:
         # Create mock DNS response
         mock_dns = MagicMock()
         mock_dns.qr = mock_dpkt.dns.DNS_R
+        mock_dns.rcode = 0
+        mock_dpkt.dns.DNS_RCODE_NOERR = 0
+        mock_dpkt.dns.DNS_CNAME = 5
 
         mock_question = MagicMock()
         mock_question.name = "example.com"
         mock_dns.qd = [mock_question]
 
         mock_answer = MagicMock()
+        mock_answer.name = "example.com"
         mock_answer.type = mock_dpkt.dns.DNS_A
         mock_answer.rdata = socket.inet_aton("93.184.216.34")
         mock_dns.an = [mock_answer]
@@ -955,7 +959,9 @@ class TestAuditHardening:
             captured.update(kwargs)
             return 0
 
-        monkeypatch.setattr(pasta_exec.tempfile, "mkdtemp", lambda prefix="": str(audit_tmp))
+        from bui.core.net import secrets_handoff
+
+        monkeypatch.setattr(secrets_handoff, "create_private_helper_dir", lambda prefix="": audit_tmp)
         monkeypatch.setattr(
             pasta_exec,
             "validate_filtering_requirements",
@@ -970,6 +976,7 @@ class TestAuditHardening:
         assert rc == 0
         cleanup = captured.get("cleanup_paths", ())
         assert str(audit_tmp) not in cleanup
+        assert str(audit_tmp / "launch.json") in cleanup
         assert str(audit_tmp / "audit-wrapper.sh") in cleanup
         assert str(audit_tmp / "audit.pcap") not in cleanup
         details = "\n".join(captured.get("log_details", ()))
@@ -996,7 +1003,9 @@ class TestAuditHardening:
             captured.update(kwargs)
             return 0
 
-        monkeypatch.setattr(pasta_exec.tempfile, "mkdtemp", lambda prefix="": str(audit_tmp))
+        from bui.core.net import secrets_handoff
+
+        monkeypatch.setattr(secrets_handoff, "create_private_helper_dir", lambda prefix="": audit_tmp)
         monkeypatch.setattr(
             pasta_exec,
             "validate_filtering_requirements",
@@ -1019,9 +1028,14 @@ class TestAuditHardening:
         fake_tmp.mkdir()
         retained = fake_tmp / "bui-audit-keep"
         retained.mkdir(mode=0o700)
+        os.chmod(retained, 0o700)
         (retained / "audit.pcap").write_bytes(b"pcap")
+        os.utime(retained, (1_000_000, 1_000_000))
         stale = fake_tmp / "bui-audit-empty"
         stale.mkdir(mode=0o700)
+        os.chmod(stale, 0o700)
+        (stale / "audit-wrapper.sh").write_text("#!/bin/sh\n")
+        os.utime(stale, (1_000_000, 1_000_000))
 
         clean_temp_files(tmp_dir=fake_tmp, running_dir=tmp_path / "run")
         out = capsys.readouterr().out
@@ -1039,7 +1053,9 @@ class TestAuditHardening:
         audit_tmp = tmp_path / "bui-audit-nolog"
         audit_tmp.mkdir()
 
-        monkeypatch.setattr(pasta_exec.tempfile, "mkdtemp", lambda prefix="": str(audit_tmp))
+        from bui.core.net import secrets_handoff
+
+        monkeypatch.setattr(secrets_handoff, "create_private_helper_dir", lambda prefix="": audit_tmp)
         monkeypatch.setattr(
             pasta_exec,
             "validate_filtering_requirements",

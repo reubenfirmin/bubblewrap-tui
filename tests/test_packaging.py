@@ -124,7 +124,10 @@ class TestPackagingMetadata:
         import hashlib
         import importlib.resources
 
-        from bui.core.desktop.media_policy import render_wireplumber_lua_script
+        from bui.core.desktop.media_policy import (
+            BUI_MEDIA_POLICY_VERSION,
+            render_wireplumber_lua_script,
+        )
         from bui.core.net.dns_proxy import DNS_PROXY_SCRIPT_PATH
         from bui.core.net import dns_proxy_script
         from bui.tui.app import APP_CSS
@@ -137,15 +140,25 @@ class TestPackagingMetadata:
             "bui-media-policy.lua"
         )
         assert lua_asset.is_file()
+        expected_lua_body = (
+            PROJECT_ROOT / "src" / "bui" / "core" / "desktop" / "assets" / "bui-media-policy.lua"
+        ).read_text(encoding="utf-8")
         rendered_lua = render_wireplumber_lua_script()
-        assert (
-            hashlib.sha256(rendered_lua.encode("utf-8")).hexdigest()
-            == "032efc050927c2d573039a4e49413433f93570809f7f98cc6167fbff5c6a8d66"
-        )
+        assert f'local POLICY_VERSION = "{BUI_MEDIA_POLICY_VERSION}"' in rendered_lua
+        assert rendered_lua.endswith(expected_lua_body)
+        assert "linking/bui-media-guard" in rendered_lua
+        assert "node/bui-block-audio-group-and-state" in rendered_lua
 
     def test_built_wheel_includes_wireplumber_lua_asset(self, tmp_path):
         """Regression (#268): built wheel ships bui-media-policy.lua and loads via importlib.resources."""
+        import hashlib
         import zipfile
+
+        from bui.core.desktop.media_policy import render_wireplumber_lua_script
+
+        expected_hash = hashlib.sha256(
+            render_wireplumber_lua_script().encode("utf-8")
+        ).hexdigest()
 
         build = subprocess.run(
             ["uv", "build", "--wheel", "--offline", "--out-dir", str(tmp_path)],
@@ -173,7 +186,7 @@ class TestPackagingMetadata:
                 "from bui.core.desktop.media_policy import render_wireplumber_lua_script; "
                 "import hashlib; "
                 "h = hashlib.sha256(render_wireplumber_lua_script().encode()).hexdigest(); "
-                "assert h == '032efc050927c2d573039a4e49413433f93570809f7f98cc6167fbff5c6a8d66', h",
+                f"assert h == {expected_hash!r}, h",
             ],
             cwd=tmp_path,
             env=env,

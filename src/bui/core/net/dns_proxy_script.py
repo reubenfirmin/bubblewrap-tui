@@ -43,11 +43,16 @@ SO_MARK = 36  # Linux SOL_SOCKET SO_MARK (requires CAP_NET_ADMIN in netns)
 DNS_PROXY_MARK = 0x53  # Kernel-enforced mark distinguishing proxy from sandboxed apps
 
 
+_VALID_DNS_LABEL_BYTES = frozenset(
+    b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
+)
+
+
 def _is_non_public_ip(ip_obj: Any) -> bool:
-    """Return True if ``ip_obj`` is non-global, private, loopback, link-local, site-local, multicast, unspecified, or reserved."""
+    """Return True if ``ip_obj`` is non-global, IPv4-mapped, private, loopback, link-local, site-local, multicast, unspecified, or reserved (#311)."""
     mapped = getattr(ip_obj, "ipv4_mapped", None)
     if mapped is not None:
-        return _is_non_public_ip(mapped)
+        return True
     if (
         not ip_obj.is_global
         or ip_obj.is_private
@@ -62,21 +67,61 @@ def _is_non_public_ip(ip_obj: Any) -> bool:
     return False
 
 
+def _is_valid_ascii_dns_label(label: str) -> bool:
+    """Return True iff ``label`` is 1..63 ASCII bytes in ``[a-zA-Z0-9_-]`` (#311)."""
+    if not label or len(label) > 63:
+        return False
+    try:
+        raw = label.encode("ascii")
+    except UnicodeEncodeError:
+        return False
+    return all(b in _VALID_DNS_LABEL_BYTES for b in raw)
+
+
 def _normalize_domain_pattern(raw: str) -> str:
-    """Normalize a hostname or ``*.domain`` pattern to lowercase IDNA ASCII (punycode)."""
-    cleaned = str(raw).strip().lower().rstrip(".")
-    if not cleaned:
+    """Normalize and strictly validate a hostname or ``*.domain`` pattern to lowercase IDNA ASCII (#311).
+
+    Rejects leading dots (``.evil.com``), empty labels (``..``), bare/misplaced
+    wildcards (``*``, ``*.``, ``a.*.b``, ``*foo.com``), and invalid label chars.
+    Returns ``""`` if invalid.
+    """
+    if not isinstance(raw, str):
         return ""
-    wildcard = cleaned.startswith("*.")
-    body = cleaned[2:] if wildcard else cleaned
-    if not body:
+    cleaned = raw.strip().lower()
+    if not cleaned or any(c.isspace() for c in cleaned) or "/" in cleaned:
         return ""
-    if any(ord(ch) > 0x7F for ch in body):
-        try:
-            body = body.encode("idna").decode("ascii").lower().rstrip(".")
-        except UnicodeError:
+    # Allow at most one trailing root dot (e.g. "example.com."), never ".." or "."
+    if cleaned.endswith(".."):
+        return ""
+    if cleaned.endswith("."):
+        cleaned = cleaned[:-1]
+    if not cleaned or cleaned.startswith("."):
+        return ""
+    wildcard = False
+    if cleaned.startswith("*."):
+        wildcard = True
+        body = cleaned[2:]
+    else:
+        body = cleaned
+    if not body or body.startswith(".") or "*" in body or ".." in body:
+        return ""
+    raw_labels = body.split(".")
+    ascii_labels: list[str] = []
+    for lbl in raw_labels:
+        if not lbl:
             return ""
-    return f"*.{body}" if wildcard else body
+        if any(ord(ch) > 0x7F for ch in lbl):
+            try:
+                lbl = lbl.encode("idna").decode("ascii").lower()
+            except UnicodeError:
+                return ""
+        if not _is_valid_ascii_dns_label(lbl):
+            return ""
+        ascii_labels.append(lbl)
+    norm_body = ".".join(ascii_labels)
+    if len(norm_body) > 253:
+        return ""
+    return f"*.{norm_body}" if wildcard else norm_body
 
 
 def _compile_blocked_networks(cidrs: list[str]) -> tuple[list[Any], list[Any]]:
@@ -99,12 +144,16 @@ def parse_qname(
     offset: int,
     depth: int = 0,
     visited: set[int] | None = None,
+    *,
+    allow_compression: bool = True,
 ) -> tuple[str, int, bool]:
-    """Strictly parse a DNS name from ``data`` starting at ``offset``.
+    """Strictly parse a DNS name from ``data`` starting at ``offset`` (#311).
 
     Returns ``(hostname, next_offset, is_valid)``. Rejects compression cycles,
-    excessive depth, reserved label bits (0x40/0x80), truncated labels/pointers,
-    control characters, and names exceeding 253 bytes.
+    header/forward compression pointers (enforcing ``12 <= pointer < offset``),
+    compression pointers in queries when ``allow_compression=False``, excessive
+    depth, reserved label bits (0x40/0x80), truncated labels/pointers, embedded
+    dots (``0x2E``) or bytes outside ``[A-Za-z0-9_-]``, and names exceeding 253 bytes.
     """
     if visited is None:
         visited = set()
@@ -127,10 +176,13 @@ def parse_qname(
             break
         top_bits = length & 0xC0
         if top_bits == 0xC0:
+            if not allow_compression:
+                return "", offset, False
             if offset + 2 > len(data):
                 return "", offset, False
             pointer = struct.unpack("!H", data[offset : offset + 2])[0] & 0x3FFF
-            if pointer >= len(data):
+            # Reject pointers into the 12-byte header and forward/self pointers (#311)
+            if pointer < 12 or pointer >= offset or pointer >= len(data):
                 return "", offset, False
             suffix, _, ok = parse_qname(data, pointer, depth + 1, visited)
             if not ok:
@@ -146,7 +198,7 @@ def parse_qname(
         if offset + length > len(data):
             return "", offset, False
         raw_label = data[offset : offset + length]
-        if any(b <= 0x20 or b >= 0x7F for b in raw_label):
+        if not raw_label or any(b not in _VALID_DNS_LABEL_BYTES for b in raw_label):
             return "", offset, False
         label = raw_label.decode("ascii")
         total_len += len(label) + 1
@@ -162,14 +214,14 @@ def parse_qname(
 
 
 def parse_query_question(data: bytes) -> tuple[str, int, int, bool]:
-    """Validate and extract ``(qname, qtype, qclass, is_valid)`` from a DNS query."""
+    """Validate and extract ``(qname, qtype, qclass, is_valid)`` from a DNS query (#311)."""
     if len(data) < 12:
         return "", 0, 0, False
-    flags, qdcount = struct.unpack("!HH", data[2:6])
-    # Must be a query (QR=0) with exactly 1 question
-    if (flags & 0x8000) != 0 or qdcount != 1:
+    flags, qdcount, ancount, nscount = struct.unpack("!HHHH", data[2:10])
+    # Must be a query (QR=0) with exactly 1 question and zero answer/authority records
+    if (flags & 0x8000) != 0 or qdcount != 1 or ancount != 0 or nscount != 0:
         return "", 0, 0, False
-    qname, next_off, ok = parse_qname(data, 12)
+    qname, next_off, ok = parse_qname(data, 12, allow_compression=False)
     if not ok or next_off + 4 > len(data):
         return "", 0, 0, False
     qtype, qclass = struct.unpack("!HH", data[next_off : next_off + 4])
@@ -205,17 +257,17 @@ def validate_response(query: bytes, response: bytes) -> bool:
     )
 
 
-def _parse_response_answers(
+def _parse_response_answers_with_names(
     response: bytes,
     *,
     expected_qname: str | None = None,
     deny_hosts: list[str] | None = None,
     allowed_hosts: list[str] | None = None,
     block_lan_recon: bool = True,
-) -> tuple[list[str], list[str], bool, dict[str, int], dict[str, int]]:
-    """Parse answer RRs following only the queried name's CNAME chain.
+) -> tuple[list[str], list[str], bool, dict[str, int], dict[str, int], frozenset[str]]:
+    """Parse answer RRs following only the queried name's CNAME chain (#258, #311).
 
-    Returns ``(ipv4s, ipv6s, hit_denied_cname, v4_ttls, v6_ttls)``.
+    Returns ``(ipv4s, ipv6s, hit_denied_cname, v4_ttls, v6_ttls, authorized_names)``.
     Unrelated answer records not owned by the queried name or its CNAME chain
     are ignored. Fails closed (``hit_denied_cname=True``) if:
     - ``ancount > 64`` or any answer RR / CNAME target is truncated or malformed
@@ -229,24 +281,24 @@ def _parse_response_answers(
     v4_ttls: dict[str, int] = {}
     v6_ttls: dict[str, int] = {}
     if len(response) < 12:
-        return ipv4s, ipv6s, False, v4_ttls, v6_ttls
+        return ipv4s, ipv6s, False, v4_ttls, v6_ttls, frozenset()
 
     flags, qdcount, ancount = struct.unpack("!HHH", response[2:8])
     if (flags & 0x8000) == 0 or qdcount != 1:
-        return ipv4s, ipv6s, False, v4_ttls, v6_ttls
+        return ipv4s, ipv6s, False, v4_ttls, v6_ttls, frozenset()
     rcode = flags & 0x000F
 
     qname_raw, offset, ok = parse_qname(response, 12)
     if not ok or offset + 4 > len(response):
-        return ipv4s, ipv6s, False, v4_ttls, v6_ttls
+        return ipv4s, ipv6s, False, v4_ttls, v6_ttls, frozenset()
     offset += 4
 
     qname = qname_raw.lower().rstrip(".")
     if expected_qname is not None and qname != _normalize_domain_pattern(expected_qname):
-        return ipv4s, ipv6s, False, v4_ttls, v6_ttls
+        return ipv4s, ipv6s, False, v4_ttls, v6_ttls, frozenset()
 
     if ancount > 64:
-        return [], [], True, {}, {}
+        return [], [], True, {}, {}, frozenset()
 
     cnames: dict[str, list[str]] = {}
     a_records: list[tuple[str, str, int]] = []
@@ -254,21 +306,21 @@ def _parse_response_answers(
 
     for _ in range(ancount):
         if offset >= len(response):
-            return [], [], True, {}, {}
+            return [], [], True, {}, {}, frozenset()
         if response[offset] == 0:
             owner = ""
             offset += 1
         else:
             rr_name, offset, ok = parse_qname(response, offset)
             if not ok:
-                return [], [], True, {}, {}
+                return [], [], True, {}, {}, frozenset()
             owner = rr_name.lower().rstrip(".")
         if offset + 10 > len(response):
-            return [], [], True, {}, {}
+            return [], [], True, {}, {}, frozenset()
         rtype, rclass, ttl, rdlength = struct.unpack("!HHIH", response[offset : offset + 10])
         offset += 10
         if offset + rdlength > len(response):
-            return [], [], True, {}, {}
+            return [], [], True, {}, {}, frozenset()
         rdata_offset = offset
         rdata = response[offset : offset + rdlength]
         offset += rdlength
@@ -277,7 +329,7 @@ def _parse_response_answers(
         if rtype == 5:
             cname_target, cname_end, cname_ok = parse_qname(response, rdata_offset)
             if not cname_ok or cname_end != rdata_offset + rdlength:
-                return [], [], True, {}, {}
+                return [], [], True, {}, {}, frozenset()
             cnames.setdefault(owner, []).append(cname_target.lower().rstrip("."))
         elif rtype == 1 and rdlength == 4:
             a_records.append((owner, socket.inet_ntop(socket.AF_INET, rdata), int(ttl)))
@@ -296,19 +348,19 @@ def _parse_response_answers(
         cur = frontier.pop(0)
         for target in cnames.get(cur, ()):
             if any(matches_pattern(target, pat) for pat in deny_patterns):
-                return [], [], True, {}, {}
+                return [], [], True, {}, {}, frozenset()
             if block_lan_recon and DnsProxy._is_lan_recon_hostname(target):
                 if not any(matches_pattern(target, pat) for pat in allow_patterns):
-                    return [], [], True, {}, {}
+                    return [], [], True, {}, {}, frozenset()
             if target not in authorized_names:
                 if len(authorized_names) >= max_chain_nodes:
-                    return [], [], True, {}, {}
+                    return [], [], True, {}, {}, frozenset()
                 authorized_names.add(target)
                 frontier.append(target)
 
     # Never grant firewall IPs from non-NOERROR (failed/negative) responses (#258).
     if rcode != 0:
-        return [], [], False, {}, {}
+        return [], [], False, {}, {}, frozenset(authorized_names)
 
     for owner, ip, ttl in a_records:
         if owner in authorized_names:
@@ -321,7 +373,26 @@ def _parse_response_answers(
                 ipv6s.append(ip)
             v6_ttls[ip] = min(v6_ttls[ip], ttl) if ip in v6_ttls else ttl
 
-    return ipv4s, ipv6s, False, v4_ttls, v6_ttls
+    return ipv4s, ipv6s, False, v4_ttls, v6_ttls, frozenset(authorized_names)
+
+
+def _parse_response_answers(
+    response: bytes,
+    *,
+    expected_qname: str | None = None,
+    deny_hosts: list[str] | None = None,
+    allowed_hosts: list[str] | None = None,
+    block_lan_recon: bool = True,
+) -> tuple[list[str], list[str], bool, dict[str, int], dict[str, int]]:
+    """Parse answer RRs following only the queried name's CNAME chain (5-tuple view)."""
+    ipv4s, ipv6s, hit_denied, v4_ttls, v6_ttls, _names = _parse_response_answers_with_names(
+        response,
+        expected_qname=expected_qname,
+        deny_hosts=deny_hosts,
+        allowed_hosts=allowed_hosts,
+        block_lan_recon=block_lan_recon,
+    )
+    return ipv4s, ipv6s, hit_denied, v4_ttls, v6_ttls
 
 
 def extract_response_ips(
@@ -353,7 +424,7 @@ def make_error_response(query: bytes, rcode: int = 3) -> bytes:
         return txn_id + flags + struct.pack("!HHHH", 0, 0, 0, 0)
 
     counts = struct.pack("!HHHH", 1, 0, 0, 0)
-    _, qend, ok = parse_qname(query, 12)
+    _, qend, ok = parse_qname(query, 12, allow_compression=False)
     if not ok or qend + 4 > len(query):
         return txn_id + struct.pack("!H", 0x8181) + struct.pack("!HHHH", 0, 0, 0, 0)
     question = query[12 : qend + 4]
@@ -870,7 +941,7 @@ class DnsProxy:
             }
             if timeout is not None:
                 kwargs["timeout"] = timeout
-            res = subprocess.run([*base, *args], **kwargs)
+            res = subprocess.run([*base, "-w", "5", *args], **kwargs)
             return res is None or getattr(res, "returncode", 0) == 0
         except (OSError, subprocess.TimeoutExpired):
             return False
@@ -923,7 +994,7 @@ class DnsProxy:
             if timeout is not None:
                 kwargs["timeout"] = timeout
             res = subprocess.run(
-                [*base, "-C", DNS_ALLOW_CHAIN, "-d", ip_cidr, "-j", "ACCEPT"],
+                [*base, "-w", "5", "-C", DNS_ALLOW_CHAIN, "-d", ip_cidr, "-j", "ACCEPT"],
                 **kwargs,
             )
             rc = getattr(res, "returncode", None)
@@ -945,6 +1016,32 @@ class DnsProxy:
         while not self._stop_event.wait(self.expiry_interval):
             self.prune_expired()
 
+    def _cname_chain_allowed_locked(
+        self,
+        qname: str | None,
+        authorized_names: set[str] | frozenset[str] | None,
+    ) -> bool:
+        """Verify every traversed CNAME target against the live locked ruleset (#311)."""
+        if not authorized_names:
+            return True
+        norm_qname = _normalize_domain_pattern(qname) if qname is not None else ""
+        deny_patterns = list(self.deny_hosts)
+        if self.mode == "blacklist":
+            deny_patterns.extend(self.hosts)
+        allow_patterns = list(self.hosts) if self.mode == "whitelist" else []
+        for target in authorized_names:
+            norm_target = _normalize_domain_pattern(target)
+            if not norm_target:
+                return False
+            if norm_target == norm_qname:
+                continue
+            if any(matches_pattern(norm_target, pat) for pat in deny_patterns):
+                return False
+            if self._is_lan_recon_hostname(norm_target):
+                if not any(matches_pattern(norm_target, pat) for pat in allow_patterns):
+                    return False
+        return True
+
     def allow_resolved_ips(
         self,
         ipv4s: list[str],
@@ -955,9 +1052,10 @@ class DnsProxy:
         now: float | None = None,
         expected_generation: int | None = None,
         qname: str | None = None,
+        authorized_names: set[str] | frozenset[str] | None = None,
         deadline: float | None = None,
     ) -> bool:
-        """Insert approved, non-blacklisted public IPs into BUI_DNS_ALLOW with TTL expiry."""
+        """Insert approved, non-blacklisted public IPs into BUI_DNS_ALLOW with TTL expiry (#311)."""
         if not self._acquire_lock_with_deadline(self._state_lock, deadline):
             return False
 
@@ -965,7 +1063,15 @@ class DnsProxy:
         should_drain_async = False
         try:
             if expected_generation is not None and self._generation != expected_generation:
-                if qname is None or self.mode != "whitelist" or self._should_block_locked(qname):
+                if (
+                    qname is None
+                    or self.mode != "whitelist"
+                    or self._should_block_locked(qname)
+                    or not self._cname_chain_allowed_locked(qname, authorized_names)
+                ):
+                    return False
+            elif authorized_names is not None:
+                if not self._cname_chain_allowed_locked(qname, authorized_names):
                     return False
             if self.mode != "whitelist":
                 return True
@@ -986,6 +1092,11 @@ class DnsProxy:
         return committed
 
     def _is_ip_blacklisted_locked(self, ip_obj: Any) -> bool:
+        mapped = getattr(ip_obj, "ipv4_mapped", None)
+        if mapped is not None:
+            # IPv4-mapped IPv6 addresses (::ffff:a.b.c.d) MUST honor IPv4 blocklists (#311)
+            if any(mapped in net for net in self._blocked_nets_v4):
+                return True
         blocked_nets = self._blocked_nets_v6 if ip_obj.version == 6 else self._blocked_nets_v4
         allowed_nets = self._allowed_nets_v6 if ip_obj.version == 6 else self._allowed_nets_v4
         # Explicit IP-whitelist entries override non-public and auto-discovered host/LAN blocks (#250).
@@ -1299,7 +1410,7 @@ class DnsProxy:
                 deny_patterns.extend(self.hosts)
         finally:
             self._state_lock.release()
-        ipv4s, ipv6s, hit_denied, v4_ttls, v6_ttls = _parse_response_answers(
+        ipv4s, ipv6s, hit_denied, v4_ttls, v6_ttls, authorized_names = _parse_response_answers_with_names(
             response,
             expected_qname=qname,
             deny_hosts=deny_patterns,
@@ -1316,6 +1427,7 @@ class DnsProxy:
                 v6_ttls=v6_ttls,
                 expected_generation=query_gen,
                 qname=qname,
+                authorized_names=authorized_names,
                 deadline=deadline,
             )
             if not committed:
@@ -1434,18 +1546,31 @@ class DnsProxy:
             except OSError:
                 pass
 
-    def serve_forever(self, *, bind_host: str | None = None, bind_port: int | None = None) -> None:
+    def serve_forever(
+        self,
+        *,
+        bind_host: str | None = None,
+        bind_port: int | None = None,
+        ignore_sigint: bool = False,
+        redirect_stderr_on_ready: bool = False,
+    ) -> None:
         """Bind UDP and TCP ``bind_host:bind_port`` and serve DNS requests until stopped."""
         host = self.bind_host if bind_host is None else bind_host
         port = self.bind_port if bind_port is None else bind_port
         self._stop_event.clear()
 
         if threading.current_thread() is threading.main_thread():
-            for sig in (signal.SIGTERM, signal.SIGINT):
-                try:
-                    signal.signal(sig, lambda *_args: self.stop())
-                except (OSError, ValueError, AttributeError):
-                    pass
+            try:
+                signal.signal(signal.SIGTERM, lambda *_args: self.stop())
+            except (OSError, ValueError, AttributeError):
+                pass
+            try:
+                signal.signal(
+                    signal.SIGINT,
+                    signal.SIG_IGN if ignore_sigint else (lambda *_args: self.stop()),
+                )
+            except (OSError, ValueError, AttributeError):
+                pass
 
         if self.rules_file:
             self.reload_rules()
@@ -1513,6 +1638,10 @@ class DnsProxy:
         )
         try:
             tcp_thread.start()
+            # Detach stderr BEFORE publishing readiness so pasta_bootstrap.py never proceeds while
+            # the proxy still holds a foreground PTY slave FD (#307, #343, #344).
+            if redirect_stderr_on_ready:
+                _redirect_fds_to_devnull((2,))
             # Signal readiness ONLY after BOTH UDP and TCP listeners are bound & listening (#207)
             self._write_ready_file_atomic()
             if self.ready_fd is not None:
@@ -1556,18 +1685,56 @@ class DnsProxy:
             self._tcp_sock = None
 
 
+def _redirect_fds_to_devnull(fds: tuple[int, ...]) -> None:
+    """Redirect ``fds`` to ``/dev/null`` so background daemons never hold PTY slave FDs (#307)."""
+    try:
+        devnull = os.open(os.devnull, os.O_RDWR)
+        try:
+            for fd in fds:
+                os.dup2(devnull, fd)
+        finally:
+            if devnull not in fds:
+                os.close(devnull)
+    except OSError:
+        pass
+
+
+def _detach_daemon_session() -> None:
+    """Detach DNS proxy daemon into its own session and ignore ``SIGINT`` (#307)."""
+    try:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+    except (OSError, ValueError, AttributeError):
+        pass
+    try:
+        os.setsid()
+    except PermissionError:
+        pass
+    _redirect_fds_to_devnull((0, 1))
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="bui filtering DNS proxy")
     parser.add_argument("--config", required=True, help="Path to JSON DNS proxy configuration file")
     parser.add_argument("--ready-file", default="", help="Path to write once UDP+TCP listeners are ready")
+    parser.add_argument(
+        "--daemon",
+        action="store_true",
+        help="Detach into a new session, redirect stdio to /dev/null, and ignore SIGINT (#307)",
+    )
     args = parser.parse_args(argv)
+
+    if args.daemon:
+        _detach_daemon_session()
 
     with open(args.config, "r", encoding="utf-8") as f:
         cfg = json.load(f)
     if args.ready_file:
         cfg["ready_file"] = args.ready_file
     proxy = DnsProxy.from_config_dict(cfg)
-    proxy.serve_forever()
+    proxy.serve_forever(
+        ignore_sigint=args.daemon,
+        redirect_stderr_on_ready=args.daemon,
+    )
 
 
 if __name__ == "__main__":

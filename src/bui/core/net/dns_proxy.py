@@ -156,8 +156,9 @@ def get_dns_proxy_init_commands(
 # Remove any stale readiness marker before launching proxy
 rm -f {quoted_ready}
 
-# Start DNS proxy in background (isolated mode prevents PYTHONPATH/CWD shadowing, #217)
-{quoted_py} -I {quoted_script} --config {quoted_config} --ready-file {quoted_ready} &
+# Start DNS proxy in background (isolated mode prevents PYTHONPATH/CWD shadowing, #217;
+# --daemon detaches session & ignores SIGINT so foreground PTY Ctrl-C cannot kill it, #307)
+{quoted_py} -I {quoted_script} --config {quoted_config} --ready-file {quoted_ready} --daemon </dev/null >/dev/null &
 DNS_PROXY_PID=$!{pid_record}
 
 # Wait (bounded) until both UDP and TCP listeners signal readiness (#207)

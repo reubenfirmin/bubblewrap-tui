@@ -364,12 +364,15 @@ class TestShellCompletion:
         rdir.mkdir()
         create_compartment("tuneconsole", base_dir=comp_root)
         create_compartment("work", base_dir=comp_root)
+        from bui.core.runtime.registry import read_pid_starttime
+
         register_running_instance(
             RunningInstance(
                 instance_id="run1",
                 compartment="tuneconsole",
                 command=["agy"],
                 root_pid=os.getpid(),
+                root_pid_starttime=read_pid_starttime(os.getpid()),
             ),
             running_dir=rdir,
         )

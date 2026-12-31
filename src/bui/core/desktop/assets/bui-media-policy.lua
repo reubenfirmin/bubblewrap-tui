@@ -65,8 +65,43 @@ local function is_camera_class (mc)
       or mc == "Video/Source/Virtual"
 end
 
-local function is_stream_target_allowed (app_id, dir, mtype, tmc, capture_sink, is_monitor)
+local function is_allowed_bui_node_class (mc)
+  return mc == "Stream/Output/Audio"
+      or mc == "Stream/Input/Audio"
+      or mc == "Stream/Input/Video"
+end
+
+local function is_audio_group_node (node)
+  if node == nil then
+    return false
+  end
+  local ag = obj_prop (node, "session.audio-group")
+  return ag ~= nil and ag ~= ""
+end
+
+local function is_monitor_eavesdrop_port (port, owner_node)
+  if port == nil then
+    return false
+  end
+  if not cutils.parseBool (obj_prop (port, "port.monitor")) then
+    return false
+  end
+  -- Virtual microphones built with support.null-audio-sink (Audio/Source/Virtual)
+  -- tag their capture_* output ports with port.monitor=true; real speaker monitors
+  -- live on Audio/Sink* / Audio/Duplex or carry monitor* port names.
+  local omc = owner_node and (obj_prop (owner_node, "media.class") or "") or ""
+  local pname = obj_prop (port, "port.name") or ""
+  if omc == "Audio/Source/Virtual" and not pname:match ("^monitor") then
+    return false
+  end
+  return true
+end
+
+local function is_stream_target_allowed (app_id, dir, mtype, tmc, capture_sink, is_monitor, target_audio_group)
   if capture_sink or is_monitor then
+    return false
+  end
+  if target_audio_group ~= nil and target_audio_group ~= "" then
     return false
   end
   if dir == "output" and mtype == "Audio" then
@@ -79,18 +114,22 @@ local function is_stream_target_allowed (app_id, dir, mtype, tmc, capture_sink, 
   return false
 end
 
--- ObjectManagers for resolving port owners and tearing down disallowed active links
+-- ObjectManagers for resolving port/node owners and tearing down disallowed active links
 local clients_om = ObjectManager {
   Interest { type = "client" },
 }
 local nodes_om = ObjectManager {
   Interest { type = "node" },
 }
+local ports_om = ObjectManager {
+  Interest { type = "port" },
+}
 local links_om = ObjectManager {
   Interest { type = "link" },
 }
 clients_om:activate ()
 nodes_om:activate ()
+ports_om:activate ()
 links_om:activate ()
 
 local function find_client_by_id (cid)
@@ -111,7 +150,16 @@ local function find_node_by_id (nid)
   }
 end
 
-local function is_raw_link_allowed (out_node, in_node)
+local function find_port_by_id (pid)
+  if pid == nil then
+    return nil
+  end
+  return ports_om:lookup {
+    Constraint { "bound-id", "=", tonumber (pid), type = "gobject" },
+  }
+end
+
+local function is_raw_link_allowed (out_node, in_node, out_port, in_port)
   local out_client = out_node and find_client_by_id (out_node.properties["client.id"]) or nil
   local in_client = in_node and find_client_by_id (in_node.properties["client.id"]) or nil
   local out_is_bui = is_bui_client (out_client)
@@ -126,6 +174,14 @@ local function is_raw_link_allowed (out_node, in_node)
 
   -- Never allow intra- or cross-compartment links between two bui clients
   if out_is_bui and in_is_bui then
+    return false
+  end
+
+  -- Never allow links involving audio-group loopbacks or monitor ports (#309)
+  if is_audio_group_node (out_node) or is_audio_group_node (in_node) then
+    return false
+  end
+  if is_monitor_eavesdrop_port (out_port, out_node) or is_monitor_eavesdrop_port (in_port, in_node) then
     return false
   end
 
@@ -161,27 +217,58 @@ local function is_raw_link_allowed (out_node, in_node)
   end
 end
 
--- Immediately destroy non-Stream nodes (e.g. fake Audio/Sink or Audio/Source)
--- created by a bui client via client-node (#209).
-nodes_om:connect ("object-added", function (_, node)
+local function enforce_bui_node_class (node)
   local cid = obj_prop (node, "client.id")
   local client = find_client_by_id (cid)
   if not is_bui_client (client) then
     return
   end
   local mc = obj_prop (node, "media.class") or ""
-  if mc ~= "" and not mc:match ("^Stream/") then
-    log:warning (node, "Destroying disallowed non-stream node created by bui client: " .. tostring (mc))
+  if not is_allowed_bui_node_class (mc) or is_audio_group_node (node) then
+    log:warning (node, "Destroying disallowed node created by bui client: " .. tostring (mc))
     node:request_destroy ()
+  end
+end
+
+local watched_bui_nodes = {}
+
+local function watch_and_enforce_bui_node (node)
+  local cid = obj_prop (node, "client.id")
+  local client = find_client_by_id (cid)
+  if not is_bui_client (client) then
+    return
+  end
+  enforce_bui_node_class (node)
+  local nid = node["bound-id"]
+  if nid ~= nil and not watched_bui_nodes[nid] then
+    watched_bui_nodes[nid] = true
+    node:connect ("notify::properties", function (n)
+      enforce_bui_node_class (n)
+    end)
+  end
+end
+
+-- Immediately destroy any bui-owned node outside the strict Stream/* allowlist
+-- (including empty media.class or fake Audio/Sink/Source) and re-check on property updates (#209, #309, #337).
+nodes_om:connect ("object-added", function (_, node)
+  watch_and_enforce_bui_node (node)
+end)
+
+nodes_om:connect ("object-removed", function (_, node)
+  local nid = node["bound-id"]
+  if nid ~= nil then
+    watched_bui_nodes[nid] = nil
   end
 end)
 
--- Immediately sever any disallowed link as soon as it appears in the graph (#209).
+-- Immediately sever any disallowed link as soon as it appears in the graph (#209, #309).
 links_om:connect ("object-added", function (_, link)
   local lp = link.properties
   local out_node = find_node_by_id (lp["link.output.node"])
   local in_node = find_node_by_id (lp["link.input.node"])
-  if not is_raw_link_allowed (out_node, in_node) then
+  local out_port = find_port_by_id (lp["link.output.port"])
+  local in_port = find_port_by_id (lp["link.input.port"])
+  if not is_raw_link_allowed (out_node, in_node, out_port, in_port) then
     log:info (link, "Severing disallowed bui media link on object-added")
     link:request_destroy ()
   end
@@ -192,14 +279,16 @@ local function sever_disallowed_links ()
     local lp = link.properties
     local out_node = find_node_by_id (lp["link.output.node"])
     local in_node = find_node_by_id (lp["link.input.node"])
-    if not is_raw_link_allowed (out_node, in_node) then
+    local out_port = find_port_by_id (lp["link.output.port"])
+    local in_port = find_port_by_id (lp["link.input.port"])
+    if not is_raw_link_allowed (out_node, in_node, out_port, in_port) then
       log:info (link, "Severing disallowed bui media link")
       link:request_destroy ()
     end
   end
 
-  local si_om = cutils.get_object_manager ("session-item")
-  if si_om ~= nil then
+  local ok_si, si_om = pcall (cutils.get_object_manager, "session-item")
+  if ok_si and si_om ~= nil then
     for silink in si_om:iterate { type = "SiLink" } do
       local lp = silink.properties
       local out_si = si_om:lookup {
@@ -237,8 +326,17 @@ bui_pm = PermissionManager ()
 bui_pm:set_default_permissions (Perm.NONE)
 bui_pm:set_core_permissions (Perm.RX)
 
--- Factories: allow ONLY client-node (blocks adapter, link-factory, metadata, spa-device-factory, etc.)
-bui_pm:add_interest_match_simple (Perm.RX,
+-- Factories: allow ONLY client-node, and ONLY when at least one media class is allowed (#309)
+bui_pm:add_interest_match (
+  function (_, client, _)
+    local app_id = client_app_id (client)
+    if is_allowed (app_id, "speaker")
+        or is_allowed (app_id, "mic")
+        or is_allowed (app_id, "camera") then
+      return Perm.RX
+    end
+    return Perm.NONE
+  end,
   Interest {
     type = "factory",
     Constraint { "factory.name", "=", "client-node" },
@@ -264,9 +362,13 @@ bui_pm:add_interest_match_simple (Perm.R,
   }
 )
 
--- Nodes (single non-overlapping callback): own nodes + explicitly toggled host media classes only
+-- Nodes (single non-overlapping callback): own nodes + explicitly toggled host media classes only;
+-- unconditionally deny WirePlumber audio-group loopback nodes (#309).
 bui_pm:add_interest_match (
   function (_, client, object)
+    if is_audio_group_node (object) then
+      return Perm.NONE
+    end
     local cid = tostring (client["bound-id"])
     local oid = obj_prop (object, "client.id")
     if cid == oid then
@@ -291,7 +393,7 @@ bui_pm:add_interest_match (
   Interest { type = "node" }
 )
 
--- Ports (single non-overlapping callback): unconditionally deny .monitor ports;
+-- Ports (single non-overlapping callback): unconditionally deny .monitor ports & audio-group nodes;
 -- allow only ports of own nodes or allowed direction on toggled host media nodes.
 bui_pm:add_interest_match (
   function (_, client, object)
@@ -299,7 +401,7 @@ bui_pm:add_interest_match (
       return Perm.NONE
     end
     local owner = find_node_by_id (obj_prop (object, "node.id"))
-    if not owner then
+    if not owner or is_audio_group_node (owner) then
       return Perm.NONE
     end
     local cid = tostring (client["bound-id"])
@@ -332,10 +434,18 @@ bui_pm:add_interest_match (
   Interest { type = "port" }
 )
 
--- 2. Attach bui_pm before default/config access hooks for all bui SecurityContext clients
+-- 2. Attach bui_pm AFTER all built-in/config access finders and BEFORE client/apply-access,
+--    explicitly clearing default-permissions so access.rules cannot override bui_pm (#309).
 SimpleEventHook {
   name = "client/bui-media-access",
-  before = { "client/find-config-access", "client/find-default-access", "client/apply-access" },
+  after = {
+    "client/find-config-access",
+    "client/find-flatpak-access",
+    "client/find-snap-access",
+    "client/find-portal-access",
+    "client/find-default-access",
+  },
+  before = "client/apply-access",
   interests = {
     EventInterest {
       Constraint { "event.type", "=", "select-access" },
@@ -347,7 +457,97 @@ SimpleEventHook {
       return
     end
     event:set_data ("effective-access", "bui-restricted")
+    event:set_data ("default-permissions", nil)
     event:set_data ("permission-manager", bui_pm)
+  end,
+}:register ()
+
+-- 2a. Block WirePlumber's audio-group loopback creation and stream-state restore/store
+--     for bui-owned nodes so sandboxed argv/application.name cannot spawn host monitor
+--     loopbacks or poison ~/.local/state/wireplumber/stream-properties (#309).
+SimpleEventHook {
+  name = "node/bui-block-audio-group-and-state",
+  after = {
+    "node/create-item",
+    "node/suspend-node",
+    "node/suspend-node-fast-start",
+  },
+  before = {
+    "lib/audio-group-utils/create-audio-group-loopback",
+    "node/restore-stream",
+  },
+  interests = {
+    EventInterest {
+      Constraint { "event.type", "=", "node-added" },
+    },
+  },
+  execute = function (event)
+    local node = event:get_subject ()
+    local source = event:get_source ()
+    local src_clients_om = source:call ("get-object-manager", "client")
+    local cid = obj_prop (node, "client.id")
+    local client = (cid and src_clients_om and src_clients_om:lookup {
+      Constraint { "bound-id", "=", tonumber (cid), type = "gobject" },
+    }) or find_client_by_id (cid)
+    if is_bui_client (client) then
+      event:stop_processing ()
+    end
+  end,
+}:register ()
+
+SimpleEventHook {
+  name = "node/bui-block-store-stream-props",
+  before = "node/store-stream-props",
+  interests = {
+    EventInterest {
+      Constraint { "event.type", "=", "node-params-changed" },
+      Constraint { "event.subject.param-id", "=", "Props" },
+    },
+  },
+  execute = function (event)
+    local node = event:get_subject ()
+    local source = event:get_source ()
+    local src_clients_om = source:call ("get-object-manager", "client")
+    local cid = obj_prop (node, "client.id")
+    local client = (cid and src_clients_om and src_clients_om:lookup {
+      Constraint { "bound-id", "=", tonumber (cid), type = "gobject" },
+    }) or find_client_by_id (cid)
+    if is_bui_client (client) then
+      event:stop_processing ()
+    end
+  end,
+}:register ()
+
+SimpleEventHook {
+  name = "node/bui-block-store-stream-target",
+  after = "linking/rescan-trigger-on-target-metadata-changed",
+  before = "node/store-stream-target-metadata-changed",
+  interests = {
+    EventInterest {
+      Constraint { "event.type", "=", "metadata-changed" },
+      Constraint { "metadata.name", "=", "default" },
+      Constraint { "event.subject.key", "c", "target.object", "target.node" },
+    },
+  },
+  execute = function (event)
+    local source = event:get_source ()
+    local src_nodes_om = source:call ("get-object-manager", "node")
+    local src_clients_om = source:call ("get-object-manager", "client")
+    local props = event:get_properties ()
+    local subject_id = props["event.subject.id"]
+    local node = (subject_id and src_nodes_om and src_nodes_om:lookup {
+      Constraint { "bound-id", "=", subject_id, type = "gobject" },
+    }) or find_node_by_id (subject_id)
+    if not node then
+      return
+    end
+    local cid = obj_prop (node, "client.id")
+    local client = (cid and src_clients_om and src_clients_om:lookup {
+      Constraint { "bound-id", "=", tonumber (cid), type = "gobject" },
+    }) or find_client_by_id (cid)
+    if is_bui_client (client) then
+      event:stop_processing ()
+    end
   end,
 }:register ()
 
@@ -402,6 +602,7 @@ SimpleEventHook {
     "linking/find-defined-target",
     "linking/find-audio-group-target",
     "linking/find-filter-target",
+    "linking/get-filter-from-target",
     "linking/find-media-role-target",
     "linking/find-media-role-sink-target",
     "linking/find-default-target",
@@ -440,13 +641,16 @@ SimpleEventHook {
     local allowed = false
     if not target_is_bui and si_is_bui and target ~= nil then
       local app_id = client_app_id (si_client)
+      local target_ag = (target_node and obj_prop (target_node, "session.audio-group"))
+          or target.properties["session.audio-group"]
       allowed = is_stream_target_allowed (
         app_id,
         si_props["item.node.direction"],
         si_props["media.type"],
         target.properties["media.class"] or "",
         cutils.parseBool (si_props["stream.capture.sink"]),
-        cutils.parseBool (si_props["stream.monitor"])
+        cutils.parseBool (si_props["stream.monitor"]),
+        target_ag
       )
     end
 
@@ -530,6 +734,41 @@ bui_meta:activate (Features.ALL, function (m, e)
   publish_readiness ()
 end)
 
+local function attach_existing_bui_clients ()
+  if not pm_ready then
+    return
+  end
+  for client in clients_om:iterate () do
+    if is_bui_client (client) then
+      client:update_properties {
+        ["pipewire.access.effective"] = "bui-restricted",
+      }
+      client:attach_permission_manager (bui_pm)
+    end
+  end
+end
+
+local function enforce_existing_bui_nodes ()
+  for node in nodes_om:iterate () do
+    watch_and_enforce_bui_node (node)
+  end
+end
+
+clients_om:connect ("installed", function ()
+  attach_existing_bui_clients ()
+  enforce_existing_bui_nodes ()
+  sever_disallowed_links ()
+end)
+
+nodes_om:connect ("installed", function ()
+  enforce_existing_bui_nodes ()
+  sever_disallowed_links ()
+end)
+
+links_om:connect ("installed", function ()
+  sever_disallowed_links ()
+end)
+
 bui_pm:activate (Features.ALL, function (_, e)
   if e then
     policy_failed = true
@@ -539,5 +778,8 @@ bui_pm:activate (Features.ALL, function (_, e)
     return
   end
   pm_ready = true
+  attach_existing_bui_clients ()
+  enforce_existing_bui_nodes ()
+  sever_disallowed_links ()
   publish_readiness ()
 end)

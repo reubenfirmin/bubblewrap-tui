@@ -115,11 +115,14 @@ def live_control_env(tmp_path):
     assert sock_path.exists()
 
     echo_port, echo_stop, _echo_thread = _start_echo_server()
+    from bui.core.runtime.registry import read_pid_starttime
+
     inst = RunningInstance(
         instance_id="inst1",
         compartment="agents",
         command=["node", "server.js"],
         root_pid=stopper.pid,
+        root_pid_starttime=read_pid_starttime(stopper.pid),
         network_mode="filter",
         net_control_socket=str(sock_path),
     )
@@ -1728,7 +1731,9 @@ class TestStaticPastaUnexpose:
             net_tmp = tmp_path / "bui-net-busy"
             net_tmp.mkdir()
             ctrl_sock = tmp_path / "net.sock"
-            monkeypatch.setattr(pasta_exec.tempfile, "mkdtemp", lambda prefix="": str(net_tmp))
+            from bui.core.net import secrets_handoff
+
+            monkeypatch.setattr(secrets_handoff, "create_private_helper_dir", lambda prefix="": net_tmp)
             monkeypatch.setattr(pasta_exec, "pasta_supports_scoped_auto", lambda: False)
             monkeypatch.setattr(
                 pasta_exec,
@@ -2044,3 +2049,103 @@ class TestUnexposeAmbiguousLiveAndTimeoutPersist292:
             "18080:8080",
             "8080:9000",
         ]
+
+
+class TestPortForwarderPeerVerification308:
+    """Regression (#308 / H-04): port_forwarder.py enforces fail-closed SO_PEERCRED verification."""
+
+    def test_verify_control_peer_unit_cases(self, monkeypatch):
+        import struct
+        from bui.core.net import port_forwarder
+
+        class FakeSock:
+            def __init__(self, pid: int, uid: int, gid: int = 0):
+                self._creds = struct.pack("3i", pid, uid, gid)
+
+            def getsockopt(self, level, optname, buflen):
+                return self._creds
+
+        my_uid = os.getuid()
+        my_pid = os.getpid()
+
+        # Host peer passes
+        assert port_forwarder._verify_control_peer(FakeSock(my_pid, my_uid)) is True
+
+        # None socket, pid <= 0, wrong UID fail closed
+        assert port_forwarder._verify_control_peer(None) is False
+        assert port_forwarder._verify_control_peer(FakeSock(0, my_uid)) is False
+        assert port_forwarder._verify_control_peer(FakeSock(my_pid, my_uid + 1)) is False
+
+        # Missing SO_PEERCRED fails closed
+        monkeypatch.setattr(port_forwarder.socket, "SO_PEERCRED", None, raising=False)
+        assert port_forwarder._verify_control_peer(FakeSock(my_pid, my_uid)) is False
+        monkeypatch.undo()
+
+        # Mismatched userns fails closed
+        orig_readlink = os.readlink
+
+        def _fake_readlink(p):
+            if str(p).startswith(f"/proc/{my_pid}/ns/user"):
+                return "user:[8888888888]"
+            return orig_readlink(p)
+
+        with patch.object(port_forwarder.os, "readlink", side_effect=_fake_readlink):
+            assert port_forwarder._verify_control_peer(FakeSock(my_pid, my_uid)) is False
+
+        # Mismatched root mount fails closed
+        with patch.object(
+            port_forwarder,
+            "_read_root_mount_identity",
+            side_effect=lambda who: ("0:1", "/", "ext4", "/dev/root") if who == "self" else ("0:99", "/newroot", "tmpfs", "tmpfs"),
+        ):
+            assert port_forwarder._verify_control_peer(FakeSock(my_pid, my_uid)) is False
+
+        # bwrap ancestor fails closed
+        with patch.object(port_forwarder, "_has_bwrap_ancestor", return_value=True):
+            assert port_forwarder._verify_control_peer(FakeSock(my_pid, my_uid)) is False
+
+        # Foreign bui-*.scope fails closed
+        with patch.object(
+            port_forwarder,
+            "_read_bui_cgroup_scopes",
+            side_effect=lambda who: set() if who == "self" else {"bui-other-9999.scope"},
+        ):
+            assert port_forwarder._verify_control_peer(FakeSock(my_pid, my_uid)) is False
+
+    @pytest.mark.asyncio
+    async def test_port_forwarder_drops_untrusted_peer_connection(self, tmp_path):
+        from bui.core.net import port_forwarder
+        from bui.core.net.port_forwarder import HostPortForwarderServer
+
+        fwd_sock = tmp_path / "fwd.sock"
+        net_sock = tmp_path / "net.sock"
+        net_sock.write_text("", encoding="utf-8")
+
+        server = HostPortForwarderServer(
+            control_socket=fwd_sock,
+            net_socket=net_sock,
+            watch_pid=os.getpid(),
+            exit_when_empty=False,
+        )
+        serve_task = asyncio.create_task(server.serve())
+        try:
+            for _ in range(100):
+                if fwd_sock.exists():
+                    break
+                await asyncio.sleep(0.02)
+            assert fwd_sock.exists()
+
+            with patch.object(port_forwarder, "_verify_control_peer", return_value=False):
+                reader, writer = await asyncio.open_unix_connection(str(fwd_sock))
+                try:
+                    writer.write(b'{"cmd": "status"}\n')
+                    await writer.drain()
+                    data = await asyncio.wait_for(reader.read(4096), timeout=2.0)
+                except (ConnectionResetError, BrokenPipeError):
+                    data = b""
+                finally:
+                    writer.close()
+                assert data == b""
+        finally:
+            server._stop_event.set()
+            await asyncio.wait_for(serve_task, timeout=3.0)

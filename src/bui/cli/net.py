@@ -256,27 +256,53 @@ def _cmd_dns_host_rule(matches: list[RunningInstance], hostname: str, *, allow: 
 
 
 def _cmd_log(matches: list[RunningInstance], *, limit: int, as_json: bool) -> None:
-    all_entries = []
+    all_entries: list[dict[str, Any]] = []
+    failed = 0
+    managed_ok = 0
     for inst in matches:
-        for entry in connect_instance_net_control(inst).get_dns_log(limit=limit):
+        label = inst.compartment or inst.instance_id
+        if not inst.net_control_socket:
+            failed += 1
+            if not as_json:
+                print(
+                    f"{label} ({inst.instance_id}): unmanaged (no live network controller)",
+                    file=sys.stderr,
+                )
+            continue
+        try:
+            entries = (
+                connect_instance_net_control(inst).get_dns_log(limit=limit)
+                if limit > 0
+                else []
+            )
+        except NetControlError as e:
+            failed += 1
+            if not as_json:
+                print(f"{label} ({inst.instance_id}): error ({e})", file=sys.stderr)
+            continue
+        managed_ok += 1
+        for entry in entries:
             entry["instance_id"] = inst.instance_id
             all_entries.append(entry)
+
     all_entries.sort(key=lambda e: float(e.get("ts", 0.0)))
-    all_entries = all_entries[-limit:]
+    all_entries = all_entries[-limit:] if limit > 0 else []
     if as_json:
         print(json.dumps(all_entries, indent=2))
-        return
-    if not all_entries:
-        print("No DNS queries recorded")
-        return
-    for entry in all_entries:
-        safe_action = sanitize_terminal_text(str(entry.get("action", "?")))
-        safe_host = sanitize_terminal_text(str(entry.get("hostname", "")))
-        safe_mode = sanitize_terminal_text(str(entry.get("mode", "?")))
-        print(
-            f"[{safe_action:<5}] {safe_host}  "
-            f"(mode={safe_mode}, id={entry.get('instance_id', '')})"
-        )
+    elif not all_entries:
+        if managed_ok > 0 or not failed:
+            print("No DNS queries recorded")
+    else:
+        for entry in all_entries:
+            safe_action = sanitize_terminal_text(str(entry.get("action", "?")))
+            safe_host = sanitize_terminal_text(str(entry.get("hostname", "")))
+            safe_mode = sanitize_terminal_text(str(entry.get("mode", "?")))
+            print(
+                f"[{safe_action:<5}] {safe_host}  "
+                f"(mode={safe_mode}, id={entry.get('instance_id', '')})"
+            )
+    if failed and managed_ok == 0:
+        sys.exit(1)
 
 
 def _cmd_ports(

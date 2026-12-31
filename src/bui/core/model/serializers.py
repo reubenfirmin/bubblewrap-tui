@@ -100,7 +100,7 @@ def network_to_args(section: NetworkConfig, network_filter: NetworkFilter | None
         and network_filter is not None
         and (network_filter.is_filter_mode() or network_filter.is_audit_mode())
     )
-    if section.bind_resolv_conf:
+    if section.share_net and section.bind_resolv_conf:
         for dns_path in find_dns_paths():
             if generated_resolver and dns_path != "/etc/nsswitch.conf":
                 continue
@@ -257,12 +257,13 @@ def desktop_to_args(
                     if hw_path.is_absolute():
                         candidates = [hw_path, Path(f"{hw_path}.lock")]
                     else:
-                        rt_raw = os.environ.get("XDG_RUNTIME_DIR", "")
-                        candidates = (
-                            [Path(rt_raw) / hw_path, Path(rt_raw) / f"{hw_path}.lock"]
-                            if rt_raw
-                            else []
-                        )
+                        from bui.core.detection import RuntimeDirError, get_runtime_dir
+
+                        try:
+                            rt_base = get_runtime_dir()
+                            candidates = [rt_base / hw_path, rt_base / f"{hw_path}.lock"]
+                        except RuntimeDirError:
+                            candidates = []
                     for cand in candidates:
                         raw_wayland_paths.add(cand)
                         try:

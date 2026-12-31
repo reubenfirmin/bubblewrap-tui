@@ -71,6 +71,7 @@ class SecretsRecoveryState:
             comp.secrets_backend == "keyring"
             or comp.secret_keys
             or comp.pending_keyring_purge
+            or comp.pending_keyring_purge_keys
             or comp.pending_keyring_unresolved_keys
         )
 
@@ -441,15 +442,20 @@ def migrate_compartment_secrets(
                         )
                     _load_keyring_secrets(comp)
                     plain_path.unlink(missing_ok=True)
-            elif target_backend == "plaintext" and recovery.pending_purge:
+            elif target_backend == "plaintext" and (
+                recovery.pending_purge or recovery.pending_purge_keys or recovery.unresolved_keys
+            ):
                 status = detect_keyring_status()
                 if not status.ready:
                     raise CompartmentError(
                         f"Cannot finish keyring purge for '{compartment_name}': {status.reason}"
                     )
-                purge_compartment_keyring_secrets(comp.media_id, recovery.pending_purge_keys)
+                purge_compartment_keyring_secrets(
+                    comp.media_id, SecretsRecoveryState.all_keys_to_purge(comp)
+                )
                 recovery.pending_purge = False
                 recovery.pending_purge_keys = []
+                recovery.unresolved_keys = []
                 recovery.apply_to(comp)
                 _commit_compartment_meta(comp, base_dir=base_dir)
             return list_compartment_secret_keys(compartment_name, base_dir=base_dir)
@@ -466,8 +472,11 @@ def migrate_compartment_secrets(
                     f"Cannot migrate secrets to keyring: {status.reason}"
                 )
 
-            stale_pending = recovery.stale_pending_keys(secrets)
-            if recovery.pending_purge and not recovery.pending_purge_keys:
+            stale_pending = sorted(
+                (set(recovery.stale_pending_keys(secrets)) | set(recovery.unresolved_keys))
+                - set(secrets)
+            )
+            if recovery.pending_purge and not recovery.pending_purge_keys and not recovery.unresolved_keys:
                 purge_compartment_keyring_secrets(comp.media_id, ())
             elif stale_pending:
                 remaining_stale = list(stale_pending)
@@ -488,7 +497,10 @@ def migrate_compartment_secrets(
                         raise
                     remaining_stale.remove(stale_key)
 
-            pre_existing_pending = sorted(set(recovery.pending_purge_keys) - set(stale_pending))
+            pre_existing_pending = sorted(
+                (set(recovery.pending_purge_keys) | set(recovery.unresolved_keys))
+                - set(stale_pending)
+            )
             if secrets:
                 recovery.pending_purge = True
                 recovery.pending_purge_keys = sorted(set(pre_existing_pending) | set(secrets))
@@ -523,6 +535,7 @@ def migrate_compartment_secrets(
                 comp.secret_keys = sorted(secrets)
                 recovery.pending_purge = False
                 recovery.pending_purge_keys = []
+                recovery.unresolved_keys = []
                 recovery.apply_to(comp)
                 _commit_compartment_meta(comp, base_dir=base_dir)
             except BaseException:
@@ -566,17 +579,49 @@ def migrate_compartment_secrets(
                 plain_path.unlink(missing_ok=True)
             raise
 
-        old_keys = sorted(set(comp.secret_keys) | set(recovery.pending_purge_keys))
+        old_keys = sorted(
+            set(comp.secret_keys)
+            | set(recovery.pending_purge_keys)
+            | set(recovery.unresolved_keys)
+        )
         old_media_id = comp.media_id
+        prev_backend = comp.secrets_backend
+        prev_secret_keys = list(comp.secret_keys)
+        prev_pending_purge = recovery.pending_purge
+        prev_pending_keys = list(recovery.pending_purge_keys)
+        prev_unresolved = list(recovery.unresolved_keys)
+
         comp.secrets_backend = "plaintext"
         comp.secret_keys = []
         recovery.pending_purge = True
         recovery.pending_purge_keys = list(old_keys)
         recovery.apply_to(comp)
-        _commit_compartment_meta(comp, base_dir=base_dir)
+        try:
+            _commit_compartment_meta(comp, base_dir=base_dir)
+        except BaseException:
+            # Roll back newly written secrets.env if metadata commit fails (#315 / L-01).
+            comp.secrets_backend = prev_backend
+            comp.secret_keys = prev_secret_keys
+            recovery.pending_purge = prev_pending_purge
+            recovery.pending_purge_keys = prev_pending_keys
+            recovery.unresolved_keys = prev_unresolved
+            recovery.apply_to(comp)
+            if had_existing_plain and prev_plain is not None:
+                try:
+                    _write_secrets_atomic(plain_path, prev_plain)
+                except OSError:
+                    pass
+            else:
+                try:
+                    plain_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise
+
         purge_compartment_keyring_secrets(old_media_id, old_keys)
         recovery.pending_purge = False
         recovery.pending_purge_keys = []
+        recovery.unresolved_keys = []
         recovery.apply_to(comp)
         _commit_compartment_meta(comp, base_dir=base_dir)
         return sorted(secrets)

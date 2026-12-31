@@ -18,19 +18,21 @@ from bui.core.compartments import (
     load_compartment,
 )
 from bui.core.desktop.dbus_proxy import (
+    DEFAULT_DBUS_BROADCAST,
     DEFAULT_DBUS_CALL,
     DEFAULT_DBUS_TALK,
     DBusProxyError,
     DBusProxySession,
     build_dbus_proxy_args,
     get_dbus_proxy_install_instructions,
+    get_effective_broadcast_rules,
     get_effective_talk_names,
+    validate_dbus_broadcast_rule,
     validate_dbus_call_rule,
     validate_dbus_name,
 )
 from bui.core.model import SandboxConfig
 from bui.core.runtime_bindings import RuntimeBindings
-from bui.core.desktop.dbus_proxy import DEFAULT_DBUS_CALL, build_dbus_proxy_args
 
 
 class TestDBusNameValidationAndArgs:
@@ -81,10 +83,18 @@ class TestDBusNameValidationAndArgs:
             "/run/user/1000/bui/dbus-123/bus",
             "--filter",
         ]
-        for default_name in DEFAULT_DBUS_TALK:
-            assert f"--talk={default_name}" in args
+        assert DEFAULT_DBUS_TALK == ()
         for default_call in DEFAULT_DBUS_CALL:
             assert f"--call={default_call}" in args
+        for default_bcast in DEFAULT_DBUS_BROADCAST:
+            assert f"--broadcast={default_bcast}" in args
+        # Default args must NOT grant unrestricted --talk= to desktop shell owners (#305)
+        default_only = build_dbus_proxy_args(
+            "unix:path=/run/user/1000/bus",
+            "/run/user/1000/bui/dbus-123/bus",
+            proxy_bin="/usr/bin/xdg-dbus-proxy",
+        )
+        assert not any(a.startswith("--talk=") for a in default_only)
         assert "--talk=org.mpris.MediaPlayer2.*" in args
         assert "--own=com.example.MyApp" in args
         assert "--see=org.freedesktop.Secrets" in args
@@ -120,9 +130,17 @@ class TestDBusNameValidationAndArgs:
             assert "Install" in str(exc.value) or "install" in str(exc.value)
 
     def test_effective_talk_names_deduplicates(self):
-        names = get_effective_talk_names(["org.freedesktop.Notifications", "org.example.Foo"])
-        assert names.count("org.freedesktop.Notifications") == 1
-        assert "org.example.Foo" in names
+        names = get_effective_talk_names(["org.example.Foo", "org.example.Foo", "org.example.Bar"])
+        assert names == ["org.example.Foo", "org.example.Bar"]
+
+    def test_validate_dbus_broadcast_rule_and_effective_broadcasts(self):
+        rule = "org.freedesktop.Notifications=org.freedesktop.Notifications.*@/org/freedesktop/Notifications"
+        assert validate_dbus_broadcast_rule(rule) == rule
+        with pytest.raises(DBusProxyError, match="broadcast rule"):
+            validate_dbus_broadcast_rule("not-a-valid-rule")
+        eff = get_effective_broadcast_rules([rule, "org.example.Svc=org.example.Svc.Changed@/org/example"])
+        assert eff.count(rule) == 1
+        assert "org.example.Svc=org.example.Svc.Changed@/org/example" in eff
 
     def test_install_instructions_non_empty(self):
         assert "xdg-dbus-proxy" in get_dbus_proxy_install_instructions()
@@ -313,13 +331,37 @@ class TestDBusProxySessionLifecycle:
 
 
 class TestDBusPropertiesScoped:
-    def test_default_dbus_call_excludes_properties_set_and_wildcard(self):
-        assert "org.freedesktop.portal.Desktop=org.freedesktop.DBus.Properties.Get" in DEFAULT_DBUS_CALL
-        assert "org.freedesktop.portal.Desktop=org.freedesktop.DBus.Properties.GetAll" in DEFAULT_DBUS_CALL
+    def test_default_dbus_call_excludes_properties_set_and_wildcard_and_pins_paths(self):
+        assert (
+            "org.freedesktop.portal.Desktop=org.freedesktop.DBus.Properties.Get@/org/freedesktop/portal/desktop"
+            in DEFAULT_DBUS_CALL
+        )
+        assert (
+            "org.freedesktop.portal.Desktop=org.freedesktop.DBus.Properties.GetAll@/org/freedesktop/portal/desktop"
+            in DEFAULT_DBUS_CALL
+        )
         assert not any("DBus.Properties.*" in rule for rule in DEFAULT_DBUS_CALL)
         assert not any("DBus.Properties.Set" in rule for rule in DEFAULT_DBUS_CALL)
+        # Every default --call= and --broadcast= rule pins an explicit @/ object path (#305)
+        assert all("@/" in rule for rule in DEFAULT_DBUS_CALL)
+        assert all("@/" in rule for rule in DEFAULT_DBUS_BROADCAST)
 
         args = build_dbus_proxy_args("unix:path=/run/user/1000/bus", "/tmp/p/bus", proxy_bin="/bin/true")
-        assert "--call=org.freedesktop.portal.Desktop=org.freedesktop.DBus.Properties.Get" in args
-        assert "--call=org.freedesktop.portal.Desktop=org.freedesktop.DBus.Properties.GetAll" in args
+        assert (
+            "--call=org.freedesktop.portal.Desktop=org.freedesktop.DBus.Properties.Get@/org/freedesktop/portal/desktop"
+            in args
+        )
+        assert (
+            "--call=org.freedesktop.portal.Desktop=org.freedesktop.DBus.Properties.GetAll@/org/freedesktop/portal/desktop"
+            in args
+        )
+        assert (
+            "--call=org.freedesktop.Notifications=org.freedesktop.Notifications.*@/org/freedesktop/Notifications"
+            in args
+        )
+        assert (
+            "--broadcast=org.freedesktop.Notifications=org.freedesktop.Notifications.*@/org/freedesktop/Notifications"
+            in args
+        )
+        assert not any(a.startswith("--talk=") for a in args)
         assert not any("DBus.Properties.*" in a or "DBus.Properties.Set" in a for a in args)

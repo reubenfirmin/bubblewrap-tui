@@ -193,16 +193,19 @@ def print_notice_box(
     *lines: str,
     stream: TextIO | None = None,
 ) -> None:
-    """Print a yellow rounded notice/warning banner."""
+    """Print a yellow rounded notice/warning banner (sanitized against terminal escapes, #306)."""
+    from bui.core.fileutils import sanitize_terminal_text
+
     out = stream if stream is not None else sys.stderr
     color = use_color(out)
+    safe_title = sanitize_terminal_text(title)
     styled_lines = [
-        line.replace("--bind-cwd", _style("--bind-cwd", _BOLD_CYAN, color))
+        sanitize_terminal_text(line).replace("--bind-cwd", _style("--bind-cwd", _BOLD_CYAN, color))
         for line in lines
     ]
     print(
         _render_box(
-            f"⚠ {title}",
+            f"⚠ {safe_title}",
             styled_lines,
             border_code=_YELLOW,
             title_code=_BOLD_YELLOW,
@@ -217,13 +220,17 @@ def print_error_box(
     *lines: str,
     stream: TextIO | None = None,
 ) -> None:
-    """Print a red rounded error banner to stderr."""
+    """Print a red rounded error banner to stderr (sanitized against terminal escapes, #306)."""
+    from bui.core.fileutils import sanitize_terminal_text
+
     out = stream if stream is not None else sys.stderr
     color = use_color(out)
+    safe_title = sanitize_terminal_text(title)
+    safe_lines = [sanitize_terminal_text(line) for line in lines]
     print(
         _render_box(
-            f"✖ Error: {title}",
-            list(lines),
+            f"✖ Error: {safe_title}",
+            safe_lines,
             border_code=_RED,
             title_code=_BOLD_RED,
             color=color,
@@ -395,6 +402,7 @@ def print_execution_header(
     secret_keys: list[str] | None = None,
     *,
     compact: bool = False,
+    effective_permissions: object | None = None,
 ) -> None:
     """Print the execution header with syntax-highlighted command and details."""
     if compact:
@@ -426,6 +434,11 @@ def print_execution_header(
     if legend:
         print(legend)
 
+    if effective_permissions is not None and hasattr(effective_permissions, "format_lines"):
+        print(f"\n{_style('Effective permissions:', _BOLD, color)}")
+        for line in effective_permissions.format_lines(compact=False):
+            print(f"  {line}")
+
     if sandbox_name and overlay_dirs:
         print(f"\n{_style('Compartment:', _BOLD, color)} {_style(sandbox_name, _BOLD_CYAN, color)}")
         print(_style("Persistent storage:", _DIM, color))
@@ -446,6 +459,8 @@ def print_execution_header(
     if secret_keys:
         keys_str = ", ".join(secret_keys)
         print(f"\n{_style('Secrets (keys only):', _BOLD, color)} {_style(keys_str, _GREEN, color)}")
+    elif effective_permissions is None and sandbox_name:
+        print(f"\n{_style('Secrets (keys only):', _BOLD, color)} {_style('none', _DIM, color)}")
 
     print(_rule("", color=color) + "\n")
 

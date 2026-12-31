@@ -172,10 +172,12 @@ class BubblewrapTUI(CompactScreenMixin, App):
         return self.query_one("#profile-editor", ProfileEditorTabs)
 
     def _header_title_text(self) -> str:
+        from bui.core.fileutils import sanitize_terminal_text
+
         if self._edit_only:
-            label = self._profile_name or "New Policy"
+            label = sanitize_terminal_text(self._profile_name or "New Policy")
             return f"bui policy — {label}"
-        return f"bui - {' '.join(self.config.command)}"
+        return f"bui - {sanitize_terminal_text(' '.join(self.config.command))}"
 
     def compose(self) -> ComposeResult:
         with Container(id="bui-app-root"):
@@ -213,9 +215,11 @@ class BubblewrapTUI(CompactScreenMixin, App):
     # =========================================================================
 
     def _set_status(self, message: str, *, is_error: bool = False) -> None:
+        from bui.core.fileutils import sanitize_terminal_text
+
         try:
             bar = self.query_one(css(ids.STATUS_BAR), Static)
-            bar.update(message)
+            bar.update(Text(sanitize_terminal_text(message, preserve_newlines=True)))
             if is_error or message.startswith(("Error:", "Cannot save:", "Blocked:")):
                 bar.add_class("status-error")
             else:
@@ -334,7 +338,9 @@ class BubblewrapTUI(CompactScreenMixin, App):
         self._profile_name = name
         if self._edit_only:
             try:
-                self.query_one("#header-title", Label).update(self._header_title_text())
+                self.query_one("#header-title", Label).update(
+                    Text(self._header_title_text(), no_wrap=True, overflow="ellipsis")
+                )
             except NoMatches:
                 pass
 

@@ -33,6 +33,7 @@ import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -89,6 +90,29 @@ def get_secrets_handoff_dir(override_dir: Path | None = None) -> Path:
 
     bui_state = ensure_private_dir(get_state_dir())
     return ensure_private_dir(bui_state / "runtime")
+
+
+def get_private_helpers_dir(override_dir: Path | None = None) -> Path:
+    """Return a private ``0700`` directory outside ``/tmp`` for pasta Filter/Audit helpers (#308, #344).
+
+    Lives at ``$XDG_RUNTIME_DIR/bui/helpers`` (falling back to
+    ``$XDG_STATE_HOME/bui/runtime/helpers``), keeping private per-launch data
+    (``launch.json``, DNS/control state, and default Audit captures) out of world-shared ``/tmp``.
+    """
+    base = get_secrets_handoff_dir(override_dir)
+    return _ensure_private_socket_dir(base / "helpers")
+
+
+def create_private_helper_dir(
+    prefix: str,
+    *,
+    base_dir: Path | None = None,
+) -> Path:
+    """Create a fresh ``0700`` helper directory under the private runtime helpers root (#308)."""
+    helpers_root = get_private_helpers_dir(base_dir)
+    path = Path(tempfile.mkdtemp(prefix=prefix, dir=str(helpers_root)))
+    os.chmod(path, 0o700)
+    return path
 
 
 def _read_root_mount_identity(pid: int | str) -> tuple[str, str, str, str] | None:
@@ -813,6 +837,11 @@ def _main(argv: list[str]) -> int:
                 os.dup2(fd, target_fd)
                 os.close(fd)
             os.set_inheritable(target_fd, True)
+            # Restore SIGINT to default for the sandboxed command if pasta ignored it (#307)
+            try:
+                signal.signal(signal.SIGINT, signal.SIG_DFL)
+            except (OSError, ValueError):
+                pass
             os.execvp(bwrap_cmd[0], bwrap_cmd)
         except (OSError, PermissionError, ValueError) as exc:
             print(f"[bui-secrets] Error: {exc}", file=sys.stderr)

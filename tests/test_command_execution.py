@@ -560,7 +560,7 @@ class TestExecuteDirect:
         with (
             patch("bui.core.net.pasta_exec.validate_filtering_requirements", return_value=("/sbin/iptables", "/sbin/ip6tables", False)),
             patch("bui.core.net.pasta_exec.read_dns_forwarding", return_value=None),
-            patch("bui.core.net.pasta_exec.create_wrapper_script", side_effect=HostnameResolutionError("bad.host")),
+            patch("bui.core.net.pasta_exec.create_launch_plan", side_effect=HostnameResolutionError("bad.host")),
         ):
             with pytest.raises(HostnameResolutionError, match="bad.host"):
                 execute_with_pasta(cfg_pasta, None, lambda c, _f: list(c.command))

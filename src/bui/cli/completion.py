@@ -229,8 +229,7 @@ def generate_completion_script(shell: str) -> str:
         return """# Bash completion for bui and bui-launch
 # Enable with: eval "$(bui completion bash)"
 _bui_completions() {
-    local IFS=$'\\n'
-    COMPREPLY=( $(bui __complete "$COMP_CWORD" "${COMP_WORDS[@]}" 2>/dev/null) )
+    mapfile -t COMPREPLY < <(bui __complete "$COMP_CWORD" "${COMP_WORDS[@]}" 2>/dev/null)
 }
 complete -o default -F _bui_completions bui bui-launch
 """

@@ -623,12 +623,15 @@ class TestCompartmentCLI:
         # Verify reset_compartment calls kill_instance for running instances
         rdir = tmp_path / "running"
         rdir.mkdir(mode=0o700)
+        from bui.core.runtime.registry import read_pid_starttime
+
         register_running_instance(
             RunningInstance(
                 instance_id="runbox1",
                 compartment="fifo-box",
                 command=["bash"],
                 root_pid=os.getpid(),
+                root_pid_starttime=read_pid_starttime(os.getpid()),
             ),
             running_dir=rdir,
         )
@@ -663,8 +666,16 @@ class TestCompartmentCLI:
         (src.get_home_dir(tmp_path) / "real.txt").write_text("ok")
 
         # Register live instance -> copy_home=True refused; copy_home=False allowed
+        from bui.core.runtime.registry import read_pid_starttime
+
         register_running_instance(
-            RunningInstance(instance_id="live1", compartment="live-box", command=["sh"], root_pid=os.getpid()),
+            RunningInstance(
+                instance_id="live1",
+                compartment="live-box",
+                command=["sh"],
+                root_pid=os.getpid(),
+                root_pid_starttime=read_pid_starttime(os.getpid()),
+            ),
             running_dir=rdir,
         )
         with pytest.raises(CompartmentError, match="running instance"):

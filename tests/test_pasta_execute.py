@@ -165,7 +165,7 @@ class TestCheckPortAvailability:
 
         try:
             with patch("bui.core.net.pasta_exec.validate_filtering_requirements", return_value=("/sbin/iptables", "/sbin/ip6tables", False)), \
-                 patch("bui.core.net.pasta_exec.create_wrapper_script", return_value=tmp_path / "wrapper.sh"), \
+                 patch("bui.core.net.pasta_exec.create_launch_plan", return_value=tmp_path / "launch.json"), \
                  patch("bui.core.net.pasta_exec.pasta_supports_scoped_auto", return_value=True), \
                  patch("bui.core.net.pasta_exec._run_without_pty", return_value=0) as mock_run:
                 rc = execute_with_pasta(
@@ -363,6 +363,95 @@ class TestPrepareBwrapCommand:
         assert "-c" in result
         assert "echo hello" in result
 
+    def test_arity_aware_scanning_blocks_setenv_flag_spoofing_and_framing_corruption_307(self, tmp_path):
+        """Regression (#307 / H-06): option values equal to bwrap flags or '--' cannot spoof
+        --unshare-user / --cap-drop ALL or corrupt argv framing when stripping --unshare-net."""
+        from bui.core.compartments.secrets import SANDBOX_SECRETS_PATH
+        from bui.core.net.filtering import _validate_bwrap_isolation, prepare_pasta_bwrap_fds
+        from bui.core.primitives.bwrap_argv import parse_bwrap_argv
+        from bui.core.process_runner import prepare_secrets_fd
+
+        # 1. Spoofed --unshare-user & --cap-drop ALL inside --setenv values must NOT satisfy isolation
+        spoofed_cmd = [
+            "bwrap",
+            "--setenv", "FOO", "--unshare-user",
+            "--setenv", "--cap-drop", "ALL",
+            "--ro-bind", "/usr", "/usr",
+            "--",
+            "/bin/sh",
+        ]
+        with pytest.raises(ValueError, match="--unshare-user and --cap-drop ALL"):
+            _validate_bwrap_isolation(spoofed_cmd)
+
+        prepared = prepare_bwrap_command(spoofed_cmd, str(tmp_path))
+        parsed = parse_bwrap_argv(prepared)
+        assert parsed.has_flag("--unshare-user")
+        assert parsed.has_option("--uid", "1000")
+        assert parsed.has_option("--gid", "1000")
+        assert parsed.has_option("--cap-drop", "ALL")
+        # Both --setenv values remain intact (never stripped or corrupted)
+        assert parsed.has_option("--setenv", "FOO", "--unshare-user")
+        assert parsed.has_option("--setenv", "--cap-drop", "ALL")
+        _validate_bwrap_isolation(prepared)
+
+        # 2. --setenv FOO --unshare-net must NOT be stripped (would swallow next flag!),
+        #    while a real --unshare-net flag IS stripped, even after --setenv BAR --
+        unshare_val_cmd = [
+            "bwrap",
+            "--setenv", "FOO", "--unshare-net",
+            "--setenv", "BAR", "--",
+            "--unshare-net",
+            "--ro-bind", "/usr", "/usr",
+            "--",
+            "/bin/sh",
+            "--unshare-net",
+        ]
+        prepared2 = prepare_bwrap_command(unshare_val_cmd, str(tmp_path))
+        parsed2 = parse_bwrap_argv(prepared2)
+        assert not parsed2.has_flag("--unshare-net")
+        assert parsed2.has_option("--setenv", "FOO", "--unshare-net")
+        assert parsed2.has_option("--setenv", "BAR", "--")
+        assert parsed2.has_option("--ro-bind", "/usr", "/usr")
+        assert parsed2.tail == ("--", "/bin/sh", "--unshare-net")
+
+        # 3. Unknown or truncated bwrap options, --args, and --not-a-security-boundary fail closed
+        with pytest.raises(ValueError, match="Unknown bwrap option"):
+            parse_bwrap_argv(["bwrap", "--bogus-flag", "--unshare-user", "--", "/bin/sh"])
+        with pytest.raises(ValueError, match="Truncated bwrap option"):
+            parse_bwrap_argv(["bwrap", "--setenv", "ONLY_ONE"])
+        with pytest.raises(ValueError, match="opaque --args"):
+            _validate_bwrap_isolation(["bwrap", "--args", "5", "--unshare-user", "--cap-drop", "ALL", "--", "/bin/sh"])
+        with pytest.raises(ValueError, match="--not-a-security-boundary"):
+            _validate_bwrap_isolation(["bwrap", "--not-a-security-boundary", "--unshare-user", "--cap-drop", "ALL", "--", "/bin/sh"])
+
+        # 4. prepare_pasta_bwrap_fds & prepare_secrets_fd ignore --setenv value "--" and spoofed --ro-bind
+        sec_file = tmp_path / "sec.env"
+        sec_file.write_text("SECRET=1\n", encoding="utf-8")
+        sec_cmd = [
+            "bwrap",
+            "--setenv", "DASH", "--",
+            "--setenv", "--ro-bind", SANDBOX_SECRETS_PATH,
+            "--ro-bind", str(sec_file), SANDBOX_SECRETS_PATH,
+            "--",
+            "/bin/sh",
+        ]
+        wrapped_fds = prepare_pasta_bwrap_fds(sec_cmd, None)
+        parsed_w = parse_bwrap_argv(wrapped_fds.bwrap_cmd)
+        assert parsed_w.has_option("--setenv", "DASH", "--")
+        assert parsed_w.has_option("--setenv", "--ro-bind", SANDBOX_SECRETS_PATH)
+        assert parsed_w.has_option("--file", "9", SANDBOX_SECRETS_PATH)
+        assert not parsed_w.has_option("--ro-bind", str(sec_file), SANDBOX_SECRETS_PATH)
+
+        upgraded_direct, direct_fd = prepare_secrets_fd(sec_cmd)
+        try:
+            assert direct_fd is not None
+            parsed_d = parse_bwrap_argv(upgraded_direct)
+            assert parsed_d.has_option("--setenv", "DASH", "--")
+            assert parsed_d.has_option("--file", str(direct_fd), SANDBOX_SECRETS_PATH)
+        finally:
+            if direct_fd is not None:
+                os.close(direct_fd)
+
 
 class TestExecuteWithPasta:
     """Integration tests for execute_with_pasta with mocks."""
@@ -413,7 +502,7 @@ class TestExecuteWithPasta:
     @patch("bui.core.net.pasta_exec._run_with_pty")
     @patch("bui.core.commandoutput.print_execution_header")
     @patch("bui.core.net.pasta_exec.validate_filtering_requirements")
-    def test_creates_wrapper_script_and_cleans_up_on_foreground_exit(
+    def test_creates_launch_plan_and_cleans_up_on_foreground_exit(
         self,
         mock_validate,
         mock_print_header,
@@ -422,18 +511,20 @@ class TestExecuteWithPasta:
         mock_build_command,
         tmp_path,
     ):
-        """Creates wrapper script in temp directory during run and cleans it up on exit."""
+        """Creates launch.json (zero .sh scripts) in helper dir during run and cleans up on exit."""
         mock_validate.return_value = (
             "/usr/bin/iptables",
             "/usr/bin/ip6tables",
             False,
         )
         run_dir = tmp_path / "bui-net-run"
-        run_dir.mkdir()
-        saw_wrapper = []
+        run_dir.mkdir(mode=0o700)
+        saw_plan = []
+        saw_shell = []
 
         def _capture_run(cmd, **kwargs):
-            saw_wrapper.append((run_dir / "wrapper.sh").exists())
+            saw_plan.append((run_dir / "launch.json").exists())
+            saw_shell.append(list(run_dir.glob("*.sh")))
             return 0
 
         mock_run_pty.side_effect = _capture_run
@@ -443,7 +534,8 @@ class TestExecuteWithPasta:
         with patch("tempfile.mkdtemp", return_value=str(run_dir)):
             execute_with_pasta(minimal_config, None, mock_build_command)
 
-        assert saw_wrapper == [True]
+        assert saw_plan == [True]
+        assert saw_shell == [[]]
         assert not run_dir.exists()
 
     @patch("bui.core.net.pasta_exec.validate_filtering_requirements")
@@ -461,8 +553,8 @@ class TestExecuteWithPasta:
 
         from bui.core.net.pasta_exec import execute_with_pasta
 
-        # Mock create_wrapper_script to raise HostnameResolutionError
-        with patch("bui.core.net.pasta_exec.create_wrapper_script") as mock_create:
+        # Mock create_launch_plan to raise HostnameResolutionError
+        with patch("bui.core.net.pasta_exec.create_launch_plan") as mock_create:
             mock_create.side_effect = HostnameResolutionError(
                 "Failed to resolve 'bad.hostname'"
             )
@@ -732,7 +824,7 @@ class TestExecuteWithAudit:
     @patch("bui.core.net.audit.parse_pcap")
     @patch("subprocess.run")
     @patch("bui.core.commandoutput.print_audit_header")
-    def test_audit_seccomp_uses_wrapper_script_inside_pasta(
+    def test_audit_seccomp_uses_bootstrap_launch_plan_inside_pasta(
         self,
         mock_print_header,
         mock_run,
@@ -742,17 +834,21 @@ class TestExecuteWithAudit:
         mock_build_command,
         tmp_path,
     ):
-        """Regression (#171): seccomp in audit mode uses a wrapper script so pasta close_range doesn't drop FD."""
+        """Regression (#171, #344): seccomp in audit mode uses pasta_bootstrap.py + launch.json so pasta close_range doesn't drop FD."""
+        import json
+
         seccomp_file = tmp_path / "seccomp.bpf"
         seccomp_file.write_bytes(b"bpf")
-        captured_script = []
+        captured_plans = []
 
         def fake_run(cmd, **kwargs):
-            # wrapper script should exist while pasta runs
+            # launch.json should exist while pasta runs, with zero .sh wrappers
             assert "pass_fds" not in kwargs
-            assert cmd[-2] == "/bin/sh"
-            script_path = Path(cmd[-1])
-            captured_script.append(script_path.read_text())
+            assert cmd[-3].endswith("pasta_bootstrap.py")
+            assert cmd[-2] == "--config"
+            plan_path = Path(cmd[-1])
+            assert list(plan_path.parent.glob("*.sh")) == []
+            captured_plans.append(json.loads(plan_path.read_text(encoding="utf-8")))
             return MagicMock(returncode=0)
 
         mock_run.side_effect = fake_run
@@ -766,18 +862,20 @@ class TestExecuteWithAudit:
             mock_build_command,
         )
         assert rc == 0
-        assert captured_script
-        import re
-
-        assert "exec 8<" in captured_script[0]
-        assert "--seccomp 8" in captured_script[0]
-        assert not re.search(r"\bexec\s+[1-9][0-9]+[<>]", captured_script[0])
-        assert "--unshare-user" in captured_script[0]
-        assert "--cap-drop ALL" in captured_script[0]
+        assert captured_plans
+        plan = captured_plans[0]
+        assert plan["mode"] == "audit"
+        assert plan["seccomp_filter_path"] == str(seccomp_file)
+        exec_argv = plan["exec_argv"]
+        assert "--seccomp" in exec_argv and exec_argv[exec_argv.index("--seccomp") + 1] == "8"
+        assert "--unshare-user" in exec_argv
+        assert "--cap-drop" in exec_argv and exec_argv[exec_argv.index("--cap-drop") + 1] == "ALL"
         # Regression (#195): Audit mode must enforce baseline host/LAN/metadata DROP rules
-        assert "-d 10.0.0.0/8 -j DROP" in captured_script[0]
-        assert "-d 169.254.0.0/16 -j DROP" in captured_script[0]
-        assert "-d fc00::/7 -j DROP" in captured_script[0]
+        v4_lines = [" ".join(r) for r in plan["firewall"]["v4_rules"]]
+        v6_lines = [" ".join(r) for r in plan["firewall"]["v6_rules"]]
+        assert "-A OUTPUT -d 10.0.0.0/8 -j DROP" in v4_lines
+        assert "-A OUTPUT -d 169.254.0.0/16 -j DROP" in v4_lines
+        assert "-A OUTPUT -d fc00::/7 -j DROP" in v6_lines
 
     def test_dynamic_host_and_lan_cidr_discovery_and_merge(self):
         """Regression (#195): parse global IPv6 /64 & host public IPv4 while never blocking default routes."""

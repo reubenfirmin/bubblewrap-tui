@@ -152,7 +152,7 @@ def classify_inner_sandbox_pids(
 
     Under ``pasta`` (which creates its own PID+user namespace), host-side ``pasta``
     runs at ``pidns_depth == 1``, ``pasta``-layer infrastructure helpers
-    (``wrapper.sh``, ``control_server.py``, ``dns_proxy_script.py``, outer ``bwrap``)
+    (``pasta_bootstrap.py``, ``control_server.py``, ``dns_proxy_script.py``, outer ``bwrap``)
     run at ``pidns_depth == 2`` in ``pasta``'s userns, and inner ``bwrap`` payload
     processes run at ``pidns_depth >= 3`` (or in a nested ``userns`` distinct from
     ``pasta``'s userns when ``--unshare-pid`` is off).
@@ -196,6 +196,7 @@ def classify_inner_sandbox_pids(
                 and (host_userns is None or p.userns != host_userns)
                 and (
                     p.name == "bwrap"
+                    or "pasta_bootstrap.py" in p.cmdline
                     or "control_server.py" in p.cmdline
                     or "dns_proxy_script.py" in p.cmdline
                     or "dns_proxy.py" in p.cmdline
@@ -275,7 +276,7 @@ def is_infra_proc(
         or proc.name == "bwrap"
     ):
         return True
-    return "control_server.py" in proc.cmdline
+    return "control_server.py" in proc.cmdline or "pasta_bootstrap.py" in proc.cmdline
 
 
 def read_netns_link(proc_dir: Path) -> str | None:
@@ -404,7 +405,9 @@ def read_process_info(pid: int, *, proc_root: Path = Path("/proc")) -> ProcessIn
 
     cmdline = ""
     try:
-        raw_cmd = (proc_dir / "cmdline").read_bytes()
+        # Cap /proc/<pid>/cmdline reads at 16 KiB so sandboxed argv floods cannot DoS host inspection (#317 / M-20).
+        with open(proc_dir / "cmdline", "rb") as f:
+            raw_cmd = f.read(16384)
         if raw_cmd:
             cmdline = " ".join(
                 part.decode(errors="replace") for part in raw_cmd.split(b"\x00") if part
@@ -591,18 +594,20 @@ def get_instance_pids(
         if found_procs_file:
             return sorted(set(pids))
 
+    # On real /proc, refuse unverified PIDs lacking starttime when no cgroup exists (#314 / M-11).
+    require_starttime = proc_root == Path("/proc")
     seeds: list[int] = []
     if instance.root_pid > 0:
-        if (
-            instance.root_pid_starttime is None
-            or read_pid_starttime(instance.root_pid, proc_root=proc_root) == instance.root_pid_starttime
-        ):
+        if instance.root_pid_starttime is not None:
+            if read_pid_starttime(instance.root_pid, proc_root=proc_root) == instance.root_pid_starttime:
+                seeds.append(instance.root_pid)
+        elif not require_starttime:
             seeds.append(instance.root_pid)
     if instance.child_pid is not None and instance.child_pid not in seeds:
-        if (
-            instance.child_pid_starttime is None
-            or read_pid_starttime(instance.child_pid, proc_root=proc_root) == instance.child_pid_starttime
-        ):
+        if instance.child_pid_starttime is not None:
+            if read_pid_starttime(instance.child_pid, proc_root=proc_root) == instance.child_pid_starttime:
+                seeds.append(instance.child_pid)
+        elif not require_starttime:
             seeds.append(instance.child_pid)
     return sorted(_collect_descendant_pids(seeds, proc_root=proc_root))
 

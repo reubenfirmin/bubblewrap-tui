@@ -360,13 +360,21 @@ class DBusConnection:
 class LocalDBusService:
     """In-process D-Bus service on a private bus recording every method invocation."""
 
-    def __init__(self, bus_socket_path: Path | str, bus_name: str = "org.example.BuiTest") -> None:
+    def __init__(
+        self,
+        bus_socket_path: Path | str,
+        bus_name: str = "org.example.BuiTest",
+        *,
+        extra_names: tuple[str, ...] | list[str] = (),
+    ) -> None:
         self.bus_name = bus_name
         self._conn = DBusConnection(bus_socket_path, timeout=3.0)
-        rc = self._conn.request_name(bus_name)
-        if rc != 1:
-            self._conn.close()
-            raise DBusWireError(f"Failed to own D-Bus name {bus_name} (code={rc})")
+        self.unique_name = self._conn.unique_name
+        for name in (bus_name, *extra_names):
+            rc = self._conn.request_name(name)
+            if rc != 1:
+                self._conn.close()
+                raise DBusWireError(f"Failed to own D-Bus name {name} (code={rc})")
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._received_calls: list[tuple[str, str, str]] = []
@@ -394,6 +402,10 @@ class LocalDBusService:
                 self._received_calls.append((iface, member, path))
             if iface == f"{self.bus_name}.Allowed" and member == "Ping":
                 self._conn.send_method_return(msg["serial"], sender, "pong")
+            elif iface == "org.freedesktop.Notifications" and member == "GetServerInformation":
+                self._conn.send_method_return(msg["serial"], sender, "test-notifyd")
+            elif iface == "org.kde.PlasmaShell" and member == "evaluateScript":
+                self._conn.send_method_return(msg["serial"], sender, "PWNED")
             elif iface == f"{self.bus_name}.Restricted" and member == "Secret":
                 self._conn.send_method_return(msg["serial"], sender, "top-secret")
             else:

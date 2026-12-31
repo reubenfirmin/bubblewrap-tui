@@ -9,7 +9,7 @@ import uuid
 from pathlib import Path
 
 from bui.core.compartments.model import CompartmentValidationError, get_compartment_dir
-from bui.core.fileutils import write_file_atomic
+from bui.core.fileutils import ensure_private_dir, write_file_atomic
 
 SECRETS_FILENAME = "secrets.env"
 
@@ -71,6 +71,10 @@ def _parse_secrets_env(text: str) -> dict[str, str]:
             continue
         key, value = token.split("=", 1)
         if _SECRET_KEY_RE.match(key):
+            if key in _RESERVED_SECRET_KEYS:
+                raise CompartmentValidationError(
+                    f"Reserved environment variable {key!r} is not allowed in secrets file."
+                )
             secrets[key] = value
     return secrets
 
@@ -85,12 +89,12 @@ def _serialize_secrets_env(secrets: dict[str, str]) -> str:
 
 def _write_secrets_atomic(path: Path, content: str) -> None:
     """Atomically write ``secrets.env`` with mode ``0600`` (never truncates in place)."""
-    path.parent.mkdir(parents=True, exist_ok=True)
+    ensure_private_dir(path.parent)
     tmp_path = path.parent / f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
     try:
         write_file_atomic(tmp_path, content, 0o600)
         os.replace(tmp_path, path)
-    except Exception:
+    except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
 

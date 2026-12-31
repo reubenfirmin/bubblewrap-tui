@@ -236,13 +236,13 @@ class TestProcessRunnerAndDetachHolder:
             assert _run_detached(["/bin/true"], cleanup_paths=(str(temp_clean3),), log_path=tmp_path / "ose.log") == 1
         assert not temp_clean3.exists()
 
-        # spawn_detach_holder returning None with git_snapshot_path prints warning & removes snapshot
+        # spawn_detach_holder returning None with git_snapshot_path fails closed, reaps child & removes snapshot (#314 / M-19)
         snap2 = tmp_path / "snap2.json"
         snap2.write_text("{}")
         with patch("bui.core.runtime.detach_launcher.spawn_detach_holder", return_value=None):
-            assert _run_detached(["/bin/true"], git_snapshot_path=str(snap2), log_path=tmp_path / "warn.log") == 0
+            assert _run_detached(["/bin/true"], git_snapshot_path=str(snap2), log_path=tmp_path / "warn.log") == 1
         assert not snap2.exists()
-        assert "NOT be quarantined" in capsys.readouterr().err
+        assert "terminated detached sandbox child" in capsys.readouterr().err
 
     def test_detach_holder_log_relay_signals_quarantine_and_main(self, tmp_path: Path) -> None:
         # _BoundedLogRelay: normal, oversize trim, incoming > max_bytes with trailing \n, symlink rejection, inode swap
