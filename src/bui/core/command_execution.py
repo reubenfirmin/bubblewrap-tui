@@ -153,6 +153,8 @@ class ExecutionOptions:
     requested_secret_names: tuple[str, ...] = ()
     has_custom_overrides: bool = False
     custom_override_reasons: tuple[str, ...] = ()
+    policy_name: str = ""
+    sanitize_output: bool = False
 
 
 @dataclass
@@ -277,6 +279,7 @@ def _start_desktop_sessions(
                 call=config.desktop.dbus_call,
                 own=config.desktop.dbus_own,
                 see=config.desktop.dbus_see,
+                allow_file_chooser=config.desktop.allow_file_chooser,
             )
         except DBusProxyError as e:
             raise SandboxExecutionError(str(e)) from e
@@ -285,17 +288,55 @@ def _start_desktop_sessions(
         bindings.dbus_sandbox_path = sessions.dbus_session.sandbox_socket_path
 
     # 2. Upgrade Wayland display access to wp_security_context_v1 when available;
-    # warn on raw Wayland fallback or fail closed when require_wayland_security_context=True.
+    # enforce allow_x11=False unconditionally (#358), refuse Direct --share-net
+    # under display isolation, and warn or fail closed on raw fallback.
     if config.desktop.allow_display:
+        if (
+            (config.desktop.require_wayland_security_context or not config.desktop.allow_x11)
+            and config.network.share_net
+            and not config.network_filter.requires_pasta()
+        ):
+            sessions.stop_all()
+            raise SandboxExecutionError(
+                "Direct host networking (--share-net) cannot be combined with isolated "
+                "display access (require_wayland_security_context=true or allow_x11=false) "
+                "because sharing the host network namespace exposes XWayland's abstract Unix "
+                "socket (@/tmp/.X11-unix/X*). Use Filter/Audit networking (pasta) or Offline "
+                "mode, or explicitly enable allow_x11=true with require_wayland_security_context=false."
+            )
+
         from bui.core.desktop.wayland_security import WaylandSecurityContextSession
         from bui.core.detection import detect_display_server
 
-        app_id = sandbox_name if sandbox_name else f"ephemeral:{instance_id}"
+        if media_app_id:
+            app_id = f"bui.{media_app_id}"
+        elif sandbox_name:
+            app_id = f"bui.{sandbox_name}"
+        else:
+            app_id = f"bui.ephemeral.{instance_id}"
         disp_info = detect_display_server()
-        x11_exposed = disp_info.type == "x11" or (
-            disp_info.type == "both"
-            and config.desktop.prefer_wayland is False
-            and (not config.desktop.require_wayland_security_context or config.desktop.allow_x11)
+
+        if disp_info.type == "x11":
+            if config.desktop.require_wayland_security_context:
+                sessions.stop_all()
+                raise SandboxExecutionError(
+                    "Profile requires Wayland wp_security_context_v1, but only X11 was "
+                    "detected. X11 provides no display isolation (sandboxed apps can keylog and "
+                    "inject input across host windows). Set require_wayland_security_context=false "
+                    "and allow_x11=true only if you explicitly accept raw X11 access."
+                )
+            if not config.desktop.allow_x11:
+                sessions.stop_all()
+                raise SandboxExecutionError(
+                    "Display access is enabled with allow_x11=false, but only X11 was "
+                    "detected. X11 provides no display isolation (sandboxed apps can keylog and "
+                    "inject input across host windows). Set allow_x11=true only if you "
+                    "explicitly accept raw X11 access."
+                )
+
+        x11_exposed = bool(config.desktop.allow_x11) and (
+            disp_info.type == "x11"
+            or (disp_info.type == "both" and config.desktop.prefer_wayland is False)
         )
         sessions.wayland_sec_session = WaylandSecurityContextSession.start(
             app_id=app_id,
@@ -331,14 +372,6 @@ def _start_desktop_sessions(
                         file=sys.stderr,
                     )
             elif disp_info.type == "x11":
-                if config.desktop.require_wayland_security_context:
-                    sessions.stop_all()
-                    raise SandboxExecutionError(
-                        "Profile requires Wayland wp_security_context_v1, but only X11 was "
-                        "detected. X11 provides no display isolation (sandboxed apps can keylog and "
-                        "inject input across host windows). Set require_wayland_security_context=false "
-                        "only if you explicitly accept raw X11 access."
-                    )
                 sessions.display_mode = "x11"
                 if not quiet:
                     print(
@@ -445,11 +478,14 @@ def _make_runtime_callbacks(
     effective_net_mode: str,
     sessions: _DesktopSessions,
     net_control_socket_path: Path | None,
+    vfiles_dir: str | None = None,
     on_registered: Callable[[], None] | None = None,
     no_secrets: bool = False,
     requested_secret_names: Sequence[str] = (),
     has_custom_overrides: bool = False,
     custom_override_reasons: Sequence[str] = (),
+    policy_name: str = "",
+    resource_limits: dict[str, str] | None = None,
 ) -> tuple[_InstanceHandle, Callable[[int], None], Callable[[dict[str, Any]], None]]:
     """Build ``on_spawn`` and ``on_bwrap_info`` callbacks for runtime registration."""
     from bui.core.runtime import (
@@ -485,10 +521,14 @@ def _make_runtime_callbacks(
                 str(sessions.dbus_session.socket_path) if sessions.dbus_session else None
             ),
             net_control_socket=str(net_control_socket_path) if net_control_socket_path else None,
+            vfiles_dir=vfiles_dir,
             no_secrets=bool(no_secrets),
             secret_names=list(requested_secret_names),
             has_custom_overrides=bool(has_custom_overrides),
             custom_override_reasons=list(custom_override_reasons),
+            policy=policy_name,
+            resource_limits=dict(resource_limits or {}),
+            limits_enforced=(bool(scope_unit) or not bool(resource_limits)),
         )
         try:
             register_running_instance(inst)
@@ -572,12 +612,9 @@ def _build_detach_metadata(
                 git_snapshot_path = str(snap_path)
                 detach_cleanup.append(git_snapshot_path)
             except OSError as e:
-                git_snapshot_warning = (
-                    f"Warning: could not write post-exit .git quarantine snapshot ({e}); "
-                    "newly created .git entries will NOT be quarantined when this detached sandbox exits (#188)."
-                )
-                git_snapshot_error = str(e)
-                print(git_snapshot_warning, file=sys.stderr)
+                raise SandboxExecutionError(
+                    f"Failed to write detached .git quarantine snapshot (refusing to launch unprotected): {e}"
+                ) from e
 
     cleanup_paths = tuple(dict.fromkeys(detach_cleanup))
 
@@ -669,13 +706,19 @@ def _cleanup_after_execution(
     if sessions is not None:
         sessions.stop_all()
     if (not detach or not cleanup_handed_off) and file_map:
+        from bui.core.primitives.fs_tree import safe_rmtree
+
         vfile_dirs = {
             Path(src).parent
             for src in file_map.values()
             if Path(src).parent.name.startswith("bui-vfiles-")
         }
+        my_uid = os.getuid()
         for vdir in vfile_dirs:
-            shutil.rmtree(vdir, ignore_errors=True)
+            try:
+                safe_rmtree(vdir, expected_uid=my_uid)
+            except OSError:
+                pass
 
 
 def run_sandbox(
@@ -811,6 +854,15 @@ def run_sandbox(
 
             net_control_socket_path = get_net_control_socket_path(instance_id)
 
+        vfiles_dir: str | None = None
+        if file_map:
+            for src in file_map.values():
+                parent = Path(src).parent
+                if parent.name.startswith("bui-vfiles-"):
+                    vfiles_dir = str(parent)
+                    break
+
+        resource_limits = _extract_resource_limits(run_config)
         handle, on_spawn, on_bwrap_info = _make_runtime_callbacks(
             run_config,
             instance_id=instance_id,
@@ -820,20 +872,27 @@ def run_sandbox(
             effective_net_mode=effective_net_mode,
             sessions=sessions,
             net_control_socket_path=net_control_socket_path,
+            vfiles_dir=vfiles_dir,
             on_registered=_handle_registered,
             no_secrets=opts.no_secrets,
             requested_secret_names=opts.requested_secret_names,
             has_custom_overrides=opts.has_custom_overrides,
             custom_override_reasons=opts.custom_override_reasons,
+            policy_name=opts.policy_name,
+            resource_limits=resource_limits,
         )
 
-        resource_limits = _extract_resource_limits(run_config)
         if resource_limits and not scope_unit:
             limits_str = ", ".join(f"{k}={v}" for k, v in resource_limits.items())
+            fallback_note = (
+                " (applying best-effort RLIMIT_NPROC fallback for TasksMax)"
+                if resource_limits.get("TasksMax")
+                else ""
+            )
             if quiet:
                 print(
-                    f"Warning: Resource limits ({limits_str}) are NOT enforced because no "
-                    "systemd --user session is available on this host.",
+                    f"Warning: Resource limits ({limits_str}) are NOT enforced via cgroups because no "
+                    f"systemd --user session is available on this host{fallback_note}.",
                     file=sys.stderr,
                 )
             else:
@@ -841,11 +900,19 @@ def run_sandbox(
 
                 print_notice_box(
                     "Resource limits not enforced",
-                    f"Configured limits ({limits_str}) are NOT enforced because no",
-                    "systemd --user session is available on this host.",
+                    f"Configured cgroup limits ({limits_str}) are NOT enforced because no",
+                    f"systemd --user session is available on this host{fallback_note}.",
                 )
 
         if detach:
+            detach_extra_cleanup = list(temp_secrets_cleanup)
+            if net_control_socket_path is not None:
+                from bui.core.net.port_forwarder import get_net_control_token_path
+
+                detach_extra_cleanup.append(str(net_control_socket_path))
+                detach_extra_cleanup.append(
+                    str(get_net_control_token_path(net_control_socket_path))
+                )
             detach_spec = _build_detach_metadata(
                 run_config,
                 sessions,
@@ -856,10 +923,14 @@ def run_sandbox(
                 scope_unit=scope_unit,
                 log_path=log_path,
                 resource_limits=resource_limits,
-                extra_cleanup_paths=temp_secrets_cleanup,
+                extra_cleanup_paths=tuple(detach_extra_cleanup),
                 on_cleanup_handoff=_mark_cleanup_handed_off,
                 on_hold_fds_closed=_mark_hold_fds_closed if extra_pass_fds else None,
-                require_detach_holder=bool(extra_pass_fds or sessions.pipewire_session is not None),
+                require_detach_holder=bool(
+                    extra_pass_fds
+                    or sessions.pipewire_session is not None
+                    or net_control_socket_path is not None
+                ),
             )
 
         run_config.runtime_bindings = bindings
@@ -867,7 +938,7 @@ def run_sandbox(
         # Foreground PTY mode allocates an isolated PTY via pty.fork(), which already
         # prevents TIOCSTI against the host terminal; omitting --new-session keeps job
         # control working for bash/zsh/fish.
-        pty_isolated = use_pty and not detach and effective_net_mode != "audit"
+        pty_isolated = use_pty and not opts.sanitize_output and not detach and effective_net_mode != "audit"
         if pty_isolated:
             run_config.process.new_session = False
 
@@ -1031,6 +1102,8 @@ def execute_sandbox(
     requested_secret_names: Sequence[str] | None = None,
     has_custom_overrides: bool = False,
     custom_override_reasons: Sequence[str] | None = None,
+    policy_name: str = "",
+    sanitize_output: bool = False,
 ) -> int:
     """Execute a sandbox and return its exit code (no ``sys.exit()`` in core, #273)."""
     return run_sandbox(
@@ -1041,7 +1114,7 @@ def execute_sandbox(
         overlay_dirs,
         options=ExecutionOptions(
             detach=detach,
-            use_pty=use_pty,
+            use_pty=use_pty and not sanitize_output,
             quiet=quiet,
             secrets_file=secrets_file,
             secrets_payload=secrets_payload,
@@ -1056,6 +1129,8 @@ def execute_sandbox(
             requested_secret_names=tuple(requested_secret_names or ()),
             has_custom_overrides=has_custom_overrides,
             custom_override_reasons=tuple(custom_override_reasons or ()),
+            policy_name=policy_name,
+            sanitize_output=sanitize_output,
         ),
     )
 
@@ -1080,11 +1155,17 @@ def _execute_direct(
     use_info_fd: bool = False,
     on_info: Callable[[dict[str, Any]], None] | None = None,
     compact_header: bool = False,
+    sanitize_output: bool = False,
     **legacy_detach_kwargs: Any,
 ) -> int:
     """Execute directly without pasta (PTY, non-PTY, or detached via :class:`ExecutionOptions` / :class:`DetachSpec`)."""
     from bui.core.commandoutput import print_execution_header
-    from bui.core.runtime.scope import prepare_info_fd, read_info_fd, wrap_with_systemd_scope
+    from bui.core.runtime.scope import (
+        make_rlimit_nproc_preexec,
+        prepare_info_fd,
+        read_info_fd,
+        wrap_with_systemd_scope,
+    )
 
     if options is not None:
         detach = options.detach
@@ -1093,6 +1174,9 @@ def _execute_direct(
         if secret_keys is None and options.secret_keys:
             secret_keys = list(options.secret_keys)
         compact_header = options.compact_header
+        sanitize_output = options.sanitize_output
+    if sanitize_output:
+        use_pty = False
 
     eff_detach = DetachSpec.coerce(
         detach=detach,
@@ -1142,6 +1226,7 @@ def _execute_direct(
                 hdr_kwargs["secret_keys"] = secret_keys
             if compact_header:
                 hdr_kwargs["compact"] = True
+                hdr_kwargs["network_mode"] = _resolve_effective_net_mode(config)
             print_execution_header(cmd, **hdr_kwargs)
 
         def _combined_on_spawn(pid: int) -> None:
@@ -1165,6 +1250,31 @@ def _execute_direct(
             run_kwargs["extra_pass_fds"] = extra_pass_fds
         if effective_on_spawn is not None:
             run_kwargs["on_spawn"] = effective_on_spawn
+        nproc_preexec = (
+            make_rlimit_nproc_preexec(resource_limits)
+            if (resource_limits and not scope_unit)
+            else None
+        )
+        if nproc_preexec is not None:
+            import inspect as _inspect
+
+            target_runner = (
+                _run_detached
+                if eff_detach is not None
+                else (_run_without_pty if not use_pty else _run_with_pty)
+            )
+            inspect_target = getattr(target_runner, "side_effect", None)
+            if not callable(inspect_target):
+                inspect_target = target_runner
+            try:
+                sig = _inspect.signature(inspect_target)
+                if any(
+                    p.kind == _inspect.Parameter.VAR_KEYWORD or p.name == "preexec_fn"
+                    for p in sig.parameters.values()
+                ):
+                    run_kwargs["preexec_fn"] = nproc_preexec
+            except (TypeError, ValueError):
+                run_kwargs["preexec_fn"] = nproc_preexec
 
         # Snapshot (st_dev, st_ino) for pass-through FDs before handoff to _run_*, then clear
         # local ownership so we NEVER double-close FDs closed by _run_* while still closing
@@ -1189,6 +1299,8 @@ def _execute_direct(
                 run_kwargs.update(eff_detach.to_runner_kwargs())
                 return _run_detached(cmd, handed_seccomp_fd, **run_kwargs)
             if not use_pty:
+                if sanitize_output:
+                    run_kwargs["sanitize_output"] = True
                 return _run_without_pty(cmd, handed_seccomp_fd, **run_kwargs)
             return _run_with_pty(cmd, handed_seccomp_fd, **run_kwargs)
         except BaseException:

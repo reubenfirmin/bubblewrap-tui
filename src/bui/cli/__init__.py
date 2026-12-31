@@ -496,25 +496,68 @@ def execute_bwrap(config: SandboxConfig) -> None:
 _CLI_SUBCOMMANDS = CLI_SUBCOMMANDS
 
 
+def _has_own_flag(
+    own_args: list[str],
+    *,
+    long_flags: tuple[str, ...] = (),
+    short_chars: tuple[str, ...] = (),
+) -> bool:
+    """Inspect leading ``own_args`` flags while respecting value-taking flags (#352)."""
+    from bui.cli.registry import BUI_BOOL_FLAGS, BUI_VALUE_FLAGS
+
+    i = 0
+    n = len(own_args)
+    while i < n:
+        tok = own_args[i]
+        if tok in long_flags:
+            return True
+        if "=" in tok and tok.split("=", 1)[0] in long_flags:
+            return True
+        if tok in BUI_VALUE_FLAGS:
+            if tok.startswith("-") and not tok.startswith("--") and tok[1:] in short_chars:
+                return True
+            i += 2
+            continue
+        if "=" in tok and tok.split("=", 1)[0] in BUI_VALUE_FLAGS:
+            i += 1
+            continue
+        if tok.startswith("-") and not tok.startswith("--") and "=" not in tok and len(tok) >= 2:
+            consumes_next = False
+            for j, ch in enumerate(tok[1:], start=1):
+                if ch in short_chars:
+                    return True
+                short = f"-{ch}"
+                if short in BUI_BOOL_FLAGS:
+                    continue
+                if short in BUI_VALUE_FLAGS:
+                    if j == len(tok) - 1:
+                        consumes_next = True
+                    break
+                break
+            i += 2 if consumes_next else 1
+            continue
+        i += 1
+    return False
+
+
 def _is_tui_invocation(argv: list[str]) -> bool:
     """Return True if ``argv`` will open a full-screen Textual TUI."""
     if argv and argv[0] == "__complete":
         return False
 
     own_args, command_args, has_sep = split_bui_argv(argv)
-    if any(
-        flag in own_args
-        for flag in (
-            "-h",
+    if _has_own_flag(
+        own_args,
+        long_flags=(
             "--help",
             "--version",
-            "-V",
             "--list-policies",
             "--list-profiles",
             "--clean",
             "--uninstall",
             "--dry-run",
-        )
+        ),
+        short_chars=("h", "V"),
     ):
         return False
     if not own_args:
@@ -526,13 +569,13 @@ def _is_tui_invocation(argv: list[str]) -> bool:
             # `bui policy` / `bui policy <name>` opens Policy Editor TUI; list/show/delete are CLI.
             return not (sub_args and sub_args[0] in ("list", "show", "delete"))
         return False
-    if any(
-        a in ("--policy", "--profile", "--compartment", "-c")
-        or a.startswith(("--policy=", "--profile=", "--compartment="))
-        for a in own_args
+    if _has_own_flag(
+        own_args,
+        long_flags=("--policy", "--profile", "--compartment"),
+        short_chars=("c",),
     ):
         return False
-    if "--refresh" in own_args or any(a.startswith("--refresh=") for a in own_args):
+    if _has_own_flag(own_args, long_flags=("--refresh",)):
         return True
     if not has_sep and all(a in ("-y", "--yes") for a in own_args):
         return True

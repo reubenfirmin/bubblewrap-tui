@@ -34,6 +34,7 @@ class NetworkPollData:
     dns_log_rows: list[tuple[InstanceSnapshot, dict[str, Any]]] = field(default_factory=list)
     listening_ports: list[ListeningPort] = field(default_factory=list)
     live_forwards: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    control_errors: list[tuple[str, str]] = field(default_factory=list)
 
 
 @dataclass
@@ -73,6 +74,7 @@ def poll_network_data(
     net_statuses: list[tuple[InstanceSnapshot, dict[str, Any]]] = []
     dns_log_rows: list[tuple[InstanceSnapshot, dict[str, Any]]] = []
     live_forwards: dict[str, list[dict[str, Any]]] = {}
+    control_errors: list[tuple[str, str]] = []
 
     controllable = [s for s in snapshots if s.instance.net_control_socket]
     for snap in controllable:
@@ -83,8 +85,9 @@ def poll_network_data(
             net_statuses.append((snap, st))
             for entry in entries:
                 dns_log_rows.append((snap, entry))
-        except NetControlError:
-            pass
+        except NetControlError as exc:
+            if snap.status != "paused":
+                control_errors.append((snap.instance.instance_id, str(exc) or type(exc).__name__))
 
         fwds = list_instance_forwards(snap.instance, running_dir=running_dir, timeout=0.5)
         if fwds:
@@ -97,6 +100,7 @@ def poll_network_data(
         dns_log_rows=dns_log_rows,
         listening_ports=listening_ports,
         live_forwards=live_forwards,
+        control_errors=control_errors,
     )
 
 
@@ -174,18 +178,17 @@ class PortOrderTracker:
                 else:
                     self._first_seen[seen_key] = 0
 
-            proc_label = (
-                f"{lp.process_name} ({lp.pid})" if lp.pid is not None else lp.process_name
-            )
+            safe_proc = sanitize_terminal_text(lp.process_name)
+            proc_label = f"{safe_proc} ({lp.pid})" if lp.pid is not None else safe_proc
             rows.append(
                 PortRow(
-                    proto=lp.proto,
+                    proto=sanitize_terminal_text(lp.proto),
                     sandbox_port=lp.port,
-                    sandbox_display=lp.display_addr,
-                    dial_address=lp.dial_address,
+                    sandbox_display=sanitize_terminal_text(lp.display_addr),
+                    dial_address=sanitize_terminal_text(lp.dial_address),
                     process_label=proc_label,
-                    instance_id=iid,
-                    network_mode=lp.network_mode,
+                    instance_id=sanitize_terminal_text(iid),
+                    network_mode=sanitize_terminal_text(lp.network_mode),
                     listening=lp,
                     live_forward=live_fwd,
                     static_spec=static_sp,
@@ -215,9 +218,9 @@ class PortOrderTracker:
                         proto="tcp",
                         sandbox_port=sp,
                         sandbox_display=f"sandbox:{sp}",
-                        dial_address=str(fwd.get("sandbox_addr", "auto")),
+                        dial_address=sanitize_terminal_text(str(fwd.get("sandbox_addr", "auto"))),
                         process_label="(not listening)",
-                        instance_id=iid,
+                        instance_id=sanitize_terminal_text(iid),
                         network_mode="filter",
                         live_forward=fwd,
                         persisted_spec=persisted_sp,
@@ -261,14 +264,17 @@ def format_exposure_cell(row: PortRow) -> Text:
     if row.network_mode == "offline":
         return Text("○ Offline (isolated)", style="dim")
     if row.live_forward is not None:
-        label = str(row.live_forward.get("host_label", ""))
+        label = sanitize_terminal_text(str(row.live_forward.get("host_label", "")))
         tag = "live, persisted" if row.persisted_spec is not None else "live"
         return Text(f"● {label} ({tag})", style="bold #22C55E")
     if row.static_spec is not None:
         tag = "auto, persisted" if row.persisted_spec is not None else "auto"
-        return Text(f"● {row.static_spec.host_label()} ({tag})", style="#22C55E")
+        return Text(f"● {sanitize_terminal_text(row.static_spec.host_label())} ({tag})", style="#22C55E")
     if row.persisted_spec is not None:
-        return Text(f"○ {row.persisted_spec.host_label()} (persisted)", style="#F59E0B")
+        return Text(
+            f"○ {sanitize_terminal_text(row.persisted_spec.host_label())} (persisted)",
+            style="#F59E0B",
+        )
     return Text("Not exposed", style="dim")
 
 
@@ -279,6 +285,7 @@ def format_network_summary(
     net_statuses: list[tuple[InstanceSnapshot, dict[str, Any]]],
     listening_count: int,
     exposed_count: int,
+    control_errors: list[tuple[str, str]] | None = None,
 ) -> tuple[Text | str, bool]:
     """Build the top network status summary banner and return ``(renderable, is_net_cut)``."""
     has_paused_ctrl = any(s.instance.net_control_socket and s.status == "paused" for s in snapshots)
@@ -341,7 +348,9 @@ def format_network_summary(
         elif partial_cut:
             if total_online == 1 and partial_inst_count == 1:
                 fams = partial_inst_statuses[0].get("cut_families") or {}
-                fam_desc = ", ".join(f"{k}={v}" for k, v in sorted(fams.items()))
+                fam_desc = sanitize_terminal_text(
+                    ", ".join(f"{k}={v}" for k, v in sorted(fams.items()))
+                )
                 label = f"⚠ PARTIAL CUT ({fam_desc})" if fam_desc else "⚠ PARTIAL CUT"
             else:
                 affected = cut_count + partial_inst_count
@@ -361,7 +370,38 @@ def format_network_summary(
                 preserve_newlines=True,
             )
         )
+        if dns_mode == "blacklist":
+            text.append(
+                "\nNote: Hostname blacklist severs active flows to known IPs via BUI_DNS_DENY, "
+                "but cannot block DoH (:443) or hardcoded IPs — use whitelist mode for untrusted code.",
+                style="dim #F59E0B",
+            )
+        if control_errors:
+            err_preview = ", ".join(
+                f"{sanitize_terminal_text(iid)}: {sanitize_terminal_text(err)}"
+                for iid, err in control_errors[:2]
+            )
+            text.append(
+                f"\n⚠ Controller degraded ({len(control_errors)} instance(s) unreachable: {err_preview})",
+                style="bold #F59E0B",
+            )
         return text, all_cut
+
+    if control_errors:
+        err_preview = ", ".join(
+            f"{sanitize_terminal_text(iid)}: {sanitize_terminal_text(err)}"
+            for iid, err in control_errors[:2]
+        )
+        text = Text()
+        text.append("⚠ CONTROLLER DEGRADED", style="bold #F59E0B")
+        text.append(
+            sanitize_terminal_text(
+                f" — live network controller unreachable for {len(control_errors)} instance(s) "
+                f"({err_preview}){traffic_line}",
+                preserve_newlines=True,
+            )
+        )
+        return text, False
 
     if has_paused_ctrl:
         return (

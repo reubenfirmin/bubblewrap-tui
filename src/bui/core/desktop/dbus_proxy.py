@@ -18,6 +18,18 @@ privileged portal interfaces (``Flatpak``, ``Documents``, ``Background``,
 ``DynamicLauncher``, ``OpenURI``, ``RemoteDesktop``, ``InputCapture``,
 ``Screenshot``, ``ScreenCast``, ``Secret``, ``Trash``) are excluded.
 
+Note on ``org.freedesktop.Notifications`` (#351):
+- Only ``Notify``, ``GetCapabilities``, and ``GetServerInformation`` are allowed
+  by default (``CloseNotification`` is excluded).
+- All ``org.freedesktop.Notifications.*`` broadcasts (including Wayland
+  ``ActivationToken``, ``ActionInvoked``, and ``NotificationClosed``) are
+  excluded from ``DEFAULT_DBUS_BROADCAST`` so sandboxed apps cannot harvest
+  host activation tokens or observe other applications' notifications.
+- Because ``xdg-dbus-proxy`` filters at the bus/interface/method level rather
+  than rewriting ``Notify`` ``a{sv}`` hint payloads, hint keys such as
+  ``sound-file`` / ``sound-name`` are interpreted by the host notification
+  daemon independently of PipeWire sandbox muting.
+
 Note on ``org.freedesktop.portal.FileChooser`` and ``DBus.Properties``:
 - ``DBus.Properties`` is restricted to read-only ``Get`` and ``GetAll``
   (``Set`` is excluded).
@@ -29,9 +41,11 @@ Note on ``org.freedesktop.portal.FileChooser`` and ``DBus.Properties``:
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
 import re
+import select
 import shutil
 import socket
 import stat
@@ -47,6 +61,7 @@ from bui.core.detection import (
     detect_dbus_session,
     format_package_install_hint,
     get_runtime_dir,
+    parse_dbus_unix_paths,
 )
 from bui.core.fileutils import ensure_private_dir
 
@@ -59,26 +74,33 @@ log = logging.getLogger(__name__)
 # are instead granted via interface- and object-path-scoped --call=/--broadcast=.
 DEFAULT_DBUS_TALK: tuple[str, ...] = ()
 
-# Narrow, interface- and object-path-scoped --call= rules allowed by default (#305).
+# Narrow, interface- and object-path-scoped --call= rules allowed by default (#305, #351, #379).
 # Excludes Background, DynamicLauncher, OpenURI, RemoteDesktop, InputCapture,
-# Screenshot, ScreenCast, Secret, Trash, and org.freedesktop.portal.Flatpak/Documents.
+# Screenshot, ScreenCast, Secret, Trash, org.freedesktop.portal.Flatpak/Documents,
+# org.freedesktop.Notifications.CloseNotification, and (unless explicitly opted in)
+# org.freedesktop.portal.FileChooser / Request.* until Document Portal integration exists.
 DEFAULT_DBUS_CALL: tuple[str, ...] = (
     "org.freedesktop.portal.Desktop=org.freedesktop.portal.Settings.*@/org/freedesktop/portal/desktop",
-    "org.freedesktop.portal.Desktop=org.freedesktop.portal.FileChooser.*@/org/freedesktop/portal/desktop",
-    "org.freedesktop.portal.Desktop=org.freedesktop.portal.Request.*@/org/freedesktop/portal/desktop/request/*",
     "org.freedesktop.portal.Desktop=org.freedesktop.DBus.Properties.Get@/org/freedesktop/portal/desktop",
     "org.freedesktop.portal.Desktop=org.freedesktop.DBus.Properties.GetAll@/org/freedesktop/portal/desktop",
-    "org.freedesktop.Notifications=org.freedesktop.Notifications.*@/org/freedesktop/Notifications",
-    "org.kde.StatusNotifierWatcher=org.kde.StatusNotifierWatcher.*@/StatusNotifierWatcher",
-    "org.kde.StatusNotifierWatcher=org.freedesktop.DBus.Properties.Get@/StatusNotifierWatcher",
-    "org.kde.StatusNotifierWatcher=org.freedesktop.DBus.Properties.GetAll@/StatusNotifierWatcher",
-    "org.freedesktop.StatusNotifierWatcher=org.freedesktop.StatusNotifierWatcher.*@/StatusNotifierWatcher",
+    "org.freedesktop.Notifications=org.freedesktop.Notifications.Notify@/org/freedesktop/Notifications",
+    "org.freedesktop.Notifications=org.freedesktop.Notifications.GetCapabilities@/org/freedesktop/Notifications",
+    "org.freedesktop.Notifications=org.freedesktop.Notifications.GetServerInformation@/org/freedesktop/Notifications",
+    "org.kde.StatusNotifierWatcher=org.kde.StatusNotifierWatcher.RegisterStatusNotifierItem@/StatusNotifierWatcher",
+    "org.freedesktop.StatusNotifierWatcher=org.freedesktop.StatusNotifierWatcher.RegisterStatusNotifierItem@/StatusNotifierWatcher",
 )
 
-# Narrow, interface- and object-path-scoped --broadcast= signal rules allowed by default (#305).
-DEFAULT_DBUS_BROADCAST: tuple[str, ...] = (
-    "org.freedesktop.Notifications=org.freedesktop.Notifications.*@/org/freedesktop/Notifications",
+# Opt-in portal FileChooser rules (#379): excluded by default until Document Portal
+# mediation exists (without Flatpak /.flatpak-info, FileChooser returns raw host paths).
+FILE_CHOOSER_DBUS_CALL: tuple[str, ...] = (
+    "org.freedesktop.portal.Desktop=org.freedesktop.portal.FileChooser.*@/org/freedesktop/portal/desktop",
+    "org.freedesktop.portal.Desktop=org.freedesktop.portal.Request.*@/org/freedesktop/portal/desktop/request/*",
 )
+
+# Narrow, interface- and object-path-scoped --broadcast= signal rules allowed by default (#305, #351).
+# Intentionally EMPTY: excludes org.freedesktop.Notifications.* broadcasts so sandboxed
+# apps cannot harvest host Wayland ActivationToken signals.
+DEFAULT_DBUS_BROADCAST: tuple[str, ...] = ()
 
 # Valid D-Bus well-known name or prefix wildcard (e.g., org.freedesktop.Notifications)
 _DBUS_NAME_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_-]*(\.[a-zA-Z_][a-zA-Z0-9_-]*)+(\.\*)?$")
@@ -129,7 +151,10 @@ def validate_dbus_name(name: str) -> str:
 
 
 def get_upstream_dbus_address() -> tuple[str, str]:
-    """Return ``(upstream_address, sandbox_socket_path)`` for the host session bus.
+    """Return ``(upstream_address, sandbox_socket_path)`` for the host session bus (#385).
+
+    Supports ``;``-separated ``DBUS_SESSION_BUS_ADDRESS`` lists and percent-encoded
+    ``path=`` parameters.
 
     Raises:
         DBusProxyError: If no usable host session D-Bus socket is found.
@@ -141,21 +166,21 @@ def get_upstream_dbus_address() -> tuple[str, str]:
             "Check that $XDG_RUNTIME_DIR/bus exists or $DBUS_SESSION_BUS_ADDRESS is valid."
         )
 
-    socket_path = dbus_paths[0]
     env_addr = os.environ.get("DBUS_SESSION_BUS_ADDRESS", "")
-    if env_addr.startswith("unix:path="):
-        upstream_addr = env_addr
-    else:
-        upstream_addr = f"unix:path={socket_path}"
+    for entry, decoded_path in parse_dbus_unix_paths(env_addr):
+        if Path(decoded_path).exists():
+            return entry, decoded_path
 
-    return upstream_addr, socket_path
+    socket_path = dbus_paths[0]
+    return f"unix:path={socket_path}", socket_path
 
 
 def _verify_upstream_dbus_ready(upstream_address: str) -> None:
-    """Verify the upstream D-Bus Unix socket exists and accepts connections before spawning proxy."""
-    if not upstream_address.startswith("unix:path="):
+    """Verify the upstream D-Bus Unix socket exists and accepts connections before spawning proxy (#385)."""
+    parsed = parse_dbus_unix_paths(upstream_address)
+    if not parsed:
         return
-    raw_path = upstream_address[len("unix:path=") :].split(",", 1)[0]
+    raw_path = parsed[0][1]
     p = Path(raw_path)
     if not p.exists():
         raise DBusProxyError(f"Upstream D-Bus socket not found: {raw_path}")
@@ -197,9 +222,17 @@ def validate_dbus_broadcast_rule(rule: str) -> str:
         raise DBusProxyError(str(e).replace("D-Bus call rule", "D-Bus broadcast rule")) from e
 
 
-def get_effective_call_rules(extra_call: list[str] | None = None) -> list[str]:
-    """Combine safe default --call= rules with any user/compartment additions."""
+def get_effective_call_rules(
+    extra_call: list[str] | None = None,
+    *,
+    allow_file_chooser: bool = False,
+) -> list[str]:
+    """Combine safe default --call= rules with any opt-in/user additions (#379)."""
     result: list[str] = list(DEFAULT_DBUS_CALL)
+    if allow_file_chooser:
+        for rule in FILE_CHOOSER_DBUS_CALL:
+            if rule not in result:
+                result.append(rule)
     for rule in extra_call or []:
         validated = validate_dbus_call_rule(rule)
         if validated not in result:
@@ -239,6 +272,7 @@ def build_dbus_proxy_args(
     sync_fd: int | None = None,
     proxy_bin: str | None = None,
     include_defaults: bool = True,
+    allow_file_chooser: bool = False,
 ) -> list[str]:
     """Build the command-line arguments for ``xdg-dbus-proxy``.
 
@@ -250,10 +284,11 @@ def build_dbus_proxy_args(
         broadcast: Additional scoped signal broadcast rules allowed with ``--broadcast=``
         own: D-Bus names allowed with ``--own=``
         see: D-Bus names allowed with ``--see=``
-        sync_fd: Optional read-end FD passed via ``--fd=FD`` so the proxy exits
-            automatically when the write end is closed
+        sync_fd: Optional socketpair FD passed via ``--fd=FD`` so the proxy signals
+            readiness by writing a byte and exits automatically when the parent's end closes
         proxy_bin: Optional explicit path to ``xdg-dbus-proxy``
         include_defaults: Whether to include default ``--talk=`` / ``--call=`` / ``--broadcast=`` rules
+        allow_file_chooser: Explicitly include portal FileChooser & Request rules (#379)
 
     Returns:
         Argument list suitable for ``subprocess.Popen``.
@@ -267,7 +302,7 @@ def build_dbus_proxy_args(
 
     if include_defaults:
         talk_names = get_effective_talk_names(talk)
-        call_rules = get_effective_call_rules(call)
+        call_rules = get_effective_call_rules(call, allow_file_chooser=allow_file_chooser)
         broadcast_rules = get_effective_broadcast_rules(broadcast)
     else:
         talk_names = [validate_dbus_name(n) for n in (talk or [])]
@@ -349,17 +384,34 @@ class DBusProxySession:
         broadcast: list[str] | None = None,
         own: list[str] | None = None,
         see: list[str] | None = None,
+        allow_file_chooser: bool = False,
         startup_timeout: float = 3.0,
     ) -> DBusProxySession:
-        """Spawn a filtered ``xdg-dbus-proxy`` and wait until its socket is ready."""
+        """Spawn a filtered ``xdg-dbus-proxy`` and wait for its ``--fd`` readiness byte (#379)."""
         upstream_address, sandbox_socket_path = get_upstream_dbus_address()
         _verify_upstream_dbus_ready(upstream_address)
         proxy_dir = _create_proxy_dir()
         socket_path = proxy_dir / "bus"
 
-        r_fd, w_fd = os.pipe()
-        os.set_inheritable(r_fd, True)
-        os.set_inheritable(w_fd, False)
+        # Bidirectional socketpair lets xdg-dbus-proxy write its readiness byte on --fd
+        # AND exit cleanly when the parent (or detach_holder) closes parent_fd (#379).
+        parent_sock, child_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        child_fd = child_sock.fileno()
+        os.set_inheritable(child_fd, True)
+        parent_fd = parent_sock.detach()
+        os.set_inheritable(parent_fd, False)
+
+        # Use an unlinked temporary file instead of stderr=PIPE so unread stderr never
+        # fills the pipe buffer and deadlocks long-running proxy sessions (#379).
+        err_file = tempfile.TemporaryFile(prefix="bui-dbus-stderr-")
+
+        def _read_bounded_stderr() -> str:
+            try:
+                err_file.flush()
+                err_file.seek(0)
+                return err_file.read(4096).decode(errors="replace").strip()
+            except OSError:
+                return ""
 
         try:
             cmd = build_dbus_proxy_args(
@@ -370,83 +422,139 @@ class DBusProxySession:
                 broadcast=broadcast,
                 own=own,
                 see=see,
-                sync_fd=r_fd,
+                sync_fd=child_fd,
+                allow_file_chooser=allow_file_chooser,
             )
             proc = subprocess.Popen(
                 cmd,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
+                stderr=err_file,
                 start_new_session=True,
-                pass_fds=(r_fd,),
+                pass_fds=(child_fd,),
             )
         except Exception:
             try:
-                os.close(w_fd)
+                err_file.close()
+            except OSError:
+                pass
+            try:
+                os.close(parent_fd)
             except OSError:
                 pass
             shutil.rmtree(proxy_dir, ignore_errors=True)
             raise
         finally:
-            # Parent closes the read end once (both success and exception paths, #338)
+            # Parent closes child's socketpair end once (both success and exception paths, #338)
             try:
-                os.close(r_fd)
+                child_sock.close()
             except OSError:
                 pass
 
-        # Wait for xdg-dbus-proxy to create the listening socket
+        # Wait on the socketpair for xdg-dbus-proxy's single readiness byte (no exists() polling, #379).
         deadline = time.monotonic() + startup_timeout
-        while not socket_path.exists():
-            rc = proc.poll()
-            if rc is not None:
-                stderr_text = ""
-                if proc.stderr:
-                    try:
-                        stderr_text = proc.stderr.read().decode(errors="replace").strip()
-                    finally:
-                        try:
-                            proc.stderr.close()
-                        except OSError:
-                            pass
-                try:
-                    os.close(w_fd)
-                except OSError:
-                    pass
-                shutil.rmtree(proxy_dir, ignore_errors=True)
-                raise DBusProxyError(
-                    f"xdg-dbus-proxy exited early (code {rc})"
-                    + (f": {stderr_text}" if stderr_text else "")
-                )
-            if time.monotonic() >= deadline:
-                if proc.stderr:
-                    try:
-                        proc.stderr.close()
-                    except OSError:
-                        pass
-                try:
-                    os.close(w_fd)
-                except OSError:
-                    pass
+        ready_byte = b""
+        timed_out = False
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                break
+            try:
+                rlist, _, _ = select.select([parent_fd], [], [], remaining)
+            except InterruptedError:
+                continue
+            except OSError as e:
+                if e.errno == errno.EINTR:
+                    continue
+                break
+            if not rlist:
+                timed_out = True
+                break
+            try:
+                ready_byte = os.read(parent_fd, 1)
+            except InterruptedError:
+                continue
+            except OSError:
+                ready_byte = b""
+            break
+
+        if timed_out:
+            stderr_text = _read_bounded_stderr()
+            try:
+                err_file.close()
+            except OSError:
+                pass
+            try:
+                os.close(parent_fd)
+            except OSError:
+                pass
+            proc.terminate()
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            shutil.rmtree(proxy_dir, ignore_errors=True)
+            raise DBusProxyError(
+                f"Timed out waiting for xdg-dbus-proxy readiness at {socket_path}"
+                + (f": {stderr_text}" if stderr_text else "")
+            )
+
+        if not ready_byte:
+            try:
+                rc = proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
                 proc.terminate()
                 try:
-                    proc.wait(timeout=1.0)
+                    rc = proc.wait(timeout=1.0)
                 except subprocess.TimeoutExpired:
                     proc.kill()
-                    proc.wait()
-                shutil.rmtree(proxy_dir, ignore_errors=True)
-                raise DBusProxyError(
-                    f"Timed out waiting for xdg-dbus-proxy socket at {socket_path}"
-                )
-            time.sleep(0.02)
+                    rc = proc.wait()
+            stderr_text = _read_bounded_stderr()
+            try:
+                err_file.close()
+            except OSError:
+                pass
+            try:
+                os.close(parent_fd)
+            except OSError:
+                pass
+            shutil.rmtree(proxy_dir, ignore_errors=True)
+            raise DBusProxyError(
+                f"xdg-dbus-proxy exited early (code {rc})"
+                + (f": {stderr_text}" if stderr_text else "")
+            )
+
+        try:
+            err_file.close()
+        except OSError:
+            pass
+
+        if not socket_path.exists():
+            try:
+                os.close(parent_fd)
+            except OSError:
+                pass
+            proc.terminate()
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            shutil.rmtree(proxy_dir, ignore_errors=True)
+            raise DBusProxyError(
+                f"xdg-dbus-proxy signaled readiness but socket is missing: {socket_path}"
+            )
 
         return cls(
             proxy_dir=proxy_dir,
             socket_path=socket_path,
             sandbox_socket_path=sandbox_socket_path,
             process=proc,
-            hold_fd=w_fd,
+            hold_fd=parent_fd,
             talk=get_effective_talk_names(talk),
-            call=get_effective_call_rules(call),
+            call=get_effective_call_rules(call, allow_file_chooser=allow_file_chooser),
             broadcast=get_effective_broadcast_rules(broadcast),
             own=list(own or []),
             see=list(see or []),

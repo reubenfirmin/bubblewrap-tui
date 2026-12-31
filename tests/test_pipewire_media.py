@@ -89,8 +89,25 @@ class TestWirePlumberPolicyAndState:
         assert "client/bui-media-access.lua" in conf
         assert "before = [ support.standard-event-source ]" in conf
         assert "script.bui.media-access = required" in conf
+        # #363: static access.rules deny-all fallback + both main & policy profiles
+        assert "access.rules = [" in conf
+        assert 'pipewire.sec.engine = "bui"' in conf
+        assert 'default_permissions = "-"' in conf
+        assert "policy = {" in conf
 
         lua = render_wireplumber_lua_script()
+        # #361: no unsynchronized local ObjectManager instances; uses standard-event-source hooks & OMs
+        assert "ObjectManager {" not in lua
+        assert 'source:call ("get-object-manager"' in lua
+        assert "cutils.get_object_manager" in lua
+        assert 'name = "node/bui-enforce-node-class"' in lua
+        assert '"node/create-item"' in lua
+        assert 'name = "link/bui-enforce-link"' in lua
+        assert 'Constraint { "event.type", "=", "link-added" }' in lua
+        assert 'name = "client/bui-enforce-client-added"' in lua
+        assert 'Constraint { "event.type", "=", "client-added" }' in lua
+        assert 'clients_om:connect ("object-added"' in lua
+        assert 'ports_om:connect ("object-added"' in lua
         # Strict ALLOWLIST PermissionManager (Perm.NONE default, Perm.RX core)
         assert "bui_pm:set_default_permissions (Perm.NONE)" in lua
         assert "bui_pm:set_core_permissions (Perm.RX)" in lua
@@ -103,7 +120,7 @@ class TestWirePlumberPolicyAndState:
         assert '"client/find-config-access"' in lua
         assert 'before = "client/apply-access"' in lua
         assert 'event:set_data ("default-permissions", nil)' in lua
-        assert "attach_existing_bui_clients ()" in lua
+        assert "attach_existing_bui_clients" in lua
         # Blocks WirePlumber audio-group loopback creation and stream-state poisoning (#309)
         assert 'name = "node/bui-block-audio-group-and-state"' in lua
         assert '"lib/audio-group-utils/create-audio-group-loopback"' in lua
@@ -116,11 +133,11 @@ class TestWirePlumberPolicyAndState:
         assert '"default-nodes/find-selected-default-node"' in lua
         assert 'node:request_destroy ()' in lua
         assert 'node:connect ("notify::properties"' in lua
-        # Bidirectional linking guard + immediate links_om object-added enforcement + port.monitor check
+        # Bidirectional linking guard + synchronized link-added enforcement + port.monitor fail-closed check
         assert "target_is_bui" in lua
-        assert 'links_om:connect ("object-added"' in lua
         assert '"linking/get-filter-from-target"' in lua
-        assert 'find_port_by_id (lp["link.output.port"])' in lua
+        assert 'find_port_by_id (lp["link.output.port"], source)' in lua
+        assert "require_ports and (out_port == nil or in_port == nil)" in lua
         # Readiness VERSION_KEY coupled to BOTH bui_meta and bui_pm activation
         assert "meta_ready and pm_ready and not policy_failed" in lua
         # Single non-overlapping metadata allowlist (default/settings only; bui-media & sm-objects stay Perm.NONE)
@@ -338,7 +355,7 @@ class TestWirePlumberPolicyAndState:
             f"#!{sys.executable}\n"
             f"import os, pathlib, time\n"
             f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()))\n"
-            f"print({str(sym_sock)!r}, flush=True)\n"
+            f"print('new socket: ' + {str(sym_sock)!r}, flush=True)\n"
             "time.sleep(30)\n",
             encoding="utf-8",
         )
@@ -400,7 +417,7 @@ class TestPipeWireSessionAndSandboxWiring:
             "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
             "s.bind(sock_path)\n"
             "s.listen(1)\n"
-            "print(sock_path, flush=True)\n"
+            "print(f'new socket: {sock_path}', flush=True)\n"
             "running = True\n"
             "def stop(_sig, _frm):\n"
             "    global running\n"
@@ -1876,6 +1893,382 @@ wireplumber.profiles = {
                 except subprocess.TimeoutExpired:
                     pw_proc.kill()
 
+    def test_live_static_access_rules_fallback_denies_bui_client_when_lua_disabled_363(
+        self, tmp_path, monkeypatch
+    ):
+        """Live (#363 / F-10): When bui-media-access.lua is disabled/unloaded, 50-bui-media.conf's
+        static access.rules STILL assigns Perm.NONE ('-') to pipewire.sec.engine='bui' clients,
+        and mediated access works normally when healthy (including under WirePlumber 'policy' profile)."""
+        rt = tmp_path / "rt363"
+        cfg = tmp_path / "cfg363"
+        data = tmp_path / "data363"
+        state = tmp_path / "state363"
+        for d in (rt, cfg, data, state):
+            d.mkdir(mode=0o700)
+
+        install_wireplumber_policy(config_home=cfg, data_home=data, restart_service=False)
+
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(rt))
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(cfg))
+        monkeypatch.setenv("XDG_DATA_HOME", str(data))
+        monkeypatch.setenv("XDG_STATE_HOME", str(state))
+        monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", f"unix:path={rt / 'no-session-bus.sock'}")
+        monkeypatch.setenv("DBUS_SYSTEM_BUS_ADDRESS", f"unix:path={rt / 'no-system-bus.sock'}")
+
+        pw_conf_dir = cfg / "pipewire" / "pipewire.conf.d"
+        pw_conf_dir.mkdir(parents=True)
+        (pw_conf_dir / "99-nodes.conf").write_text(
+            """
+context.properties = {
+  module.raop = false
+  module.portal = false
+  module.x11.bell = false
+  module.jackdbus-detect = false
+}
+context.objects = [
+  { factory = adapter
+    args = {
+      factory.name = support.null-audio-sink
+      node.name = "fallback-speaker"
+      media.class = Audio/Sink
+      audio.position = [ FL FR ]
+    }
+  }
+]
+""",
+            encoding="utf-8",
+        )
+
+        wp_conf_dir = cfg / "wireplumber" / "wireplumber.conf.d"
+        disable_conf = wp_conf_dir / "99-disable-bui-lua.conf"
+        disable_conf.write_text(
+            """
+wireplumber.profiles = {
+  main = {
+    script.bui.media-access = disabled
+    support.dbus = disabled
+    support.portal-permissionstore = disabled
+    support.logind = disabled
+    support.reserve-device = disabled
+    hardware.audio = disabled
+    hardware.bluetooth = disabled
+    hardware.video-capture = disabled
+    monitor.alsa = disabled
+    monitor.bluez = disabled
+    monitor.v4l2 = disabled
+    monitor.libcamera = disabled
+  }
+  policy = {
+    support.dbus = disabled
+    support.portal-permissionstore = disabled
+    support.logind = disabled
+    support.reserve-device = disabled
+  }
+}
+""",
+            encoding="utf-8",
+        )
+
+        pw_proc = subprocess.Popen(["pipewire"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        wp_proc = None
+        sess = None
+        try:
+            deadline = time.monotonic() + 5.0
+            while not (rt / "pipewire-0").exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert (rt / "pipewire-0").exists()
+
+            # 1. Start WirePlumber with bui-media-access.lua DISABLED (static access.rules only)
+            wp_proc = subprocess.Popen(["wireplumber"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            time.sleep(0.6)
+            assert wp_proc.poll() is None
+
+            # Policy metadata is inactive (Lua disabled), yet bui client MUST still get Perm.NONE!
+            st_disabled = check_media_policy_status(config_home=cfg, data_home=data)
+            assert st_disabled.policy_active is False
+
+            sess = PipeWireMediaSession.start(app_id="fallback-comp", instance_id="f363")
+
+            # Verify via host pw-dump that static access.rules applied bui-restricted + Perm.NONE ("-")
+            # (with default_permissions="-", even Core id=0 is denied so client pw-dump either times out
+            # with zero output, errors, or enumerates zero nodes/factories/ports/metadata).
+            try:
+                res_dump = subprocess.run(
+                    ["pw-dump", "-r", str(sess.socket_path)],
+                    capture_output=True,
+                    text=True,
+                    timeout=1.5,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired as exc:
+                # Timed out because Perm.NONE ("-") denies even PipeWire Core sync — verify zero leaked objects
+                partial = (exc.stdout or b"").decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+                assert "fallback-speaker" not in partial
+                assert "client-node" not in partial
+            else:
+                if res_dump.returncode == 0 and res_dump.stdout.strip():
+                    objs = json.loads(res_dump.stdout)
+                    assert [o for o in objs if o.get("type") == "PipeWire:Interface:Node"] == []
+                    assert [o for o in objs if o.get("type") == "PipeWire:Interface:Factory"] == []
+                    assert [o for o in objs if o.get("type") == "PipeWire:Interface:Port"] == []
+                    assert [o for o in objs if o.get("type") == "PipeWire:Interface:Metadata"] == []
+
+            # Also verify a live client connecting through the restricted socket receives access=bui-restricted
+            # and zero permissions in host pw-dump
+            probe_cli = subprocess.Popen(
+                ["pw-cli", "-r", str(sess.socket_path)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                time.sleep(0.25)
+                host_objs = json.loads(
+                    subprocess.run(["pw-dump"], capture_output=True, text=True, timeout=5, check=True).stdout
+                )
+                bui_clients = [
+                    o
+                    for o in host_objs
+                    if o.get("type") == "PipeWire:Interface:Client"
+                    and o.get("info", {}).get("props", {}).get("pipewire.sec.app-id") == "fallback-comp"
+                ]
+                assert bui_clients, "Expected fallback-comp client in host pw-dump"
+                assert all(
+                    c.get("info", {}).get("props", {}).get("pipewire.access.effective") == "bui-restricted"
+                    for c in bui_clients
+                )
+            finally:
+                if probe_cli.poll() is None:
+                    probe_cli.terminate()
+                    try:
+                        probe_cli.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        probe_cli.kill()
+
+            # 2. Switch to healthy WirePlumber `policy` profile (script.bui.media-access = required)
+            wp_proc.terminate()
+            wp_proc.wait(timeout=3)
+            wp_proc = subprocess.Popen(
+                ["wireplumber", "-p", "policy"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            deadline = time.monotonic() + 5.0
+            st_ok = check_media_policy_status(config_home=cfg, data_home=data)
+            while not st_ok.policy_active and time.monotonic() < deadline:
+                time.sleep(0.1)
+                st_ok = check_media_policy_status(config_home=cfg, data_home=data)
+            assert st_ok.ready is True, st_ok.reason
+
+            set_media_permission("global", "speaker", True)
+            set_media_permission("fallback-comp", "speaker", True)
+            time.sleep(0.25)
+            objs_ok = json.loads(
+                subprocess.run(
+                    ["pw-dump", "-r", str(sess.socket_path)],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=True,
+                ).stdout
+            )
+            node_names = [
+                o.get("info", {}).get("props", {}).get("node.name")
+                for o in objs_ok
+                if o.get("type") == "PipeWire:Interface:Node"
+            ]
+            assert "fallback-speaker" in node_names
+        finally:
+            if sess is not None:
+                sess.stop()
+            if wp_proc is not None and wp_proc.poll() is None:
+                wp_proc.terminate()
+                try:
+                    wp_proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    wp_proc.kill()
+            if pw_proc.poll() is None:
+                pw_proc.terminate()
+                try:
+                    pw_proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    pw_proc.kill()
+
+    def test_live_synchronized_hooks_block_pipelined_disallowed_nodes_and_monitor_links_361(
+        self, tmp_path, monkeypatch
+    ):
+        """Live (#361 / F-09): Synchronized SimpleEventHooks immediately destroy pipelined
+        disallowed nodes (Audio/Sink, empty class, audio-group) before SessionItem creation
+        and sever monitor-capture attempts."""
+        import shutil as _shutil
+
+        pw_cli = _shutil.which("pw-cli")
+        if pw_cli is None:
+            pytest.skip("pw-cli unavailable")
+
+        rt = tmp_path / "rt361"
+        cfg = tmp_path / "cfg361"
+        data = tmp_path / "data361"
+        state = tmp_path / "state361"
+        for d in (rt, cfg, data, state):
+            d.mkdir(mode=0o700)
+
+        install_wireplumber_policy(config_home=cfg, data_home=data, restart_service=False)
+
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(rt))
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(cfg))
+        monkeypatch.setenv("XDG_DATA_HOME", str(data))
+        monkeypatch.setenv("XDG_STATE_HOME", str(state))
+        monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", f"unix:path={rt / 'no-session-bus.sock'}")
+        monkeypatch.setenv("DBUS_SYSTEM_BUS_ADDRESS", f"unix:path={rt / 'no-system-bus.sock'}")
+
+        pw_conf_dir = cfg / "pipewire" / "pipewire.conf.d"
+        pw_conf_dir.mkdir(parents=True)
+        (pw_conf_dir / "99-nodes.conf").write_text(
+            """
+context.properties = {
+  module.raop = false
+  module.portal = false
+  module.x11.bell = false
+  module.jackdbus-detect = false
+}
+context.objects = [
+  { factory = adapter
+    args = {
+      factory.name = support.null-audio-sink
+      node.name = "host-speaker-361"
+      media.class = Audio/Sink
+      audio.position = [ FL FR ]
+      monitor.channel-volumes = true
+    }
+  }
+]
+""",
+            encoding="utf-8",
+        )
+        wp_conf_dir = cfg / "wireplumber" / "wireplumber.conf.d"
+        (wp_conf_dir / "99-min.conf").write_text(
+            """
+wireplumber.profiles = {
+  main = {
+    support.dbus = disabled
+    support.portal-permissionstore = disabled
+    support.logind = disabled
+    support.reserve-device = disabled
+    hardware.audio = disabled
+    hardware.bluetooth = disabled
+    hardware.video-capture = disabled
+    monitor.alsa = disabled
+    monitor.bluez = disabled
+    monitor.v4l2 = disabled
+    monitor.libcamera = disabled
+  }
+}
+""",
+            encoding="utf-8",
+        )
+
+        pw_proc = subprocess.Popen(["pipewire"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        wp_proc = None
+        sess = None
+        cli_proc = None
+        mon_proc = None
+        try:
+            deadline = time.monotonic() + 5.0
+            while not (rt / "pipewire-0").exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert (rt / "pipewire-0").exists()
+
+            wp_proc = subprocess.Popen(["wireplumber"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            deadline = time.monotonic() + 5.0
+            st = check_media_policy_status(config_home=cfg, data_home=data)
+            while not st.policy_active and time.monotonic() < deadline:
+                time.sleep(0.1)
+                st = check_media_policy_status(config_home=cfg, data_home=data)
+            assert st.ready is True, st.reason
+
+            sess = PipeWireMediaSession.start(app_id="race-comp", instance_id="r361")
+            set_media_permission("global", "speaker", True)
+            set_media_permission("race-comp", "speaker", True)
+            time.sleep(0.2)
+
+            # Pipeline multiple disallowed client-node creations rapidly in a single connection
+            pipelined_cmds = "\n".join(
+                [
+                    'create-node client-node { node.name="evil-sink-1" media.class="Audio/Sink" }',
+                    'create-node client-node { node.name="evil-empty-2" }',
+                    'create-node client-node { node.name="evil-group-3" media.class="Stream/Output/Audio" session.audio-group="hijack" }',
+                    'create-node client-node { node.name="evil-source-4" media.class="Audio/Source" }',
+                    "",
+                ]
+            )
+            cli_proc = subprocess.Popen(
+                [pw_cli, "-r", str(sess.socket_path)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            assert cli_proc.stdin is not None
+            cli_proc.stdin.write(pipelined_cmds)
+            cli_proc.stdin.flush()
+
+            # Concurrently attempt a sink-monitor capture stream
+            mon_env = dict(os.environ, PIPEWIRE_REMOTE=str(sess.socket_path))
+            mon_proc = subprocess.Popen(
+                [
+                    "pw-cat",
+                    "--record",
+                    "--media-type",
+                    "Audio",
+                    "-P",
+                    "stream.capture.sink=true",
+                    "/dev/null",
+                ],
+                env=mon_env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            time.sleep(0.5)
+
+            host_objs = json.loads(
+                subprocess.run(["pw-dump"], capture_output=True, text=True, timeout=5, check=True).stdout
+            )
+            host_node_names = {
+                o.get("info", {}).get("props", {}).get("node.name", "")
+                for o in host_objs
+                if o.get("type") == "PipeWire:Interface:Node"
+            }
+            for evil_name in ("evil-sink-1", "evil-empty-2", "evil-group-3", "evil-source-4"):
+                assert evil_name not in host_node_names, f"Disallowed pipelined node survived: {evil_name}"
+
+            # Zero active links should exist (monitor capture must be blocked/severed)
+            host_links = [o for o in host_objs if o.get("type") == "PipeWire:Interface:Link"]
+            assert host_links == [], f"Unexpected link survived monitor capture attempt: {host_links}"
+        finally:
+            for p in (mon_proc, cli_proc):
+                if p is not None and p.poll() is None:
+                    p.terminate()
+                    try:
+                        p.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        p.kill()
+            if sess is not None:
+                sess.stop()
+            if wp_proc is not None and wp_proc.poll() is None:
+                wp_proc.terminate()
+                try:
+                    wp_proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    wp_proc.kill()
+            if pw_proc.poll() is None:
+                pw_proc.terminate()
+                try:
+                    pw_proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    pw_proc.kill()
+
 
 # ---------------------------------------------------------------------------
 # Media status consistency, PipeWire handoff verification, and dashboard state (#234, #259)
@@ -2259,4 +2652,220 @@ class TestWirePlumberUpgradeRollbackAndHookOrdering:
         assert 'clients_om:connect ("installed"' in lua
         assert 'nodes_om:connect ("installed"' in lua
         assert 'links_om:connect ("installed"' in lua
-        assert "enforce_existing_bui_nodes ()" in lua
+        assert 'ports_om:connect ("object-added"' in lua
+        assert "enforce_existing_bui_nodes" in lua
+
+
+class TestPipeWireMediaSessionHardening360:
+    """#360 (F-08): Strict stdout parsing, separate stderr, liveness check, and host-socket denylist."""
+
+    def test_stderr_ending_in_host_pipewire_0_fails_closed_without_binding_or_unlinking(
+        self, tmp_path, monkeypatch
+    ):
+        rt = tmp_path / "rt360_err"
+        rt.mkdir(mode=0o700)
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(rt))
+
+        # Create a real pre-existing host pipewire-0 socket in runtime_dir
+        host_pw = rt / "pipewire-0"
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(host_pw))
+        srv.listen(1)
+        os.chmod(host_pw, 0o660)
+        try:
+            fake_bin = tmp_path / "fake-pw-stderr"
+            fake_bin.write_text(
+                f"#!{sys.executable}\n"
+                "import sys\n"
+                f"print('can\\'t connect to {host_pw}', file=sys.stderr, flush=True)\n"
+                "sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            fake_bin.chmod(0o755)
+
+            with pytest.raises(PipeWireMediaError, match="new socket"):
+                PipeWireMediaSession.start(
+                    app_id="chrome",
+                    instance_id="i360",
+                    pw_container_bin=str(fake_bin),
+                    startup_timeout=1.0,
+                )
+            # Host pipewire-0 MUST still exist with untouched mode!
+            assert host_pw.exists()
+            assert (host_pw.stat().st_mode & 0o777) == 0o660
+        finally:
+            srv.close()
+
+    @pytest.mark.parametrize("sock_name", ["pipewire-0", "pipewire-0-manager", "bus", "wayland-0"])
+    def test_host_daemon_and_preexisting_sockets_on_stdout_rejected_without_touching(
+        self, tmp_path, monkeypatch, sock_name
+    ):
+        import shutil as _shutil
+        import tempfile as _tempfile
+
+        # Use a short temp dir so AF_UNIX socket paths stay well under the 108-byte limit
+        rt = Path(_tempfile.mkdtemp(prefix="bui360-"))
+        os.chmod(rt, 0o700)
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(rt))
+
+        host_sock = rt / sock_name
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            srv.bind(str(host_sock))
+            srv.listen(1)
+            os.chmod(host_sock, 0o660)
+            fake_bin = tmp_path / f"fake-pw-spoof-{sock_name}"
+            fake_bin.write_text(
+                f"#!{sys.executable}\n"
+                "import time\n"
+                f"print('new socket: ' + {str(host_sock)!r}, flush=True)\n"
+                "time.sleep(10)\n",
+                encoding="utf-8",
+            )
+            fake_bin.chmod(0o755)
+
+            with pytest.raises(PipeWireMediaError, match="Refusing pre-existing or host daemon socket"):
+                PipeWireMediaSession.start(
+                    app_id="chrome",
+                    instance_id="i360",
+                    pw_container_bin=str(fake_bin),
+                    startup_timeout=1.0,
+                )
+            assert host_sock.exists()
+            assert (host_sock.stat().st_mode & 0o777) == 0o660
+        finally:
+            srv.close()
+            _shutil.rmtree(rt, ignore_errors=True)
+
+    def test_exited_pw_container_after_printing_socket_fails_closed(self, tmp_path, monkeypatch):
+        import shutil as _shutil
+        import tempfile as _tempfile
+
+        rt = Path(_tempfile.mkdtemp(prefix="bui360e-"))
+        os.chmod(rt, 0o700)
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(rt))
+
+        try:
+            fresh_sock = rt / "pw-ephemeral-dead"
+            fake_bin = tmp_path / "fake-pw-exit"
+            fake_bin.write_text(
+                f"#!{sys.executable}\n"
+                "import os, socket\n"
+                f"p = {str(fresh_sock)!r}\n"
+                "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+                "s.bind(p)\n"
+                "s.listen(1)\n"
+                "print(f'new socket: {p}', flush=True)\n"
+                "os._exit(0)\n",
+                encoding="utf-8",
+            )
+            fake_bin.chmod(0o755)
+
+            with pytest.raises(PipeWireMediaError, match="exited"):
+                PipeWireMediaSession.start(
+                    app_id="chrome",
+                    instance_id="i360",
+                    pw_container_bin=str(fake_bin),
+                    startup_timeout=1.0,
+                )
+        finally:
+            _shutil.rmtree(rt, ignore_errors=True)
+
+    def test_stdout_without_exact_new_socket_prefix_rejected(self, tmp_path, monkeypatch):
+        rt = tmp_path / "rt360_noprefix"
+        rt.mkdir(mode=0o700)
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(rt))
+
+        fresh_sock = rt / "pw-noprefix"
+        fake_bin = tmp_path / "fake-pw-noprefix"
+        fake_bin.write_text(
+            f"#!{sys.executable}\n"
+            "import socket, time\n"
+            f"p = {str(fresh_sock)!r}\n"
+            "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+            "s.bind(p)\n"
+            "s.listen(1)\n"
+            "print(p, flush=True)\n"
+            "time.sleep(0.2)\n",
+            encoding="utf-8",
+        )
+        fake_bin.chmod(0o755)
+
+        with pytest.raises(PipeWireMediaError, match="new socket"):
+            PipeWireMediaSession.start(
+                app_id="chrome",
+                instance_id="i360",
+                pw_container_bin=str(fake_bin),
+                startup_timeout=0.5,
+            )
+
+
+class TestLiveMediaPreview364:
+    """#364 (M-01): preview_compartment_permissions queries live global + compartment PipeWire grants."""
+
+    def test_preview_includes_live_pipewire_grants_and_unknown_fallback(self, tmp_path):
+        from bui.core.compartments import create_compartment
+        from bui.core.desktop.media_discovery import MediaPermissions, MediaReadError, MediaState
+        from bui.core.launch import preview_compartment_permissions
+
+        comp_root = tmp_path / "compartments"
+        profiles_dir = tmp_path / "policies"
+        comp = create_compartment("media-box", policy="browser", base_dir=comp_root)
+
+        # 1. Active live mic grant + compartment-only camera grant (global off)
+        live_state = MediaState(
+            global_perms=MediaPermissions(speaker=False, camera=False, mic=True),
+            compartments={
+                comp.media_id: MediaPermissions(speaker=False, camera=True, mic=True),
+            },
+        )
+        with patch("bui.core.desktop.media_discovery.read_media_state", return_value=live_state):
+            preview = preview_compartment_permissions(
+                "media-box", base_dir=comp_root, profiles_dir=profiles_dir
+            )
+        joined = " | ".join(preview.media_grants)
+        assert "policy: muted" in joined
+        assert "live active: mic" in joined
+        assert "compartment granted (global off): camera" in joined
+
+        # 2. Unreadable PipeWire metadata degrades cleanly to 'live: unknown'
+        with patch(
+            "bui.core.desktop.media_discovery.read_media_state",
+            side_effect=MediaReadError("pw-dump unavailable"),
+        ):
+            preview_err = preview_compartment_permissions(
+                "media-box", base_dir=comp_root, profiles_dir=profiles_dir
+            )
+        joined_err = " | ".join(preview_err.media_grants)
+        assert "policy: muted" in joined_err
+        assert "live: unknown" in joined_err
+
+
+class TestPipeWireNodePropsAndMutedMetadataPolicy:
+    """Verify PipeWire Lua policy rejects disallowed node properties and gates muted metadata (#379)."""
+
+    def test_pipewire_lua_rejects_disallowed_props_and_gates_muted_metadata(self):
+        lua_path = (
+            Path(__file__).resolve().parents[1]
+            / "src"
+            / "bui"
+            / "core"
+            / "desktop"
+            / "assets"
+            / "bui-media-policy.lua"
+        )
+        lua_text = lua_path.read_text(encoding="utf-8")
+
+        for prop in (
+            "node.exclusive",
+            "item.node.encoded-only",
+            "node.link-group",
+            "filter.smart",
+            "session.audio-group",
+            "^policy%.role%-based%.",
+        ):
+            assert prop in lua_text, f"Missing PipeWire disallowed property check for {prop}"
+
+        assert "add_interest_match" in lua_text
+        assert 'Constraint { "metadata.name", "c", "default", "settings" }' in lua_text
+        assert "return Perm.NONE" in lua_text

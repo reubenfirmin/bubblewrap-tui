@@ -1347,3 +1347,145 @@ class TestProtectedBindPaths321:
                 ],
             )
         )
+
+
+class TestHostSocketSubtreeBlocksAndUiWarnings346:
+    """#346 (F-04, L-08): Block /run, /var/run, $XDG_RUNTIME_DIR, /tmp/.X11-unix subtrees & UI warnings."""
+
+    @pytest.mark.parametrize("readonly", [True, False])
+    def test_host_socket_subtrees_blocked_even_when_readonly(self, tmp_path, monkeypatch, readonly):
+        from bui.core.profiles import check_protected_bind_path
+
+        rt_dir = tmp_path / "rt346"
+        rt_dir.mkdir(mode=0o700)
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(rt_dir))
+        uid = os.getuid()
+
+        blocked_paths = [
+            f"/run/user/{uid}/systemd/private",
+            f"/run/user/{uid}/bus",
+            f"/run/user/{uid}/wayland-0",
+            f"/run/user/{uid}/pipewire-0",
+            "/run/docker.sock",
+            "/var/run/docker.sock",
+            "/tmp/.X11-unix",
+            "/tmp/.X11-unix/X0",
+            str(rt_dir / "bus"),
+            str(rt_dir / "wayland-0"),
+            str(rt_dir / "pipewire-0"),
+            str(rt_dir / "systemd" / "private"),
+        ]
+        for raw_p in blocked_paths:
+            reason = check_protected_bind_path(Path(raw_p))
+            assert reason is not None and reason.startswith("Blocked:"), f"Expected block for {raw_p}"
+
+            cfg = SandboxConfig(
+                command=["/bin/true"],
+                bound_dirs=[BoundDirectory(path=Path(raw_p), readonly=readonly)],
+            )
+            with pytest.raises(ProfileValidationError, match="Blocked:"):
+                validate_config(cfg)
+
+            # Also refused as overlay source
+            ov_cfg = SandboxConfig(
+                command=["/bin/true"],
+                overlays=[OverlayConfig(source=raw_p, dest="/mnt/x", mode="overlay")],
+            )
+            with pytest.raises(ProfileValidationError, match="Blocked:"):
+                validate_config(ov_cfg)
+
+    def test_editor_and_profile_manager_surface_warnings_on_save(self, tmp_path, monkeypatch):
+        from unittest.mock import MagicMock
+
+        from bui.tui.profile_manager import ProfileManager
+        from bui.tui.ui.editor import ProfileEditorTabs
+
+        fake_home = tmp_path / "home_warn"
+        fake_home.mkdir()
+        monkeypatch.setenv("HOME", str(fake_home))
+
+        cfg = SandboxConfig(
+            command=["/bin/true"],
+            bound_dirs=[BoundDirectory(path=fake_home, readonly=True)],
+        )
+        editor = ProfileEditorTabs(cfg)
+        notified: list[tuple[str, str]] = []
+        monkeypatch.setattr(
+            editor,
+            "notify",
+            lambda msg, *, severity="information", **_kw: notified.append((severity, msg)),
+        )
+        err = editor.validate_config(for_save=True)
+        assert err is None
+        assert editor.last_validation_warnings
+        assert any("entire host home directory" in w for w in editor.last_validation_warnings)
+        assert any(sev == "warning" and "entire host home directory" in msg for sev, msg in notified)
+
+        statuses: list[str] = []
+        pm = ProfileManager(
+            app=MagicMock(),
+            get_config=lambda: cfg,
+            set_config=lambda _c: None,
+            on_status=statuses.append,
+            on_config_loaded=lambda: None,
+            profiles_dir=tmp_path / "policies",
+        )
+        assert pm.save_profile("warn-test", lambda: None) is True
+        assert statuses and "warning" in statuses[-1].lower()
+        assert "entire host home directory" in statuses[-1]
+
+    def test_effective_permissions_preview_and_summary_security_warnings(self, tmp_path):
+        from bui.core.launch import summarize_effective_permissions
+        from bui.tui.ui.tabs.summary import SummaryTab
+
+        proj = tmp_path / "proj"
+        ro_data = tmp_path / "ro-data"
+        cow_src = tmp_path / "cow-src"
+        for d in (proj, ro_data, cow_src):
+            d.mkdir()
+
+        cfg = SandboxConfig(
+            command=["/bin/true"],
+            bound_dirs=[
+                BoundDirectory(path=Path("/usr"), readonly=True),
+                BoundDirectory(path=proj, readonly=False),
+                BoundDirectory(path=ro_data, readonly=True),
+                BoundDirectory(path=Path("/dev/video0"), readonly=False, device=True),
+            ],
+            overlays=[
+                OverlayConfig(source=str(cow_src), dest="/mnt/cow", mode="overlay"),
+            ],
+        )
+        preview = summarize_effective_permissions(cfg, policy_name="custom")
+        assert str(proj) in preview.writable_paths
+        assert str(ro_data) in preview.readonly_paths
+        assert "/usr" not in preview.readonly_paths
+        assert "/dev/video0" in preview.device_paths
+        assert f"{cow_src} -> /mnt/cow" in preview.overlay_sources
+
+        rendered = preview.format_text()
+        assert str(ro_data) in rendered
+        assert "/dev/video0" in rendered
+        assert str(cow_src) in rendered
+
+        # SummaryTab._get_security_warnings flags all 6 risky toggles
+        risky = SandboxConfig(command=["/bin/true"])
+        risky.vfs.dev_mode = "full"
+        risky.desktop.allow_display = True
+        risky.desktop.allow_x11 = True
+        risky.desktop.allow_dbus = True
+        risky.desktop.dbus_raw = True
+        risky.desktop.allow_pipewire_raw = True
+        risky.network.share_net = True
+        risky.network.network_mode = "off"
+        risky.namespace.enable_seccomp = False
+        risky.namespace.seccomp_strict = False
+
+        warnings = SummaryTab(risky)._get_security_warnings()
+        joined = "\n".join(warnings)
+        assert "Full /dev" in joined
+        assert "allow_x11" in joined
+        assert "dbus_raw" in joined
+        assert "allow_pipewire_raw" in joined
+        assert "--share-net" in joined
+        assert "Seccomp syscall filtering is disabled" in joined

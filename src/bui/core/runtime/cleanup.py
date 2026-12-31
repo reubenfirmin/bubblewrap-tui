@@ -21,6 +21,7 @@ from bui.core.runtime.launch_log import TRANSIENT_HELPER_FILENAMES
 from bui.core.runtime.registry import list_running_instances
 
 _TMP_PREFIX_RE = re.compile(r"(bui-(?:net|audit|vfiles|dbus)-[^/\s\x00]+)")
+_GIT_SNAP_RE = re.compile(r"(bui-git-snap-[^/\s\x00]+\.json)")
 
 # Default grace window so concurrent `bui --clean` never deletes a /tmp/bui-*
 # directory created by a sandbox that is still starting up before
@@ -185,15 +186,73 @@ def _classify_bui_tmp_dir(item: Path, my_uid: int) -> str:
 
 @dataclass(frozen=True)
 class TempCleanupPlan:
-    """Read-only selection plan shared by ``bui --clean``, ``bui --clean --dry-run``, and ``plan_uninstall()`` (#284, #314)."""
+    """Read-only selection plan shared by ``bui --clean``, ``bui --clean --dry-run``, and ``plan_uninstall()`` (#284, #314, #372)."""
 
     to_remove: tuple[Path, ...] = ()
+    to_remove_files: tuple[Path, ...] = ()
     active_retained: tuple[Path, ...] = ()
     fresh_retained: tuple[Path, ...] = ()
     audit_retained: tuple[Path, ...] = ()
     untrusted: tuple[Path, ...] = ()
     legacy_paths: tuple[Path, ...] = ()
     to_remove_identities: dict[Path, tuple[int, int]] = field(default_factory=dict)
+    to_remove_file_identities: dict[Path, tuple[int, int]] = field(default_factory=dict)
+
+
+def _collect_active_git_snapshot_names(
+    *,
+    my_uid: int,
+    proc_root: Path = Path("/proc"),
+) -> set[str]:
+    """Return basenames of ``bui-git-snap-*.json`` files referenced by live user-owned processes (#372)."""
+    active: set[str] = set()
+    if not proc_root.is_dir():
+        return active
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
+        return active
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            st = os.lstat(entry)
+        except OSError:
+            continue
+        if st.st_uid != my_uid:
+            continue
+        try:
+            with open(entry / "cmdline", "rb") as f:
+                raw_cmd = f.read(16384)
+        except OSError:
+            continue
+        if b"bui-git-snap-" not in raw_cmd:
+            continue
+        text = raw_cmd.decode("utf-8", errors="ignore")
+        for m in _GIT_SNAP_RE.finditer(text):
+            active.add(m.group(1))
+    return active
+
+
+def _safe_unlink_pinned_file(
+    path: Path,
+    my_uid: int,
+    expected_dev_ino: tuple[int, int] | None,
+) -> None:
+    """Unlink a regular owned file via pinned parent ``dir_fd`` + ``(st_dev, st_ino)`` check (#372)."""
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_cloexec = getattr(os, "O_CLOEXEC", 0)
+    parent_fd = os.open(str(path.parent), os.O_RDONLY | o_dir | o_nofollow | o_cloexec)
+    try:
+        st = os.lstat(path.name, dir_fd=parent_fd)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_uid != my_uid:
+            raise PermissionError(f"Refusing to unlink non-owned or non-regular file: {path}")
+        if expected_dev_ino is not None and (st.st_dev, st.st_ino) != expected_dev_ino:
+            raise FileNotFoundError(f"File identity changed before unlink: {path}")
+        os.unlink(path.name, dir_fd=parent_fd)
+    finally:
+        os.close(parent_fd)
 
 
 def _collect_active_temp_dir_names(
@@ -215,10 +274,13 @@ def _collect_active_temp_dir_names(
     )
 
     for inst in instances:
-        for sock_str in (inst.dbus_proxy_socket, inst.net_control_socket):
-            if sock_str:
-                for m in _TMP_PREFIX_RE.finditer(sock_str):
+        for tracked_path in (inst.dbus_proxy_socket, inst.net_control_socket, inst.vfiles_dir):
+            if tracked_path:
+                for m in _TMP_PREFIX_RE.finditer(tracked_path):
                     active.add(m.group(1))
+                leaf = Path(tracked_path).name
+                if leaf.startswith("bui-vfiles-"):
+                    active.add(leaf)
         for bd in inst.bound_dirs:
             p = str(bd.get("path", ""))
             for m in _TMP_PREFIX_RE.finditer(p):
@@ -288,7 +350,9 @@ def plan_temp_cleanup(
     verified regular ``audit.pcap`` capture.
     """
     to_remove: list[Path] = []
+    to_remove_files: list[Path] = []
     to_remove_identities: dict[Path, tuple[int, int]] = {}
+    to_remove_file_identities: dict[Path, tuple[int, int]] = {}
     active_retained: list[Path] = []
     fresh_retained: list[Path] = []
     audit_retained: list[Path] = []
@@ -297,6 +361,7 @@ def plan_temp_cleanup(
     target_tmp = tmp_dir if tmp_dir is not None else Path(tempfile.gettempdir())
     my_uid = os.getuid()
     active_names = _collect_active_temp_dir_names(running_dir=running_dir, proc_root=proc_root)
+    active_snaps = _collect_active_git_snapshot_names(my_uid=my_uid, proc_root=proc_root)
     now = time.time()
 
     scan_roots: list[Path] = [target_tmp]
@@ -342,20 +407,50 @@ def plan_temp_cleanup(
                 to_remove.append(item)
                 to_remove_identities[item] = (verified_st.st_dev, verified_st.st_ino)
 
-    # Non-destructive migration hint if legacy pre-2.0 sandbox state still exists
-    legacy_state = Path.home() / ".local" / "state" / "bui"
+        for snap_item in sorted(root.glob("bui-git-snap-*.json")):
+            if snap_item in seen_items:
+                continue
+            seen_items.add(snap_item)
+            try:
+                st_snap = os.lstat(snap_item)
+            except OSError:
+                continue
+            if (
+                stat.S_ISLNK(st_snap.st_mode)
+                or not stat.S_ISREG(st_snap.st_mode)
+                or st_snap.st_uid != my_uid
+                or (st_snap.st_mode & 0o077) != 0
+            ):
+                untrusted.append(snap_item)
+                continue
+            if snap_item.name in active_snaps:
+                active_retained.append(snap_item)
+                continue
+            if min_age_seconds > 0 and (now - st_snap.st_mtime) < min_age_seconds:
+                fresh_retained.append(snap_item)
+                active_retained.append(snap_item)
+                continue
+            to_remove_files.append(snap_item)
+            to_remove_file_identities[snap_item] = (st_snap.st_dev, st_snap.st_ino)
+
+    # Non-destructive migration hint if legacy pre-2.0 sandbox state still exists (#385)
+    from bui.core.paths import get_state_dir
+
+    legacy_state = get_state_dir()
     legacy_paths = tuple(
         p for p in (legacy_state / "sandboxes", legacy_state / "installed.json") if p.exists()
     )
 
     return TempCleanupPlan(
         to_remove=tuple(to_remove),
+        to_remove_files=tuple(to_remove_files),
         active_retained=tuple(active_retained),
         fresh_retained=tuple(fresh_retained),
         audit_retained=tuple(audit_retained),
         untrusted=tuple(untrusted),
         legacy_paths=legacy_paths,
         to_remove_identities=to_remove_identities,
+        to_remove_file_identities=to_remove_file_identities,
     )
 
 
@@ -384,20 +479,22 @@ def clean_temp_files(
     if dry_run:
         for item in plan.to_remove:
             print(f"  Would remove: {item}")
+        for item in plan.to_remove_files:
+            print(f"  Would remove: {item}")
         for item in plan.active_retained:
             print(f"  Retained (in use): {item}")
         for item in plan.audit_retained:
             print(f"  Retained (audit capture): {item}")
 
         retained_count = len(plan.active_retained) + len(plan.audit_retained)
-        remove_count = len(plan.to_remove)
+        remove_count = len(plan.to_remove) + len(plan.to_remove_files)
         if remove_count == 0 and retained_count == 0:
             print("Dry run: no temporary files found (no files were removed).")
         elif remove_count:
             extra = f" ({retained_count} retained)" if retained_count else ""
             print(
                 f"\nDry run: would remove {remove_count} temporary "
-                f"director{'y' if remove_count == 1 else 'ies'}{extra} — no files were removed."
+                f"{'item' if plan.to_remove_files else ('directory' if remove_count == 1 else 'directories')}{extra} — no files were removed."
             )
         else:
             print(
@@ -419,6 +516,18 @@ def clean_temp_files(
                     item,
                     expected_uid=my_uid,
                     expected_dev_ino=plan.to_remove_identities.get(item),
+                )
+                print(f"  Removed: {item}")
+                removed += 1
+            except OSError as e:
+                print(f"  Error removing {item}: {e}")
+                errors += 1
+        for item in plan.to_remove_files:
+            try:
+                _safe_unlink_pinned_file(
+                    item,
+                    my_uid,
+                    plan.to_remove_file_identities.get(item),
                 )
                 print(f"  Removed: {item}")
                 removed += 1

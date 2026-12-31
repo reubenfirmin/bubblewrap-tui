@@ -202,3 +202,75 @@ class TestNetworkFilter:
             port_forwarding=PortForwarding(expose_ports=[8080]),
         )
         assert nf2.has_port_forwards() is True
+
+
+class TestBatch5DefaultRouteDnsSuppressionAndDenyChain:
+    """#357 & #370: Upstream DNS suppression and BUI_DNS_DENY chain placement."""
+
+    def test_blacklist_covers_default_route_detection(self):
+        from bui.core.net.iptables import blacklist_covers_default_route
+
+        assert blacklist_covers_default_route(["0.0.0.0/0"]) is True
+        assert blacklist_covers_default_route(["::/0"]) is True
+        assert blacklist_covers_default_route(["0.0.0.0/1", "128.0.0.0/1"]) is True
+        assert blacklist_covers_default_route(["::/1", "8000::/1"]) is True
+        assert blacklist_covers_default_route(["10.0.0.0/8", "192.168.0.0/16"]) is False
+        assert blacklist_covers_default_route([]) is False
+
+    @pytest.mark.parametrize(
+        ("ip_mode", "cidrs", "dns_mode", "expected"),
+        [
+            ("whitelist", [], "off", True),
+            ("whitelist", ["198.51.100.1/32"], "blacklist", True),
+            ("whitelist", ["198.51.100.1/32"], "whitelist", False),
+            ("blacklist", ["0.0.0.0/0", "::/0"], "off", True),
+            ("blacklist", ["0.0.0.0/0"], "blacklist", True),
+            ("blacklist", ["0.0.0.0/1", "128.0.0.0/1"], "off", True),
+            ("blacklist", ["0.0.0.0/0", "::/0"], "whitelist", False),
+            ("blacklist", ["10.0.0.0/8", "fc00::/7"], "off", False),
+            ("blacklist", ["10.0.0.0/8", "fc00::/7"], "blacklist", False),
+            ("off", [], "off", False),
+        ],
+    )
+    def test_should_suppress_upstream_dns_matrix(self, ip_mode, cidrs, dns_mode, expected):
+        from bui.core.net.iptables import should_suppress_upstream_dns
+
+        assert should_suppress_upstream_dns(ip_mode, cidrs, dns_mode) is expected
+
+    @pytest.mark.parametrize(
+        ("ip_mode", "cidrs", "dns_mode"),
+        [
+            (FilterMode.BLACKLIST, ["0.0.0.0/0", "::/0"], FilterMode.OFF),
+            (FilterMode.BLACKLIST, ["0.0.0.0/0", "::/0"], FilterMode.BLACKLIST),
+            (FilterMode.WHITELIST, ["198.51.100.1/32"], FilterMode.BLACKLIST),
+        ],
+    )
+    def test_iptables_omits_upstream_dns_accept_and_places_dns_deny_chain(
+        self, ip_mode, cidrs, dns_mode
+    ):
+        from bui.core.net.dns_forward import DNSForwarding
+        from bui.core.net.iptables import DNS_DENY_CHAIN, generate_iptables_rules
+
+        nf = NetworkFilter(
+            mode=NetworkMode.FILTER,
+            ip_filter=IPFilter(mode=ip_mode, cidrs=list(cidrs)),
+            hostname_filter=HostnameFilter(mode=dns_mode, hosts=["bad.example"] if dns_mode == FilterMode.BLACKLIST else []),
+        )
+        dns_fwd = DNSForwarding(servers=(("169.254.53.53", "192.168.1.1"), ("fd00:53::53", "2001:db8::53")))
+        for proxy_active in (False, True):
+            v4, v6 = generate_iptables_rules(nf, dns_forwarding=dns_fwd, force_dns_proxy=proxy_active)
+            all_rules = v4 + v6
+            # No upstream DNS ACCEPT rules emitted (neither direct alias nor 0x53 proxy egress)
+            assert not any("169.254.53.53" in r and "-j ACCEPT" in r for r in all_rules)
+            assert not any("fd00:53::53" in r and "-j ACCEPT" in r for r in all_rules)
+            assert not any("--mark 0x53 -j ACCEPT" in r for r in all_rules)
+            # Alias DROP remains in place
+            assert any("169.254.53.53 -j DROP" in r for r in v4)
+            assert any("fd00:53::53 -j DROP" in r for r in v6)
+            if proxy_active or dns_mode != FilterMode.OFF:
+                assert f"iptables -A OUTPUT -j {DNS_DENY_CHAIN}" in v4
+                assert f"ip6tables -A OUTPUT -j {DNS_DENY_CHAIN}" in v6
+                if ip_mode == FilterMode.WHITELIST:
+                    assert v4.index(f"iptables -A OUTPUT -j {DNS_DENY_CHAIN}") < v4.index(
+                        "iptables -A OUTPUT -d 198.51.100.1/32 -j ACCEPT"
+                    )

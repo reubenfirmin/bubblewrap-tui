@@ -79,6 +79,9 @@ class EffectivePermissionsPreview:
     selected_secret_keys: tuple[str, ...]
     secret_selection_note: str
     unavailable_restart_settings: tuple[str, ...] = ()
+    readonly_paths: tuple[str, ...] = ()
+    device_paths: tuple[str, ...] = ()
+    overlay_sources: tuple[str, ...] = ()
 
     def format_lines(self, *, compact: bool = False) -> list[str]:
         """Render terminal-sanitized human-readable lines for UI modals or CLI headers."""
@@ -110,6 +113,27 @@ class EffectivePermissionsPreview:
                 f"Media grants:        {media_str}",
                 f"Managed secrets:     {secrets_str}",
             ]
+        if self.readonly_paths:
+            ro_str = ", ".join(sanitize_terminal_text(p) for p in self.readonly_paths)
+            lines.append(
+                f"Read-only host paths: {ro_str}"
+                if compact
+                else f"Read-only paths:     {ro_str}"
+            )
+        if self.device_paths:
+            dev_str = ", ".join(sanitize_terminal_text(p) for p in self.device_paths)
+            lines.append(
+                f"Device binds (--dev-bind): {dev_str}"
+                if compact
+                else f"Device binds:        {dev_str}"
+            )
+        if self.overlay_sources:
+            ov_str = ", ".join(sanitize_terminal_text(p) for p in self.overlay_sources)
+            lines.append(
+                f"Overlay sources (CoW): {ov_str}"
+                if compact
+                else f"Overlay sources:     {ov_str}"
+            )
         if self.unavailable_restart_settings:
             unavail = ", ".join(
                 sanitize_terminal_text(s) for s in self.unavailable_restart_settings
@@ -129,6 +153,7 @@ def summarize_effective_permissions(
     selected_secret_keys: Sequence[str] = (),
     secret_selection_note: str = "",
     unavailable_restart_settings: Sequence[str] = (),
+    live_media_grants: Sequence[str] | None = None,
 ) -> EffectivePermissionsPreview:
     """Summarize the effective sandbox permissions from a resolved :class:`SandboxConfig` (#324)."""
     # 1. Home storage mode
@@ -144,13 +169,42 @@ def summarize_effective_permissions(
                 home_mode = ov.mode
             break
 
-    # 2. Writable host paths (user/project RW binds + non-internal persistent write dirs)
+    # 2. Writable host paths, non-system RO binds, --dev-bind device nodes, and CoW overlay sources (#324, #346)
+    from bui.core.primitives.path_policy import STANDARD_SYSTEM_ROOTS
+
     writable: list[str] = []
     seen_writable: set[str] = set()
+    readonly_paths: list[str] = []
+    seen_readonly: set[str] = set()
+    device_paths: list[str] = []
+    seen_device: set[str] = set()
+    overlay_sources: list[str] = []
+    seen_overlay_sources: set[str] = set()
+
+    def _fmt_bind(bd: BoundDirectory) -> str:
+        if bd.dest is not None and bd.dest != bd.path:
+            return f"{bd.path} -> {bd.dest}"
+        return str(bd.path)
+
     for bd in config.bound_dirs:
-        if bd.readonly or bd.device or bd.empty_tmpfs or getattr(bd, "internal_system", False):
+        if bd.empty_tmpfs or getattr(bd, "internal_system", False):
             continue
-        p_str = str(bd.path)
+        if bd.device:
+            d_str = _fmt_bind(bd)
+            if d_str not in seen_device:
+                seen_device.add(d_str)
+                device_paths.append(d_str)
+            continue
+        if bd.readonly:
+            canon_src = canonical_posix_path(bd.path, abspath=True)
+            if any(_is_same_or_descendant(canon_src, root) for root in STANDARD_SYSTEM_ROOTS):
+                continue
+            r_str = _fmt_bind(bd)
+            if r_str not in seen_readonly:
+                seen_readonly.add(r_str)
+                readonly_paths.append(r_str)
+            continue
+        p_str = _fmt_bind(bd)
         if p_str not in seen_writable:
             seen_writable.add(p_str)
             writable.append(p_str)
@@ -164,6 +218,11 @@ def summarize_effective_permissions(
             if w_str not in seen_writable:
                 seen_writable.add(w_str)
                 writable.append(w_str)
+        if ov.mode in ("overlay", "persistent") and ov.source:
+            s_str = f"{ov.source} -> {ov.dest}" if ov.dest and ov.dest != ov.source else str(ov.source)
+            if s_str not in seen_overlay_sources:
+                seen_overlay_sources.add(s_str)
+                overlay_sources.append(s_str)
 
     # 3. Network mode
     if not config.network.share_net:
@@ -197,19 +256,26 @@ def summarize_effective_permissions(
     if config.desktop.bind_fonts:
         desktop.append("fonts")
 
-    # 5. Media grants
+    # 5. Media grants (policy intent + optional live PipeWire state, #364)
     media: list[str] = []
     if config.desktop.allow_pipewire_raw:
         media.append("pipewire-raw")
     else:
+        policy_media: list[str] = []
         if config.desktop.allow_speaker:
-            media.append("speaker")
+            policy_media.append("speaker")
         if config.desktop.allow_camera:
-            media.append("camera")
+            policy_media.append("camera")
         if config.desktop.allow_mic:
-            media.append("mic")
-        if not media and (config.desktop.allow_audio or config.desktop.allow_display):
-            media.append("pipewire-sec (muted)")
+            policy_media.append("mic")
+        if live_media_grants is not None:
+            policy_desc = ", ".join(policy_media) if policy_media else "muted"
+            media.append(f"policy: {policy_desc}")
+            media.extend(live_media_grants)
+        else:
+            media.extend(policy_media)
+            if not media and (config.desktop.allow_audio or config.desktop.allow_display):
+                media.append("pipewire-sec (muted)")
 
     keys_tuple = tuple(str(k) for k in selected_secret_keys if str(k))
     note = secret_selection_note
@@ -227,6 +293,9 @@ def summarize_effective_permissions(
         selected_secret_keys=keys_tuple,
         secret_selection_note=note,
         unavailable_restart_settings=tuple(unavailable_restart_settings),
+        readonly_paths=tuple(readonly_paths),
+        device_paths=tuple(device_paths),
+        overlay_sources=tuple(overlay_sources),
     )
 
 
@@ -270,7 +339,7 @@ def _apply_launch_overrides(
         cwd_res = _resolve_best_effort(eff_cwd)
 
         def _matches_cwd_rw(bd: BoundDirectory) -> bool:
-            if bd.readonly:
+            if bd.readonly or bd.empty_tmpfs or bd.device:
                 return False
             dst_lex = _normalize_lexical(bd.dest if bd.dest is not None else bd.path)
             dst_variants = _path_variants(bd.path, resolve=True) if bd.dest is None else {dst_lex}
@@ -399,6 +468,45 @@ def _resolve_secret_selection_for_preview(
     return (), "none (no stored secrets)"
 
 
+def _resolve_live_media_preview(
+    config: "SandboxConfig",
+    media_id: str,
+) -> list[str] | None:
+    """Query live global + compartment PipeWire grants for pre-launch preview (#364)."""
+    if config.desktop.allow_pipewire_raw:
+        return None
+    if not (config.desktop.wants_mediated_media or config.desktop.allow_display):
+        return None
+
+    from bui.core.desktop.media_discovery import MediaReadError, PipeWireMediaError, read_media_state
+
+    try:
+        state = read_media_state()
+    except (MediaReadError, PipeWireMediaError, OSError):
+        return ["live: unknown"]
+
+    comp_live = state.compartment_perms(media_id)
+    global_live = state.global_perms
+    effective_live = state.effective(media_id)
+
+    active: list[str] = []
+    gated: list[str] = []
+    for cls in ("speaker", "camera", "mic"):
+        if effective_live.get(cls):
+            active.append(cls)
+        elif comp_live.get(cls) and not global_live.get(cls):
+            gated.append(cls)
+
+    notes: list[str] = []
+    if active:
+        notes.append(f"live active: {', '.join(active)}")
+    else:
+        notes.append("live active: muted")
+    if gated:
+        notes.append(f"compartment granted (global off): {', '.join(gated)}")
+    return notes
+
+
 def preview_compartment_permissions(
     compartment_name: str,
     command: list[str] | None = None,
@@ -464,6 +572,7 @@ def preview_compartment_permissions(
         base_dir=base_dir,
         override_clamp_reason=override_clamp_reason,
     )
+    live_media_grants = _resolve_live_media_preview(config, compartment.media_id)
     return summarize_effective_permissions(
         config,
         compartment=compartment.name,
@@ -471,6 +580,7 @@ def preview_compartment_permissions(
         selected_secret_keys=selected_keys,
         secret_selection_note=note,
         unavailable_restart_settings=unavailable_restart_settings,
+        live_media_grants=live_media_grants,
     )
 
 
@@ -530,7 +640,6 @@ def apply_ephemeral_launch_overrides(
         if "=" in env_spec:
             var, value = env_spec.split("=", 1)
             config.environment.custom_env_vars[var] = value
-            config.environment.keep_env_vars.add(var)
             config.environment.unset_env_vars.discard(var)
 
 
@@ -670,6 +779,7 @@ def execute_ephemeral_config(
     use_pty: bool = True,
     quiet: bool = False,
     compact_header: bool | None = None,
+    sanitize_output: bool = False,
     bind_host_command: bool = False,
     execute_fn: Callable | None = None,
     validate_net_fn: Callable[[SandboxConfig], bool] | None = None,
@@ -721,6 +831,9 @@ def execute_ephemeral_config(
             exec_kwargs["quiet"] = True
         if compact_header is not None:
             exec_kwargs["compact_header"] = bool(compact_header)
+        if sanitize_output:
+            exec_kwargs["sanitize_output"] = True
+            exec_kwargs["use_pty"] = False
         if execute_fn is None:
             exec_kwargs["acquire_registration_lock"] = False
             exec_kwargs["on_registered"] = _release_inv_lock
@@ -777,6 +890,7 @@ def run_profile_command(
     use_pty: bool = True,
     quiet: bool = False,
     compact_header: bool | None = None,
+    sanitize_output: bool = False,
     execute_fn: Callable | None = None,
 ) -> int:
     """Load a profile, apply CLI overrides, execute an ephemeral command, and return its exit code.
@@ -791,7 +905,7 @@ def run_profile_command(
         bind_rw_paths=tuple(bind_rw_paths or ()),
         bind_env=tuple(bind_env or ()),
         detach=detach,
-        use_pty=use_pty,
+        use_pty=use_pty and not sanitize_output,
         quiet=quiet,
         compact_header=compact_header,
     )
@@ -799,9 +913,10 @@ def run_profile_command(
     rc = execute_ephemeral_config(
         config,
         detach=detach,
-        use_pty=use_pty,
+        use_pty=use_pty and not sanitize_output,
         quiet=quiet,
         compact_header=compact_header,
+        sanitize_output=sanitize_output,
         bind_host_command=True,
         execute_fn=execute_fn,
         pass_positional_args=True,
@@ -992,6 +1107,7 @@ def run_compartment_command(
     no_secrets: bool = False,
     secret_names: list[str] | None = None,
     compact_header: bool | None = None,
+    sanitize_output: bool = False,
 ) -> int:
     """Load a compartment and its base policy, apply overrides, execute, and return its exit code.
 
@@ -1036,14 +1152,19 @@ def run_compartment_command(
             detach=detach,
         )
 
-        # Configure any remaining non-home persistent overlays under the compartment dir (#202)
-        # Use collision-free destination slugs and a dedicated workdir per overlay mount
-        # while reusing any existing legacy directory on disk.
+        # Configure any remaining non-home persistent overlays under the compartment dir (#202).
+        # Disposable compartments stay strictly ephemeral and never create overlays/ on disk (#374).
         overlay_dirs: list[Path] = [host_home_dir] if host_home_dir is not None else []
         overlays_base = compartment.get_dir(base_dir) / "overlays"
         work_base = compartment.get_dir(base_dir) / ".overlay-work"
         claimed_write_dirs: set[Path] = set()
         for idx, overlay in enumerate(config.overlays):
+            if compartment.disposable and overlay.mode == "persistent":
+                overlay.mode = "overlay" if overlay.source else "tmpfs"
+                overlay.write_dir = ""
+                overlay.work_dir = ""
+                overlay.internal_compartment_storage = False
+                continue
             if overlay.mode == "persistent" and not overlay.write_dir:
                 norm_dest = os.path.normpath(overlay.dest)
                 if norm_dest.startswith("//"):
@@ -1176,9 +1297,13 @@ def run_compartment_command(
                 exec_extra["no_secrets"] = True
             if secret_names:
                 exec_extra["requested_secret_names"] = list(secret_names)
+            if profile_override:
+                exec_extra["policy_name"] = profile_override
             if custom_override_reasons:
                 exec_extra["has_custom_overrides"] = True
                 exec_extra["custom_override_reasons"] = custom_override_reasons
+            if sanitize_output:
+                exec_extra["sanitize_output"] = True
             rc = execute_sandbox(
                 config,
                 file_map if file_map else None,
@@ -1186,7 +1311,7 @@ def run_compartment_command(
                 compartment.name,
                 overlay_dirs,
                 detach=detach,
-                use_pty=use_pty,
+                use_pty=use_pty and not sanitize_output,
                 quiet=quiet,
                 secrets_payload=secrets_payload,
                 secret_keys=secret_keys,

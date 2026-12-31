@@ -32,6 +32,7 @@ from bui.core.compartments.secrets.plaintext_backend import (
 from bui.core.compartments.storage import (
     _load_compartment_unlocked,
     compartment_lock_if_unheld,
+    compartments_inventory_lock,
     load_compartment,
 )
 from bui.core.fileutils import atomic_write_json
@@ -194,8 +195,27 @@ def update_compartment_secrets(
     expected_media_id: str | None = None,
     resolve_keys: Sequence[str] = (),
 ) -> dict[str, str]:
-    """Atomically load, mutate, and commit secrets under the compartment lock (#230, #236)."""
-    with compartment_lock_if_unheld(compartment_name, base_dir=base_dir):
+    """Atomically load, mutate, and commit secrets under inventory + compartment locks (#230, #236, #374)."""
+    with compartments_inventory_lock(base_dir=base_dir, shared=True):
+        with compartment_lock_if_unheld(compartment_name, base_dir=base_dir):
+            return _update_compartment_secrets_locked(
+                compartment_name,
+                mutator,
+                base_dir=base_dir,
+                expected_media_id=expected_media_id,
+                resolve_keys=resolve_keys,
+            )
+
+
+def _update_compartment_secrets_locked(
+    compartment_name: str,
+    mutator: Callable[[dict[str, str]], None],
+    *,
+    base_dir: Path | None = None,
+    expected_media_id: str | None = None,
+    resolve_keys: Sequence[str] = (),
+) -> dict[str, str]:
+    if True:
         comp = load_compartment(compartment_name, base_dir=base_dir)
         _check_expected_media_id(comp, expected_media_id)
 
@@ -364,18 +384,19 @@ def set_compartment_secret(
     def _mutate(secrets: dict[str, str]) -> None:
         secrets[valid_key] = value
 
-    with compartment_lock_if_unheld(compartment_name, base_dir=base_dir):
-        update_compartment_secrets(
-            compartment_name,
-            _mutate,
-            base_dir=base_dir,
-            expected_media_id=expected_media_id,
-            resolve_keys=(valid_key,),
-        )
-        comp = load_compartment(compartment_name, base_dir=base_dir)
-        if comp.secrets_backend == "keyring":
-            return f"keyring:{comp.media_id}/{valid_key}"
-        return get_secrets_path(compartment_name, base_dir=base_dir)
+    with compartments_inventory_lock(base_dir=base_dir, shared=True):
+        with compartment_lock_if_unheld(compartment_name, base_dir=base_dir):
+            update_compartment_secrets(
+                compartment_name,
+                _mutate,
+                base_dir=base_dir,
+                expected_media_id=expected_media_id,
+                resolve_keys=(valid_key,),
+            )
+            comp = load_compartment(compartment_name, base_dir=base_dir)
+            if comp.secrets_backend == "keyring":
+                return f"keyring:{comp.media_id}/{valid_key}"
+            return get_secrets_path(compartment_name, base_dir=base_dir)
 
 
 def remove_compartment_secret(
@@ -395,22 +416,23 @@ def remove_compartment_secret(
             del secrets[valid_key]
             removed = True
 
-    with compartment_lock_if_unheld(compartment_name, base_dir=base_dir):
-        comp_before = load_compartment(compartment_name, base_dir=base_dir)
-        _check_expected_media_id(comp_before, expected_media_id)
-        was_pending = (
-            comp_before.secrets_backend == "keyring"
-            and comp_before.pending_keyring_purge
-            and valid_key in comp_before.pending_keyring_purge_keys
-        )
-        update_compartment_secrets(
-            compartment_name,
-            _mutate,
-            base_dir=base_dir,
-            expected_media_id=expected_media_id,
-            resolve_keys=(valid_key,),
-        )
-        return removed or was_pending
+    with compartments_inventory_lock(base_dir=base_dir, shared=True):
+        with compartment_lock_if_unheld(compartment_name, base_dir=base_dir):
+            comp_before = load_compartment(compartment_name, base_dir=base_dir)
+            _check_expected_media_id(comp_before, expected_media_id)
+            was_pending = (
+                comp_before.secrets_backend == "keyring"
+                and comp_before.pending_keyring_purge
+                and valid_key in comp_before.pending_keyring_purge_keys
+            )
+            update_compartment_secrets(
+                compartment_name,
+                _mutate,
+                base_dir=base_dir,
+                expected_media_id=expected_media_id,
+                resolve_keys=(valid_key,),
+            )
+            return removed or was_pending
 
 
 def migrate_compartment_secrets(
@@ -426,7 +448,24 @@ def migrate_compartment_secrets(
             f"Invalid target secrets backend {target_backend!r}: must be 'plaintext' or 'keyring'"
         )
 
-    with compartment_lock_if_unheld(compartment_name, base_dir=base_dir):
+    with compartments_inventory_lock(base_dir=base_dir, shared=True):
+        with compartment_lock_if_unheld(compartment_name, base_dir=base_dir):
+            return _migrate_compartment_secrets_locked(
+                compartment_name,
+                target_backend,
+                base_dir=base_dir,
+                expected_media_id=expected_media_id,
+            )
+
+
+def _migrate_compartment_secrets_locked(
+    compartment_name: str,
+    target_backend: str,
+    *,
+    base_dir: Path | None = None,
+    expected_media_id: str | None = None,
+) -> list[str]:
+    if True:
         comp = load_compartment(compartment_name, base_dir=base_dir)
         _check_expected_media_id(comp, expected_media_id)
         recovery = SecretsRecoveryState.from_compartment(comp)

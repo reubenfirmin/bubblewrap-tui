@@ -332,49 +332,50 @@ class TestBatch3CleanupCoordinationAndLifecycle314_338:
         assert comp == "work"
         assert cmd == ["ls", "--bind-rw", "/etc"]
 
-        # 3. DBusProxySession.start() closes r_fd and w_fd exactly once on Popen exception and closes proc.stderr on early exit
-        pipe_fds: list[int] = []
-        closed_pipe_fds: list[int] = []
-        real_pipe = os.pipe
-        real_close = os.close
+        # 3. DBusProxySession.start() closes both socketpair FDs on Popen exception and reports stderr on early exit (#379)
+        import socket as _socket
 
-        def _track_pipe():
-            r, w = real_pipe()
-            pipe_fds.extend([r, w])
-            return r, w
+        pair_fds: list[int] = []
+        real_socketpair = _socket.socketpair
 
-        def _track_close(fd: int) -> None:
-            if fd in pipe_fds:
-                closed_pipe_fds.append(fd)
-            real_close(fd)
+        def _track_socketpair(*args, **kwargs):
+            s1, s2 = real_socketpair(*args, **kwargs)
+            pair_fds.extend([s1.fileno(), s2.fileno()])
+            return s1, s2
 
         with (
             patch("bui.core.desktop.dbus_proxy.get_upstream_dbus_address", return_value=("unix:path=/tmp/fake-bus", "/run/user/1000/bus")),
             patch("bui.core.desktop.dbus_proxy._verify_upstream_dbus_ready", return_value=None),
             patch("bui.core.desktop.dbus_proxy.shutil.which", return_value="/usr/bin/xdg-dbus-proxy"),
-            patch("bui.core.desktop.dbus_proxy.os.pipe", side_effect=_track_pipe),
-            patch("bui.core.desktop.dbus_proxy.os.close", side_effect=_track_close),
+            patch("bui.core.desktop.dbus_proxy.socket.socketpair", side_effect=_track_socketpair),
             patch("bui.core.desktop.dbus_proxy.shutil.rmtree", return_value=None),
             patch("bui.core.desktop.dbus_proxy.subprocess.Popen", side_effect=OSError("boom")),
             pytest.raises(OSError, match="boom"),
         ):
             DBusProxySession.start()
-        assert sorted(closed_pipe_fds) == sorted(pipe_fds)
+        assert len(pair_fds) == 2
+        for leaked_fd in pair_fds:
+            with pytest.raises(OSError):
+                os.fstat(leaked_fd)
 
-        fake_stderr = MagicMock()
-        fake_stderr.read.return_value = b"proxy died"
-        fake_proc = MagicMock()
-        fake_proc.poll.return_value = 1
-        fake_proc.stderr = fake_stderr
+        def _fake_failing_popen(_cmd, **kwargs):
+            stderr_f = kwargs.get("stderr")
+            if stderr_f is not None:
+                stderr_f.write(b"proxy died")
+                stderr_f.flush()
+            fake_proc = MagicMock()
+            fake_proc.poll.return_value = 1
+            fake_proc.wait.return_value = 1
+            return fake_proc
+
         with (
             patch("bui.core.desktop.dbus_proxy.get_upstream_dbus_address", return_value=("unix:path=/tmp/fake-bus", "/run/user/1000/bus")),
             patch("bui.core.desktop.dbus_proxy._verify_upstream_dbus_ready", return_value=None),
             patch("bui.core.desktop.dbus_proxy.shutil.which", return_value="/usr/bin/xdg-dbus-proxy"),
-            patch("bui.core.desktop.dbus_proxy.subprocess.Popen", return_value=fake_proc),
+            patch("bui.core.desktop.dbus_proxy.subprocess.Popen", side_effect=_fake_failing_popen),
             pytest.raises(DBusProxyError, match="proxy died"),
         ):
             DBusProxySession.start()
-        fake_stderr.close.assert_called_once()
 
 
 # ---------------------------------------------------------------------------
@@ -529,9 +530,12 @@ class TestBatch3FirewallControlAuthAuditAndValidation316_343:
             mock_serve_test.assert_called_once()
             assert mock_serve_test.call_args.kwargs["auth_token"] is None
 
-        # Valid non-empty token succeeds and passes exact auth_token
+        # Valid non-empty token file succeeds and passes exact auth_token (#367)
+        good_tok = tmp_path / "good.net.token"
+        good_tok.write_text("tok-valid-64\n", encoding="utf-8")
+        os.chmod(good_tok, 0o600)
         good_init = tmp_path / "good.json"
-        good_init.write_text(json.dumps({"auth_token": "tok-valid-64"}), encoding="utf-8")
+        good_init.write_text(json.dumps({"auth_token_file": str(good_tok)}), encoding="utf-8")
         with patch.object(control_server, "serve_control_socket") as mock_serve_ok:
             control_server.main([
                 "--socket", str(csock),

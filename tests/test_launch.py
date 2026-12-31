@@ -296,6 +296,7 @@ assert not bad, f"Unexpected UI imports: {bad}"
         seccomp_file.write_bytes(b"bpf")
         secrets_file = tmp_path / "secrets.env"
         secrets_file.write_text("TOKEN='abc'\n")
+        os.chmod(secrets_file, 0o600)
 
         cfg = SandboxConfig(command=["/bin/true"])
         opened_fds: list[int] = []
@@ -747,7 +748,7 @@ class TestEphemeralLaunchOverridesAndBuiLaunchCwd:
         assert cfg.process.bind_cwd is True
         assert cfg.environment.custom_env_vars["FOO"] == "bar"
         assert cfg.environment.custom_env_vars["EMPTY"] == ""
-        assert "FOO" in cfg.environment.keep_env_vars
+        assert "FOO" not in cfg.environment.keep_env_vars
 
         # Foreground execution forwards options and cleans up vfiles
         vf_fg = MagicMock()
@@ -894,6 +895,7 @@ class TestManagerLaunchFallbackCliEntrypoint:
         from bui.manager import models
 
         with (
+            patch("bui.core.desktop.shims.resolve_trusted_bui_bin", return_value=None),
             patch("bui.manager.models.shutil.which", return_value=None),
             patch("bui.manager.models.subprocess.run") as mock_run,
         ):
@@ -1076,3 +1078,27 @@ class TestManagerLaunchFallbackCliEntrypoint:
                     execute_fn=mock_exec,
                 )
         mock_exec.assert_not_called()
+
+    def test_bind_env_never_leaks_real_host_secret_into_bwrap_argv_or_keep_env_356(
+        self, monkeypatch
+    ):
+        """Regression (#356 / F-20): --bind-env OPENAI_API_KEY=dummy must NEVER emit real host env value."""
+        from bui.core.bwrap import BubblewrapSerializer
+        from bui.core.launch import LaunchOverrides, apply_ephemeral_launch_overrides
+
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-real-secret-must-not-leak")
+        cfg = SandboxConfig(command=["/bin/true"])
+        cfg.environment.clear_env = True
+        cfg.environment.keep_env_vars = {"TERM"}
+
+        apply_ephemeral_launch_overrides(
+            cfg,
+            LaunchOverrides(bind_env=("OPENAI_API_KEY=dummy",)),
+        )
+        assert "OPENAI_API_KEY" not in cfg.environment.keep_env_vars
+        assert cfg.environment.custom_env_vars["OPENAI_API_KEY"] == "dummy"
+
+        cmd = BubblewrapSerializer(cfg).serialize()
+        assert "sk-real-secret-must-not-leak" not in cmd
+        triples = list(zip(cmd, cmd[1:], cmd[2:]))
+        assert ("--setenv", "OPENAI_API_KEY", "dummy") in triples

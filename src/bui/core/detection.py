@@ -193,9 +193,39 @@ def detect_display_server() -> DisplayServerInfo:
     return result
 
 
+def parse_dbus_unix_paths(address: str) -> list[tuple[str, str]]:
+    """Parse ``;``-separated D-Bus address entries and return ``(raw_entry, decoded_path)`` (#385).
+
+    Supports percent-encoded ``path=`` parameters per the D-Bus specification
+    (e.g. ``unix:abstract=/tmp/a;unix:path=/run/user/1000/my%20bus,guid=1``)
+    while ignoring non-``unix:`` transports, ``abstract=``/``tmpdir=`` entries,
+    and decoded paths containing NUL bytes.
+    """
+    from urllib.parse import unquote
+
+    entries: list[tuple[str, str]] = []
+    if not address:
+        return entries
+    for raw_entry in address.split(";"):
+        entry = raw_entry.strip()
+        if not entry.startswith("unix:"):
+            continue
+        params = entry[len("unix:") :]
+        for pair in params.split(","):
+            if "=" not in pair:
+                continue
+            key, val = pair.split("=", 1)
+            if key == "path" and val:
+                decoded = unquote(val)
+                if decoded and "\x00" not in decoded:
+                    entries.append((entry, decoded))
+                break
+    return entries
+
+
 def detect_dbus_session() -> list[str]:
     """Detect D-Bus session bus paths."""
-    paths = []
+    paths: list[str] = []
 
     # Standard session bus socket location
     runtime_dir = get_runtime_dir()
@@ -203,11 +233,10 @@ def detect_dbus_session() -> list[str]:
     if bus_path.exists():
         paths.append(str(bus_path))
 
-    # Also check DBUS_SESSION_BUS_ADDRESS for non-standard setups
+    # Also check DBUS_SESSION_BUS_ADDRESS (supports ';' multi-entries and '%XX' escaping, #385)
     dbus_addr = os.environ.get("DBUS_SESSION_BUS_ADDRESS", "")
-    if dbus_addr.startswith("unix:path=") and "=" in dbus_addr:
-        socket_path = dbus_addr.split("=", 1)[1].split(",")[0]
-        if socket_path and Path(socket_path).exists() and socket_path not in paths:
+    for _entry, socket_path in parse_dbus_unix_paths(dbus_addr):
+        if Path(socket_path).exists() and socket_path not in paths:
             paths.append(socket_path)
 
     return paths

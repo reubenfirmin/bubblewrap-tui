@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 import ipaddress
 import logging
@@ -18,6 +19,51 @@ logger = logging.getLogger(__name__)
 
 KILLSWITCH_CHAIN = "BUI_KILLSWITCH"
 DNS_ALLOW_CHAIN = "BUI_DNS_ALLOW"
+DNS_DENY_CHAIN = "BUI_DNS_DENY"
+
+
+def blacklist_covers_default_route(cidrs: Sequence[str]) -> bool:
+    """Return True if ``cidrs`` collectively cover all IPv4 (``0.0.0.0/0``) and/or IPv6 (``::/0``) space (#357)."""
+    v4_nets: list[ipaddress.IPv4Network] = []
+    v6_nets: list[ipaddress.IPv6Network] = []
+    for raw in cidrs:
+        text = str(raw).strip()
+        if not text:
+            continue
+        try:
+            net = ipaddress.ip_network(text, strict=False)
+        except ValueError:
+            continue
+        if isinstance(net, ipaddress.IPv4Network):
+            v4_nets.append(net)
+        else:
+            v6_nets.append(net)
+    if v4_nets and any(n.prefixlen == 0 for n in ipaddress.collapse_addresses(v4_nets)):
+        return True
+    if v6_nets and any(n.prefixlen == 0 for n in ipaddress.collapse_addresses(v6_nets)):
+        return True
+    return False
+
+
+def should_suppress_upstream_dns(
+    ip_mode: str,
+    ip_cidrs: Sequence[str],
+    dns_mode: str,
+) -> bool:
+    """Return True when unrestricted recursive DNS must be blocked to prevent DNS tunneling (#244, #357).
+
+    Suppresses upstream DNS whenever:
+    - ``ip_mode == "whitelist"`` and ``dns_mode != "whitelist"`` (including ``off`` and ``blacklist``), OR
+    - ``ip_mode == "blacklist"`` and ``dns_mode != "whitelist"`` and ``ip_cidrs`` covers
+      ``0.0.0.0/0`` and/or ``::/0``.
+    """
+    if dns_mode == "whitelist":
+        return False
+    if ip_mode == "whitelist":
+        return True
+    if ip_mode == "blacklist":
+        return blacklist_covers_default_route(ip_cidrs)
+    return False
 
 
 # Loopback networks for overlap detection
@@ -105,13 +151,41 @@ def _covers_loopback_v6(cidr: str) -> bool:
         return False
 
 
+def is_multicall_binary(path: str | None) -> bool:
+    """Return True if ``path`` points to a multi-call xtables binary (e.g. xtables-nft-multi, #385)."""
+    if not path:
+        return False
+    return "multi" in os.path.basename(path)
+
+
+def resolve_family_multicall(
+    iptables_path: str | None,
+    ip6tables_path: str | None,
+    is_multicall: bool = False,
+) -> tuple[bool, bool]:
+    """Resolve ``(v4_is_multicall, v6_is_multicall)`` independently per address family (#385)."""
+    v4_hint = is_multicall_binary(iptables_path)
+    v6_hint = is_multicall_binary(ip6tables_path)
+    if v4_hint or v6_hint:
+        return (v4_hint, v6_hint)
+    return (bool(is_multicall and iptables_path), bool(is_multicall and ip6tables_path))
+
+
+def validate_host_port(port: object) -> int:
+    """Strictly validate a ``host_ports`` entry, rejecting booleans and non-integers (#385)."""
+    if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+        raise ValueError(f"Invalid host_ports entry {port!r}: expected integer between 1 and 65535")
+    return port
+
+
 def find_iptables() -> tuple[str | None, str | None, bool]:
     """Find iptables/ip6tables and determine if they're multi-call binaries.
 
     Returns:
         Tuple of (iptables_real_path, ip6tables_real_path, is_multicall).
-        Paths are resolved (following symlinks). is_multicall is True if
-        the binary is xtables-nft-multi or similar multi-call binary.
+        Paths are resolved (following symlinks). ``is_multicall`` is True if
+        either binary is a multi-call binary (use :func:`resolve_family_multicall`
+        or :func:`is_multicall_binary` for per-family checks).
     """
 
     def resolve(name: str) -> str | None:
@@ -126,8 +200,8 @@ def find_iptables() -> tuple[str | None, str | None, bool]:
     iptables = resolve("iptables")
     ip6tables = resolve("ip6tables")
 
-    # Check if it's a multi-call binary (like xtables-nft-multi)
-    is_multicall = iptables is not None and "multi" in iptables
+    # Report True if either resolved binary is multi-call; callers resolve per family (#385).
+    is_multicall = is_multicall_binary(iptables) or is_multicall_binary(ip6tables)
 
     return (iptables, ip6tables, is_multicall)
 
@@ -225,12 +299,12 @@ def _add_base_and_dns_rules(
     v6_rules.append("ip6tables -A OUTPUT -p icmpv6 --icmpv6-type neighbor-solicitation -j ACCEPT")
     v6_rules.append("ip6tables -A OUTPUT -p icmpv6 --icmpv6-type neighbor-advertisement -j ACCEPT")
 
-    # Suppress unrestricted recursive DNS in IP-whitelist-only mode (#244):
-    # keep pasta DNS aliases dropped and omit SO_MARK 0x53 upstream ACCEPT rules
-    # until an explicit hostname policy is active.
-    allow_upstream_dns = not (
-        nf.ip_filter.mode == FilterMode.WHITELIST
-        and nf.hostname_filter.mode == FilterMode.OFF
+    # Suppress unrestricted recursive DNS whenever IP whitelist or default-route
+    # blacklist (0.0.0.0/0 and/or ::/0) is active without a hostname whitelist (#244, #357).
+    allow_upstream_dns = not should_suppress_upstream_dns(
+        nf.ip_filter.mode.value,
+        nf.ip_filter.cidrs,
+        nf.hostname_filter.mode.value,
     )
 
     # Pasta translates just these DNS destinations to host resolvers. Permit
@@ -242,11 +316,16 @@ def _add_base_and_dns_rules(
     if dns_forwarding:
         mark_clause = " -m mark --mark 0x53" if dns_proxy_active else ""
         for address, _ in dns_forwarding.servers:
-            rules, tool = (v6_rules, "ip6tables") if is_ipv6(address) else (v4_rules, "iptables")
+            _safe_ip(address)
+            try:
+                safe_addr = str(ipaddress.ip_address(address))
+            except ValueError as exc:
+                raise ValueError(f"Invalid DNS forwarding host address: {address!r}") from exc
+            rules, tool = (v6_rules, "ip6tables") if is_ipv6(safe_addr) else (v4_rules, "iptables")
             if allow_upstream_dns:
                 for protocol in ("udp", "tcp"):
-                    rules.append(f"{tool} -A OUTPUT -d {address} -p {protocol} --dport 53{mark_clause} -j ACCEPT")
-            rules.append(f"{tool} -A OUTPUT -d {address} -j DROP")
+                    rules.append(f"{tool} -A OUTPUT -d {safe_addr} -p {protocol} --dport 53{mark_clause} -j ACCEPT")
+            rules.append(f"{tool} -A OUTPUT -d {safe_addr} -j DROP")
 
     # 2. Allow trusted live port-forwarder connections dialed by control_server.py
     # (SO_MARK 0x54 requires CAP_NET_ADMIN in pasta's userns and cannot be forged
@@ -284,11 +363,11 @@ def _add_base_and_dns_rules(
                 rules.append(f"{tool} -A OUTPUT -p {protocol} --dport 853 -j DROP")
 
     # 2c. Allow explicitly configured host->sandbox forwarded ports (-T) on loopback
-    # even when 127.0.0.0/8 / ::1 are blacklisted.
+    # even when 127.0.0.0/8 / ::1 are blacklisted, scoped strictly to 127.0.0.1/::1 (#385).
     for hport in nf.port_forwarding.host_ports:
-        if isinstance(hport, int) and 1 <= hport <= 65535:
-            v4_rules.append(f"iptables -A OUTPUT -o lo -p tcp --dport {hport} -j ACCEPT")
-            v6_rules.append(f"ip6tables -A OUTPUT -o lo -p tcp --dport {hport} -j ACCEPT")
+        port_int = validate_host_port(hport)
+        v4_rules.append(f"iptables -A OUTPUT -o lo -d 127.0.0.1/32 -p tcp --dport {port_int} -j ACCEPT")
+        v6_rules.append(f"ip6tables -A OUTPUT -o lo -d ::1/128 -p tcp --dport {port_int} -j ACCEPT")
 
 
 def _add_filter_policy_rules(
@@ -302,8 +381,13 @@ def _add_filter_policy_rules(
     """Emit blacklist DROP, remaining loopback OUTPUT, whitelist ACCEPT, and default DROP."""
     from bui.core.model.network_filter import FilterMode
 
-    # 3a. Non-loopback blacklist DROP rules come BEFORE ESTABLISHED,RELATED so live
-    # IP/CIDR blocks immediately sever active connections (#193).
+    # 3a. Dynamic hostname-block chain (BUI_DNS_DENY) and non-loopback blacklist DROP
+    # rules come BEFORE any external ACCEPTs so live `bui net block-host` and IP/CIDR
+    # blocks immediately sever active flows (#193, #370).
+    if dns_proxy_active:
+        v4_rules.append(f"iptables -A OUTPUT -j {DNS_DENY_CHAIN}")
+        v6_rules.append(f"ip6tables -A OUTPUT -j {DNS_DENY_CHAIN}")
+
     v4_loopback_blocks: list[str] = []
     for ip in targets.v4_block:
         validated = _safe_ip(ip)

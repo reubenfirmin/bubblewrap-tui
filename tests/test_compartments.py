@@ -762,3 +762,115 @@ class TestCompartmentHostnameDerivation:
         derived = cfg.hostname.custom_hostname
         assert derived == expected_prefix
         assert validate_hostname(derived) == derived
+
+
+class TestBatch6DisposableOverlaysResetAndLocks374:
+    """#374: Disposable overlays stay strictly ephemeral, reset wipes overlays/, and compartment_lock retries on unlink."""
+
+    def test_disposable_converts_all_persistent_overlays_and_creates_zero_disk_overlays(self, tmp_path):
+        from bui.core import launch
+        from bui.core.model import OverlayConfig, SandboxConfig
+
+        comp_root = tmp_path / "compartments"
+        comp = create_compartment("disp-ov", policy="untrusted", disposable=True, base_dir=comp_root)
+
+        cfg = SandboxConfig(
+            command=["/bin/true"],
+            overlays=[
+                OverlayConfig(source="", dest="/home/sandbox", mode="persistent"),
+                OverlayConfig(source="", dest="/var/cache/app", mode="persistent", write_dir="/tmp/should-clear"),
+                OverlayConfig(source="/usr", dest="/opt/merged", mode="persistent", write_dir="/tmp/should-clear2", work_dir="/tmp/w2"),
+            ],
+        )
+        home_dir = apply_compartment_to_config(cfg, comp, base_dir=comp_root)
+        assert home_dir is None
+        assert all(ov.mode != "persistent" for ov in cfg.overlays)
+        assert all(ov.write_dir == "" and ov.work_dir == "" for ov in cfg.overlays)
+        by_dest = {ov.dest: ov for ov in cfg.overlays}
+        assert by_dest["/home/sandbox"].mode == "tmpfs"
+        assert by_dest["/var/cache/app"].mode == "tmpfs"
+        assert by_dest["/opt/merged"].mode == "overlay" and by_dest["/opt/merged"].source == "/usr"
+
+        # End-to-end launch creates zero <comp>/overlays or .overlay-work directories
+        cfg_launch = SandboxConfig(
+            command=["/bin/true"],
+            overlays=[
+                OverlayConfig(source="", dest="/home/sandbox", mode="persistent"),
+                OverlayConfig(source="/usr", dest="/opt/merged", mode="persistent"),
+            ],
+        )
+        cfg_launch.network.share_net = False
+        with (
+            patch("bui.core.launch.load_profile", return_value=cfg_launch),
+            patch("bui.core.launch.validate_network_filter", return_value=True),
+            patch("bui.core.launch.execute_sandbox", return_value=0),
+        ):
+            rc = launch.run_compartment_command(
+                "disp-ov",
+                ["/bin/true"],
+                base_dir=comp_root,
+                no_secrets=True,
+                bind_cwd=False,
+                quiet=True,
+            )
+        assert rc == 0
+        comp_dir = comp.get_dir(comp_root)
+        assert not (comp_dir / "overlays").exists()
+        assert not (comp_dir / ".overlay-work").exists()
+
+    def test_reset_compartment_wipes_overlays_and_overlay_work(self, tmp_path):
+        comp_root = tmp_path / "compartments"
+        comp = create_compartment("wipe-ov", base_dir=comp_root)
+        comp_dir = comp.get_dir(comp_root)
+        (comp.get_home_dir(comp_root) / "file.txt").write_text("home-data")
+        (comp_dir / "overlays" / "opt-app-123").mkdir(parents=True)
+        (comp_dir / "overlays" / "opt-app-123" / "state.db").write_text("overlay-data")
+        (comp_dir / ".overlay-work" / "opt-app-123-0").mkdir(parents=True)
+        (comp_dir / ".overlay-work" / "opt-app-123-0" / "work").mkdir()
+
+        reset_compartment("wipe-ov", base_dir=comp_root, running_dir=tmp_path / "running")
+        assert comp.get_home_dir(comp_root).is_dir()
+        assert list(comp.get_home_dir(comp_root).iterdir()) == []
+        assert not (comp_dir / "overlays").exists()
+        assert not (comp_dir / ".overlay-work").exists()
+
+    def test_compartment_lock_retries_when_lock_file_unlinked_mid_wait(self, tmp_path):
+        import fcntl
+        import threading
+        from bui.core.compartments.storage import compartment_lock, save_compartment
+
+        comp_root = tmp_path / "compartments"
+        comp = create_compartment("lock-race", base_dir=comp_root)
+        lock_file = comp_root / ".locks" / "lock-race.lock"
+        lock_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+        # Hold an exclusive flock on inode A, spawn waiter, unlink inode A before releasing!
+        fd_a = os.open(str(lock_file), os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(fd_a, fcntl.LOCK_EX)
+        ino_a = os.fstat(fd_a).st_ino
+
+        waiter_started = threading.Event()
+        waiter_ino: list[int] = []
+
+        def _waiter() -> None:
+            waiter_started.set()
+            with compartment_lock("lock-race", base_dir=comp_root, shared=False):
+                waiter_ino.append(os.lstat(lock_file).st_ino)
+
+        t = threading.Thread(target=_waiter, daemon=True)
+        t.start()
+        waiter_started.wait(timeout=2.0)
+        import time
+
+        time.sleep(0.08)
+        os.unlink(lock_file)
+        fcntl.flock(fd_a, fcntl.LOCK_UN)
+        os.close(fd_a)
+        t.join(timeout=3.0)
+        assert not t.is_alive()
+        assert len(waiter_ino) == 1 and waiter_ino[0] != ino_a
+
+        # save_compartment works cleanly both standalone and inside update_compartment
+        comp.description = "guarded-save"
+        save_compartment(comp, base_dir=comp_root)
+        assert load_compartment("lock-race", base_dir=comp_root).description == "guarded-save"

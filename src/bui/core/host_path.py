@@ -93,11 +93,20 @@ def _is_blocked_path(
     dynamic_subtrees: list[Path] | None = None,
     dynamic_exact: list[Path] | None = None,
 ) -> bool:
+    from bui.core.profiles import check_protected_bind_path
+
     if path == Path("/"):
         return True
-    if dynamic_exact and any(path == d for d in dynamic_exact):
+    if check_protected_bind_path(path) is not None:
         return True
-    if dynamic_subtrees and any(_is_within(path, root) for root in dynamic_subtrees):
+    # Reject any path that equals or is an ancestor of $HOME or XDG roots (#377).
+    if home_dir is not None and _is_within(home_dir, path):
+        return True
+    if dynamic_exact and any(path == d or _is_within(d, path) for d in dynamic_exact):
+        return True
+    if dynamic_subtrees and any(
+        _is_within(path, root) or _is_within(root, path) for root in dynamic_subtrees
+    ):
         return True
     if home_dir is not None and _is_within(path, home_dir):
         if path == home_dir:
@@ -108,18 +117,35 @@ def _is_blocked_path(
     return any(_is_within(path, root) for root in _BLOCKED_SYSTEM_ROOTS)
 
 
-def _dir_contains_socket(directory: Path) -> bool:
-    try:
-        with os.scandir(directory) as it:
-            for entry in it:
-                try:
-                    st = entry.stat(follow_symlinks=False)
-                except OSError:
-                    continue
-                if stat.S_ISSOCK(st.st_mode):
-                    return True
-    except OSError:
-        return True
+def _dir_contains_socket(
+    directory: Path,
+    *,
+    max_depth: int = 0,
+    max_entries: int = 10_000,
+) -> bool:
+    """Return True if ``directory`` (or bounded descendants up to ``max_depth``) contains a Unix socket (#377)."""
+    queue: list[tuple[Path, int]] = [(directory, 0)]
+    scanned = 0
+    while queue and scanned < max_entries:
+        cur, depth = queue.pop(0)
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    scanned += 1
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if stat.S_ISSOCK(st.st_mode):
+                        return True
+                    if depth < max_depth and stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+                        queue.append((Path(entry.path), depth + 1))
+                    if scanned >= max_entries:
+                        break
+        except OSError:
+            if depth == 0:
+                return True
+            continue
     return False
 
 
@@ -140,26 +166,32 @@ def _narrow_target_bind(
     if _is_within(resolved, Path("/nix/store")):
         return Path("/nix/store")
 
-    # Node/npm packages: bind the enclosing node_modules directory (read-only).
+    # Node/npm packages: bind the enclosing node_modules directory (read-only),
+    # verifying it is not blocked and contains no Unix sockets (#377).
     parts = resolved.parts
     if "node_modules" in parts:
         idx = parts.index("node_modules")
         nm_dir = Path(*parts[: idx + 1])
         if (
-            not _is_blocked_path(
+            nm_dir.is_dir()
+            and not _is_blocked_path(
                 nm_dir, home_dir, dynamic_subtrees=dynamic_subtrees, dynamic_exact=dynamic_exact
             )
-            and nm_dir.is_dir()
+            and not _dir_contains_socket(nm_dir, max_depth=3)
         ):
             return nm_dir
+        return None
 
-    # Python virtualenvs (uv tools, pipx, venv): bind only that single venv root.
+    # Python virtualenvs (uv tools, pipx, venv): bind only that single venv root,
+    # verifying it is not blocked and contains no Unix sockets (#377).
     if len(resolved.parents) >= 2:
         venv_root = resolved.parent.parent
-        if (venv_root / "pyvenv.cfg").is_file() and not _is_blocked_path(
-            venv_root, home_dir, dynamic_subtrees=dynamic_subtrees, dynamic_exact=dynamic_exact
-        ):
-            return venv_root
+        if (venv_root / "pyvenv.cfg").is_file():
+            if not _is_blocked_path(
+                venv_root, home_dir, dynamic_subtrees=dynamic_subtrees, dynamic_exact=dynamic_exact
+            ) and not _dir_contains_socket(venv_root, max_depth=3):
+                return venv_root
+            return None
 
     # Fallback: bind ONLY the single resolved file, never its parent directory.
     if resolved.is_file():
@@ -420,7 +452,12 @@ def apply_host_path_binds(
         if any(_is_within(bind_path, ro) for ro in existing_ro):
             continue
         config.bound_dirs.append(
-            BoundDirectory(path=bind_path, readonly=True, layer_after_overlays=True)
+            BoundDirectory(
+                path=bind_path,
+                readonly=True,
+                layer_after_overlays=True,
+                internal_system=True,
+            )
         )
         existing_ro.append(bind_path)
 
@@ -436,6 +473,7 @@ def apply_host_path_binds(
                 dest=shim_dest,
                 readonly=True,
                 layer_after_overlays=True,
+                internal_system=True,
             )
         )
         existing_masks.add(shim_dest)

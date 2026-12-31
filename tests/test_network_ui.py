@@ -1524,3 +1524,91 @@ class TestLiveNetworkUI:
                 assert state["restore_calls"] == 1
                 assert net_tab.net_cut is False
                 assert "Cut" in str(cut_btn.label)
+
+    @pytest.mark.asyncio
+    async def test_inspector_network_tab_shows_degraded_controller_and_blacklist_doh_note_365_370(
+        self, tmp_path
+    ):
+        """#365 & #370: Inspector Network tab surfaces controller errors as DEGRADED and shows DoH note in blacklist mode."""
+        from unittest.mock import patch
+        from bui.core.net.control import NetControlError
+        from bui.core.runtime import InstanceSnapshot
+        from bui.manager.tabs.network_models import format_network_summary
+
+        # 1. Pure summary formatting for blacklist mode (DoH/hardcoded-IP note) + degraded warning
+        snap = InstanceSnapshot(
+            instance=RunningInstance(
+                instance_id="bl-ui-1",
+                compartment="work",
+                command=["bash"],
+                root_pid=5000,
+                network_mode="filter",
+                net_control_socket="/tmp/fake.sock",
+            ),
+            status="running",
+            processes=[],
+            process_tree=[],
+            memory_bytes=0,
+        )
+        summary_bl, is_cut = format_network_summary(
+            compartment=None,
+            snapshots=[snap],
+            net_statuses=[(snap, {"ok": True, "cut": False, "firewall": {"ip_mode": "off", "ip_cidrs": []}, "dns": {"mode": "blacklist", "hosts": ["evil.example"], "deny_hosts": []}})],
+            listening_count=0,
+            exposed_count=0,
+            control_errors=[("bl-ui-2", "timeout")],
+        )
+        bl_str = str(summary_bl)
+        assert is_cut is False
+        assert "BUI_DNS_DENY" in bl_str
+        assert "DoH (:443)" in bl_str
+        assert "Controller degraded" in bl_str
+
+        # 2. Live Inspector Network tab when all running controllers fail -> CONTROLLER DEGRADED
+        comp_root = tmp_path / "compartments"
+        proc_root = tmp_path / "proc"
+        rdir = tmp_path / "running"
+        rdir.mkdir(parents=True, exist_ok=True)
+        create_compartment("degnet", policy="ai-cli", color="yellow", base_dir=comp_root)
+        _write_fake_proc(proc_root, pid=7701, name="app")
+        cg_dir = _write_fake_cgroup(tmp_path, "degnet", 7701)
+        register_running_instance(
+            RunningInstance(
+                instance_id="dg1",
+                compartment="degnet",
+                command=["app"],
+                root_pid=7701,
+                cgroup_path=str(cg_dir),
+                network_mode="filter",
+                net_control_socket=str(rdir / "dg1.sock"),
+            ),
+            running_dir=rdir,
+        )
+        app = CompartmentManagerApp(
+            base_dir=comp_root,
+            running_dir=rdir,
+            proc_root=proc_root,
+            cgroup_root=tmp_path,
+            profiles_dir=tmp_path / "profiles",
+            refresh_interval=0,
+        )
+        with (
+            patch(
+                "bui.manager.tabs.network_models.connect_instance_net_control",
+                side_effect=NetControlError("socket dead"),
+            ),
+            patch(
+                "bui.manager.services.connect_instance_net_control",
+                side_effect=NetControlError("socket dead"),
+            ),
+        ):
+            async with app.run_test(size=(130, 36)) as pilot:
+                await app.workers.wait_for_complete()
+                await pilot.pause()
+                screen = CompartmentInspectorScreen("degnet", initial_tab="tab-network")
+                app.push_screen(screen)
+                await app.workers.wait_for_complete()
+                await pilot.pause()
+                summary = str(screen.query_one("#net-summary", Static).render())
+                assert "CONTROLLER DEGRADED" in summary
+                assert "socket dead" in summary

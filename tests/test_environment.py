@@ -105,3 +105,24 @@ class TestSplitEnvVarsIntoColumns:
         # Flatten and check order
         flattened = result[0] + result[1] + result[2]
         assert flattened == env_vars
+
+
+def test_environment_to_args_skips_keep_env_var_when_overridden_by_custom_356(monkeypatch):
+    """#356 (F-20): When a var is in custom_env_vars, never emit its host os.environ value via keep_env_vars."""
+    from bui.core.model.sections import EnvironmentConfig
+    from bui.core.model.serializers import environment_to_args
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-real-host-secret-value")
+    monkeypatch.setenv("TERM", "xterm-256color")
+
+    section = EnvironmentConfig(
+        clear_env=True,
+        keep_env_vars={"OPENAI_API_KEY", "TERM"},
+        custom_env_vars={"OPENAI_API_KEY": "dummy"},
+    )
+    args = environment_to_args(section)
+    assert "sk-real-host-secret-value" not in args
+    triples = list(zip(args, args[1:], args[2:]))
+    assert ("--setenv", "OPENAI_API_KEY", "dummy") in triples
+    assert ("--setenv", "TERM", "xterm-256color") in triples
+    assert sum(1 for a, b in zip(args, args[1:]) if a == "--setenv" and b == "OPENAI_API_KEY") == 1

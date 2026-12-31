@@ -256,25 +256,179 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
 
+def _trusted_dir_owner_uids() -> frozenset[int]:
+    """Return UIDs trusted to own system/user path ancestors (root + current UID + overflow)."""
+    uids = {0, os.getuid()}
+    try:
+        usr_uid = os.stat("/usr").st_uid
+    except OSError:
+        usr_uid = 0
+    if usr_uid not in uids:
+        try:
+            overflow_uid = int(
+                Path("/proc/sys/kernel/overflowuid").read_text(encoding="utf-8").strip()
+            )
+        except (OSError, ValueError):
+            overflow_uid = 65534
+        if usr_uid == overflow_uid:
+            uids.add(overflow_uid)
+    return frozenset(uids)
+
+
+def verify_owned_dir_chain(
+    target_dir: Path,
+    *,
+    allow_missing_leaf: bool = True,
+    create_mode: int | None = None,
+) -> Path:
+    """Verify ``target_dir`` and its ancestor chain have no untrusted symlinks or owners (#383).
+
+    Walks each component from ``/`` down to ``target_dir`` using ``os.lstat()``:
+    - Refuses any symlink anywhere in the chain (except root-owned canonical OS
+      mountpoint symlinks strictly above ``target_dir``: ``/home -> var/home``
+      and ``/var/run -> ../run``).
+    - Refuses non-directories, non-trusted owners, and non-sticky world-writable
+      ancestors.
+    - Requires the target directory itself (and any directories created via
+      ``create_mode``) to be owned by ``os.getuid()``, non-symlink, and not
+      world-writable (re-verified via ``O_DIRECTORY | O_NOFOLLOW`` + ``fstat``).
+    """
+    my_uid = os.getuid()
+    trusted_uids = _trusted_dir_owner_uids()
+    abs_target = Path(os.path.abspath(str(target_dir)))
+    parts = abs_target.parts
+    if not parts or parts[0] != "/":
+        raise PermissionError(f"Refusing non-absolute directory path: {target_dir}")
+
+    cur = Path("/")
+    missing_from: int | None = None
+    for idx, part in enumerate(parts):
+        cur = Path("/") if idx == 0 else cur / part
+        is_leaf = idx == len(parts) - 1
+        if not os.path.lexists(cur):
+            if not allow_missing_leaf:
+                raise FileNotFoundError(f"Directory does not exist: {cur}")
+            missing_from = idx
+            break
+        st = os.lstat(cur)
+        if stat.S_ISLNK(st.st_mode):
+            allow_os_symlink = False
+            if not is_leaf and st.st_uid in trusted_uids and (st.st_uid == 0 or st.st_uid != my_uid):
+                try:
+                    link_target = os.readlink(cur)
+                except OSError:
+                    link_target = ""
+                if (cur == Path("/home") and link_target in ("var/home", "/var/home")) or (
+                    cur == Path("/var/run") and link_target in ("../run", "/run")
+                ):
+                    try:
+                        rst = os.stat(cur)
+                        if (
+                            stat.S_ISDIR(rst.st_mode)
+                            and rst.st_uid in trusted_uids
+                            and not (rst.st_mode & stat.S_IWOTH)
+                        ):
+                            allow_os_symlink = True
+                    except OSError:
+                        allow_os_symlink = False
+            if not allow_os_symlink:
+                raise PermissionError(f"Refusing symlink in directory chain: {cur}")
+            continue
+
+        if not stat.S_ISDIR(st.st_mode):
+            raise PermissionError(f"Refusing non-directory in directory chain: {cur}")
+        if st.st_uid not in trusted_uids:
+            raise PermissionError(
+                f"Refusing directory owned by untrusted uid {st.st_uid}: {cur}"
+            )
+        if is_leaf:
+            if st.st_uid != my_uid:
+                raise PermissionError(
+                    f"Refusing directory not owned by uid {my_uid}: {cur}"
+                )
+            if st.st_mode & stat.S_IWOTH:
+                raise PermissionError(f"Refusing world-writable directory: {cur}")
+        else:
+            if (st.st_mode & stat.S_IWOTH) and not (st.st_mode & stat.S_ISVTX):
+                raise PermissionError(f"Refusing world-writable ancestor directory: {cur}")
+
+    if missing_from is not None and create_mode is not None:
+        cur = Path(*parts[:missing_from]) if missing_from > 0 else Path("/")
+        for part in parts[missing_from:]:
+            cur = cur / part
+            try:
+                os.mkdir(cur, create_mode)
+            except FileExistsError:
+                pass
+            st = os.lstat(cur)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                raise PermissionError(f"Refusing symlink/non-directory created at: {cur}")
+            if st.st_uid != my_uid:
+                raise PermissionError(f"Refusing directory not owned by uid {my_uid}: {cur}")
+            if st.st_mode & stat.S_IWOTH:
+                raise PermissionError(f"Refusing world-writable directory: {cur}")
+
+    if os.path.lexists(abs_target):
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        try:
+            fd = os.open(str(abs_target), flags)
+        except OSError as exc:
+            raise PermissionError(f"Refusing symlink/untrusted directory: {abs_target}") from exc
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISDIR(fst.st_mode):
+                raise PermissionError(f"Refusing non-directory: {abs_target}")
+            if fst.st_uid != my_uid:
+                raise PermissionError(
+                    f"Refusing directory not owned by uid {my_uid}: {abs_target}"
+                )
+            if fst.st_mode & stat.S_IWOTH:
+                raise PermissionError(f"Refusing world-writable directory: {abs_target}")
+        finally:
+            os.close(fd)
+
+    return abs_target
+
+
 def ensure_private_dir(path: Path) -> Path:
-    """Create or verify a user-owned, non-symlink directory with mode ``0o700``.
+    """Create or verify a user-owned, non-symlink directory with mode ``0o700`` (#372).
+
+    Re-verifies ``os.fstat(fd).st_uid`` on the pinned ``O_DIRECTORY | O_NOFOLLOW``
+    descriptor before any ``fchmod`` to prevent symlink-swap/ownership races.
 
     Raises:
         PermissionError: If ``path`` is a symlink, not a directory, or owned by
             another user.
     """
+    my_uid = os.getuid()
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
     st = os.lstat(path)
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
         raise PermissionError(f"Refusing to use non-directory/symlink runtime path: {path}")
-    if st.st_uid != os.getuid():
+    if st.st_uid != my_uid:
         raise PermissionError(f"Refusing to use runtime directory owned by another user: {path}")
-    if stat.S_IMODE(st.st_mode) & 0o077:
-        fd = os.open(str(path), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = os.open(str(path), flags)
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISDIR(fst.st_mode):
+            raise PermissionError(f"Refusing to use non-directory runtime path: {path}")
+        if fst.st_uid != my_uid:
+            raise PermissionError(f"Refusing to use runtime directory owned by another user: {path}")
+        if stat.S_IMODE(fst.st_mode) & 0o077:
             os.fchmod(fd, 0o700)
-        finally:
-            os.close(fd)
+    finally:
+        os.close(fd)
     return path
 
 

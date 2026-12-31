@@ -165,6 +165,9 @@ def _setup_dns_proxy_files(
             )
             write_file_atomic(dns_log_path, "", 0o600)
 
+        from bui.core.net.iptables import resolve_family_multicall
+
+        v4_mc, v6_mc = resolve_family_multicall(iptables_path, ip6tables_path, is_multicall)
         dns_proxy_cfg = build_dns_proxy_config(
             nf.hostname_filter,
             upstream_dns=upstream,
@@ -173,7 +176,9 @@ def _setup_dns_proxy_files(
             deny_hosts=deny_hosts,
             iptables_path=iptables_path,
             ip6tables_path=ip6tables_path or "",
-            is_multicall=is_multicall,
+            is_multicall=v4_mc,
+            v4_is_multicall=v4_mc,
+            v6_is_multicall=v6_mc,
             blocked_cidrs=blocked_cidrs,
             allowed_cidrs=allowed_cidrs,
             ip_mode=nf.ip_filter.mode.value,
@@ -220,22 +225,36 @@ def _build_control_server_plan(
 ) -> dict[str, Any] | None:
     """Write initial live-control state (0600) and return structured control-server launch data.
 
-    The per-instance ``auth_token`` is written only to ``net_state.json`` and the
-    private token file (both mode ``0600``); it is never serialized into ``launch.json``.
+    The per-instance ``auth_token`` is written ONLY to the private token file
+    (mode ``0600`` inside ``$XDG_STATE_HOME/bui/runtime/tokens/``); it is NEVER
+    written to ``net_state.json`` or ``launch.json`` (#367). Validates the
+    Linux ``AF_UNIX`` 104-byte path limit pre-launch and configures a readiness
+    marker so startup failures fail closed (#365).
     """
     if control_socket_path is None:
         return None
 
+    encoded_sock = os.fsencode(str(control_socket_path))
+    if len(encoded_sock) > 104:
+        raise ValueError(
+            f"Control socket path exceeds Linux AF_UNIX 104-byte limit "
+            f"({len(encoded_sock)} bytes): {control_socket_path}"
+        )
+
     import secrets as _secrets
     from bui.core.fileutils import ensure_private_dir, write_text_atomic_replace
+    from bui.core.net.iptables import resolve_family_multicall, validate_host_port
     from bui.core.net.port_forwarder import get_net_control_token_path
 
     state_path = tmp_path / "net_state.json"
+    ready_path = tmp_path / "control_server.ready"
     recorded_expose_ports = (
         list(active_expose_ports)
         if active_expose_ports is not None
         else list(nf.port_forwarding.expose_ports)
     )
+    validated_host_ports = [validate_host_port(p) for p in nf.port_forwarding.host_ports]
+    v4_mc, v6_mc = resolve_family_multicall(iptables_path, ip6tables_path, is_multicall)
     auth_token = _secrets.token_hex(32)
     token_path = get_net_control_token_path(control_socket_path)
     ensure_private_dir(token_path.parent)
@@ -252,9 +271,8 @@ def _build_control_server_plan(
             "dns_deny_hosts": list(nf.hostname_filter.deny_hosts),
             "dns_aliases": [addr for addr, _ in dns_forwarding.servers] if dns_forwarding else [],
             "expose_ports": recorded_expose_ports,
-            "host_ports": [int(p) for p in nf.port_forwarding.host_ports],
+            "host_ports": validated_host_ports,
             "allow_loopback": getattr(nf, "allow_loopback", None),
-            "auth_token": auth_token,
             "auth_token_file": str(token_path),
         }),
         0o600,
@@ -267,11 +285,18 @@ def _build_control_server_plan(
         iptables_path,
         "--init-state",
         str(state_path),
+        "--ready-file",
+        str(ready_path),
     ]
     if ip6tables_path:
         ctrl_args.extend(["--ip6tables", ip6tables_path])
-    if is_multicall:
+    if v4_mc and (not ip6tables_path or v6_mc):
         ctrl_args.append("--multicall")
+    else:
+        if v4_mc:
+            ctrl_args.append("--v4-multicall")
+        if v6_mc:
+            ctrl_args.append("--v6-multicall")
     if dns_files.rules_path:
         ctrl_args.extend(["--rules-file", str(dns_files.rules_path)])
     if dns_files.pid_path:
@@ -283,11 +308,13 @@ def _build_control_server_plan(
         "python_executable": resolve_pasta_python_executable(),
         "script_path": str(server_script),
         "args": ctrl_args,
+        "ready_path": str(ready_path),
+        "ready_timeout_seconds": 5.0,
     }
 
 
 def _validate_bwrap_isolation(bwrap_cmd: list[str]) -> None:
-    """Enforce fail-closed nested userns + full capability drop inside pasta (#307)."""
+    """Enforce fail-closed nested userns + PID isolation + full capability drop inside pasta (#307, #359)."""
     from bui.core.primitives.bwrap_argv import parse_bwrap_argv
 
     parsed = parse_bwrap_argv(bwrap_cmd)
@@ -295,9 +322,23 @@ def _validate_bwrap_isolation(bwrap_cmd: list[str]) -> None:
         raise ValueError(
             "Refusing to run pasta network filter with opaque --args or --not-a-security-boundary"
         )
-    if not parsed.has_flag("--unshare-user") or not parsed.has_option("--cap-drop", "ALL"):
+    forbidden_overrides = [
+        flag
+        for flag in ("--cap-add", "--userns", "--userns2", "--pidns")
+        if parsed.has_flag(flag)
+    ]
+    if forbidden_overrides:
         raise ValueError(
-            "Refusing to run pasta network filter without --unshare-user and --cap-drop ALL"
+            "Refusing to run pasta network filter with forbidden namespace/capability override(s): "
+            + ", ".join(forbidden_overrides)
+        )
+    if (
+        not parsed.has_flag("--unshare-user")
+        or not parsed.has_flag("--unshare-pid")
+        or not parsed.has_option("--cap-drop", "ALL")
+    ):
+        raise ValueError(
+            "Refusing to run pasta network filter without --unshare-user, --unshare-pid, and --cap-drop ALL"
         )
 
 
@@ -397,7 +438,12 @@ def _build_firewall_plan(
     *,
     force_dns_proxy: bool,
 ) -> dict[str, Any]:
-    from bui.core.net.iptables import DNS_ALLOW_CHAIN, generate_iptables_arg_lists
+    from bui.core.net.iptables import (
+        DNS_ALLOW_CHAIN,
+        DNS_DENY_CHAIN,
+        generate_iptables_arg_lists,
+        resolve_family_multicall,
+    )
 
     v4_rules, v6_rules = generate_iptables_arg_lists(
         nf,
@@ -409,13 +455,22 @@ def _build_firewall_plan(
         or any(DNS_ALLOW_CHAIN in r for r in v4_rules)
         or any(DNS_ALLOW_CHAIN in r for r in v6_rules)
     )
+    create_dns_deny = bool(
+        force_dns_proxy
+        or any(DNS_DENY_CHAIN in r for r in v4_rules)
+        or any(DNS_DENY_CHAIN in r for r in v6_rules)
+    )
+    v4_mc, v6_mc = resolve_family_multicall(iptables_path, ip6tables_path, is_multicall)
     return {
         "iptables_path": iptables_path,
         "ip6tables_path": ip6tables_path,
-        "is_multicall": bool(is_multicall),
+        "is_multicall": bool(v4_mc or v6_mc),
+        "v4_is_multicall": v4_mc,
+        "v6_is_multicall": v6_mc,
         "v4_rules": v4_rules,
         "v6_rules": v6_rules if ip6tables_path else [],
         "create_dns_allow_chain": create_dns_allow,
+        "create_dns_deny_chain": create_dns_deny,
     }
 
 

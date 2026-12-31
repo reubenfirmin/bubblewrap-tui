@@ -168,7 +168,19 @@ class PolicyTab(Vertical):
         loopback_touched = self._loopback_touched
         new_desc = self.query_one("#insp-description", Input).value.strip()
         raw_talk = self.query_one("#insp-dbus-talk", Input).value.strip()
-        new_talk = [x.strip() for x in raw_talk.split(",") if x.strip()]
+        raw_talk_items = [x.strip() for x in raw_talk.split(",") if x.strip()]
+        from bui.core.desktop.dbus_proxy import DBusProxyError, validate_dbus_name
+
+        new_talk: list[str] = []
+        for entry in raw_talk_items:
+            try:
+                validated = validate_dbus_name(entry)
+            except DBusProxyError as e:
+                self.post_message(InspectorStatus(f"Error: {e}"))
+                return
+            if validated not in new_talk:
+                new_talk.append(validated)
+        added_talk = [name for name in new_talk if name not in old.dbus_talk]
 
         before_sec_mode, _ = describe_secret_delivery_default(
             old.policy,
@@ -233,10 +245,36 @@ class PolicyTab(Vertical):
                 self.post_message(RestartRequired())
             self.post_message(InspectorStatus("Saved compartment policy overrides"))
 
+        def _maybe_confirm_dbus_talk() -> None:
+            if not added_talk:
+                _commit_save()
+                return
+
+            def _on_confirm_dbus_talk(confirmed: bool) -> None:
+                if confirmed:
+                    _commit_save()
+
+            added_list = ", ".join(added_talk)
+            self.app.push_screen(
+                ConfirmActionModal(
+                    "Grant D-Bus --talk= access?",
+                    (
+                        f"Adding D-Bus --talk= entry/entries ({added_list}) to '{old.name}' "
+                        "grants access to ALL interfaces on each target's owning unique bus "
+                        "connection (which on KDE/GNOME/Cinnamon may be shared by privileged "
+                        "desktop shell services such as plasmashell or gnome-shell).\n\n"
+                        "Proceed with adding these --talk= rules?"
+                    ),
+                    confirm_label="Add --talk= Rules",
+                    confirm_variant="warning",
+                ),
+                _on_confirm_dbus_talk,
+            )
+
         if before_sec_mode == "explicit" and after_sec_mode == "all":
             def _on_confirm_widen(confirmed: bool) -> None:
                 if confirmed:
-                    _commit_save()
+                    _maybe_confirm_dbus_talk()
 
             self.app.push_screen(
                 ConfirmActionModal(
@@ -253,7 +291,7 @@ class PolicyTab(Vertical):
             )
             return
 
-        _commit_save()
+        _maybe_confirm_dbus_talk()
 
     @on(Button.Pressed, "#btn-edit-base-profile")
     def _on_edit_base_profile(self) -> None:

@@ -11,7 +11,13 @@ from typing import TYPE_CHECKING
 from rich.markup import escape as escape_markup
 
 from bui.core.bwrap import ALL_CAPS, BubblewrapSerializer
+from bui.core.fileutils import sanitize_terminal_text
 from bui.core.model.groups import COLORS, DEFAULT_COLOR
+
+
+def _safe_markup(value: str, *, preserve_newlines: bool = False) -> str:
+    """Strip terminal escape sequences before escaping Rich markup (#369)."""
+    return escape_markup(sanitize_terminal_text(value, preserve_newlines=preserve_newlines))
 
 if TYPE_CHECKING:
     from bui.core.model.sandbox_config import SandboxConfig
@@ -46,12 +52,12 @@ def format_colored_command(
         color = COLORS[color_idx % len(COLORS)]
         color_idx += 1
         for arg in group_args:
-            parts.append(f"[{color}]{escape_markup(shlex.quote(arg))}[/]")
+            parts.append(f"[{color}]{_safe_markup(shlex.quote(arg), preserve_newlines=True)}[/]")
 
     # Separator and command (white, not colored - it's what the user asked to run)
     parts.append("[dim]--[/]")
     for arg in target_cmd:
-        parts.append(escape_markup(shlex.quote(arg)))
+        parts.append(_safe_markup(shlex.quote(arg), preserve_newlines=True))
 
     result = " ".join(parts)
 
@@ -66,7 +72,7 @@ def format_colored_command(
         pasta_args = generate_pasta_args(nf)
         # Skip first element (pasta itself) since we handle it specially
         for arg in pasta_args[1:]:
-            pasta_parts.append(f"[{color}]{escape_markup(arg)}[/]")
+            pasta_parts.append(f"[{color}]{_safe_markup(arg)}[/]")
         pasta_parts.append("[dim]--[/]")
         pasta_parts.append("[dim]<bwrap...>[/]")
         result += "\n\n" + " ".join(pasta_parts)
@@ -212,7 +218,7 @@ class BubblewrapSummarizer:
                 color = DEFAULT_COLOR
 
             for line in summary.split("\n"):
-                safe_line = escape_markup(line)
+                safe_line = _safe_markup(line)
                 if line and not line[0].isspace():
                     lines.append(f"[{color}]• {safe_line}[/]")
                 else:
@@ -224,12 +230,12 @@ class BubblewrapSummarizer:
             color_idx += 1
             lines.append(f"[{color}]• Overlays ({len(self.config.overlays)}):[/]")
             for ov in self.config.overlays:
-                src = escape_markup(str(ov.source))
-                dst = escape_markup(str(ov.dest))
+                src = _safe_markup(str(ov.source))
+                dst = _safe_markup(str(ov.dest))
                 if ov.mode == "tmpfs":
                     lines.append(f"[{color}]  - {src} → {dst}: Changes stored in RAM, discarded on exit[/]")
                 else:
-                    wdir = escape_markup(str(ov.write_dir))
+                    wdir = _safe_markup(str(ov.write_dir))
                     lines.append(f"[{color}]  - {src} → {dst}: Changes saved to {wdir}, originals untouched[/]")
 
         # Capabilities
@@ -239,14 +245,14 @@ class BubblewrapSummarizer:
             lines.append(f"[{color}]• Sandbox CANNOT:[/]")
             for cap in sorted(self.config.drop_caps):
                 desc = ALL_CAPS.get(cap, "unknown")
-                lines.append(f"[{color}]  ✗ {escape_markup(desc.capitalize())}[/]")
+                lines.append(f"[{color}]  ✗ {_safe_markup(desc.capitalize())}[/]")
 
         # Bound directories
         if self.config.bound_dirs:
             color = COLORS[color_idx % len(COLORS)]
             color_idx += 1
-            ro_dirs = [escape_markup(str(d.path)) for d in self.config.bound_dirs if d.readonly]
-            rw_dirs = [escape_markup(str(d.path)) for d in self.config.bound_dirs if not d.readonly]
+            ro_dirs = [_safe_markup(str(d.path)) for d in self.config.bound_dirs if d.readonly]
+            rw_dirs = [_safe_markup(str(d.path)) for d in self.config.bound_dirs if not d.readonly]
             if ro_dirs:
                 lines.append(f"[{color}]• Host paths (read-only): {', '.join(ro_dirs)} — sandbox cannot modify[/]")
             if rw_dirs:
@@ -259,9 +265,9 @@ class BubblewrapSummarizer:
             color_idx += 1
             lines.append(f"[{color}]• Network filtering (pasta):[/]")
             for summary_line in nf.get_filtering_summary():
-                lines.append(f"[{color}]  - {escape_markup(summary_line)}[/]")
+                lines.append(f"[{color}]  - {_safe_markup(summary_line)}[/]")
 
         # Command (white, not colored - it's what the user asked to run)
-        lines.append(f"• Running: {escape_markup(' '.join(self.config.command))}")
+        lines.append(f"• Running: {_safe_markup(' '.join(self.config.command), preserve_newlines=True)}")
 
         return "\n".join(lines)

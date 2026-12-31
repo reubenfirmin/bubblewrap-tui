@@ -10,9 +10,9 @@ readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.12"
 dependencies = [
-    "textual>=7.3.0",
-    "dpkt>=1.9.8",
-    "pyseccomp>=0.1.2",
+    "textual>=7.3.0,<9.0",
+    "dpkt>=1.9.8,<2.0",
+    "pyseccomp>=0.1.2,<1.0",
 ]
 
 [dependency-groups]

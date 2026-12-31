@@ -189,50 +189,41 @@ class TestTicket316FirewallVpnAuditAndIpc:
         assert cfg.network.expose_ports == ["8080:8080"]
 
         # 2. _parse_dns_response rejects rcode != 0, spoofed unrelated answer name, and bad rdata len
-        A_TYPE = 1
-        CNAME_TYPE = 5
-        AAAA_TYPE = 28
+        import struct
 
-        class _FakeDpktDns:
-            DNS_A = A_TYPE
-            DNS_CNAME = CNAME_TYPE
-            DNS_AAAA = AAAA_TYPE
+        def _enc_name(name: str) -> bytes:
+            return b"".join(bytes([len(p)]) + p.encode("ascii") for p in name.split(".")) + b"\x00"
 
-            def __init__(self, rcode, qname, answers):
-                self.qr = 1
-                self.rcode = rcode
-                self.qd = [SimpleNamespace(name=qname)]
-                self.an = answers
-
-        fake_dpkt_mod = SimpleNamespace(
-            dpkt=SimpleNamespace(Error=Exception),
-            dns=SimpleNamespace(DNS_R=1, DNS_A=A_TYPE, DNS_CNAME=CNAME_TYPE, DNS_AAAA=AAAA_TYPE),
-        )
+        def _build_resp(rcode: int, qname: str, answers: list[tuple[str, int, bytes]]) -> bytes:
+            flags = 0x8180 | (rcode & 0x0F)
+            hdr = struct.pack("!HHHHHH", 0x1234, flags, 1, len(answers), 0, 0)
+            qsec = _enc_name(qname) + struct.pack("!HH", 1, 1)
+            ansec = b"".join(
+                _enc_name(owner) + struct.pack("!HHIH", rtype, 1, 60, len(rdata)) + rdata
+                for owner, rtype, rdata in answers
+            )
+            return hdr + qsec + ansec
 
         # rcode != 0 -> ignored
         res_nx = audit.AuditResult()
-        dns_nx = _FakeDpktDns(3, "example.com", [SimpleNamespace(type=A_TYPE, name="example.com", rdata=socket.inet_aton("93.184.216.34"))])
-        fake_dpkt_mod.dns.DNS = lambda _p: dns_nx
-        with patch.dict(sys.modules, {"dpkt": fake_dpkt_mod}):
-            audit._parse_dns_response(b"x", res_nx)
+        pkt_nx = _build_resp(3, "example.com", [("example.com", 1, socket.inet_aton("93.184.216.34"))])
+        audit._parse_dns_response(pkt_nx, res_nx)
         assert res_nx.dns_queries == {}
 
         # Spoofed answer name + malformed rdata length -> ignored; valid CNAME chain -> accepted
         res_mixed = audit.AuditResult()
-        dns_mixed = _FakeDpktDns(
+        pkt_mixed = _build_resp(
             0,
             "api.example.com",
             [
-                SimpleNamespace(type=A_TYPE, name="evil.spoof.test", rdata=socket.inet_aton("1.2.3.4")),
-                SimpleNamespace(type=A_TYPE, name="api.example.com", rdata=b"\x01\x02"),  # truncated
-                SimpleNamespace(type=AAAA_TYPE, name="api.example.com", rdata=b"\x00" * 8),  # truncated
-                SimpleNamespace(type=CNAME_TYPE, name="api.example.com", cname="edge.example.net"),
-                SimpleNamespace(type=A_TYPE, name="edge.example.net", rdata=socket.inet_aton("198.51.100.7")),
+                ("evil.spoof.test", 1, socket.inet_aton("1.2.3.4")),
+                ("api.example.com", 1, b"\x01\x02"),  # truncated A
+                ("api.example.com", 28, b"\x00" * 8),  # truncated AAAA
+                ("api.example.com", 5, _enc_name("edge.example.net")),  # CNAME
+                ("edge.example.net", 1, socket.inet_aton("198.51.100.7")),
             ],
         )
-        fake_dpkt_mod.dns.DNS = lambda _p: dns_mixed
-        with patch.dict(sys.modules, {"dpkt": fake_dpkt_mod}):
-            audit._parse_dns_response(b"x", res_mixed)
+        audit._parse_dns_response(pkt_mixed, res_mixed)
         assert res_mixed.dns_queries == {"api.example.com": ["198.51.100.7"]}
 
         # 3. _reverse_dns_lookup does not block when socket.gethostbyaddr stalls
@@ -413,7 +404,7 @@ class TestTicket314UninstallLifecyclePidFdAndCleanup:
         home2 = tmp_path / "home2"
         paths2 = HostPaths.resolve(home_dir=home2, tmp_dir=tmp_path / "t2")
         paths2.config_dir.mkdir(parents=True, mode=0o700)
-        (paths2.config_dir / "marker").write_text("x", encoding="utf-8")
+        (paths2.config_dir / "policies").mkdir(mode=0o700)
         rc2 = run_uninstall(
             paths=paths2,
             keep_data=True,

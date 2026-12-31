@@ -1157,16 +1157,26 @@ class TestPastaPidnsClassificationAndPause:
 
         # SIGSTOP fallback pause_instance() must signal ONLY inner payload {200, 201}, NEVER control_server/dns_proxy
         sent_signals: list[tuple[int, int]] = []
+
+        def _fake_sigstop(p: int, s: int) -> None:
+            sent_signals.append((p, s))
+            if s == signal.SIGSTOP:
+                stat_f = proc_root / str(p) / "stat"
+                if stat_f.exists():
+                    stat_f.write_text(stat_f.read_text().replace(") S ", ") T ", 1))
+                status_f = proc_root / str(p) / "status"
+                if status_f.exists():
+                    status_f.write_text(status_f.read_text().replace("State:\tS (sleeping)", "State:\tT (stopped)", 1))
+
         with (
             patch("bui.core.runtime.lifecycle.get_instance_pids", return_value=[100, 101, 102, 103, 200, 201]),
-            patch("bui.core.runtime.lifecycle.os.kill", side_effect=lambda p, s: sent_signals.append((p, s))),
-            patch("bui.core.runtime.lifecycle._wait_for_pids_stopped", return_value=True),
+            patch("bui.core.runtime.lifecycle.os.kill", side_effect=_fake_sigstop),
         ):
             method = pause_instance(
                 inst,
                 proc_root=proc_root,
                 cgroup_root=tmp_path / "no-cgroup",
-                timeout=0.1,
+                timeout=0.3,
             )
         assert method == "sigstop"
         assert {p for p, s in sent_signals if s == signal.SIGSTOP} == {200, 201}
@@ -1611,3 +1621,210 @@ class TestLogSnippetSymlinkRefusal:
         link = tmp_path / "launch.log"
         link.symlink_to(secret_file)
         assert _read_log_snippet(link, 0) == ""
+
+
+class TestBatch6VfilesTrackingAndSigstopRace372_375:
+    """#372 & #375: RunningInstance.vfiles_dir protection, orphaned git snapshot cleanup, RLIMIT_NPROC, and SIGSTOP pause race."""
+
+    def test_clean_spares_live_vfiles_dir_with_huge_cmdline_and_cleans_orphan_git_snap_372(self, tmp_path):
+        from bui.core.runtime.cleanup import clean_temp_files, plan_temp_cleanup
+
+        rdir = tmp_path / "running"
+        rdir.mkdir(mode=0o700)
+        proc_root = tmp_path / "proc"
+        helpers_dir = tmp_path / "helpers"
+        helpers_dir.mkdir(mode=0o700)
+
+        # Fake live process (real live PID so os.kill(pid, 0) succeeds) with >16 KiB cmdline
+        # so vfiles path is past the 16 KiB /proc/<pid>/cmdline read cap!
+        live_pid = os.getpid()
+        pdir = proc_root / str(live_pid)
+        pdir.mkdir(parents=True)
+        stat_fields = ["S"] + ["0"] * 18 + ["55555"] + ["0"] * 5
+        (pdir / "stat").write_text(f"{live_pid} (app) " + " ".join(stat_fields) + "\n")
+        (pdir / "status").write_text(f"Name:\tapp\nState:\tS (sleeping)\nPPid:\t1\nNSpid:\t{live_pid}\n")
+        live_vfiles = helpers_dir / "bui-vfiles-live372"
+        live_vfiles.mkdir(mode=0o700)
+        (live_vfiles / "seccomp.bpf").write_bytes(b"BPF")
+        os.utime(live_vfiles, (1_000_000, 1_000_000))
+        (pdir / "cmdline").write_bytes((b"x" * 20000) + b"\x00" + str(live_vfiles).encode())
+
+        # Stale vfiles dir (NOT tracked)
+        stale_vfiles = helpers_dir / "bui-vfiles-stale372"
+        stale_vfiles.mkdir(mode=0o700)
+        (stale_vfiles / "seccomp.bpf").write_bytes(b"BPF")
+        os.utime(stale_vfiles, (1_000_000, 1_000_000))
+
+        # Active vs orphaned git snapshot files
+        active_snap = helpers_dir / "bui-git-snap-active372.json"
+        active_snap.write_text('{"rw_roots": [], "known_git_entries": []}')
+        active_snap.chmod(0o600)
+        os.utime(active_snap, (1_000_000, 1_000_000))
+        holder_pid = 8702
+        hdir = proc_root / str(holder_pid)
+        hdir.mkdir(parents=True)
+        (hdir / "cmdline").write_bytes(f"python3\x00detach_holder.py\x00--git-snapshot\x00{active_snap}".encode())
+
+        orphan_snap = helpers_dir / "bui-git-snap-orphan372.json"
+        orphan_snap.write_text('{"rw_roots": [], "known_git_entries": []}')
+        orphan_snap.chmod(0o600)
+        os.utime(orphan_snap, (1_000_000, 1_000_000))
+
+        inst = RunningInstance(
+            instance_id="vf372",
+            compartment="dev",
+            command=["app"],
+            root_pid=live_pid,
+            root_pid_starttime=55555,
+            vfiles_dir=str(live_vfiles),
+        )
+        register_running_instance(inst, running_dir=rdir)
+        assert RunningInstance.from_dict(inst.to_dict()).vfiles_dir == str(live_vfiles)
+
+        plan = plan_temp_cleanup(
+            tmp_dir=tmp_path / "empty-tmp",
+            running_dir=rdir,
+            proc_root=proc_root,
+            min_age_seconds=10.0,
+            extra_helper_dirs=[helpers_dir],
+        )
+        assert live_vfiles in plan.active_retained
+        assert live_vfiles not in plan.to_remove
+        assert stale_vfiles in plan.to_remove
+        assert active_snap in plan.active_retained
+        assert orphan_snap in plan.to_remove_files
+
+        # clean_temp_files removes stale_vfiles and orphan_snap while sparing live_vfiles & active_snap
+        clean_temp_files(
+            tmp_dir=helpers_dir,
+            running_dir=rdir,
+            proc_root=proc_root,
+            min_age_seconds=10.0,
+        )
+        assert live_vfiles.is_dir()
+        assert active_snap.is_file()
+        assert not stale_vfiles.exists()
+        assert not orphan_snap.exists()
+
+    def test_sigstop_pause_race_forking_child_never_reports_paused_and_converges_or_fails_375(self, tmp_path):
+        proc_root = tmp_path / "proc"
+
+        def _write_proc(pid: int, ppid: int, state: str, starttime: int, nspid: list[int]) -> None:
+            pdir = proc_root / str(pid)
+            pdir.mkdir(parents=True, exist_ok=True)
+            stat_fields = [state, str(ppid)] + ["0"] * 17 + [str(starttime)] + ["0"] * 5
+            (pdir / "stat").write_text(f"{pid} (worker) " + " ".join(stat_fields) + "\n")
+            (pdir / "status").write_text(
+                f"Name:\tworker\nState:\t{state} (state)\nPPid:\t{ppid}\n"
+                f"NSpid:\t{' '.join(str(x) for x in nspid)}\n"
+            )
+            (pdir / "cmdline").write_bytes(b"worker\x00")
+
+        _write_proc(500, 1, "S", 1000, [500, 1])
+        inst = RunningInstance(
+            instance_id="race375",
+            compartment="work",
+            command=["worker"],
+            root_pid=500,
+            root_pid_starttime=1000,
+        )
+
+        # Case 1: Parent transitions to T, but forks a stubborn child 501 that stays in S -> MUST fail closed!
+        def _fork_stubborn(p: int, s: int) -> None:
+            if p == 500 and s == signal.SIGSTOP:
+                _write_proc(500, 1, "T", 1000, [500, 1])
+                _write_proc(501, 500, "S", 1001, [501, 2])
+
+        with (
+            patch("bui.core.runtime.lifecycle.os.kill", side_effect=_fork_stubborn),
+            pytest.raises(RuntimeControlError, match="Timed out waiting for all processes"),
+        ):
+            pause_instance(inst, proc_root=proc_root, cgroup_root=tmp_path / "no-cg", timeout=0.12)
+
+        # Even if paused_mode/paused_pids recorded only parent 500, inspect_instance MUST report "running"!
+        inst.paused_mode = "sigstop"
+        inst.paused_pids = [{"pid": 500, "starttime": 1000}]
+        snap = inspect_instance(inst, proc_root=proc_root, cgroup_root=tmp_path / "no-cg")
+        assert snap.status == "running"
+
+        # Case 2: Child forks on first SIGSTOP, then transitions to T when signaled on next iteration -> converges!
+        _write_proc(500, 1, "S", 1000, [500, 1])
+        if (proc_root / "501").exists():
+            import shutil
+
+            shutil.rmtree(proc_root / "501")
+        inst2 = RunningInstance(
+            instance_id="race375b",
+            compartment="work",
+            command=["worker"],
+            root_pid=500,
+            root_pid_starttime=1000,
+        )
+        forked = {"done": False}
+
+        def _fork_then_stop(p: int, s: int) -> None:
+            if s != signal.SIGSTOP:
+                return
+            if p == 500:
+                _write_proc(500, 1, "T", 1000, [500, 1])
+                if not forked["done"]:
+                    forked["done"] = True
+                    _write_proc(501, 500, "S", 1001, [501, 2])
+            elif p == 501:
+                _write_proc(501, 500, "T", 1001, [501, 2])
+
+        with patch("bui.core.runtime.lifecycle.os.kill", side_effect=_fork_then_stop):
+            method = pause_instance(
+                inst2, proc_root=proc_root, cgroup_root=tmp_path / "no-cg", timeout=0.5
+            )
+        assert method == "sigstop"
+        assert {entry["pid"] for entry in inst2.paused_pids} == {500, 501}
+        snap2 = inspect_instance(inst2, proc_root=proc_root, cgroup_root=tmp_path / "no-cg")
+        assert snap2.status == "paused"
+
+    def test_make_rlimit_nproc_preexec_clamps_downward_only_375(self):
+        import resource as res_mod
+        from bui.core.runtime.scope import make_rlimit_nproc_preexec
+
+        assert make_rlimit_nproc_preexec(None) is None
+        assert make_rlimit_nproc_preexec({"MemoryMax": "1G"}) is None
+        assert make_rlimit_nproc_preexec({"TasksMax": "infinity"}) is None
+
+        fn = make_rlimit_nproc_preexec({"TasksMax": "256"})
+        assert callable(fn)
+        applied: list[tuple[int, tuple[int, int]]] = []
+        with (
+            patch.object(res_mod, "getrlimit", return_value=(65536, 65536)),
+            patch.object(res_mod, "setrlimit", side_effect=lambda k, v: applied.append((k, v))),
+        ):
+            fn()
+        assert len(applied) == 1
+        assert applied[0][0] == res_mod.RLIMIT_NPROC
+        assert 256 <= applied[0][1][0] <= 65536
+        assert applied[0][1][1] == 65536
+
+
+class TestRegistryValidationAndCleanupXdgStateHome:
+    """Verify RunningInstance compartment validation (#381) and cleanup.py XDG_STATE_HOME (#385)."""
+
+    def test_running_instance_rejects_malicious_compartment_name(self):
+        from bui.core.runtime.registry import RunningInstance
+
+        for bad in ("../escape", "evil\x1b[31m", "bad;cmd", "-leading-dash"):
+            with pytest.raises(ValueError):
+                RunningInstance(
+                    instance_id="id1",
+                    compartment=bad,
+                    command=["/bin/true"],
+                    root_pid=os.getpid(),
+                )
+
+    def test_plan_temp_cleanup_respects_xdg_state_home_for_legacy_hint(self, tmp_path, monkeypatch):
+        from bui.core.runtime.cleanup import plan_temp_cleanup
+
+        custom_state = tmp_path / "custom-state"
+        legacy_sandboxes = custom_state / "bui" / "sandboxes"
+        legacy_sandboxes.mkdir(parents=True, mode=0o700)
+        monkeypatch.setenv("XDG_STATE_HOME", str(custom_state))
+        plan = plan_temp_cleanup(tmp_dir=tmp_path / "empty-tmp")
+        assert legacy_sandboxes in plan.legacy_paths

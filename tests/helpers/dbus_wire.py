@@ -339,6 +339,33 @@ class DBusConnection:
         ]
         self._send_raw(_build_message(MSG_METHOD_RETURN, self._next_serial(), fields, bytes(body)))
 
+    def send_signal(
+        self,
+        path: str,
+        interface: str,
+        member: str,
+        *,
+        signature: str = "",
+        body_args: tuple[Any, ...] = (),
+    ) -> None:
+        body = bytearray()
+        for ch, val in zip(signature, body_args):
+            if ch in ("s", "o"):
+                _encode_string(body, str(val))
+            elif ch == "u":
+                _pad(body, 4)
+                body.extend(struct.pack("<I", int(val)))
+            else:
+                raise DBusWireError(f"Unsupported body signature char: {ch!r}")
+        fields: list[tuple[int, Any]] = [
+            (FIELD_PATH, path),
+            (FIELD_INTERFACE, interface),
+            (FIELD_MEMBER, member),
+        ]
+        if signature:
+            fields.append((FIELD_SIGNATURE, signature))
+        self._send_raw(_build_message(MSG_SIGNAL, self._next_serial(), fields, bytes(body)))
+
     def send_error(self, reply_serial: int, destination: str, error_name: str, message: str) -> None:
         body = bytearray()
         _encode_string(body, message)
@@ -404,6 +431,12 @@ class LocalDBusService:
                 self._conn.send_method_return(msg["serial"], sender, "pong")
             elif iface == "org.freedesktop.Notifications" and member == "GetServerInformation":
                 self._conn.send_method_return(msg["serial"], sender, "test-notifyd")
+            elif iface == "org.freedesktop.Notifications" and member in (
+                "GetCapabilities",
+                "Notify",
+                "CloseNotification",
+            ):
+                self._conn.send_method_return(msg["serial"], sender, f"ok:{member}")
             elif iface == "org.kde.PlasmaShell" and member == "evaluateScript":
                 self._conn.send_method_return(msg["serial"], sender, "PWNED")
             elif iface == f"{self.bus_name}.Restricted" and member == "Secret":
@@ -415,6 +448,23 @@ class LocalDBusService:
                     "org.freedesktop.DBus.Error.UnknownMethod",
                     f"Unknown method {iface}.{member}",
                 )
+
+    def emit_signal(
+        self,
+        path: str,
+        interface: str,
+        member: str,
+        *,
+        signature: str = "",
+        body_args: tuple[Any, ...] = (),
+    ) -> None:
+        self._conn.send_signal(
+            path,
+            interface,
+            member,
+            signature=signature,
+            body_args=body_args,
+        )
 
     def stop(self) -> None:
         self._stop.set()

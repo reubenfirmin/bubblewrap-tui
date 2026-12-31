@@ -108,7 +108,7 @@ MediaTab {
 .manager-modal.launch-modal {
     width: 88;
     max-width: 96%;
-    height: 32;
+    height: 34;
     max-height: 95%;
 }
 
@@ -121,8 +121,8 @@ MediaTab {
 
 #launch-permissions-scroll {
     height: auto;
-    min-height: 5;
-    max-height: 8;
+    min-height: 3;
+    max-height: 6;
     overflow-y: auto;
     padding: 0 1;
     background: $surface-lighten-1;

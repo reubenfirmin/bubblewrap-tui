@@ -480,16 +480,20 @@ class TestHostPathBinding:
         local_bin.mkdir(parents=True)
         (local_bin / "agy").write_text("#!/bin/sh\n")
 
-        # Parent state dir ~/.gemini/antigravity-cli holds secrets alongside bin/
-        ag_root = home / ".gemini" / "antigravity-cli"
-        ag_bin = ag_root / "bin"
-        ag_versions = ag_root / "versions" / "1.0"
-        ag_bin.mkdir(parents=True)
-        ag_versions.mkdir(parents=True)
-        (ag_root / "credentials.json").write_text("SECRET")
-        real_bin = ag_versions / "agy-real"
+        # Non-sensitive custom tool dir ~/.mytool holds state alongside bin/
+        tool_root = home / ".mytool"
+        tool_bin = tool_root / "bin"
+        tool_versions = tool_root / "versions" / "1.0"
+        tool_bin.mkdir(parents=True)
+        tool_versions.mkdir(parents=True)
+        (tool_root / "credentials.json").write_text("SECRET")
+        real_bin = tool_versions / "tool-real"
         real_bin.write_text("#!/bin/sh\n")
-        (ag_bin / "agy-link").symlink_to(real_bin)
+        (tool_bin / "tool-link").symlink_to(real_bin)
+
+        # Sensitive AI CLI subtree ~/.gemini/** must be skipped even for nested bin/ (#377)
+        gemini_bin = home / ".gemini" / "antigravity-cli" / "bin"
+        gemini_bin.mkdir(parents=True)
 
         # npm global bin -> ../lib/node_modules/<pkg>/cli.js
         npm_bin = home / ".npm-global" / "bin"
@@ -531,13 +535,14 @@ class TestHostPathBinding:
                 str(home),
                 str(home / ".local" / "share"),
                 str(home / ".gemini"),
+                str(gemini_bin),
                 str(ssh_dir),
                 str(cfg_bin),
                 str(claude_dir),
                 str(mozilla_dir),
                 str(sock_dir),
                 str(local_bin),
-                str(ag_bin),
+                str(tool_bin),
                 str(npm_bin),
                 "/usr/bin",
             ])
@@ -547,21 +552,21 @@ class TestHostPathBinding:
 
         # Safe bin dirs included
         assert str(local_bin) in path_entries
-        assert str(ag_bin) in path_entries
+        assert str(tool_bin) in path_entries
         assert str(npm_bin) in path_entries
 
         # Dangerous dirs excluded from both binds and PATH
         for forbidden in (
             Path("/"), Path("/tmp"), Path("/etc"), home,
-            home / ".local" / "share", home / ".gemini",
-            ssh_dir, cfg_bin, claude_dir, mozilla_dir, sock_dir, ag_root,
+            home / ".local" / "share", home / ".gemini", gemini_bin,
+            ssh_dir, cfg_bin, claude_dir, mozilla_dir, sock_dir, tool_root,
         ):
             assert forbidden not in ro_binds
             assert str(forbidden) not in path_entries
 
         # Narrow symlink/shebang targets included cleanly
-        assert real_bin in ro_binds  # single file only, NOT ag_root or ag_versions
-        assert ag_versions not in ro_binds
+        assert real_bin in ro_binds  # single file only, NOT tool_root or tool_versions
+        assert tool_versions not in ro_binds
         assert (home / ".npm-global" / "lib" / "node_modules") in ro_binds
         assert venv_bin.parent in ro_binds
 
@@ -665,10 +670,19 @@ class TestColoredCommandOutput:
         out = capsys.readouterr().out
         assert (
             "Running in a bui compartment: [my-project]. "
-            "This compartment has limited filesystem and network access."
+            "Filesystem is sandboxed; network is offline (no network access)."
         ) in out
         assert "bwrap" not in out
         assert "pasta" not in out
+
+        print_execution_header(
+            ["bwrap", "--share-net", "--ro-bind", "/usr", "/usr", "--", "/bin/sh"],
+            sandbox_name="my-project",
+            compact=True,
+        )
+        direct_out = capsys.readouterr().out
+        assert "network is DIRECT (shared host network" in direct_out
+        assert "limited filesystem and network access" not in direct_out
 
         pcap = tmp_path / "audit.pcap"
         print_audit_header(
@@ -681,7 +695,7 @@ class TestColoredCommandOutput:
         audit_out = capsys.readouterr().out
         assert (
             "Running in a bui compartment: [my-project]. "
-            "This compartment has limited filesystem and network access."
+            "Filesystem is sandboxed; network is audited (isolated namespace, traffic recorded)."
         ) in audit_out
         assert str(pcap) in audit_out
         assert "4.0 KB" in audit_out
@@ -934,3 +948,12 @@ class TestShellCwdModesAndValidation:
 
         assert exc.value.code == 2
         assert capsys.readouterr().err.strip()
+
+
+def test_build_interactive_shell_command_validates_compartment_name():
+    """shell.py must reject invalid/injected compartment names before constructing PS1/PROMPT (#385)."""
+    from bui.core.compartments.model import CompartmentValidationError
+    from bui.core.shell import build_interactive_shell_command
+
+    with pytest.raises(CompartmentValidationError):
+        build_interactive_shell_command("evil$(id)")

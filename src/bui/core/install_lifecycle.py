@@ -60,7 +60,7 @@ from bui.core.paths import (
     get_xdg_config_home,
     get_xdg_data_home,
 )
-from bui.core.primitives.fs_tree import safe_rmtree
+from bui.core.primitives.fs_tree import open_dir_nofollow, safe_rmtree
 from bui.core.runtime.cleanup import (
     DEFAULT_CLEANUP_MIN_AGE_SECONDS,
     _BUI_AUDIT_PROOF_FILES,
@@ -85,6 +85,7 @@ from bui.core.runtime.registry import (
 
 SETUP_SENTINEL_NAME = ".setup-done"
 DESKTOP_SENTINEL_NAME = ".desktop-installed"
+UPDATE_OPTOUT_NAME = ".no-update-check"
 
 
 class UninstallError(BuiError):
@@ -253,6 +254,119 @@ def _is_owned_dir(path: Path, my_uid: int) -> bool:
     except OSError:
         return False
     return not stat.S_ISLNK(st.st_mode) and stat.S_ISDIR(st.st_mode) and st.st_uid == my_uid
+
+
+def _owned_dir_dev_ino(path: Path, my_uid: int) -> tuple[int, int] | None:
+    """Return ``(st_dev, st_ino)`` if ``path`` is an owned non-symlink directory, else None (#371)."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != my_uid:
+        return None
+    return (st.st_dev, st.st_ino)
+
+
+_CONFIG_DIR_MARKERS: frozenset[str] = frozenset({"policies", "profiles", ".defaults"})
+_CACHE_DIR_MARKERS: frozenset[str] = frozenset({"update_check.json", "update-check.json"})
+_STATE_FILE_MARKERS: frozenset[str] = frozenset(
+    {SETUP_SENTINEL_NAME, DESKTOP_SENTINEL_NAME, UPDATE_OPTOUT_NAME, "bui.log"}
+)
+_STATE_RUNTIME_SUBDIRS: frozenset[str] = frozenset({"running", "helpers", "tokens"})
+
+
+def _verify_bui_managed_dir(
+    path: Path,
+    my_uid: int,
+    kind: str,
+) -> tuple[int, int] | None:
+    """Verify ``path`` is a user-owned non-symlink dir containing positive ``bui`` artifact markers (#371).
+
+    Prevents ``XDG_*`` pointing at an unrelated ``bui/`` directory from being
+    recursively deleted during ``bui --uninstall``. Returns pinned ``(st_dev, st_ino)``
+    on success or ``None`` if untrusted / lacking positive markers.
+    """
+    try:
+        dir_fd = open_dir_nofollow(path)
+    except OSError:
+        return None
+
+    try:
+        st = os.fstat(dir_fd)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != my_uid:
+            return None
+
+        has_marker = False
+        with os.scandir(dir_fd) as it:
+            for entry in it:
+                try:
+                    est = os.lstat(entry.name, dir_fd=dir_fd)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(est.st_mode) or est.st_uid != my_uid:
+                    continue
+                name = entry.name
+                if kind == "config":
+                    if stat.S_ISDIR(est.st_mode) and name in _CONFIG_DIR_MARKERS:
+                        has_marker = True
+                        break
+                elif kind == "cache":
+                    if stat.S_ISREG(est.st_mode) and name in _CACHE_DIR_MARKERS:
+                        has_marker = True
+                        break
+                elif kind == "icons":
+                    if (
+                        stat.S_ISREG(est.st_mode)
+                        and name.startswith("bui-")
+                        and name.endswith((".png", ".svg"))
+                    ):
+                        has_marker = True
+                        break
+                elif kind == "state":
+                    if stat.S_ISREG(est.st_mode) and name in _STATE_FILE_MARKERS:
+                        has_marker = True
+                        break
+                    if stat.S_ISDIR(est.st_mode) and name == "compartments":
+                        has_marker = True
+                        break
+                    if stat.S_ISDIR(est.st_mode) and name == "runtime":
+                        try:
+                            rt_fd = os.open(
+                                name,
+                                os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0),
+                                dir_fd=dir_fd,
+                            )
+                        except OSError:
+                            continue
+                        try:
+                            with os.scandir(rt_fd) as rt_it:
+                                for rt_entry in rt_it:
+                                    if rt_entry.name in _STATE_RUNTIME_SUBDIRS:
+                                        try:
+                                            rst = os.lstat(rt_entry.name, dir_fd=rt_fd)
+                                        except OSError:
+                                            continue
+                                        if (
+                                            stat.S_ISDIR(rst.st_mode)
+                                            and not stat.S_ISLNK(rst.st_mode)
+                                            and rst.st_uid == my_uid
+                                        ):
+                                            has_marker = True
+                                            break
+                        finally:
+                            os.close(rt_fd)
+                        if has_marker:
+                            break
+        if not has_marker:
+            return None
+        return (st.st_dev, st.st_ino)
+    except OSError:
+        return None
+    finally:
+        try:
+            os.close(dir_fd)
+        except OSError:
+            pass
 
 
 def _is_bui_manager_desktop_bytes(data: bytes) -> bool:
@@ -429,6 +543,10 @@ def format_first_run_setup_summary(plan: SetupPlan, paths: HostPaths) -> str:
         f"  - Compartment homes ({paths.compartments_dir}/) and cache ({paths.cache_dir}/) are created only on demand.",
         "  - WirePlumber media policy is only installed if you explicitly run `bui media setup`.",
         "",
+        "Network update check:",
+        "  - bui checks GitHub Releases once per 24 hours for newer versions (metadata only; no telemetry).",
+        "  - You can opt out persistently below or anytime via BUI_NO_UPDATE_CHECK=1.",
+        "",
         "Clean removal: run `bui --uninstall` at any time to preview and remove all bui-managed host files.",
     ])
     return "\n".join(lines)
@@ -497,6 +615,7 @@ def maybe_run_first_run_setup(
     plan = plan_first_run_setup(eff_paths)
     out(format_first_run_setup_summary(plan, eff_paths))
 
+    opt_out_updates = False
     if not assume_yes:
         try:
             answer = prompt("Proceed? [Y/n] ").strip().lower()
@@ -506,6 +625,15 @@ def maybe_run_first_run_setup(
         if answer not in ("", "y", "yes"):
             out("Setup cancelled — no host files were written.")
             return False
+        try:
+            upd_ans = prompt("Enable daily GitHub release update checks? [Y/n] ").strip().lower()
+        except (EOFError, StopIteration):
+            upd_ans = ""
+        except KeyboardInterrupt:
+            out("\nSetup cancelled — no host files were written.")
+            return False
+        if upd_ans in ("n", "no"):
+            opt_out_updates = True
 
     ensure_profiles_initialized(eff_paths.policies_dir)
     if plan.desktop_entry is not None:
@@ -516,6 +644,8 @@ def maybe_run_first_run_setup(
         )
     ensure_private_dir(eff_paths.state_dir)
     write_text_atomic_replace(eff_paths.state_dir / SETUP_SENTINEL_NAME, "ok\n", 0o600)
+    if opt_out_updates:
+        write_text_atomic_replace(eff_paths.state_dir / UPDATE_OPTOUT_NAME, "1\n", 0o600)
     return True
 
 
@@ -544,6 +674,7 @@ class UninstallPlan:
     keyring_compartments: list[Compartment] = field(default_factory=list)
     skipped_untrusted: list[Path] = field(default_factory=list)
     file_identities: dict[Path, VerifiedFileIdentity] = field(default_factory=dict)
+    dir_identities: dict[Path, tuple[int, int]] = field(default_factory=dict)
 
     def has_anything_to_remove(self) -> bool:
         return bool(
@@ -956,8 +1087,10 @@ def plan_uninstall(
                 plan.skipped_untrusted.append(entry.path)
 
     if os.path.lexists(eff_paths.icons_dir):
-        if _is_owned_dir(eff_paths.icons_dir, my_uid):
+        icons_dev_ino = _verify_bui_managed_dir(eff_paths.icons_dir, my_uid, "icons")
+        if icons_dev_ino is not None:
             plan.icons_dir = eff_paths.icons_dir
+            plan.dir_identities[eff_paths.icons_dir] = icons_dev_ino
         else:
             plan.skipped_untrusted.append(eff_paths.icons_dir)
 
@@ -985,41 +1118,48 @@ def plan_uninstall(
             else:
                 plan.skipped_untrusted.append(wp_file)
 
-    # 6. Config & cache directories
-    for attr_name, dir_path in (
-        ("config_dir", eff_paths.config_dir),
-        ("cache_dir", eff_paths.cache_dir),
+    # 6. Config & cache directories (require positive bui artifact markers, #371)
+    for attr_name, kind, dir_path in (
+        ("config_dir", "config", eff_paths.config_dir),
+        ("cache_dir", "cache", eff_paths.cache_dir),
     ):
         if os.path.lexists(dir_path):
-            if _is_owned_dir(dir_path, my_uid):
+            dev_ino = _verify_bui_managed_dir(dir_path, my_uid, kind)
+            if dev_ino is not None:
                 setattr(plan, attr_name, dir_path)
+                plan.dir_identities[dir_path] = dev_ino
             else:
                 plan.skipped_untrusted.append(dir_path)
 
-    # 7. State directory & compartments (strict read-only inventory when deleting state)
+    # 7. State directory & compartments (strict read-only inventory + positive bui marker check, #371)
     if os.path.lexists(eff_paths.state_dir):
         if not _is_owned_dir(eff_paths.state_dir, my_uid):
             plan.skipped_untrusted.append(eff_paths.state_dir)
         elif keep_data:
-            for fname in (SETUP_SENTINEL_NAME, DESKTOP_SENTINEL_NAME, "bui.log"):
+            for fname in (SETUP_SENTINEL_NAME, DESKTOP_SENTINEL_NAME, UPDATE_OPTOUT_NAME, "bui.log"):
                 cand = eff_paths.state_dir / fname
                 verified = _read_owned_regular_file_verified(cand, my_uid, capture_bytes=False)
                 if verified is not None:
                     plan.state_non_data_files.append(cand)
                     plan.file_identities[cand] = verified[0]
         else:
-            if os.path.lexists(eff_paths.compartments_dir):
-                if not _is_owned_dir(eff_paths.compartments_dir, my_uid):
-                    raise UninstallError(
-                        f"Untrusted compartments directory {eff_paths.compartments_dir}; "
-                        "refusing to uninstall state data (use `--keep-data` to preserve it)."
-                    )
-                comps = _scan_compartments_strict_readonly(eff_paths.compartments_dir, my_uid)
-                plan.compartments_to_remove.extend(comps)
-                for comp in comps:
-                    if SecretsRecoveryState.needs_destroy_purge(comp):
-                        plan.keyring_compartments.append(comp)
-            plan.state_dir = eff_paths.state_dir
+            state_dev_ino = _verify_bui_managed_dir(eff_paths.state_dir, my_uid, "state")
+            if state_dev_ino is None:
+                plan.skipped_untrusted.append(eff_paths.state_dir)
+            else:
+                if os.path.lexists(eff_paths.compartments_dir):
+                    if not _is_owned_dir(eff_paths.compartments_dir, my_uid):
+                        raise UninstallError(
+                            f"Untrusted compartments directory {eff_paths.compartments_dir}; "
+                            "refusing to uninstall state data (use `--keep-data` to preserve it)."
+                        )
+                    comps = _scan_compartments_strict_readonly(eff_paths.compartments_dir, my_uid)
+                    plan.compartments_to_remove.extend(comps)
+                    for comp in comps:
+                        if SecretsRecoveryState.needs_destroy_purge(comp):
+                            plan.keyring_compartments.append(comp)
+                plan.state_dir = eff_paths.state_dir
+                plan.dir_identities[eff_paths.state_dir] = state_dev_ino
 
     # 8. Runtime & temporary directories (shared planner ensures agreement with bui --clean, #308, #314)
     helper_roots: list[Path] = []
@@ -1052,13 +1192,15 @@ def plan_uninstall(
     plan.skipped_untrusted.extend(tmp_plan.untrusted)
 
     if eff_paths.runtime_bui_dir is not None and os.path.lexists(eff_paths.runtime_bui_dir):
-        if _is_owned_dir(eff_paths.runtime_bui_dir, my_uid):
+        rt_dev_ino = _owned_dir_dev_ino(eff_paths.runtime_bui_dir, my_uid)
+        if rt_dev_ino is not None:
             has_retained_in_runtime = any(
                 p.is_relative_to(eff_paths.runtime_bui_dir)
                 for p in (*tmp_plan.audit_retained, *tmp_plan.active_retained)
             )
             if not has_retained_in_runtime:
                 plan.runtime_dir = eff_paths.runtime_bui_dir
+                plan.dir_identities[eff_paths.runtime_bui_dir] = rt_dev_ino
                 plan.tmp_dirs = [
                     p for p in plan.tmp_dirs if not p.is_relative_to(eff_paths.runtime_bui_dir)
                 ]
@@ -1168,59 +1310,115 @@ def _safe_unlink_owned_file(
     expected_identity: VerifiedFileIdentity | None = None,
     content_validator: Callable[[bytes], bool] | None = None,
 ) -> tuple[bool, bool]:
-    """Revalidate ownership, managed marker, and confirmed file identity before unlinking (#261).
+    """Revalidate ownership, managed marker, and confirmed file identity via pinned parent ``dir_fd`` before unlinking (#261, #371).
 
     Returns ``(removed, skipped_mismatch)``. Never unlinks a symlink, non-owned
     file, modified file, or file whose managed marker is missing.
     """
-    if not os.path.lexists(path):
-        return False, False
     if expected_identity is None:
         return False, True
 
-    verified = _read_owned_regular_file_verified(
-        path,
-        my_uid,
-        capture_bytes=content_validator is not None,
-    )
-    if verified is None:
-        return False, True
-
-    current_ident, data = verified
-    if content_validator is not None and not content_validator(data):
-        return False, True
-    if current_ident != expected_identity:
-        return False, True
-
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_cloexec = getattr(os, "O_CLOEXEC", 0)
     try:
-        st = os.lstat(path)
+        parent_fd = os.open(str(path.parent), os.O_RDONLY | o_dir | o_nofollow | o_cloexec)
     except FileNotFoundError:
         return False, False
     except OSError:
         return False, True
-    if (
-        stat.S_ISLNK(st.st_mode)
-        or not stat.S_ISREG(st.st_mode)
-        or st.st_uid != my_uid
-        or (st.st_dev, st.st_ino) != (expected_identity.dev, expected_identity.ino)
-    ):
-        return False, True
 
     try:
-        path.unlink()
-    except FileNotFoundError:
-        return False, False
-    return True, False
+        try:
+            fd = os.open(path.name, os.O_RDONLY | o_nofollow | o_cloexec, dir_fd=parent_fd)
+        except FileNotFoundError:
+            return False, False
+        except OSError:
+            return False, True
+
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != my_uid:
+                return False, True
+            capture_bytes = content_validator is not None
+            if capture_bytes and st.st_size > _MAX_VALIDATED_FILE_BYTES:
+                return False, True
+            hasher = hashlib.sha256()
+            buf = bytearray() if capture_bytes else None
+            total = 0
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if capture_bytes and total > _MAX_VALIDATED_FILE_BYTES:
+                    return False, True
+                hasher.update(chunk)
+                if buf is not None:
+                    buf.extend(chunk)
+            current_ident = VerifiedFileIdentity(
+                dev=st.st_dev,
+                ino=st.st_ino,
+                size=st.st_size,
+                mtime_ns=st.st_mtime_ns,
+                sha256=hasher.hexdigest(),
+            )
+            data = bytes(buf) if buf is not None else b""
+        except OSError:
+            return False, True
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+        if content_validator is not None and not content_validator(data):
+            return False, True
+        if current_ident != expected_identity:
+            return False, True
+
+        try:
+            lst = os.lstat(path.name, dir_fd=parent_fd)
+        except FileNotFoundError:
+            return False, False
+        except OSError:
+            return False, True
+        if (
+            stat.S_ISLNK(lst.st_mode)
+            or not stat.S_ISREG(lst.st_mode)
+            or lst.st_uid != my_uid
+            or (lst.st_dev, lst.st_ino) != (expected_identity.dev, expected_identity.ino)
+        ):
+            return False, True
+
+        try:
+            os.unlink(path.name, dir_fd=parent_fd)
+        except FileNotFoundError:
+            return False, False
+        return True, False
+    finally:
+        try:
+            os.close(parent_fd)
+        except OSError:
+            pass
 
 
-def _safe_remove_owned_dir(path: Path, my_uid: int) -> bool:
+def _safe_remove_owned_dir(
+    path: Path,
+    my_uid: int,
+    *,
+    expected_dev_ino: tuple[int, int] | None = None,
+) -> bool:
     try:
         st = os.lstat(path)
     except OSError:
         return False
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != my_uid:
         return False
-    safe_rmtree(path, expected_uid=my_uid, expected_dev_ino=(st.st_dev, st.st_ino))
+    pinned = expected_dev_ino if expected_dev_ino is not None else (st.st_dev, st.st_ino)
+    if (st.st_dev, st.st_ino) != pinned:
+        return False
+    safe_rmtree(path, expected_uid=my_uid, expected_dev_ino=pinned)
     return True
 
 
@@ -1232,38 +1430,52 @@ def _safe_remove_dir_preserving(
     *,
     skip_entry_name: str | None = None,
 ) -> None:
-    """Recursively remove ``target_dir`` entries while preserving specified subtrees (#314)."""
-    if not _is_owned_dir(target_dir, my_uid):
+    """Recursively remove ``target_dir`` entries while preserving specified subtrees (#314, #371)."""
+    try:
+        dir_fd = open_dir_nofollow(target_dir)
+    except OSError:
         return
     try:
-        with os.scandir(target_dir) as it:
-            entries = list(it)
-    except FileNotFoundError:
-        return
-
-    for entry in entries:
-        if skip_entry_name is not None and entry.name == skip_entry_name:
-            continue
-        ep = Path(entry.path)
-        ep_res = ep.resolve(strict=False)
-        if ep_res in preserved_exact:
-            continue
-        try:
-            est = os.lstat(ep)
-        except FileNotFoundError:
-            continue
-        if stat.S_ISDIR(est.st_mode) and not stat.S_ISLNK(est.st_mode):
-            if ep_res in preserved_ancestors:
-                _safe_remove_dir_preserving(ep, preserved_exact, preserved_ancestors, my_uid)
-                try:
-                    os.rmdir(ep)
-                except OSError as e:
-                    if e.errno not in (errno.ENOENT, errno.ENOTEMPTY, errno.EEXIST):
-                        raise
+        dst = os.fstat(dir_fd)
+        if not stat.S_ISDIR(dst.st_mode) or dst.st_uid != my_uid:
+            return
+        with os.scandir(dir_fd) as it:
+            entry_names = [e.name for e in it]
+        for name in entry_names:
+            if skip_entry_name is not None and name == skip_entry_name:
+                continue
+            ep = target_dir / name
+            ep_res = ep.resolve(strict=False)
+            if ep_res in preserved_exact:
+                continue
+            try:
+                est = os.lstat(name, dir_fd=dir_fd)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISDIR(est.st_mode) and not stat.S_ISLNK(est.st_mode):
+                if ep_res in preserved_ancestors:
+                    _safe_remove_dir_preserving(ep, preserved_exact, preserved_ancestors, my_uid)
+                    try:
+                        os.rmdir(name, dir_fd=dir_fd)
+                    except OSError as e:
+                        if e.errno not in (errno.ENOENT, errno.ENOTEMPTY, errno.EEXIST):
+                            raise
+                else:
+                    safe_rmtree(
+                        ep,
+                        expected_uid=my_uid,
+                        expected_dev_ino=(est.st_dev, est.st_ino),
+                    )
             else:
-                safe_rmtree(ep)
-        else:
-            ep.unlink(missing_ok=True)
+                try:
+                    os.unlink(name, dir_fd=dir_fd)
+                except FileNotFoundError:
+                    pass
+    finally:
+        try:
+            os.close(dir_fd)
+        except OSError:
+            pass
 
 
 def _safe_remove_state_dir_under_lock(
@@ -1272,8 +1484,9 @@ def _safe_remove_state_dir_under_lock(
     my_uid: int,
     *,
     preserved_paths: Sequence[Path] = (),
+    expected_dev_ino: tuple[int, int] | None = None,
 ) -> bool:
-    """Remove ``state_dir`` while keeping ``compartments/.locks/.inventory.lock`` linked until empty (#261, #314).
+    """Remove ``state_dir`` while keeping ``compartments/.locks/.inventory.lock`` linked until empty (#261, #314, #371).
 
     Removes confirmed entries first while the inventory lock file remains linked
     on disk (blocking concurrent ``create_compartment()`` calls), preserves any
@@ -1282,7 +1495,10 @@ def _safe_remove_state_dir_under_lock(
     ``os.rmdir()`` so no newly created compartment or preserved capture is ever
     deleted recursively.
     """
-    if not _is_owned_dir(state_dir, my_uid):
+    actual_dev_ino = _owned_dir_dev_ino(state_dir, my_uid)
+    if actual_dev_ino is None:
+        return False
+    if expected_dev_ino is not None and actual_dev_ino != expected_dev_ino:
         return False
 
     preserved_exact = frozenset(p.resolve(strict=False) for p in preserved_paths)
@@ -1301,7 +1517,7 @@ def _safe_remove_state_dir_under_lock(
                 if e.errno not in (errno.ENOENT, errno.ENOTEMPTY, errno.EEXIST):
                     raise
             return True
-        return _safe_remove_owned_dir(state_dir, my_uid)
+        return _safe_remove_owned_dir(state_dir, my_uid, expected_dev_ino=expected_dev_ino)
 
     if len(rel_comp.parts) != 1:
         if has_preserved_inside:
@@ -1312,7 +1528,7 @@ def _safe_remove_state_dir_under_lock(
                 if e.errno not in (errno.ENOENT, errno.ENOTEMPTY, errno.EEXIST):
                     raise
             return True
-        return _safe_remove_owned_dir(state_dir, my_uid)
+        return _safe_remove_owned_dir(state_dir, my_uid, expected_dev_ino=expected_dev_ino)
 
     comp_name = rel_comp.parts[0]
     _safe_remove_dir_preserving(
@@ -1325,40 +1541,64 @@ def _safe_remove_state_dir_under_lock(
 
     if _is_owned_dir(compartments_dir, my_uid):
         try:
-            with os.scandir(compartments_dir) as it:
-                comp_entries = list(it)
-        except FileNotFoundError:
-            comp_entries = []
-        for entry in comp_entries:
-            if entry.name == ".locks":
-                continue
-            ep = Path(entry.path)
+            comp_fd = open_dir_nofollow(compartments_dir)
+        except OSError:
+            comp_fd = None
+        if comp_fd is not None:
             try:
-                est = os.lstat(ep)
-            except FileNotFoundError:
-                continue
-            if stat.S_ISDIR(est.st_mode) and not stat.S_ISLNK(est.st_mode):
-                safe_rmtree(ep)
-            else:
-                ep.unlink(missing_ok=True)
+                with os.scandir(comp_fd) as it:
+                    comp_names = [e.name for e in it]
+                for name in comp_names:
+                    if name == ".locks":
+                        continue
+                    ep = compartments_dir / name
+                    try:
+                        est = os.lstat(name, dir_fd=comp_fd)
+                    except FileNotFoundError:
+                        continue
+                    if stat.S_ISDIR(est.st_mode) and not stat.S_ISLNK(est.st_mode):
+                        safe_rmtree(
+                            ep,
+                            expected_uid=my_uid,
+                            expected_dev_ino=(est.st_dev, est.st_ino),
+                        )
+                    else:
+                        try:
+                            os.unlink(name, dir_fd=comp_fd)
+                        except FileNotFoundError:
+                            pass
+            finally:
+                os.close(comp_fd)
 
         locks_dir = compartments_dir / ".locks"
         if _is_owned_dir(locks_dir, my_uid):
             try:
-                with os.scandir(locks_dir) as it:
-                    lock_entries = list(it)
-            except FileNotFoundError:
-                lock_entries = []
-            for entry in lock_entries:
-                ep = Path(entry.path)
+                locks_fd = open_dir_nofollow(locks_dir)
+            except OSError:
+                locks_fd = None
+            if locks_fd is not None:
                 try:
-                    est = os.lstat(ep)
-                except FileNotFoundError:
-                    continue
-                if stat.S_ISDIR(est.st_mode) and not stat.S_ISLNK(est.st_mode):
-                    safe_rmtree(ep)
-                else:
-                    ep.unlink(missing_ok=True)
+                    with os.scandir(locks_fd) as it:
+                        lock_names = [e.name for e in it]
+                    for name in lock_names:
+                        ep = locks_dir / name
+                        try:
+                            est = os.lstat(name, dir_fd=locks_fd)
+                        except FileNotFoundError:
+                            continue
+                        if stat.S_ISDIR(est.st_mode) and not stat.S_ISLNK(est.st_mode):
+                            safe_rmtree(
+                                ep,
+                                expected_uid=my_uid,
+                                expected_dev_ino=(est.st_dev, est.st_ino),
+                            )
+                        else:
+                            try:
+                                os.unlink(name, dir_fd=locks_fd)
+                            except FileNotFoundError:
+                                pass
+                finally:
+                    os.close(locks_fd)
             try:
                 os.rmdir(locks_dir)
             except OSError as e:
@@ -1600,7 +1840,9 @@ def run_uninstall(
         for p in plan.managed_desktop_entries:
             if _unlink_verified(p, _is_bui_managed_desktop_bytes):
                 removed_count += 1
-        if plan.icons_dir is not None and _safe_remove_owned_dir(plan.icons_dir, my_uid):
+        if plan.icons_dir is not None and _safe_remove_owned_dir(
+            plan.icons_dir, my_uid, expected_dev_ino=plan.dir_identities.get(plan.icons_dir)
+        ):
             removed_count += 1
         for p in plan.managed_shims:
             if _unlink_verified(p, _is_bui_shim_bytes):
@@ -1629,7 +1871,9 @@ def run_uninstall(
                     pass
 
         # Remove runtime_dir and verified /tmp dirs BEFORE unlinking state_dir/.locks (#314 / M-09).
-        if plan.runtime_dir is not None and _safe_remove_owned_dir(plan.runtime_dir, my_uid):
+        if plan.runtime_dir is not None and _safe_remove_owned_dir(
+            plan.runtime_dir, my_uid, expected_dev_ino=plan.dir_identities.get(plan.runtime_dir)
+        ):
             removed_count += 1
         for p in plan.tmp_dirs:
             verdict, verified_st = _classify_bui_tmp_dir_with_stat(p, my_uid)
@@ -1644,9 +1888,13 @@ def run_uninstall(
                 except OSError:
                     pass
 
-        if plan.config_dir is not None and _safe_remove_owned_dir(plan.config_dir, my_uid):
+        if plan.config_dir is not None and _safe_remove_owned_dir(
+            plan.config_dir, my_uid, expected_dev_ino=plan.dir_identities.get(plan.config_dir)
+        ):
             removed_count += 1
-        if plan.cache_dir is not None and _safe_remove_owned_dir(plan.cache_dir, my_uid):
+        if plan.cache_dir is not None and _safe_remove_owned_dir(
+            plan.cache_dir, my_uid, expected_dev_ino=plan.dir_identities.get(plan.cache_dir)
+        ):
             removed_count += 1
         for p in plan.state_non_data_files:
             if _unlink_verified(p, None):
@@ -1655,16 +1903,20 @@ def run_uninstall(
         # Finally remove state_dir (keeping .locks/.inventory.lock linked until the very end
         # and preserving any retained Audit captures under the state fallback tree, #314).
         if plan.state_dir is not None:
+            state_expected = plan.dir_identities.get(plan.state_dir)
             if holding_inventory_lock:
                 if _safe_remove_state_dir_under_lock(
                     plan.state_dir,
                     eff_paths.compartments_dir,
                     my_uid,
                     preserved_paths=plan.preserved_audit_dirs,
+                    expected_dev_ino=state_expected,
                 ):
                     state_removed = True
                     removed_count += 1
-            elif _safe_remove_owned_dir(plan.state_dir, my_uid):
+            elif _safe_remove_owned_dir(
+                plan.state_dir, my_uid, expected_dev_ino=state_expected
+            ):
                 state_removed = True
                 removed_count += 1
 

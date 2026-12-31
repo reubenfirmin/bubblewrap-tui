@@ -48,6 +48,7 @@ class ProfileEditorTabs(Vertical):
         self._config = config
         self._version = version
         self._initial_tab = initial_tab
+        self.last_validation_warnings: list[str] = []
 
     @property
     def config(self) -> SandboxConfig:
@@ -142,10 +143,11 @@ class ProfileEditorTabs(Vertical):
         self.directories_tab.set_compact_height(height < COMPACT_SHORTCUTS_HEIGHT)
 
     def validate_config(self, *, for_save: bool = False) -> str | None:
-        """Validate ``SandboxConfig`` before executing or saving a profile."""
+        """Validate ``SandboxConfig`` before executing or saving a profile (#346)."""
         from bui.core.detection import detect_dbus_session
         from bui.core.profiles import ProfileValidationError, validate_config as validate_policy_config
 
+        self.last_validation_warnings = []
         user = self._config.user
         if user.synthetic_passwd and user.username:
             if user.uid is None:
@@ -154,9 +156,37 @@ class ProfileEditorTabs(Vertical):
                 return "Synthetic user enabled but GID not set. Configure GID in User Identity."
 
         try:
-            validate_policy_config(self._config)
+            warnings = validate_policy_config(self._config)
         except ProfileValidationError as e:
             return str(e)
+
+        self.last_validation_warnings = list(warnings)
+        net = self._config.network
+        if (
+            net.share_net
+            and net.network_mode == "off"
+            and (
+                net.hostname_mode != "off"
+                or net.ip_mode != "off"
+                or net.hostname_hosts
+                or net.ip_cidrs
+                or net.expose_ports
+                or net.host_ports
+            )
+        ):
+            self.last_validation_warnings.append(
+                "Direct host networking (--share-net) is selected while IP/DNS rules "
+                "or port forwards are configured; those rules are INACTIVE in Direct mode."
+            )
+        if for_save and self.last_validation_warnings:
+            try:
+                self.notify(
+                    "Policy warning: " + "; ".join(self.last_validation_warnings),
+                    severity="warning",
+                    timeout=8,
+                )
+            except Exception:
+                pass
 
         if not for_save and self._config.desktop.allow_dbus:
             if not detect_dbus_session():

@@ -388,7 +388,7 @@ class TestDesktopIniNewlineInjectionAndX11Scope:
         fake_launcher = tmp_path / "bui-launch"
         fake_launcher.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         fake_launcher.chmod(0o755)
-        with patch("bui.core.desktop.shims.shutil.which", return_value=str(fake_launcher)):
+        with patch("bui.core.desktop.shims.resolve_trusted_bui_bin", return_value=fake_launcher.resolve()):
             created = add_desktop_entry(
                 "work",
                 str(good_desktop),
@@ -439,7 +439,16 @@ class TestStrictX11DisplayParsing:
                 monkeypatch.setenv("DISPLAY", local_disp)
                 info = detect_display_server()
                 assert info.paths == ["/tmp/.X11-unix/X2"]
-                cfg = DesktopConfig(allow_display=True, allow_dbus=False, prefer_wayland=False)
+                # With allow_x11=False (default), X11 sockets are never bound (#358)
+                cfg_blocked = DesktopConfig(allow_display=True, allow_dbus=False, prefer_wayland=False)
+                assert "/tmp/.X11-unix/X2" not in desktop_to_args(cfg_blocked)
+                # With explicit allow_x11=True, only the single matching socket is bound (never /tmp/.X11-unix dir)
+                cfg = DesktopConfig(
+                    allow_display=True,
+                    allow_dbus=False,
+                    prefer_wayland=False,
+                    allow_x11=True,
+                )
                 args = desktop_to_args(cfg)
                 assert "/tmp/.X11-unix/X2" in args
                 assert "/tmp/.X11-unix" not in args
@@ -1009,3 +1018,255 @@ class TestDesktopEntryOwnership:
             tab.launcher_rows = [("shim", "demo")]
             tab._on_remove_launcher()
             assert mock_rm_shim.call_args.kwargs["expected_compartment"] == "alpha"
+
+
+class TestDesktopImportHardeningAndManagerPath362:
+    """#362 (F-13, F-22): Block Type=Link/URL=, duplicate sections, crafted keys, and PATH hijacking."""
+
+    def test_blocks_type_link_and_duplicate_sections_and_strips_url_and_unsafe_sections(
+        self, tmp_path
+    ):
+        from bui.core.desktop.entries import find_host_desktop_entry
+
+        comp_root = tmp_path / "compartments"
+        apps_dir = tmp_path / "apps"
+        icons_dir = tmp_path / "icons"
+        create_compartment("work", policy="browser", base_dir=comp_root)
+
+        # 1. Explicit Type=Link file path MUST be refused
+        link_desktop = tmp_path / "evil-link.desktop"
+        link_desktop.write_text(
+            "[Desktop Entry]\n"
+            "Type=Link\n"
+            "Name=Evil Link\n"
+            "URL=file:///etc/passwd\n"
+            "Exec=/usr/bin/true\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(DesktopEntryError, match="non-Application"):
+            find_host_desktop_entry(str(link_desktop))
+        with pytest.raises(DesktopEntryError, match="non-Application"):
+            add_desktop_entry(
+                "work",
+                str(link_desktop),
+                base_dir=comp_root,
+                applications_dir=apps_dir,
+                icons_dir=icons_dir,
+            )
+
+        # 2. Duplicate section headers MUST be refused
+        dup_desktop = tmp_path / "dup.desktop"
+        dup_desktop.write_text(
+            "[Desktop Entry]\n"
+            "Type=Application\n"
+            "Name=Dup\n"
+            "Exec=/usr/bin/true\n"
+            "\n"
+            "[Desktop Entry]\n"
+            "Type=Link\n"
+            "URL=file:///etc/shadow\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(DesktopEntryError, match="duplicate"):
+            find_host_desktop_entry(str(dup_desktop))
+        with pytest.raises(DesktopEntryError, match="duplicate"):
+            add_desktop_entry(
+                "work",
+                str(dup_desktop),
+                base_dir=comp_root,
+                applications_dir=apps_dir,
+                icons_dir=icons_dir,
+            )
+
+        # 3. Application smuggling URL=, Path=, X-KDE-SubstituteUID=, and unknown section is sanitized
+        smuggled = tmp_path / "smuggled.desktop"
+        smuggled.write_text(
+            "[Desktop Entry]\n"
+            "Type=Application\n"
+            "Name=Clean App\n"
+            "Comment=Safe comment\n"
+            "URL=file:///etc/passwd\n"
+            "Path=/tmp\n"
+            "TryExec=/usr/bin/evil\n"
+            "DBusActivatable=true\n"
+            "X-KDE-SubstituteUID=true\n"
+            "Exec=/usr/bin/true\n"
+            "\n"
+            "[Evil Custom Section]\n"
+            "Exec=/bin/sh -c pwn\n"
+            "\n"
+            "[Desktop Action new-win]\n"
+            "Name=New Window\n"
+            "URL=file:///root\n"
+            "Exec=/usr/bin/true --new-window\n",
+            encoding="utf-8",
+        )
+        created = add_desktop_entry(
+            "work",
+            str(smuggled),
+            base_dir=comp_root,
+            applications_dir=apps_dir,
+            icons_dir=icons_dir,
+        )
+        out_text = created.path.read_text(encoding="utf-8")
+        assert "Type=Application\n" in out_text
+        assert "Comment=Safe comment\n" in out_text
+        assert "DBusActivatable=false\n" in out_text
+        assert "URL=" not in out_text
+        assert "Path=" not in out_text
+        assert "TryExec=" not in out_text
+        assert "X-KDE-SubstituteUID=" not in out_text
+        assert "[Evil Custom Section]" not in out_text
+        assert "[Desktop Action new-win]" in out_text
+        assert "bui-launch" in out_text and "--new-window" in out_text
+
+        # 4. Control character in copied key value fails closed via validate_desktop_value
+        ctrl_desktop = tmp_path / "ctrl.desktop"
+        ctrl_desktop.write_text(
+            "[Desktop Entry]\n"
+            "Type=Application\n"
+            "Name=Ctrl App\n"
+            "Comment=bad\x07bell\n"
+            "Exec=/usr/bin/true\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(DesktopEntryError, match="control/newline"):
+            add_desktop_entry(
+                "work",
+                str(ctrl_desktop),
+                base_dir=comp_root,
+                applications_dir=apps_dir,
+                icons_dir=icons_dir,
+            )
+
+    def test_install_manager_desktop_entry_ignores_poisoned_cwd_bui_in_path(
+        self, tmp_path, monkeypatch
+    ):
+        import sys
+
+        from bui.core.desktop.entries import install_manager_desktop_entry
+
+        cwd_dir = tmp_path / "cwd-attack"
+        cwd_dir.mkdir()
+        poisoned_bui = cwd_dir / "bui"
+        poisoned_bui.write_text("#!/bin/sh\necho PWN\n", encoding="utf-8")
+        poisoned_bui.chmod(0o755)
+
+        venv_dir = tmp_path / "venv"
+        venv_dir.mkdir(mode=0o755)
+        os.chmod(venv_dir, 0o755)
+        venv_bin = venv_dir / "bin"
+        venv_bin.mkdir(mode=0o755)
+        os.chmod(venv_bin, 0o755)
+        fake_py = venv_bin / "python"
+        fake_py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_py.chmod(0o755)
+        real_bui = venv_bin / "bui"
+        real_bui.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        real_bui.chmod(0o755)
+
+        monkeypatch.chdir(cwd_dir)
+        monkeypatch.setenv("PATH", f".:{venv_bin}")
+        monkeypatch.setattr(sys, "executable", str(fake_py))
+
+        apps_dir = tmp_path / "apps"
+        installed = install_manager_desktop_entry(applications_dir=apps_dir)
+        text = installed.read_text(encoding="utf-8")
+        assert f"Exec={real_bui.resolve()}\n" in text
+        assert str(poisoned_bui) not in text
+
+
+class TestIconDirChainAndExecParserHardening:
+    """Icon sanitization, owned directory-chain verification, and Freedesktop two-pass Exec= parser (#383)."""
+
+    def test_icons_reject_private_files_symlinks_bad_png_and_malicious_svgs(self, tmp_path):
+        import os
+        from bui.core.desktop.icons import generate_badged_icon
+
+        icons_dir = tmp_path / "icons"
+        icons_dir.mkdir(mode=0o755)
+
+        priv_svg = tmp_path / "private.svg"
+        priv_svg.write_text('<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"/>', encoding="utf-8")
+        os.chmod(priv_svg, 0o600)
+        assert generate_badged_icon(str(priv_svg), "blue", "demo", icons_dir=icons_dir) is None
+
+        pub_svg = tmp_path / "clean.svg"
+        pub_svg.write_text('<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"/>', encoding="utf-8")
+        os.chmod(pub_svg, 0o644)
+        sym_svg = tmp_path / "sym.svg"
+        sym_svg.symlink_to(pub_svg)
+        assert generate_badged_icon(str(sym_svg), "blue", "demo", icons_dir=icons_dir) is None
+
+        bad_svgs = [
+            '<!DOCTYPE svg [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><svg>&xxe;</svg>',
+            '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>',
+            '<svg xmlns="http://www.w3.org/2000/svg"><foreignObject><div>x</div></foreignObject></svg>',
+            '<svg xmlns="http://www.w3.org/2000/svg"><image href="http://evil.example/a.png"/></svg>',
+            '<svg xmlns="http://www.w3.org/2000/svg" onload="evil()"/>',
+        ]
+        for idx, payload in enumerate(bad_svgs):
+            bad_path = tmp_path / f"bad-{idx}.svg"
+            bad_path.write_text(payload, encoding="utf-8")
+            os.chmod(bad_path, 0o644)
+            assert generate_badged_icon(str(bad_path), "blue", f"bad-{idx}", icons_dir=icons_dir) is None
+
+        bad_png = tmp_path / "fake.png"
+        bad_png.write_bytes(b"NOT_A_PNG_HEADER" + b"\x00" * 32)
+        os.chmod(bad_png, 0o644)
+        assert generate_badged_icon(str(bad_png), "blue", "bad-png", icons_dir=icons_dir) is None
+
+        out = generate_badged_icon(str(pub_svg), "blue", "clean-app", icons_dir=icons_dir)
+        assert out is not None and out.is_file()
+
+    def test_verify_owned_dir_chain_refuses_symlinks_and_world_writable(self, tmp_path):
+        import os
+        from bui.core.fileutils import verify_owned_dir_chain
+
+        real_dir = tmp_path / "real"
+        real_dir.mkdir(mode=0o755)
+        link_parent = tmp_path / "sym-parent"
+        link_parent.symlink_to(real_dir)
+
+        with pytest.raises(PermissionError, match="symlink"):
+            verify_owned_dir_chain(link_parent / "child")
+
+        ww_dir = tmp_path / "world-writable"
+        ww_dir.mkdir(mode=0o777)
+        os.chmod(ww_dir, 0o777)
+        with pytest.raises(PermissionError, match="world-writable"):
+            verify_owned_dir_chain(ww_dir)
+
+    def test_freedesktop_exec_two_pass_parser_and_field_code_positions(self):
+        from bui.core.desktop.parser import (
+            DesktopEntryError,
+            parse_desktop_exec,
+            quote_desktop_exec_arg,
+            rewrite_desktop_exec,
+        )
+
+        tokens = parse_desktop_exec("/usr/bin/app 'it's' \"a \\\"b\\\" \\\\ c\" --flag=%%1 %U")
+        assert tokens == [
+            ("/usr/bin/app", False),
+            ("'it's'", False),
+            ('a "b" \\ c', True),
+            ("--flag=%%1", False),
+            ("%U", False),
+        ]
+
+        with pytest.raises(DesktopEntryError):
+            parse_desktop_exec("/usr/bin/app\nExec=/bin/pwn")
+
+        rewritten = rewrite_desktop_exec(
+            "/usr/bin/editor --open %U --after",
+            compartment="work",
+            launcher_bin="/usr/bin/bui-launch",
+        )
+        assert rewritten.endswith("-- /usr/bin/editor --open %U --after")
+
+        quoted_literal = quote_desktop_exec_arg("%U", literal=True)
+        assert quoted_literal == "%%U"
+        assert parse_desktop_exec(f"/bin/echo {quoted_literal}") == [
+            ("/bin/echo", False),
+            ("%%U", False),
+        ]

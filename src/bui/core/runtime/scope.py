@@ -5,9 +5,11 @@ from __future__ import annotations
 import json
 import os
 import re
+import resource
 import select
 import shutil
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -222,3 +224,71 @@ def read_info_fd(r_fd: int, timeout: float = 1.0) -> dict[str, Any]:
             pass
 
     return parse_bwrap_info(b"".join(chunks))
+
+
+def _count_current_uid_tasks(*, proc_root: Path = Path("/proc")) -> int | None:
+    """Count current user's live tasks (threads) for safe ``RLIMIT_NPROC`` headroom calculation (#375)."""
+    my_uid = os.getuid()
+    total = 0
+    try:
+        for entry in proc_root.iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                if os.lstat(entry).st_uid != my_uid:
+                    continue
+                task_dir = entry / "task"
+                if task_dir.is_dir():
+                    total += sum(1 for _ in task_dir.iterdir())
+                else:
+                    total += 1
+            except OSError:
+                continue
+    except OSError:
+        return None
+    return total
+
+
+def make_rlimit_nproc_preexec(
+    resource_limits: dict[str, str] | None,
+    *,
+    proc_root: Path = Path("/proc"),
+) -> Callable[[], None] | None:
+    """Build a best-effort ``RLIMIT_NPROC`` fallback ``preexec_fn`` when ``systemd --user`` is absent (#375).
+
+    Because ``RLIMIT_NPROC`` caps total tasks per UID across the host, grants
+    ``TasksMax`` headroom above the user's current task count (clamped downward
+    only relative to the existing soft/hard limit) so fork bombs hit a hard
+    ceiling without breaking launches on busy desktops.
+    """
+    if not resource_limits:
+        return None
+    raw_tasks = (resource_limits.get("TasksMax") or "").strip()
+    if not raw_tasks or raw_tasks.lower() == "infinity":
+        return None
+    try:
+        tasks_max = int(raw_tasks)
+    except ValueError:
+        return None
+    if tasks_max <= 0:
+        return None
+
+    current_tasks = _count_current_uid_tasks(proc_root=proc_root)
+    target_limit = (current_tasks + tasks_max) if current_tasks is not None else max(tasks_max, 512)
+
+    def _apply_nproc_fallback() -> None:
+        try:
+            soft, hard = resource.getrlimit(resource.RLIMIT_NPROC)
+            eff_hard = hard
+            if eff_hard != resource.RLIM_INFINITY:
+                cap = min(target_limit, eff_hard)
+            else:
+                cap = target_limit
+            if soft != resource.RLIM_INFINITY:
+                cap = min(cap, soft)
+            if cap > 0:
+                resource.setrlimit(resource.RLIMIT_NPROC, (cap, eff_hard))
+        except (OSError, ValueError):
+            pass
+
+    return _apply_nproc_fallback

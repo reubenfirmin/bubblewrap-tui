@@ -99,7 +99,7 @@ class ProfileManager:
         sync_config()
         config = self._get_config()
         try:
-            validate_config(config, profile_name=safe_name)
+            warnings = validate_config(config, profile_name=safe_name)
         except ProfileValidationError as e:
             self._on_status(f"Cannot save invalid policy: {e}")
             return False
@@ -107,7 +107,12 @@ class ProfileManager:
         try:
             profile = Profile(self.profiles_dir / f"{safe_name}.json")
             profile.save(config)
-            self._on_status(f"Saved policy: {safe_name}")
+            if warnings:
+                self._on_status(
+                    f"Saved policy: {safe_name} ({len(warnings)} warning(s): {'; '.join(warnings)})"
+                )
+            else:
+                self._on_status(f"Saved policy: {safe_name}")
             return True
         except ProfileError as e:
             self._on_status(f"Error saving policy: {e}")

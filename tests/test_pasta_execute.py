@@ -380,12 +380,13 @@ class TestPrepareBwrapCommand:
             "--",
             "/bin/sh",
         ]
-        with pytest.raises(ValueError, match="--unshare-user and --cap-drop ALL"):
+        with pytest.raises(ValueError, match="--unshare-user, --unshare-pid, and --cap-drop ALL"):
             _validate_bwrap_isolation(spoofed_cmd)
 
         prepared = prepare_bwrap_command(spoofed_cmd, str(tmp_path))
         parsed = parse_bwrap_argv(prepared)
         assert parsed.has_flag("--unshare-user")
+        assert parsed.has_flag("--unshare-pid")
         assert parsed.has_option("--uid", "1000")
         assert parsed.has_option("--gid", "1000")
         assert parsed.has_option("--cap-drop", "ALL")
@@ -427,6 +428,7 @@ class TestPrepareBwrapCommand:
         # 4. prepare_pasta_bwrap_fds & prepare_secrets_fd ignore --setenv value "--" and spoofed --ro-bind
         sec_file = tmp_path / "sec.env"
         sec_file.write_text("SECRET=1\n", encoding="utf-8")
+        os.chmod(sec_file, 0o600)
         sec_cmd = [
             "bwrap",
             "--setenv", "DASH", "--",
@@ -1074,3 +1076,57 @@ class TestPastaSecretsHandoffWiring320:
                 shutil.rmtree(path, ignore_errors=True)
             else:
                 path.unlink(missing_ok=True)
+
+
+class TestPastaPidIsolationAndForbiddenOverrides359:
+    """#359 (F-17): Enforce --unshare-pid inside pasta and reject cap/namespace overrides."""
+
+    def test_prepare_injects_unshare_pid_even_against_spoofed_setenv_value(self, tmp_path):
+        from bui.core.net.filtering import _validate_bwrap_isolation
+        from bui.core.primitives.bwrap_argv import parse_bwrap_argv
+
+        # Command missing real --unshare-pid (even with spoofed --setenv FOO --unshare-pid)
+        cmd = [
+            "bwrap",
+            "--unshare-user",
+            "--cap-drop",
+            "ALL",
+            "--setenv",
+            "FOO",
+            "--unshare-pid",
+            "--",
+            "/bin/sh",
+        ]
+        with pytest.raises(ValueError, match="--unshare-pid"):
+            _validate_bwrap_isolation(cmd)
+
+        prepared = prepare_bwrap_command(cmd, str(tmp_path))
+        parsed = parse_bwrap_argv(prepared)
+        assert parsed.has_flag("--unshare-pid")
+        assert parsed.has_option("--setenv", "FOO", "--unshare-pid")
+        _validate_bwrap_isolation(prepared)
+
+    @pytest.mark.parametrize(
+        "bad_args",
+        [
+            ["--cap-add", "CAP_NET_ADMIN"],
+            ["--userns", "3"],
+            ["--userns2", "4"],
+            ["--pidns", "5"],
+        ],
+    )
+    def test_validate_bwrap_isolation_rejects_cap_add_and_ns_fd_overrides(self, bad_args):
+        from bui.core.net.filtering import _validate_bwrap_isolation
+
+        cmd = [
+            "bwrap",
+            "--unshare-user",
+            "--unshare-pid",
+            "--cap-drop",
+            "ALL",
+            *bad_args,
+            "--",
+            "/bin/sh",
+        ]
+        with pytest.raises(ValueError, match=bad_args[0]):
+            _validate_bwrap_isolation(cmd)

@@ -236,6 +236,7 @@ class RunningInstance:
     media_mode: str = "none"
     dbus_proxy_socket: str | None = None
     net_control_socket: str | None = None
+    vfiles_dir: str | None = None
     namespaces: dict[str, int] = field(default_factory=dict)
     paused_mode: str | None = None
     paused_pids: list[dict[str, int | None]] = field(default_factory=list)
@@ -244,15 +245,26 @@ class RunningInstance:
     secret_names: list[str] = field(default_factory=list)
     has_custom_overrides: bool = False
     custom_override_reasons: list[str] = field(default_factory=list)
+    policy: str = ""
+    resource_limits: dict[str, str] = field(default_factory=dict)
+    limits_enforced: bool = True
 
     def __post_init__(self) -> None:
         if not is_valid_instance_id(self.instance_id):
             raise ValueError(f"Invalid runtime instance_id: {self.instance_id!r}")
+        if self.compartment is not None:
+            from bui.core.compartments.model import validate_compartment_name
+
+            try:
+                self.compartment = validate_compartment_name(self.compartment)
+            except Exception as e:
+                raise ValueError(f"Invalid runtime compartment name: {self.compartment!r}") from e
         if self.systemd_unit is not None and not is_valid_scope_unit(self.systemd_unit):
             raise ValueError(f"Invalid systemd scope unit name: {self.systemd_unit!r}")
         self.cgroup_path = _validate_optional_path(self.cgroup_path, "cgroup_path", require_absolute=True)
         self.dbus_proxy_socket = _validate_optional_path(self.dbus_proxy_socket, "dbus_proxy_socket")
         self.net_control_socket = _validate_optional_path(self.net_control_socket, "net_control_socket")
+        self.vfiles_dir = _validate_optional_path(self.vfiles_dir, "vfiles_dir")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -274,6 +286,7 @@ class RunningInstance:
             "media_mode": self.media_mode,
             "dbus_proxy_socket": self.dbus_proxy_socket,
             "net_control_socket": self.net_control_socket,
+            "vfiles_dir": self.vfiles_dir,
             "namespaces": dict(self.namespaces),
             "paused_mode": self.paused_mode,
             "paused_pids": list(self.paused_pids),
@@ -281,6 +294,9 @@ class RunningInstance:
             "secret_names": list(self.secret_names),
             "has_custom_overrides": bool(self.has_custom_overrides),
             "custom_override_reasons": list(self.custom_override_reasons),
+            "policy": self.policy,
+            "resource_limits": dict(self.resource_limits),
+            "limits_enforced": bool(self.limits_enforced),
         }
 
     @classmethod
@@ -319,6 +335,24 @@ class RunningInstance:
                 if reason and not any(ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F for ch in reason):
                     override_reasons.append(reason)
 
+        raw_policy = str(data.get("policy") or "").strip()
+        if any(ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F for ch in raw_policy):
+            raw_policy = ""
+
+        raw_limits = data.get("resource_limits") or {}
+        resource_limits: dict[str, str] = {}
+        if isinstance(raw_limits, dict):
+            for k, v in raw_limits.items():
+                ks = str(k).strip()
+                vs = str(v).strip()
+                if (
+                    ks in ("TasksMax", "MemoryMax", "CPUQuota")
+                    and vs
+                    and not any(ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F for ch in vs)
+                ):
+                    resource_limits[ks] = vs
+        limits_enforced = bool(data.get("limits_enforced", True))
+
         return cls(
             instance_id=str(data["instance_id"]),
             compartment=data.get("compartment"),
@@ -341,6 +375,7 @@ class RunningInstance:
             media_mode=str(data.get("media_mode") or "none"),
             dbus_proxy_socket=data.get("dbus_proxy_socket"),
             net_control_socket=data.get("net_control_socket"),
+            vfiles_dir=data.get("vfiles_dir"),
             namespaces={str(k): int(v) for k, v in (data.get("namespaces") or {}).items()},
             paused_mode=paused_mode,
             paused_pids=paused_pids,
@@ -348,6 +383,9 @@ class RunningInstance:
             secret_names=secret_names,
             has_custom_overrides=bool(data.get("has_custom_overrides", False)),
             custom_override_reasons=override_reasons,
+            policy=raw_policy,
+            resource_limits=resource_limits,
+            limits_enforced=limits_enforced,
         )
 
 

@@ -161,7 +161,7 @@ class TestLaunchersShimsAndDesktop:
     def test_spawn_compartment_launcher_uses_python_isolated_mode_fallback(self, monkeypatch):
         run = Mock(return_value=SimpleNamespace(returncode=0, stderr=""))
         monkeypatch.setattr("bui.manager.models.subprocess.run", run)
-        monkeypatch.setattr("bui.manager.models.shutil.which", lambda _: None)
+        monkeypatch.setattr("bui.core.desktop.shims.resolve_trusted_bui_bin", lambda _: None)
         ok, _ = spawn_compartment_launcher("demo", ["true"], detach=True, bind_cwd=False)
         assert ok is True
         argv = run.call_args.args[0]

@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 from bui.core.compartments import CompartmentError, list_compartments, load_compartment
+from bui.core.fileutils import sanitize_terminal_text
 from bui.core.desktop.pipewire_media import (
     MEDIA_CLASSES,
     MediaReadError,
@@ -110,12 +111,12 @@ def handle_media_command(
 
         print(f"PipeWire media enforcement: {'ACTIVE' if status.ready else 'INACTIVE (fail-closed)'}")
         if not status.ready:
-            print(f"  Reason: {status.reason}")
+            print(f"  Reason: {sanitize_terminal_text(status.reason)}")
         if status.wireplumber_version:
             ver = ".".join(str(x) for x in status.wireplumber_version)
             print(f"  WirePlumber: {ver}")
         if read_error and media_state is None:
-            print(f"  State: UNKNOWN ({read_error})")
+            print(f"  State: UNKNOWN ({sanitize_terminal_text(read_error)})")
         elif media_state is not None:
             g = media_state.global_perms
             print(
@@ -125,7 +126,7 @@ def handle_media_command(
             if media_state.compartments:
                 print("  Compartments:")
                 for mid, perms in sorted(media_state.compartments.items()):
-                    display_name = id_to_name.get(mid, mid)
+                    display_name = sanitize_terminal_text(id_to_name.get(mid, mid))
                     eff = media_state.effective(mid)
                     parts = []
                     for mc in MEDIA_CLASSES:
@@ -146,17 +147,20 @@ def handle_media_command(
                 restart_service=not args.no_restart,
             )
         except PipeWireMediaError as e:
-            print(f"Error: {e}", file=sys.stderr)
+            print(f"Error: {sanitize_terminal_text(str(e))}", file=sys.stderr)
             sys.exit(1)
 
-        print(f"Installed WirePlumber config: {conf_path}")
-        print(f"Installed WirePlumber script: {script_path}")
+        print(f"Installed WirePlumber config: {sanitize_terminal_text(str(conf_path))}")
+        print(f"Installed WirePlumber script: {sanitize_terminal_text(str(script_path))}")
         if args.no_restart:
             print("Restart WirePlumber (`systemctl --user restart wireplumber`) to activate.")
         elif status.ready:
             print("WirePlumber reloaded and bui PipeWire media policy is ACTIVE (all toggles start OFF).")
         else:
-            print(f"Warning: Policy files installed, but enforcement is not yet active: {status.reason}", file=sys.stderr)
+            print(
+                f"Warning: Policy files installed, but enforcement is not yet active: {sanitize_terminal_text(status.reason)}",
+                file=sys.stderr,
+            )
             sys.exit(1)
         return
 
@@ -199,21 +203,21 @@ def handle_media_command(
             try:
                 set_global_media_permission(media_class, enabled)
             except PipeWireMediaError as e:
-                print(f"Error: {e}", file=sys.stderr)
+                print(f"Error: {sanitize_terminal_text(str(e))}", file=sys.stderr)
                 sys.exit(1)
             print(f"Global {media_class}: {'ON' if enabled else 'OFF'}")
         else:
             try:
                 comp = load_compartment(scope_name, base_dir=base_dir)
             except CompartmentError as e:
-                print(f"Error: {e}", file=sys.stderr)
+                print(f"Error: {sanitize_terminal_text(str(e))}", file=sys.stderr)
                 sys.exit(1)
             try:
                 new_state = set_compartment_media_permission(comp.media_id, media_class, enabled)
             except PipeWireMediaError as e:
-                print(f"Error: {e}", file=sys.stderr)
+                print(f"Error: {sanitize_terminal_text(str(e))}", file=sys.stderr)
                 sys.exit(1)
             label = "ON" if enabled else "OFF"
             eff = new_state.effective(comp.media_id).get(media_class)
             note = " (muted while Global master is OFF)" if (enabled and not eff) else ""
-            print(f"{scope_name} {media_class}: {label}{note}")
+            print(f"{sanitize_terminal_text(scope_name)} {media_class}: {label}{note}")

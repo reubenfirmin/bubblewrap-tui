@@ -719,19 +719,31 @@ def inspect_instance(
             total_ticks = sum(p.cpu_ticks for p in processes)
             cpu_usage_usec = int(total_ticks * 1_000_000 / clk_tck)
 
+    # Report "paused" only when frozen via cgroup OR ALL live payload/inner-sandbox
+    # PIDs are in T/t state so a child forked mid-SIGSTOP never falsely shows as paused (#375).
     inner_procs = [p for p in processes if p.in_inner_pidns]
-    tracked_paused = False
-    if instance.paused_mode == "sigstop" and instance.paused_pids:
-        tracked_set = {int(e["pid"]) for e in instance.paused_pids if e.get("pid") is not None}
-        tracked_live = [p for p in processes if p.pid in tracked_set]
-        if tracked_live and all(p.state in ("T", "t") for p in tracked_live):
-            tracked_paused = True
+    if inner_procs:
+        payload_procs = inner_procs
+    elif instance.net_control_socket:
+        host_netns = read_netns_link(proc_root / "self")
+        inner_pid_set = classify_inner_sandbox_pids(
+            processes, proc_root=proc_root, host_netns=host_netns
+        )
+        if inner_pid_set:
+            payload_procs = [p for p in processes if p.pid in inner_pid_set]
+        else:
+            non_infra = [
+                p
+                for p in processes
+                if not is_infra_proc(p, proc_root=proc_root, host_netns=host_netns, inner_pids=inner_pid_set)
+            ]
+            payload_procs = non_infra if non_infra else processes
+    else:
+        payload_procs = processes
 
-    if frozen is True or tracked_paused:
+    if frozen is True:
         status = "paused"
-    elif inner_procs and all(p.state in ("T", "t") for p in inner_procs):
-        status = "paused"
-    elif processes and all(p.state in ("T", "t") for p in processes):
+    elif payload_procs and all(p.state in ("T", "t") for p in payload_procs):
         status = "paused"
     elif frozen is False:
         status = "running"

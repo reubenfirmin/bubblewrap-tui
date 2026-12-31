@@ -124,8 +124,12 @@ print("CONNECTED" if connected else "ISOLATED", flush=True)
         assert ("Full access" if share_net else "Completely offline") in loaded.get_explanation()
 
         # Keep all generated files in pytest's disposable directory.
+        rt_dir = tmp_path / "runtime"
+        rt_dir.mkdir(mode=0o700, exist_ok=True)
+        os.chmod(rt_dir, 0o700)
         with monkeypatch.context() as scoped:
-            scoped.setattr("bui.core.virtual_files.tempfile.tempdir", str(tmp_path))
+            scoped.setenv("XDG_RUNTIME_DIR", str(rt_dir))
+            scoped.setattr("tempfile.tempdir", str(tmp_path))
             vfiles = create_virtual_files(loaded)
         rc = execute_sandbox(
             loaded, vfiles.get_file_map(), lambda cfg, files: cfg.build_command(files),
@@ -898,3 +902,432 @@ pathlib.Path({str(res_file)!r}).write_text(json.dumps(out))
             except OSError:
                 pass
             t.join(timeout=2.0)
+
+
+def test_live_pasta_enforces_unshare_pid_when_profile_disables_it_359(tmp_path, monkeypatch):
+    """Live (#359 / F-17): Even with unshare_pid=False in profile, pasta forces --unshare-pid
+    so the sandbox cannot see or signal control_server.py or dns_proxy_script.py while
+    `bui net cut` remains functional."""
+    import json
+    import shutil
+    import threading
+    import time
+    from pathlib import Path
+
+    from bui.core.model import BoundDirectory, SandboxConfig
+    from bui.core.net.control import NetControlClient
+    from bui.core.net.pasta_exec import execute_with_pasta
+
+    if not shutil.which("pasta") or not shutil.which("bwrap") or not Path("/usr/bin/python3").exists():
+        pytest.skip("pasta, bwrap, or /usr/bin/python3 unavailable")
+
+    rt_dir = tmp_path / "rt359"
+    rt_dir.mkdir(mode=0o700)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(rt_dir))
+
+    ctrl_sock = rt_dir / "bui" / "net359.sock"
+    ready_file = tmp_path / "ready.json"
+    stop_file = tmp_path / "stop.flag"
+    out_file = tmp_path / "probe_out.json"
+
+    probe = (
+        "import json, os, time\n"
+        "from pathlib import Path\n"
+        "cmdlines = {}\n"
+        "for entry in Path('/proc').iterdir():\n"
+        "    if not entry.name.isdigit():\n"
+        "        continue\n"
+        "    try:\n"
+        "        cmd = (entry / 'cmdline').read_bytes().replace(b'\\x00', b' ').decode('utf-8', 'replace').strip()\n"
+        "    except OSError:\n"
+        "        continue\n"
+        "    cmdlines[int(entry.name)] = cmd\n"
+        f"Path({str(ready_file)!r}).write_text(json.dumps({{'pid': os.getpid(), 'cmdlines': cmdlines}}))\n"
+        f"stop_p = Path({str(stop_file)!r})\n"
+        "deadline = time.monotonic() + 12.0\n"
+        "while time.monotonic() < deadline and not stop_p.exists():\n"
+        "    time.sleep(0.05)\n"
+        "kill_results = {}\n"
+        "if stop_p.exists():\n"
+        "    try:\n"
+        "        targets = json.loads(stop_p.read_text())\n"
+        "    except Exception:\n"
+        "        targets = []\n"
+        "    for tpid in targets:\n"
+        "        try:\n"
+        "            os.kill(int(tpid), 0)\n"
+        "            kill_results[str(tpid)] = 'SIGNALABLE'\n"
+        "        except ProcessLookupError:\n"
+        "            kill_results[str(tpid)] = 'ESRCH'\n"
+        "        except PermissionError:\n"
+        "            kill_results[str(tpid)] = 'EPERM'\n"
+        f"Path({str(out_file)!r}).write_text(json.dumps({{'pid': os.getpid(), 'cmdlines': cmdlines, 'kill_results': kill_results}}))\n"
+    )
+
+    cfg = SandboxConfig(
+        command=["/usr/bin/python3", "-c", probe],
+        bound_dirs=[
+            *(BoundDirectory(path=Path(p), readonly=True) for p in ("/usr", "/bin", "/lib", "/lib64", "/sbin") if Path(p).exists()),
+            BoundDirectory(path=tmp_path, readonly=False),
+        ],
+    )
+    # Deliberately disable unshare_pid in profile to verify pasta forces --unshare-pid (#359)
+    cfg.namespace.unshare_pid = False
+    cfg.namespace.enable_seccomp = False
+    cfg.namespace.seccomp_strict = False
+    cfg.network.share_net = True
+    cfg.network.network_mode = "filter"
+    cfg.network.hostname_mode = "whitelist"
+    cfg.network.hostname_hosts = ["example.invalid"]
+    cfg.network.bind_resolv_conf = False
+    cfg.network.bind_ssl_certs = False
+    cfg.desktop.allow_dbus = False
+    cfg.desktop.allow_display = False
+    cfg.desktop.allow_audio = False
+
+    exec_rc: list[int] = []
+    exec_err: list[BaseException] = []
+
+    def _run() -> None:
+        try:
+            rc = execute_with_pasta(
+                cfg,
+                None,
+                lambda c, fm: c.build_command(fm),
+                use_pty=False,
+                quiet=True,
+                net_control_socket=ctrl_sock,
+            )
+            exec_rc.append(rc)
+        except BaseException as exc:
+            exec_err.append(exc)
+
+    t = threading.Thread(target=_run, daemon=True)
+    t.start()
+    try:
+        deadline = time.monotonic() + 12.0
+        while time.monotonic() < deadline and not ready_file.exists():
+            if not t.is_alive():
+                break
+            time.sleep(0.05)
+        assert ready_file.exists(), f"sandbox did not start: err={exec_err} rc={exec_rc}"
+
+        # Wait briefly for control server socket, then verify `bui net cut` works
+        while time.monotonic() < deadline and not ctrl_sock.exists():
+            time.sleep(0.05)
+        assert ctrl_sock.exists(), "control_server.py socket missing"
+
+        client = NetControlClient(ctrl_sock, timeout=3.0)
+        status = client.status()
+        assert status["ok"] is True
+        assert status["dns"]["has_proxy"] is True
+
+        # Find real host PIDs of control_server.py and dns_proxy_script.py in our pasta session
+        infra_pids: list[int] = []
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                cmd = (entry / "cmdline").read_bytes().decode("utf-8", "replace")
+            except OSError:
+                continue
+            if str(ctrl_sock) in cmd or (str(rt_dir) in cmd and "dns_proxy_script.py" in cmd):
+                infra_pids.append(int(entry.name))
+        assert infra_pids, "Expected live control_server.py / dns_proxy_script.py host PIDs"
+
+        # Engage `bui net cut` while sandbox is running
+        cut = client.cut_network()
+        assert cut["ok"] is True and cut["cut"] is True
+
+        stop_file.write_text(json.dumps(infra_pids), encoding="utf-8")
+        t.join(timeout=10.0)
+        assert not t.is_alive()
+        assert not exec_err, f"execute_with_pasta raised: {exec_err}"
+        assert exec_rc == [0]
+
+        result = json.loads(out_file.read_text(encoding="utf-8"))
+        # Sandbox must run inside its own PID namespace (only PID 1 bwrap + child python visible)
+        assert result["pid"] <= 10
+        assert len(result["cmdlines"]) <= 3
+        all_cmds = " ".join(result["cmdlines"].values())
+        assert "control_server.py" not in all_cmds
+        assert "dns_proxy_script.py" not in all_cmds
+        assert not any(
+            cmd.split()[0].endswith("/pasta") or cmd.split()[0] == "pasta"
+            for cmd in result["cmdlines"].values()
+            if cmd.split()
+        )
+        # Attempting to signal host PIDs of control_server/dns_proxy must NOT reach them
+        for pid_str, outcome in result["kill_results"].items():
+            assert outcome == "ESRCH", f"PID {pid_str} unexpectedly reachable: {outcome}"
+    finally:
+        if not stop_file.exists():
+            stop_file.write_text("[]", encoding="utf-8")
+        t.join(timeout=5.0)
+
+
+def test_live_pasta_block_host_severs_active_tcp_connection_via_dns_deny_370(tmp_path, monkeypatch):
+    """#370: Live `block-host` in blacklist mode populates BUI_DNS_DENY and severs ALREADY-OPEN TCP flows."""
+    import shutil
+    import sys
+    from pathlib import Path
+
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+
+    from bui.core.model import BoundDirectory, SandboxConfig
+    from bui.core.net.dns_forward import read_dns_forwarding
+    from bui.core.net.filtering import (
+        build_pasta_bootstrap_cmd,
+        create_launch_plan,
+        validate_filtering_requirements,
+    )
+    from bui.core.net.pasta_args import generate_pasta_args
+
+    if not shutil.which("pasta") or not shutil.which("bwrap") or not shutil.which("ip"):
+        pytest.skip("requires pasta, bwrap, and ip")
+
+    target_ip = "93.184.216.34"
+    echo_port = 19370
+    host_resolv = tmp_path / "host-resolv.conf"
+    host_resolv.write_text("nameserver 127.0.0.53\n", encoding="utf-8")
+    dns = read_dns_forwarding(host_resolv)
+
+    connected_flag = tmp_path / "connected.flag"
+    blocked_flag = tmp_path / "blocked.flag"
+    result_file = tmp_path / "result370.json"
+
+    # Sandbox client:
+    # 1. Resolves evil.example -> 93.184.216.34 via local DNS proxy (recording it in _resolved_history)
+    # 2. Opens persistent TCP connection to (resolved_ip, echo_port), sends PING1, verifies ECHO:PING1
+    # 3. Signals host via connected_flag and waits for blocked_flag (after live block-host)
+    # 4. Sends PING2 on the ALREADY-OPEN TCP socket -> MUST fail/timeout due to BUI_DNS_DENY!
+    # 5. Verifies new TCP connect and new DNS lookup for evil.example also fail!
+    sandbox_probe = f"""
+import json, pathlib, socket, struct, time
+
+resolver = next(
+    line.split()[1]
+    for line in pathlib.Path("/etc/resolv.conf").read_text().splitlines()
+    if line.startswith("nameserver ")
+)
+query = struct.pack("!6H", 0x4242, 0x0100, 1, 0, 0, 0) + b"\\x04evil\\x07example\\x00" + struct.pack("!HH", 1, 1)
+
+def dns_lookup():
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u:
+        u.settimeout(3.0)
+        u.sendto(query, (resolver, 53))
+        resp, _ = u.recvfrom(4096)
+    rcode = resp[3] & 0x0F
+    ancount = struct.unpack("!H", resp[6:8])[0]
+    ip = socket.inet_ntoa(resp[-4:]) if rcode == 0 and ancount > 0 else None
+    return rcode, ip
+
+rcode1, resolved_ip = dns_lookup()
+assert rcode1 == 0 and resolved_ip == {target_ip!r}, (rcode1, resolved_ip)
+
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.settimeout(3.0)
+s.connect((resolved_ip, {echo_port}))
+s.sendall(b"PING1\\n")
+reply1 = s.recv(64).decode("utf-8", errors="replace").strip()
+assert reply1 == "ECHO:PING1", f"unexpected reply1: {{reply1!r}}"
+
+pathlib.Path({str(connected_flag)!r}).write_text("connected")
+deadline = time.monotonic() + 15.0
+while time.monotonic() < deadline and not pathlib.Path({str(blocked_flag)!r}).exists():
+    time.sleep(0.05)
+assert pathlib.Path({str(blocked_flag)!r}).exists(), "host never signaled blocked_flag"
+
+# Already-open TCP connection MUST be severed by BUI_DNS_DENY (packets dropped -> timeout/error)
+s.settimeout(0.8)
+existing_flow_blocked = False
+try:
+    s.sendall(b"PING2\\n")
+    data2 = s.recv(64)
+    if not data2:
+        existing_flow_blocked = True
+except (TimeoutError, OSError):
+    existing_flow_blocked = True
+finally:
+    s.close()
+
+# New TCP connection to the same IP MUST also be blocked
+new_conn_blocked = False
+try:
+    s2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s2.settimeout(0.6)
+    s2.connect((resolved_ip, {echo_port}))
+    s2.close()
+except (TimeoutError, OSError):
+    new_conn_blocked = True
+
+# New DNS lookup for evil.example MUST return NXDOMAIN
+rcode2, ip2 = dns_lookup()
+pathlib.Path({str(result_file)!r}).write_text(json.dumps({{
+    "reply1": reply1,
+    "existing_flow_blocked": existing_flow_blocked,
+    "new_conn_blocked": new_conn_blocked,
+    "rcode2": rcode2,
+    "ip2": ip2,
+}}))
+"""
+
+    cfg = SandboxConfig(
+        command=["/usr/bin/python3", "-c", sandbox_probe],
+        bound_dirs=[
+            *(BoundDirectory(path=Path(p), readonly=True) for p in ("/usr", "/bin", "/lib", "/lib64", "/sbin") if Path(p).exists()),
+            BoundDirectory(path=tmp_path, readonly=False),
+        ],
+    )
+    cfg.namespace.enable_seccomp = False
+    cfg.namespace.seccomp_strict = False
+    cfg.network.share_net = True
+    cfg.network.network_mode = "filter"
+    cfg.network.ip_mode = "off"
+    cfg.network.hostname_mode = "blacklist"
+    cfg.network.hostname_hosts = []
+    cfg.network.bind_resolv_conf = False
+    cfg.network.bind_ssl_certs = False
+    cfg.desktop.allow_dbus = False
+    cfg.desktop.allow_display = False
+    cfg.desktop.allow_audio = False
+
+    nf = cfg.network_filter
+    iptables, ip6tables, multicall = validate_filtering_requirements(nf)
+    work_dir = tmp_path / "work370"
+    work_dir.mkdir(mode=0o700)
+    ctrl_sock = tmp_path / "ctrl370.sock"
+    plan_path = create_launch_plan(
+        nf,
+        cfg.build_command(),
+        iptables,
+        ip6tables,
+        multicall,
+        work_dir,
+        dns_forwarding=dns,
+        control_socket_path=ctrl_sock,
+    )
+    inner_cmd = generate_pasta_args(nf, dns_forwarding=dns) + ["--", *build_pasta_bootstrap_cmd(plan_path)]
+
+    # Orchestrator runs under unshare --map-user 1000 so SO_PEERCRED matches inner pasta's control_server
+    orch_script = tmp_path / "orch370.py"
+    orch_script.write_text(
+        f"""
+import json, pathlib, subprocess, sys, time
+sys.path.insert(0, {str(Path(__file__).resolve().parents[1] / "src")!r})
+from bui.core.net.control import NetControlClient
+
+proc = subprocess.Popen({inner_cmd!r}, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+try:
+    deadline = time.monotonic() + 20.0
+    conn_f = pathlib.Path({str(connected_flag)!r})
+    while time.monotonic() < deadline and not conn_f.exists():
+        if proc.poll() is not None:
+            raise SystemExit(f"inner exited early ({{proc.returncode}}): {{proc.stderr.read()}}")
+        time.sleep(0.05)
+    assert conn_f.exists(), "sandbox never reached connected state"
+
+    sock_p = pathlib.Path({str(ctrl_sock)!r})
+    while time.monotonic() < deadline and not sock_p.exists():
+        time.sleep(0.05)
+    client = NetControlClient(sock_p, timeout=5.0)
+    resp = client.block_host("evil.example")
+    assert resp["ok"] is True, resp
+    assert "evil.example" in resp["dns"]["hosts"], resp
+
+    pathlib.Path({str(blocked_flag)!r}).write_text("blocked")
+    out, err = proc.communicate(timeout=20.0)
+    if proc.returncode != 0:
+        raise SystemExit(f"inner failed ({{proc.returncode}}): {{out}} {{err}}")
+finally:
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait(timeout=3.0)
+""",
+        encoding="utf-8",
+    )
+
+    # Outer harness inside disposable pasta netns:
+    # 1. Assigns 93.184.216.34/32 to outer lo (isolated inside outer netns)
+    # 2. Serves DNS (127.0.0.53:53 -> 93.184.216.34) and persistent line echo TCP on 93.184.216.34:19370
+    # 3. Executes unshare --user --map-user 1000 --map-group 1000 -- python3 orch370.py
+    outer_harness = tmp_path / "outer370.py"
+    outer_harness.write_text(
+        f"""
+import socket, struct, subprocess, sys, threading
+
+subprocess.run(["ip", "addr", "add", "{target_ip}/32", "dev", "lo"], check=True)
+
+def dns_answer(query):
+    header = query[:2] + struct.pack("!5H", 0x8180, 1, 1, 0, 0)
+    record = b"\\xc0\\x0c" + struct.pack("!HHIH", 1, 1, 60, 4)
+    return header + query[12:] + record + socket.inet_aton({target_ip!r})
+
+udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+udp.bind(("127.0.0.53", 53))
+def _dns_loop():
+    while True:
+        try:
+            q, peer = udp.recvfrom(65535)
+            udp.sendto(dns_answer(q), peer)
+        except OSError:
+            break
+
+echo = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+echo.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+echo.bind(({target_ip!r}, {echo_port}))
+echo.listen(8)
+def _handle_conn(conn):
+    with conn:
+        buf = b""
+        while True:
+            try:
+                chunk = conn.recv(1024)
+            except OSError:
+                break
+            if not chunk:
+                break
+            buf += chunk
+            while b"\\n" in buf:
+                line, buf = buf.split(b"\\n", 1)
+                conn.sendall(b"ECHO:" + line + b"\\n")
+
+def _echo_loop():
+    while True:
+        try:
+            c, _ = echo.accept()
+            threading.Thread(target=_handle_conn, args=(c,), daemon=True).start()
+        except OSError:
+            break
+
+threading.Thread(target=_dns_loop, daemon=True).start()
+threading.Thread(target=_echo_loop, daemon=True).start()
+try:
+    rc = subprocess.run(
+        ["unshare", "--user", "--map-user", "1000", "--map-group", "1000", "--",
+         {str(Path(sys.executable).resolve())!r}, {str(orch_script)!r}],
+        timeout=45,
+    ).returncode
+    sys.exit(rc)
+finally:
+    udp.close()
+    echo.close()
+""",
+        encoding="utf-8",
+    )
+
+    outer = [
+        "pasta", "--config-net", "--quiet",
+        "-a", "192.0.2.2", "-n", "24", "-g", "192.0.2.1",
+        "-a", "fd00:1::2", "-g", "fd00:1::1",
+        "-t", "none", "-u", "none", "-T", "none", "-U", "none",
+        "--", str(Path(sys.executable).resolve()), str(outer_harness),
+    ]
+    res = subprocess.run(outer, text=True, capture_output=True, timeout=60)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert result_file.is_file(), f"probe did not write result: {res.stdout} {res.stderr}"
+    data = json.loads(result_file.read_text(encoding="utf-8"))
+    assert data["reply1"] == "ECHO:PING1"
+    assert data["existing_flow_blocked"] is True
+    assert data["new_conn_blocked"] is True
+    assert data["rcode2"] == 3 and data["ip2"] is None

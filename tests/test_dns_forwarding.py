@@ -31,19 +31,30 @@ def test_maps_host_resolver_in_its_own_address_family(tmp_path, upstream):
     assert f"nameserver {address}\n" in dns.resolv_conf()
 
 
-def test_preserves_search_options_and_first_resolver_per_family(tmp_path):
-    dns = forwarding_from_text(tmp_path, """# host config
+def test_preserves_options_strips_search_by_default_and_supports_opt_in(tmp_path):
+    text = """# host config
 nameserver 127.0.0.53 # local stub
 nameserver 1.1.1.1
 nameserver ::1
 nameserver 2001:4860:4860::8888
 search vpn.example example.org
+domain corp.internal
 options edns0 timeout:2
-""")
+"""
+    dns = forwarding_from_text(tmp_path, text)
     assert [host for _, host in dns.servers] == ["127.0.0.53", "::1"]
-    assert "search vpn.example example.org\n" in dns.resolv_conf()
+    assert "search vpn.example example.org" not in dns.resolv_conf()
+    assert "domain corp.internal" not in dns.resolv_conf()
     assert "options edns0 timeout:2\n" in dns.resolv_conf()
     assert "nameserver 1.1.1.1" not in dns.resolv_conf()
+
+    # Opt-in include_search_domains=True preserves search/domain directives (#385)
+    path = tmp_path / "host-resolv-optin.conf"
+    path.write_text(text)
+    dns_optin = read_dns_forwarding(path, include_search_domains=True)
+    assert "search vpn.example example.org\n" in dns_optin.resolv_conf()
+    assert "domain corp.internal\n" in dns_optin.resolv_conf()
+    assert "options edns0 timeout:2\n" in dns_optin.resolv_conf()
 
 
 @pytest.mark.parametrize("content", [

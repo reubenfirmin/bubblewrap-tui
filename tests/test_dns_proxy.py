@@ -1783,9 +1783,9 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
         print("DIRECT_ALIAS_BLOCKED", flush=True)
 """
         untrusted_config.command = ["python3", "-c", probe_script]
-        work_dir = tmp_path / f"{case}_{with_control}"
+        work_dir = tmp_path / "w"
         work_dir.mkdir(mode=0o700)
-        ctrl_sock = (tmp_path / f"ctrl_{case}_{with_control}.sock") if with_control else None
+        ctrl_sock = (tmp_path / "c.sock") if with_control else None
         plan_path = create_launch_plan(
             nf,
             untrusted_config.build_command(),
@@ -1816,6 +1816,114 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
         else:
             assert "UDP_DROPPED" in result.stdout
             assert "TCP_DROPPED" in result.stdout
+
+    @pytest.mark.skipif(
+        os.environ.get("BUI_TEST_NETWORK") != "1",
+        reason="Set BUI_TEST_NETWORK=1 to exercise real rootless DNS/pasta networking",
+    )
+    @pytest.mark.parametrize(
+        "case",
+        ["default_route_blacklist_off", "default_route_blacklist_host_bl", "ip_whitelist_host_blacklist"],
+    )
+    def test_live_pasta_blocks_dns_tunneling_for_default_route_and_ip_wl_host_bl_357(
+        self, untrusted_config, tmp_path, case
+    ):
+        """#357: Default-route IP blacklists (0.0.0.0/0, ::/0) and ip=whitelist+host=blacklist block DNS exfil."""
+        host_resolv = tmp_path / "host-resolv.conf"
+        host_resolv.write_text("nameserver 127.0.0.53\n", encoding="utf-8")
+        dns = read_dns_forwarding(host_resolv)
+
+        untrusted_config.overlays = []
+        if case == "default_route_blacklist_off":
+            untrusted_config.network.ip_mode = "blacklist"
+            untrusted_config.network.ip_cidrs = ["0.0.0.0/0", "::/0"]
+            untrusted_config.network.hostname_mode = "off"
+            untrusted_config.network.hostname_hosts = []
+        elif case == "default_route_blacklist_host_bl":
+            untrusted_config.network.ip_mode = "blacklist"
+            untrusted_config.network.ip_cidrs = ["0.0.0.0/0", "::/0"]
+            untrusted_config.network.hostname_mode = "blacklist"
+            untrusted_config.network.hostname_hosts = ["blocked.example"]
+        else:
+            untrusted_config.network.ip_mode = "whitelist"
+            untrusted_config.network.ip_cidrs = ["198.51.100.1/32"]
+            untrusted_config.network.hostname_mode = "blacklist"
+            untrusted_config.network.hostname_hosts = ["blocked.example"]
+
+        nf = untrusted_config.network_filter
+        iptables, ip6tables, multicall = validate_filtering_requirements(nf)
+        probe_script = r"""
+import socket, struct
+from pathlib import Path
+
+resolver = next(
+    line.split()[1]
+    for line in Path("/etc/resolv.conf").read_text().splitlines()
+    if line.startswith("nameserver ")
+)
+query = struct.pack("!6H", 0x66BB, 0x0100, 1, 0, 0, 0) + b"\x05exfil\x07example\x03com\x00" + struct.pack("!HH", 1, 1)
+
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+    s.settimeout(0.8)
+    s.sendto(query, (resolver, 53))
+    resp, _ = s.recvfrom(4096)
+    rcode = resp[3] & 0x0F
+    ancount = struct.unpack("!H", resp[6:8])[0]
+    assert rcode == 3 and ancount == 0, f"UDP DNS leaked! rcode={rcode} ancount={ancount}"
+print("UDP_NXDOMAIN", flush=True)
+
+with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+    s.settimeout(0.8)
+    assert s.connect_ex((resolver, 53)) == 0
+    s.sendall(struct.pack("!H", len(query)) + query)
+    hdr = s.recv(2)
+    assert len(hdr) == 2
+    rlen = struct.unpack("!H", hdr)[0]
+    resp = s.recv(rlen)
+    rcode = resp[3] & 0x0F
+    ancount = struct.unpack("!H", resp[6:8])[0]
+    assert rcode == 3 and ancount == 0, f"TCP DNS leaked! rcode={rcode} ancount={ancount}"
+print("TCP_NXDOMAIN", flush=True)
+
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+    s.settimeout(0.5)
+    try:
+        s.sendto(query, ("169.254.53.53", 53))
+        resp, _ = s.recvfrom(4096)
+        raise AssertionError(f"Direct pasta DNS alias leaked: {resp!r}")
+    except (TimeoutError, OSError):
+        print("DIRECT_ALIAS_BLOCKED", flush=True)
+"""
+        untrusted_config.command = ["python3", "-c", probe_script]
+        work_dir = tmp_path / "w"
+        work_dir.mkdir(mode=0o700)
+        ctrl_sock = tmp_path / "c.sock"
+        plan_path = create_launch_plan(
+            nf,
+            untrusted_config.build_command(),
+            iptables,
+            ip6tables,
+            multicall,
+            work_dir,
+            dns_forwarding=dns,
+            control_socket_path=ctrl_sock,
+        )
+        inner = generate_pasta_args(nf, dns_forwarding=dns) + ["--", *build_pasta_bootstrap_cmd(plan_path)]
+        fixture = Path(__file__).parent / "helpers" / "dns_server.py"
+        outer = [
+            "pasta", "--config-net", "--quiet",
+            "-a", "192.0.2.2", "-n", "24", "-g", "192.0.2.1",
+            "-a", "fd00:1::2", "-g", "fd00:1::1",
+            "-t", "none", "-u", "none", "-T", "none", "-U", "none",
+            "--", "/bin/sh", "-c", 'exec "$@"', "bui-dns-test",
+            str(Path(sys.executable).resolve()), str(fixture), "127.0.0.53",
+        ]
+        drop_root = ["unshare", "--user", "--map-user", "1000", "--map-group", "1000", "--"]
+        result = subprocess.run(outer + drop_root + inner, text=True, capture_output=True, timeout=45)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "UDP_NXDOMAIN" in result.stdout
+        assert "TCP_NXDOMAIN" in result.stdout
+        assert "DIRECT_ALIAS_BLOCKED" in result.stdout
 
 
 class TestDnsNegativeResponseValidation:
@@ -1971,9 +2079,12 @@ class TestDnsWireParserCnameRaceAndValidation311:
         q_body = b"\x07example\x03com\x00" + struct.pack("!HH", 1, 1)
         q_ancount = struct.pack("!HHHHHH", 0x1234, 0x0100, 1, 1, 0, 0) + q_body
         q_nscount = struct.pack("!HHHHHH", 0x1234, 0x0100, 1, 0, 1, 0) + q_body
-        q_edns = struct.pack("!HHHHHH", 0x1234, 0x0100, 1, 0, 0, 1) + q_body
+        edns_opt = b"\x00" + struct.pack("!HHIH", 41, 4096, 0, 0)
+        q_edns = struct.pack("!HHHHHH", 0x1234, 0x0100, 1, 0, 0, 1) + q_body + edns_opt
+        q_edns_truncated = struct.pack("!HHHHHH", 0x1234, 0x0100, 1, 0, 0, 1) + q_body
         assert parse_query(q_ancount) == ("", False)
         assert parse_query(q_nscount) == ("", False)
+        assert parse_query(q_edns_truncated) == ("", False)
         assert parse_query(q_edns) == ("example.com", True)
 
     def test_live_cname_revocation_race_blocks_newly_denied_cname_target(self, tmp_path):
@@ -2108,3 +2219,299 @@ class TestDnsWireParserCnameRaceAndValidation311:
             allowed_cidrs=["::ffff:0:0/96"],
         )
         assert proxy2._is_ip_blacklisted(mapped_pub) is True
+
+
+class TestBatch5DnsHardening357_368_370:
+    """#357, #368, #370: DNS suppression, strict query parsing/QTYPEs, exact match, lock-free reload, and BUI_DNS_DENY."""
+
+    def test_default_route_and_ip_whitelist_suppress_recursive_dns_357(self, tmp_path):
+        rules_file = tmp_path / "rules.json"
+        proxy = DnsProxy(
+            upstream_dns="127.0.0.1",
+            mode="blacklist",
+            hosts=["bad.example"],
+            ip_mode="whitelist",
+            rules_file=str(rules_file),
+        )
+        assert proxy.should_block("allowed-looking.example") is True
+
+        proxy2 = DnsProxy(
+            upstream_dns="127.0.0.1",
+            mode="off",
+            ip_mode="blacklist",
+            blocked_cidrs=["0.0.0.0/0"],
+            rules_file=str(rules_file),
+        )
+        assert proxy2.should_block("any.example") is True
+
+        # Live reload switching to split default route (0.0.0.0/1 + 128.0.0.0/1) still suppresses
+        rules_file.write_text(
+            json.dumps({
+                "generation": 2,
+                "mode": "blacklist",
+                "ip_mode": "blacklist",
+                "hosts": ["bad.example"],
+                "deny_hosts": [],
+                "blocked_cidrs": ["0.0.0.0/1", "128.0.0.0/1"],
+                "allowed_cidrs": [],
+            }),
+            encoding="utf-8",
+        )
+        proxy2.reload_rules()
+        assert proxy2.should_block("any.example") is True
+
+    def test_query_arcount_and_edns0_validation_368(self):
+        from bui.core.net.dns_proxy_script import parse_query_question
+
+        base_q = build_dns_query("example.com", qtype=1)
+        qname, qtype, qclass, valid = parse_query_question(base_q)
+        assert (qname, qtype, qclass, valid) == ("example.com", 1, 1, True)
+
+        # arcount=0 with trailing garbage -> rejected
+        assert parse_query_question(base_q + b"\x00\x01")[3] is False
+
+        # arcount=1 with valid EDNS0 OPT RR (root \x00, type 41, udp payload 4096, ext_rcode 0, rdlen 0)
+        opt_rr = b"\x00" + struct.pack("!HHIH", 41, 4096, 0, 0)
+        q_edns = base_q[:10] + struct.pack("!H", 1) + base_q[12:] + opt_rr
+        assert parse_query_question(q_edns) == ("example.com", 1, 1, True)
+
+        # arcount=1 with trailing bytes after OPT RR -> rejected
+        assert parse_query_question(q_edns + b"\xff")[3] is False
+
+        # arcount=1 with non-OPT RR (type=16 TXT) -> rejected
+        non_opt_rr = b"\x00" + struct.pack("!HHIH", 16, 1, 0, 0)
+        q_non_opt = base_q[:10] + struct.pack("!H", 1) + base_q[12:] + non_opt_rr
+        assert parse_query_question(q_non_opt)[3] is False
+
+        # arcount=1 with non-root owner name on OPT -> rejected
+        bad_owner_opt = b"\x01a\x00" + struct.pack("!HHIH", 41, 4096, 0, 0)
+        q_bad_owner = base_q[:10] + struct.pack("!H", 1) + base_q[12:] + bad_owner_opt
+        assert parse_query_question(q_bad_owner)[3] is False
+
+        # arcount=2 -> rejected
+        q_ar2 = base_q[:10] + struct.pack("!H", 2) + base_q[12:] + opt_rr + opt_rr
+        assert parse_query_question(q_ar2)[3] is False
+
+    def test_whitelist_restricts_qtypes_and_qclass_with_opt_in_368(self):
+        proxy = DnsProxy(upstream_dns="127.0.0.1", mode="whitelist", hosts=["example.com"])
+        called = 0
+
+        def _fake_forward(data: bytes) -> bytes:
+            nonlocal called
+            called += 1
+            return data[:2] + struct.pack("!HHHHH", 0x8180, 1, 0, 0, 0) + data[12:]
+
+        proxy.forward = _fake_forward  # type: ignore[method-assign]
+
+        # Disallowed QTYPEs (TXT=16, NULL=10, ANY=255) and QCLASS=CH (3) refused with RCODE=5 without forwarding
+        for qt, qc in ((16, 1), (10, 1), (255, 1), (1, 3)):
+            q = (
+                struct.pack("!6H", 0x1234, 0x0100, 1, 0, 0, 0)
+                + _encode_qname("example.com")
+                + struct.pack("!HH", qt, qc)
+            )
+            out = proxy._process_query(q)
+            assert (struct.unpack("!H", out[2:4])[0] & 0x000F) == 5
+        assert called == 0
+
+        # Standard address/service QTYPEs allowed (A=1, AAAA=28, SRV=33, SVCB=64, HTTPS=65)
+        for qt in (1, 28, 33, 64, 65):
+            q = build_dns_query("example.com", qtype=qt)
+            out = proxy._process_query(q)
+            assert (struct.unpack("!H", out[2:4])[0] & 0x000F) == 0
+        assert called == 5
+
+        # Explicit opt-in via allowed_qtypes permits TXT=16
+        proxy_opt = DnsProxy(
+            upstream_dns="127.0.0.1",
+            mode="whitelist",
+            hosts=["example.com"],
+            allowed_qtypes=[1, 28, 16],
+        )
+        proxy_opt.forward = _fake_forward  # type: ignore[method-assign]
+        out_txt = proxy_opt._process_query(build_dns_query("example.com", qtype=16))
+        assert (struct.unpack("!H", out_txt[2:4])[0] & 0x000F) == 0
+
+    def test_exact_match_domain_pattern_368(self):
+        from bui.core.net.control_server import _validate_host
+
+        assert _normalize_domain_pattern("=Example.COM.") == "=example.com"
+        assert _validate_host("=example.com") == "=example.com"
+        assert matches_pattern("example.com", "=example.com") is True
+        assert matches_pattern("sub.example.com", "=example.com") is False
+
+        proxy = DnsProxy(upstream_dns="127.0.0.1", mode="whitelist", hosts=["=example.com"])
+        assert proxy.should_block("example.com") is False
+        assert proxy.should_block("sub.example.com") is True
+
+        proxy_bl = DnsProxy(upstream_dns="127.0.0.1", mode="blacklist", hosts=["=example.com"])
+        assert proxy_bl.should_block("example.com") is True
+        assert proxy_bl.should_block("sub.example.com") is False
+
+    def test_empty_answer_invalidated_on_mid_query_reload_368(self, tmp_path):
+        rules_file = tmp_path / "rules.json"
+        rules_file.write_text(
+            json.dumps({"generation": 1, "mode": "blacklist", "hosts": [], "deny_hosts": []}),
+            encoding="utf-8",
+        )
+        proxy = DnsProxy(
+            upstream_dns="127.0.0.1",
+            mode="blacklist",
+            hosts=[],
+            rules_file=str(rules_file),
+        )
+        q = build_dns_query("victim.example", qtype=28)
+        empty_noerror = q[:2] + struct.pack("!HHHHH", 0x8180, 1, 0, 0, 0) + q[12:]
+
+        def _forward_with_reload(_query: bytes) -> bytes:
+            rules_file.write_text(
+                json.dumps({"generation": 2, "mode": "blacklist", "hosts": ["victim.example"], "deny_hosts": []}),
+                encoding="utf-8",
+            )
+            proxy.reload_rules()
+            return empty_noerror
+
+        with patch.object(proxy, "forward", side_effect=_forward_with_reload):
+            out = proxy._process_query(q)
+        assert (struct.unpack("!H", out[2:4])[0] & 0x000F) == 3
+
+    def test_slow_iptables_does_not_block_concurrent_reload_ack_and_rolls_back_368(self, tmp_path):
+        import threading
+        import time
+
+        rules_file = tmp_path / "rules.json"
+        rules_file.write_text(
+            json.dumps({
+                "generation": 1,
+                "mode": "whitelist",
+                "ip_mode": "off",
+                "hosts": ["a.example"],
+                "deny_hosts": [],
+                "blocked_cidrs": [],
+                "allowed_cidrs": [],
+            }),
+            encoding="utf-8",
+        )
+        proxy = DnsProxy(
+            upstream_dns="127.0.0.1",
+            mode="whitelist",
+            hosts=["a.example"],
+            rules_file=str(rules_file),
+            iptables_path="/sbin/iptables",
+        )
+        proxy.reload_rules()
+
+        ipt_entered = threading.Event()
+        release_ipt = threading.Event()
+        ipt_calls: list[list[str]] = []
+
+        def _slow_run_ipt(is_v6: bool, args: list[str], timeout: float | None = None) -> bool:
+            ipt_calls.append(list(args))
+            if args[:2] == ["-A", "BUI_DNS_ALLOW"]:
+                ipt_entered.set()
+                release_ipt.wait(timeout=3.0)
+            return True
+
+        proxy._run_ipt = _slow_run_ipt  # type: ignore[method-assign]
+        proxy._grants._run_ipt = _slow_run_ipt
+        proxy._rule_exists = lambda *_a, **_kw: False  # type: ignore[method-assign]
+        proxy._grants._rule_exists = lambda *_a, **_kw: False
+        proxy._deny_rule_exists = lambda *_a, **_kw: False  # type: ignore[method-assign]
+
+        allow_result: list[bool] = []
+
+        def _run_allow() -> None:
+            allow_result.append(
+                proxy.allow_resolved_ips(
+                    ["93.184.216.34"],
+                    [],
+                    expected_generation=1,
+                    qname="a.example",
+                    authorized_names=frozenset({"a.example"}),
+                )
+            )
+
+        t = threading.Thread(target=_run_allow, daemon=True)
+        t.start()
+        assert ipt_entered.wait(timeout=2.0), "iptables -A BUI_DNS_ALLOW was never called"
+
+        # While allow_resolved_ips is blocked inside iptables -A, reload_rules MUST complete fast (<0.5s)!
+        rules_file.write_text(
+            json.dumps({
+                "generation": 2,
+                "mode": "whitelist",
+                "ip_mode": "off",
+                "hosts": [],
+                "deny_hosts": ["a.example"],
+                "blocked_cidrs": [],
+                "allowed_cidrs": [],
+            }),
+            encoding="utf-8",
+        )
+        t0 = time.monotonic()
+        proxy.reload_rules()
+        elapsed = time.monotonic() - t0
+        assert elapsed < 0.8, f"reload_rules blocked on slow iptables ({elapsed:.2f}s)"
+        ack_path = Path(f"{rules_file}.ack")
+        assert ack_path.is_file() and ack_path.read_text(encoding="utf-8").strip() == "2"
+
+        # Now let the stale iptables -A finish; post-insert check MUST fail-closed and revoke it!
+        release_ipt.set()
+        t.join(timeout=3.0)
+        assert allow_result == [False]
+        assert any(c[:2] == ["-D", "BUI_DNS_ALLOW"] and "93.184.216.34/32" in c for c in ipt_calls)
+
+    def test_dns_deny_chain_synced_before_ack_on_block_and_cleared_on_allow_370(self, tmp_path):
+        rules_file = tmp_path / "rules.json"
+        ack_path = Path(f"{rules_file}.ack")
+        rules_file.write_text(
+            json.dumps({"generation": 1, "mode": "blacklist", "hosts": [], "deny_hosts": []}),
+            encoding="utf-8",
+        )
+        proxy = DnsProxy(
+            upstream_dns="127.0.0.1",
+            mode="blacklist",
+            hosts=[],
+            rules_file=str(rules_file),
+            iptables_path="/sbin/iptables",
+            ip6tables_path="/sbin/ip6tables",
+        )
+        events: list[str] = []
+
+        def _fake_ipt(is_v6: bool, args: list[str], timeout: float | None = None) -> bool:
+            if args[:2] in (["-A", "BUI_DNS_DENY"], ["-D", "BUI_DNS_DENY"]):
+                # Verify ack has NOT yet been updated to generation 2 while adding deny rules
+                ack_val = ack_path.read_text(encoding="utf-8").strip() if ack_path.exists() else ""
+                events.append(f"{'v6' if is_v6 else 'v4'}:{args[0]}:{args[3]}:ack={ack_val}")
+            return True
+
+        proxy._run_ipt = _fake_ipt  # type: ignore[method-assign]
+        proxy._deny_rule_exists = lambda *_a, **_kw: False  # type: ignore[method-assign]
+
+        # 1. Resolve evil.example -> 93.184.216.34 & 2001:db8::9 while allowed
+        q = _make_query("evil.example")
+        aaaa_rr = _encode_qname("evil.example") + struct.pack("!HHIH", 28, 1, 60, 16) + socket.inet_pton(socket.AF_INET6, "2001:db8::9")
+        resp = _make_response("evil.example", [_make_a_rr("evil.example", "93.184.216.34"), aaaa_rr])
+        with patch.object(proxy, "forward", return_value=resp):
+            out = proxy._process_query(q)
+        assert (out[3] & 0x0F) == 0
+
+        # 2. Live block-host via reload_rules() -> MUST insert BUI_DNS_DENY DROP rules BEFORE writing ack=2
+        rules_file.write_text(
+            json.dumps({"generation": 2, "mode": "blacklist", "hosts": ["evil.example"], "deny_hosts": []}),
+            encoding="utf-8",
+        )
+        proxy.reload_rules()
+        assert ack_path.read_text(encoding="utf-8").strip() == "2"
+        assert any(e.startswith("v4:-A:93.184.216.34/32:ack=") and not e.endswith("ack=2") for e in events)
+        assert any(e.startswith("v6:-A:2001:db8::9/128:ack=") and not e.endswith("ack=2") for e in events)
+
+        # 3. Live allow-host removes evil.example -> removes BUI_DNS_DENY DROP rules
+        events.clear()
+        rules_file.write_text(
+            json.dumps({"generation": 3, "mode": "blacklist", "hosts": [], "deny_hosts": []}),
+            encoding="utf-8",
+        )
+        proxy.reload_rules()
+        assert any(e.startswith("v4:-D:93.184.216.34/32:") for e in events)
+        assert any(e.startswith("v6:-D:2001:db8::9/128:") for e in events)

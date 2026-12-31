@@ -602,9 +602,10 @@ class TestReleaseHardeningAndPinnedDocs:
     def test_release_workflow_splits_build_and_release_with_attestation_and_no_force_push(self):
         rel_text = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
         assert "\n  live-sandbox:\n" in rel_text
+        assert "\n  live-wireplumber:\n" in rel_text
         assert "\n  build:\n" in rel_text
         assert "\n  release:\n" in rel_text
-        assert "needs: [test, live-sandbox]" in rel_text
+        assert "needs: [test, live-sandbox, live-wireplumber]" in rel_text
         assert "actions/upload-artifact@" in rel_text
         assert "actions/download-artifact@" in rel_text
         assert "actions/attest-build-provenance@" in rel_text

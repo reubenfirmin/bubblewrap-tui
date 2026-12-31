@@ -13,6 +13,7 @@ from bui.core.fileutils import sanitize_terminal_text
 from bui.core.primitives.fs_tree import open_dir_nofollow
 from bui.core.desktop import (
     DesktopEntryError,
+    LauncherScope,
     ShimError,
     discover_host_desktop_entries,
     list_managed_desktop_entries,
@@ -53,6 +54,29 @@ class LaunchSuggestion:
     source: str  # "compartment", "home", "desktop", "path"
     detail: str = ""
     terminal: bool = False
+    scope: LauncherScope | None = None
+    managed: bool = False
+
+
+def _format_managed_scope_detail(base_detail: str, scope: LauncherScope) -> str:
+    """Append concise per-launcher restriction summary to suggestion detail (#348)."""
+    tags: list[str] = []
+    if not scope.verified:
+        tags.append("unverified scope: secrets withheld")
+    else:
+        if scope.no_secrets:
+            tags.append("no secrets")
+        elif scope.secret_names:
+            tags.append("secrets: " + ",".join(scope.secret_names))
+        if scope.extra_binds:
+            tags.append(f"+{len(scope.extra_binds)} bind")
+        if scope.extra_env:
+            tags.append(f"+{len(scope.extra_env)} env")
+        if scope.bind_cwd:
+            tags.append("cwd")
+    if not tags:
+        return base_detail
+    return f"{base_detail} [{'; '.join(tags)}]"
 
 
 def clean_desktop_exec(exec_line: str) -> str:
@@ -96,6 +120,7 @@ def collect_compartment_suggestions(
 
     suggestions: list[LaunchSuggestion] = []
     seen_commands: set[str] = set()
+    seen_managed: set[tuple[str, str, LauncherScope]] = set()
 
     # 1a. Managed .desktop entries registered to this compartment
     try:
@@ -108,21 +133,29 @@ def collect_compartment_suggestions(
 
     for app in managed_apps:
         cmd = _extract_managed_desktop_command(app.exec_line)
-        if not cmd or cmd in seen_commands:
+        if not cmd:
             continue
-        seen_commands.add(cmd)
         # Strip trailing " [compartment]" badge for a cleaner label
         label = app.name
         badge = f" [{compartment.name}]"
         if label.endswith(badge):
             label = label[: -len(badge)].strip()
+        clean_label = sanitize_terminal_text(label or app.entry_id)
+        dedup_key = (clean_label, cmd, app.scope)
+        if dedup_key in seen_managed:
+            continue
+        seen_managed.add(dedup_key)
+        seen_commands.add(cmd)
+        detail = _format_managed_scope_detail("compartment app", app.scope)
         suggestions.append(
             LaunchSuggestion(
-                label=sanitize_terminal_text(label or app.entry_id),
+                label=clean_label,
                 command=cmd,
                 source="compartment",
-                detail="compartment app",
-                terminal=False,
+                detail=sanitize_terminal_text(detail),
+                terminal=(not app.scope.detach) if app.scope.verified else app.terminal,
+                scope=app.scope,
+                managed=True,
             )
         )
 
@@ -137,16 +170,22 @@ def collect_compartment_suggestions(
         if not raw_bin:
             continue
         cmd = shlex.quote(raw_bin)
-        if cmd in seen_commands:
+        clean_label = sanitize_terminal_text(shim.name)
+        dedup_key = (clean_label, cmd, shim.scope)
+        if dedup_key in seen_managed:
             continue
+        seen_managed.add(dedup_key)
         seen_commands.add(cmd)
+        detail = _format_managed_scope_detail(f"shim → {raw_bin}", shim.scope)
         suggestions.append(
             LaunchSuggestion(
-                label=sanitize_terminal_text(shim.name),
+                label=clean_label,
                 command=cmd,
                 source="compartment",
-                detail=sanitize_terminal_text(f"shim → {raw_bin}"),
-                terminal=True,
+                detail=sanitize_terminal_text(detail),
+                terminal=not shim.scope.detach,
+                scope=shim.scope,
+                managed=True,
             )
         )
 
@@ -345,6 +384,32 @@ def _is_subsequence(needle: str, haystack: str) -> bool:
     return all(ch in it for ch in needle)
 
 
+def _dedup_suggestions(
+    items: list[LaunchSuggestion],
+    *,
+    limit: int,
+) -> list[LaunchSuggestion]:
+    """Deduplicate suggestions without collapsing managed entries with distinct scopes (#348)."""
+    result: list[LaunchSuggestion] = []
+    seen_unmanaged_cmds: set[str] = set()
+    seen_managed: set[tuple[str, str, LauncherScope | None]] = set()
+    for item in items:
+        if item.managed:
+            mkey = (item.label, item.command, item.scope)
+            if mkey in seen_managed:
+                continue
+            seen_managed.add(mkey)
+            seen_unmanaged_cmds.add(item.command)
+        else:
+            if item.command in seen_unmanaged_cmds:
+                continue
+            seen_unmanaged_cmds.add(item.command)
+        result.append(item)
+        if len(result) >= limit:
+            break
+    return result
+
+
 def filter_launch_suggestions(
     suggestions: list[LaunchSuggestion],
     query: str,
@@ -359,16 +424,7 @@ def filter_launch_suggestions(
             (s for s in suggestions if s.source != "path"),
             key=lambda s: (_SOURCE_PRIORITY.get(s.source, 9), s.label.lower()),
         )
-        deduped: list[LaunchSuggestion] = []
-        seen: set[str] = set()
-        for item in ordered:
-            if item.command in seen:
-                continue
-            seen.add(item.command)
-            deduped.append(item)
-            if len(deduped) >= limit:
-                break
-        return deduped
+        return _dedup_suggestions(ordered, limit=limit)
 
     # Match against full query or first token when the user has already started typing flags
     first_token = q.split()[0]
@@ -401,14 +457,4 @@ def filter_launch_suggestions(
             scored.append((rank, src_prio, len(item.label), label_l, item))
 
     scored.sort(key=lambda tup: (tup[0], tup[1], tup[2], tup[3]))
-
-    result: list[LaunchSuggestion] = []
-    seen_cmds: set[str] = set()
-    for _, _, _, _, item in scored:
-        if item.command in seen_cmds:
-            continue
-        seen_cmds.add(item.command)
-        result.append(item)
-        if len(result) >= limit:
-            break
-    return result
+    return _dedup_suggestions([item for _, _, _, _, item in scored], limit=limit)

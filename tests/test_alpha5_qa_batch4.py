@@ -561,7 +561,9 @@ class TestInspectorRestartAndLockFreePreviewAndSanitization341:
         }
         meta_path = comp_dir / "compartment.json"
         meta_path.write_text(json.dumps(raw_meta), encoding="utf-8")
-        (comp_dir / "secrets.env").write_text("SYNTH_RO_KEY=never_printed_val\n", encoding="utf-8")
+        sec_file = comp_dir / "secrets.env"
+        sec_file.write_text("SYNTH_RO_KEY=never_printed_val\n", encoding="utf-8")
+        os.chmod(sec_file, 0o600)
 
         assert not (comp_root / ".locks").exists()
         preview = preview_compartment_permissions(

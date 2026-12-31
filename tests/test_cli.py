@@ -322,7 +322,7 @@ class TestLegacySandboxRemoval:
         legacy_dir.mkdir(parents=True)
 
         with patch("bui.core.runtime.cleanup.tempfile.gettempdir", return_value=str(fake_tmp)), \
-             patch("bui.core.runtime.cleanup.Path.home", return_value=fake_home):
+             patch("bui.core.paths.get_state_dir", return_value=fake_home / ".local" / "state" / "bui"):
             clean_temp_files()
 
         out = capsys.readouterr().out
@@ -595,7 +595,9 @@ class TestManagerFlagsOnBui:
         )
         assert created == apps_dir / "bui.desktop"
         assert created.is_file()
-        assert "Exec=bui\n" in created.read_text(encoding="utf-8")
+        desktop_text = created.read_text(encoding="utf-8")
+        exec_line = next(line for line in desktop_text.splitlines() if line.startswith("Exec="))
+        assert exec_line == "Exec=bui" or exec_line.endswith("/bui")
         assert (state_dir / ".desktop-installed").is_file()
 
         # If user deletes bui.desktop, sentinel prevents recreating it
@@ -1817,9 +1819,149 @@ class TestFirstRunJsonOutputCleanliness:
         )
         out = capsys.readouterr().out
         assert ok is True
-        assert prompted == ["Proceed? [Y/n] "]
+        assert prompted == [
+            "Proceed? [Y/n] ",
+            "Enable daily GitHub release update checks? [Y/n] ",
+        ]
         assert "bui first-run setup" in out
         assert desktop_file.is_file()
         assert desktop_sentinel.is_file()
         assert setup_sentinel.is_file()
         assert is_first_run_setup_needed(host_paths) is False
+
+
+class TestTopLevelCliFlagSmuggling352:
+    """#352 (F-05): Prevent trailing command flags from smuggling into top-level bui CLI."""
+
+    def test_split_bui_argv_halts_at_first_positional_command(self):
+        from bui.cli.registry import split_bui_argv
+
+        argv = [
+            "-c",
+            "work",
+            "mycmd",
+            "--bind-rw",
+            "/etc",
+            "--secret",
+            "KEY",
+            "--policy",
+            "browser",
+            "-d",
+        ]
+        own, cmd, has_sep = split_bui_argv(argv)
+        assert own == ["-c", "work"]
+        assert cmd == ["mycmd", "--bind-rw", "/etc", "--secret", "KEY", "--policy", "browser", "-d"]
+        assert has_sep is False
+
+        # Even if the inner command itself contains `--`, scanning already halted at `mycmd`
+        own2, cmd2, has_sep2 = split_bui_argv(
+            ["-c", "work", "mycmd", "--bind-rw", "/etc", "--", "--foo"]
+        )
+        assert own2 == ["-c", "work"]
+        assert cmd2 == ["mycmd", "--bind-rw", "/etc", "--", "--foo"]
+        assert has_sep2 is False
+
+        # Clustered short flags before command are still consumed as leading flags
+        own3, cmd3, has_sep3 = split_bui_argv(["-dc", "work", "mycmd", "--policy", "browser", "-q"])
+        assert own3 == ["-dc", "work"]
+        assert cmd3 == ["mycmd", "--policy", "browser", "-q"]
+        assert has_sep3 is False
+
+        # Recognized leading subcommands still keep all pre-`--` arguments in own_args
+        own_sub, cmd_sub, has_sep_sub = split_bui_argv(
+            ["compartment", "create", "work", "--policy", "ai-cli"]
+        )
+        assert own_sub == ["compartment", "create", "work", "--policy", "ai-cli"]
+        assert cmd_sub == []
+        assert has_sep_sub is False
+
+        own_yes_sub, cmd_yes_sub, _ = split_bui_argv(["-y", "policy", "list"])
+        assert own_yes_sub == ["-y", "policy", "list"]
+        assert cmd_yes_sub == []
+
+    def test_preflight_tui_and_parse_args_ignore_trailing_command_flags(self, monkeypatch):
+        from bui.cli import (
+            _is_machine_readable_invocation,
+            _is_tui_invocation,
+            _preflight_invocation,
+            parse_args,
+        )
+
+        argv = [
+            "-c",
+            "work",
+            "mycmd",
+            "--bind-rw",
+            "/etc",
+            "--secret",
+            "KEY",
+            "--policy",
+            "browser",
+            "-d",
+            "--help",
+            "--clean",
+            "--json",
+        ]
+        skip_setup, assume_yes, skip_update = _preflight_invocation(argv)
+        assert (skip_setup, assume_yes, skip_update) == (False, False, False)
+        assert _is_tui_invocation(argv) is False
+        assert _is_machine_readable_invocation(argv) is False
+
+        monkeypatch.setattr(sys, "argv", ["bui", *argv])
+        parsed = parse_args()
+        assert parsed.compartment_name == "work"
+        assert parsed.command == argv[2:]
+        assert parsed.bind_rw_paths == []
+        assert parsed.secret_names == []
+        assert parsed.profile_path is None
+        assert parsed.detach is False
+
+        # Bare `bui mycmd --help --clean --policy browser` keeps TUI gating True and passes all flags to mycmd
+        bare_argv = ["mycmd", "--help", "--clean", "--policy", "browser", "--json"]
+        assert _preflight_invocation(bare_argv) == (False, False, False)
+        assert _is_tui_invocation(bare_argv) is True
+        assert _is_machine_readable_invocation(bare_argv) is False
+        monkeypatch.setattr(sys, "argv", ["bui", *bare_argv])
+        parsed_bare = parse_args()
+        assert parsed_bare.command == bare_argv
+        assert parsed_bare.profile_path is None
+
+        # Clustered `-dc work` is classified as headless (non-TUI)
+        assert _is_tui_invocation(["-dc", "work", "mycmd"]) is False
+        assert _is_tui_invocation(["-cwork", "mycmd"]) is False
+
+
+class TestCompletionAllowlistSanitizeFlagAndUiSanitization:
+    """Shell completion allowlisting, --sanitize-output flag, and UI/CLI sanitization (#381)."""
+
+    def test_completion_filters_unsafe_tokens(self, tmp_path):
+        from bui.cli.completion import complete_words
+
+        with patch(
+            "bui.cli.completion._compartment_names",
+            return_value=["safe-box", "evil\x1b[31m;rm", "bad space", "good_1.2"],
+        ):
+            cands = complete_words(["bui", "--compartment", ""], 2, base_dir=tmp_path)
+        assert cands == ["safe-box", "good_1.2"]
+
+    def test_cli_parses_sanitize_output_flag_and_ui_sanitizes_osc52(self):
+        import argparse
+        from bui.cli.registry import add_common_launch_args
+        from bui.manager.tabs.network_models import format_network_summary
+
+        parser = argparse.ArgumentParser()
+        add_common_launch_args(parser)
+        parsed = parser.parse_args(["--sanitize-output"])
+        assert parsed.sanitize_output is True
+
+        rendered, _is_cut = format_network_summary(
+            compartment=None,
+            snapshots=[],
+            net_statuses=[],
+            listening_count=0,
+            exposed_count=0,
+            control_errors=[("inst1", "evil\x1b]52;c;YWJj\x07 error")],
+        )
+        rendered_text = rendered.plain if hasattr(rendered, "plain") else str(rendered)
+        assert "\x1b" not in rendered_text
+        assert "YWJj" not in rendered_text

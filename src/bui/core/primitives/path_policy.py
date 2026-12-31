@@ -25,11 +25,12 @@ SENSITIVE_SYSTEM_SUBTREES: tuple[Path, ...] = (
     Path("/run"),
 )
 
-# System directories blocked from host $PATH RO binds (includes /var and /tmp).
+# System directories blocked from host $PATH RO binds (includes /var, /tmp, and /home, #377).
 HOST_PATH_BLOCKED_SYSTEM_ROOTS: tuple[Path, ...] = (
     *SENSITIVE_SYSTEM_SUBTREES,
     Path("/var"),
     Path("/tmp"),
+    Path("/home"),
 )
 
 # Exact system directories that must never be auto-bound RW as a working directory.
@@ -62,6 +63,7 @@ SENSITIVE_HOME_SUBDIRS: tuple[Path, ...] = (
     Path(".pki"),
     Path(".claude"),
     Path(".codex"),
+    Path(".gemini"),
     Path(".opencode"),
     Path(".npm"),
     Path(".gem"),
@@ -86,7 +88,6 @@ SENSITIVE_HOME_EXACT: tuple[Path, ...] = (
     Path(".local"),
     Path(".local/share"),
     Path(".local/state"),
-    Path(".gemini"),
     Path(".cargo"),
 )
 
@@ -121,3 +122,27 @@ def is_within_path(path: Path, root: Path) -> bool:
         return True
     except ValueError:
         return False
+
+
+def validate_canonical_absolute_posix_path(raw: object, *, field_label: str) -> str:
+    """Require ``raw`` to be an absolute, canonical, ``.``/``..``-free POSIX path string (#356).
+
+    Raises ``ValueError`` if ``raw`` is not a non-empty NUL-free string starting
+    with ``/``, contains ``.`` or ``..`` components, or differs from its
+    lexically canonicalized form (e.g., repeated ``//`` or trailing ``/``).
+    """
+    if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
+        raise ValueError(
+            f"invalid {field_label} {raw!r}: must be a non-empty path string without NUL bytes"
+        )
+    if not raw.startswith("/") or any(part in (".", "..") for part in raw.split("/")):
+        raise ValueError(
+            f"invalid {field_label} {raw!r}: must be an absolute path without '.' or '..' components"
+        )
+    canon = str(canonical_posix_path(raw, abspath=False))
+    if raw != canon:
+        raise ValueError(
+            f"non-canonical {field_label} {raw!r} "
+            f"(use normalized path {canon!r} without repeated or trailing slashes)"
+        )
+    return raw

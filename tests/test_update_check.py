@@ -241,3 +241,61 @@ class TestLegacyMigrationStub:
         assert "replaced ~/.local/bin/bui with this notice" in proc.stderr
         assert "uv tool install --force bubblewrap-tui==2.0.0" in proc.stderr
         assert "git+" not in proc.stderr
+
+
+class TestPrereleaseComparisonAndFirstRunOptOut:
+    """PEP 440 pre-release comparison and first-run GitHub update-check disclosure/opt-out (#382, #385)."""
+
+    def test_pep440_prerelease_version_comparison(self):
+        from bui.core.update_check import is_newer_version, parse_pep440_version
+
+        assert is_newer_version("2.0.0", "2.0.0a5") is True
+        assert is_newer_version("2.0.0a5", "2.0.0") is False
+        assert is_newer_version("2.0.0a5", "2.0.0a4") is True
+        assert is_newer_version("2.0.0b1", "2.0.0a5") is True
+        assert is_newer_version("2.0.0", "2.0.0rc1") is True
+        assert parse_pep440_version("v2.0.0a5") < parse_pep440_version("2.0.0")
+
+    def test_update_check_opt_out_and_first_run_disclosure(self, tmp_path, monkeypatch):
+        import stat
+        from bui.core.install_lifecycle import (
+            HostPaths,
+            UPDATE_OPTOUT_NAME,
+            format_first_run_setup_summary,
+            maybe_run_first_run_setup,
+            plan_first_run_setup,
+        )
+        from bui.core.update_check import is_update_check_opted_out, should_skip_update_check
+
+        home = tmp_path / "home"
+        home.mkdir(mode=0o700)
+        paths = HostPaths.resolve(
+            home_dir=home,
+            config_home=tmp_path / "cfg",
+            state_home=tmp_path / "state",
+            data_home=tmp_path / "data",
+            cache_home=tmp_path / "cache",
+            runtime_dir=tmp_path / "rt",
+        )
+        setup_plan = plan_first_run_setup(paths)
+        summary = format_first_run_setup_summary(setup_plan, paths)
+        assert "GitHub" in summary and "update" in summary.lower()
+
+        answers = iter(["y", "n"])
+        ok = maybe_run_first_run_setup(
+            paths=paths,
+            assume_yes=False,
+            is_tty_fn=lambda: True,
+            input_fn=lambda _p: next(answers),
+            output_fn=lambda _s: None,
+        )
+        assert ok is True
+        optout_file = paths.state_dir / UPDATE_OPTOUT_NAME
+        assert optout_file.is_file()
+        assert stat.S_IMODE(optout_file.stat().st_mode) == 0o600
+        assert is_update_check_opted_out(state_dir=paths.state_dir) is True
+
+        monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+        monkeypatch.delenv("BUI_NO_UPDATE_CHECK", raising=False)
+        monkeypatch.delenv("CI", raising=False)
+        assert should_skip_update_check(["bui", "list"], state_dir=paths.state_dir) is True

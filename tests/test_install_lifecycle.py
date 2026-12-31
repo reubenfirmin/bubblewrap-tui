@@ -843,7 +843,9 @@ class TestUninstall:
         meta_path = legacy_dir / "compartment.json"
         legacy_raw = json.dumps({"name": "legacy-box", "policy": "untrusted"}, indent=2)
         meta_path.write_text(legacy_raw, encoding="utf-8")
-        (legacy_dir / "secrets.env").write_text("API_KEY='synthetic_val'\n", encoding="utf-8")
+        secrets_file = legacy_dir / "secrets.env"
+        secrets_file.write_text("API_KEY='synthetic_val'\n", encoding="utf-8")
+        os.chmod(secrets_file, 0o600)
 
         # 1. Direct completion helper for --compartment and secret remove
         comp_cands = complete_words(
@@ -1057,3 +1059,100 @@ class TestUninstall:
         assert not (p_distinct.state_dir / ".setup-done").exists()
         assert not (p_distinct.state_dir / ".desktop-installed").exists()
         assert m_distinct.read_text(encoding="utf-8") == marker_text
+
+
+class TestBatch6UninstallHardening371:
+    """#371: Positive bui markers on XDG_* dirs and pinned (st_dev, st_ino) / dir_fd unlinks."""
+
+    def test_unrelated_xdg_bui_directories_are_refused_and_preserved(self, tmp_path):
+        home = tmp_path / "home"
+        home.mkdir()
+        xdg_cfg = tmp_path / "custom-cfg"
+        xdg_cache = tmp_path / "custom-cache"
+        xdg_data = tmp_path / "custom-data"
+        xdg_state = tmp_path / "custom-state"
+        rt = tmp_path / "rt"
+        rt.mkdir(mode=0o700)
+        tmp = tmp_path / "tmp"
+        tmp.mkdir()
+
+        # Populate unrelated directories named 'bui' lacking positive bui markers
+        (xdg_cfg / "bui").mkdir(parents=True)
+        (xdg_cfg / "bui" / "unrelated.txt").write_text("keep-cfg")
+        (xdg_cache / "bui").mkdir(parents=True)
+        (xdg_cache / "bui" / "other-cache.bin").write_text("keep-cache")
+        (xdg_data / "icons" / "bui").mkdir(parents=True)
+        (xdg_data / "icons" / "bui" / "custom-icon.png").write_text("keep-icon")
+        (xdg_state / "bui").mkdir(parents=True)
+        (xdg_state / "bui" / "notes.md").write_text("keep-state")
+
+        paths = HostPaths.resolve(
+            home_dir=home,
+            config_home=xdg_cfg,
+            cache_home=xdg_cache,
+            data_home=xdg_data,
+            state_home=xdg_state,
+            runtime_dir=rt,
+            tmp_dir=tmp,
+        )
+        plan = plan_uninstall(paths=paths)
+        assert plan.config_dir is None
+        assert plan.cache_dir is None
+        assert plan.icons_dir is None
+        assert plan.state_dir is None
+        assert paths.config_dir in plan.skipped_untrusted
+        assert paths.cache_dir in plan.skipped_untrusted
+        assert paths.icons_dir in plan.skipped_untrusted
+        assert paths.state_dir in plan.skipped_untrusted
+
+        rc = run_uninstall(paths=paths, assume_yes=True, uninstall_package=False, output_fn=lambda _m: None)
+        assert rc == 0
+        assert (xdg_cfg / "bui" / "unrelated.txt").read_text() == "keep-cfg"
+        assert (xdg_cache / "bui" / "other-cache.bin").read_text() == "keep-cache"
+        assert (xdg_data / "icons" / "bui" / "custom-icon.png").read_text() == "keep-icon"
+        assert (xdg_state / "bui" / "notes.md").read_text() == "keep-state"
+
+    def test_swapped_config_dir_inode_and_symlinked_parent_prevent_deletion(self, tmp_path):
+        import shutil
+        from bui.core.install_lifecycle import _safe_unlink_owned_file
+
+        paths = _make_paths(tmp_path)
+        maybe_run_first_run_setup(paths=paths, assume_yes=True, output_fn=lambda _m: None)
+        plan = plan_uninstall(paths=paths)
+        assert plan.config_dir == paths.config_dir
+        assert paths.config_dir in plan.dir_identities
+
+        # Swap config_dir with a fresh directory (different inode) during confirmation -> NOT deleted!
+        def _swap_config(_prompt: str) -> str:
+            shutil.rmtree(paths.config_dir)
+            paths.config_dir.mkdir(mode=0o700)
+            (paths.config_dir / "precious.txt").write_text("swapped-in")
+            return "y"
+
+        rc = run_uninstall(
+            paths=paths,
+            input_fn=_swap_config,
+            output_fn=lambda _m: None,
+            uninstall_package=False,
+        )
+        assert rc == 0
+        assert (paths.config_dir / "precious.txt").read_text() == "swapped-in"
+
+        # _safe_unlink_owned_file refuses when parent dir is a symlink (O_DIRECTORY | O_NOFOLLOW)
+        real_dir = tmp_path / "real_parent"
+        real_dir.mkdir()
+        target = real_dir / "shim"
+        target.write_text("#!/bin/sh\n")
+        sym_parent = tmp_path / "sym_parent"
+        sym_parent.symlink_to(real_dir)
+        from bui.core.install_lifecycle import _read_owned_regular_file_verified
+
+        verified = _read_owned_regular_file_verified(target, os.getuid())
+        assert verified is not None
+        removed, mismatched = _safe_unlink_owned_file(
+            sym_parent / "shim",
+            os.getuid(),
+            expected_identity=verified[0],
+        )
+        assert removed is False and mismatched is True
+        assert target.exists()

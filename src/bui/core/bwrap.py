@@ -97,15 +97,9 @@ class BubblewrapSerializer:
         ]
 
     def _has_home_overlay(self, home: str) -> bool:
-        """Check if either the user's home or /root has an overlay.
-
-        /root is checked because it's the default home for UID 0.
-        When synthetic_passwd is enabled, we need to know if there's already
-        an overlay handling home directory creation to avoid creating duplicate
-        directories.
-        """
+        """Check if ``home`` already has an overlay handling directory creation (#385)."""
         for ov in self.config.overlays:
-            if ov.dest == home or ov.dest == "/root":
+            if ov.dest == home:
                 return True
         return False
 
@@ -229,18 +223,32 @@ class BubblewrapSerializer:
             groups.append(("pre_binds", pre_dir_args))
 
         # Overlays (depth-sorted so shallower overlays cannot shadow deeper overlays, #315 / L-05)
+        tmpfs_size_arg: str | None = None
+        if getattr(self.config.vfs, "tmpfs_size", ""):
+            from bui.core.validators import parse_tmpfs_size_bytes
+
+            parsed_size = parse_tmpfs_size_bytes(self.config.vfs.tmpfs_size)
+            tmpfs_size_arg = (
+                str(parsed_size) if parsed_size is not None else self.config.vfs.tmpfs_size
+            )
         overlay_args: list[str] = []
         for overlay in sorted(
             self.config.overlays,
             key=lambda ov: len(_canonical_posix_path(ov.dest).parts) if getattr(ov, "dest", None) else 0,
         ):
-            overlay_args.extend(overlay.to_args())
+            overlay_args.extend(overlay.to_args(tmpfs_size_bytes=tmpfs_size_arg))
         if overlay_args:
             groups.append(("overlays", overlay_args))
 
         # Post-overlay protection binds (e.g. .git RO anchors, host $PATH, command executable)
         # MUST come after overlays so an ancestor overlay cannot shadow read-only protections,
         # also depth-sorted so nested guards always layer over shallower ancestors (#186, #188).
+        # Also auto-mask bui config/state/runtime trees and ~/.local/bin whenever any
+        # explicit bind or overlay source covers them (accounting for remapped dest, #346).
+        auto_masks = self._compute_protected_tree_auto_masks(existing_post_binds=post_binds)
+        if auto_masks:
+            post_binds = [*post_binds, *auto_masks]
+
         post_dir_args: list[str] = []
         for bound_dir in sorted(post_binds, key=_bind_sort_key):
             post_dir_args.extend(bound_dir.to_args())
@@ -327,6 +335,163 @@ class BubblewrapSerializer:
         args.append("--")
         args.extend(target_cmd)
         return args
+
+    def _compute_protected_tree_auto_masks(
+        self,
+        *,
+        existing_post_binds: list[Any],
+    ) -> list[Any]:
+        """Emit post-overlay RO empty_tmpfs masks over bui trees & ~/.local/bin when covered (#346).
+
+        Whenever an explicit non-internal bind or CoW overlay source covers
+        ``$XDG_CONFIG_HOME/bui``, ``$XDG_STATE_HOME/bui``, ``$XDG_RUNTIME_DIR/bui``,
+        or ``~/.local/bin`` (for example via an explicit ``$HOME`` or ``~/.config``
+        bind, with or without a remapped ``dest``), layers an empty read-only tmpfs
+        at the corresponding sandbox destination path so sandboxed code cannot read
+        other compartments' secrets/state or tamper with policies/CLI shims.
+        """
+        from bui.core.detection import RuntimeDirError, get_runtime_dir
+        from bui.core.model.bound_directory import BoundDirectory
+        from bui.core.paths import get_config_dir, get_state_dir
+        from bui.core.primitives.path_policy import canonical_posix_path, is_within_path
+
+        candidate_binds = [
+            bd
+            for bd in self.config.bound_dirs
+            if not (bd.internal_system or bd.empty_tmpfs or bd.device)
+        ]
+        candidate_overlays = [
+            ov
+            for ov in self.config.overlays
+            if ov.mode in ("overlay", "persistent") and ov.source and ov.dest
+        ]
+        if not candidate_binds and not candidate_overlays:
+            return []
+
+        def _safe_resolve(p: Path) -> Path:
+            try:
+                return p.resolve()
+            except OSError:
+                return canonical_posix_path(p, abspath=True)
+
+        protected_raw: list[Path] = [
+            get_config_dir(),
+            get_state_dir(),
+            Path(f"/run/user/{os.getuid()}/bui"),
+        ]
+        env_rt = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+        if env_rt and Path(env_rt).is_absolute():
+            protected_raw.append(Path(env_rt) / "bui")
+        try:
+            protected_raw.append(Path(get_runtime_dir()) / "bui")
+        except RuntimeDirError:
+            pass
+        try:
+            protected_raw.append(Path.home() / ".local" / "bin")
+        except RuntimeError:
+            pass
+
+        # Deduplicate (lexical, resolved) pairs for each protected host tree.
+        protected_trees: list[tuple[Path, Path]] = []
+        seen_trees: set[tuple[Path, Path]] = set()
+        for raw_tree in protected_raw:
+            t_lex = canonical_posix_path(raw_tree, abspath=True)
+            t_res = _safe_resolve(raw_tree)
+            key = (t_lex, t_res)
+            if key not in seen_trees:
+                seen_trees.add(key)
+                protected_trees.append(key)
+
+        already_masked: set[Path] = {
+            canonical_posix_path(bd.dest if bd.dest is not None else bd.path, abspath=False)
+            for bd in existing_post_binds
+            if bd.empty_tmpfs
+        }
+
+        masks: list[BoundDirectory] = []
+
+        def _collect_for_mapping(
+            src_path: Path,
+            dst_root: Path,
+            *,
+            is_readonly_bind: bool,
+        ) -> None:
+            src_lex = canonical_posix_path(src_path, abspath=True)
+            src_res = _safe_resolve(src_path)
+            src_exists = src_path.exists()
+            for t_lex, t_res in protected_trees:
+                rel: Path | None = None
+                host_target: Path | None = None
+                if is_within_path(t_lex, src_lex):
+                    rel = t_lex.relative_to(src_lex)
+                    host_target = t_lex
+                elif is_within_path(t_res, src_res):
+                    rel = t_res.relative_to(src_res)
+                    host_target = t_res
+                if rel is None or host_target is None:
+                    continue
+
+                mask_dest = canonical_posix_path(
+                    dst_root if rel == Path(".") else dst_root / rel,
+                    abspath=False,
+                )
+                if mask_dest in already_masked:
+                    continue
+
+                if src_exists and is_readonly_bind:
+                    if not os.path.lexists(host_target):
+                        # Target does not exist on this real read-only host bind; skipping
+                        # avoids bwrap EROFS when creating a tmpfs mountpoint on an RO mount.
+                        continue
+                    if not host_target.is_dir():
+                        already_masked.add(mask_dest)
+                        masks.append(
+                            BoundDirectory(
+                                path=Path("/dev/null"),
+                                dest=mask_dest,
+                                readonly=True,
+                                layer_after_overlays=True,
+                                internal_system=True,
+                            )
+                        )
+                        continue
+                elif src_exists and os.path.lexists(host_target) and not host_target.is_dir():
+                    already_masked.add(mask_dest)
+                    masks.append(
+                        BoundDirectory(
+                            path=Path("/dev/null"),
+                            dest=mask_dest,
+                            readonly=True,
+                            layer_after_overlays=True,
+                            internal_system=True,
+                        )
+                    )
+                    continue
+
+                already_masked.add(mask_dest)
+                masks.append(
+                    BoundDirectory(
+                        path=mask_dest,
+                        dest=mask_dest,
+                        readonly=True,
+                        empty_tmpfs=True,
+                        layer_after_overlays=True,
+                        internal_system=True,
+                    )
+                )
+
+        for bd in candidate_binds:
+            dst_root = canonical_posix_path(bd.dest if bd.dest is not None else bd.path, abspath=False)
+            _collect_for_mapping(bd.path, dst_root, is_readonly_bind=bd.readonly)
+
+        for ov in candidate_overlays:
+            _collect_for_mapping(
+                Path(ov.source),
+                canonical_posix_path(ov.dest, abspath=False),
+                is_readonly_bind=False,
+            )
+
+        return masks
 
     def _get_process_args(self) -> list[str]:
         """Get process args (needs isolation section for PID namespace check)."""

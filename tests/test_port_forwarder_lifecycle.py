@@ -681,11 +681,14 @@ class TestPortForwarderAndControlServerLifecycle:
         # control_server.main() with --init-state (dns_servers fallback) + --cleanup-dir
         cleanup_dir = tmp_path / "cleanup-me"
         cleanup_dir.mkdir()
+        token_file = tmp_path / "main.net.token"
+        token_file.write_text("test-lifecycle-token-123\n", encoding="utf-8")
+        token_file.chmod(0o600)
         init_state = tmp_path / "init.json"
         init_state.write_text(
             json.dumps({
                 "dns_servers": [["169.254.53.53", 53]],
-                "auth_token": "test-lifecycle-token-123",
+                "auth_token_file": str(token_file),
             })
         )
         csock = tmp_path / "main.net.sock"
@@ -702,5 +705,53 @@ class TestPortForwarderAndControlServerLifecycle:
             ])
         finally:
             reaper.join(timeout=2.0)
+        assert not init_state.exists()
+        assert not token_file.exists()
         assert not csock.exists()
         assert not cleanup_dir.exists()
+
+
+class TestPortForwarderFailClosedAndLimitOverrun:
+    """Verify consecutive cut-query failure fail-closed suspension and LimitOverrunError handling (#385)."""
+
+    def test_port_forwarder_fails_closed_after_consecutive_cut_query_failures_and_handles_limit_overrun(
+        self, tmp_path
+    ):
+        import asyncio
+        from unittest.mock import MagicMock, patch
+        from bui.core.net.port_forwarder import HostPortForwarderServer
+
+        async def _run() -> None:
+            net_sock = tmp_path / "inst.net.sock"
+            net_sock.write_text("sock", encoding="utf-8")
+            ctl_sock = tmp_path / "inst.fwd.sock"
+            srv = HostPortForwarderServer(
+                control_socket=ctl_sock,
+                net_socket=net_sock,
+                max_cut_query_failures=2,
+            )
+            calls = 0
+
+            def _fake_query(_path):
+                nonlocal calls
+                calls += 1
+                if calls >= 3:
+                    srv._stop_event.set()
+                return None
+
+            with (
+                patch("bui.core.net.port_forwarder._query_net_cut_active", side_effect=_fake_query),
+                patch("bui.core.net.port_forwarder.asyncio.sleep", return_value=None),
+            ):
+                await srv._watch_loop()
+            assert srv._net_cut is True
+
+            bad_reader = MagicMock()
+            bad_reader.readline = MagicMock(side_effect=asyncio.LimitOverrunError("too long", 0))
+            writer = MagicMock()
+            writer.get_extra_info.return_value = MagicMock()
+            with patch("bui.core.net.port_forwarder._verify_control_peer", return_value=True):
+                await srv._handle_control_client(bad_reader, writer)
+            writer.close.assert_called_once()
+
+        asyncio.run(_run())

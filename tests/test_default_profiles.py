@@ -101,7 +101,7 @@ def test_upgrade_never_resurrects_deleted_starter_profiles(seeded_profiles):
     ]
 
 
-def test_upgrade_preserves_edited_rule_lists(default_profile):
+def test_upgrade_preserves_edited_rule_lists_and_merges_new_security_cidrs(default_profile):
     defaults = json.loads(default_profile.read_text())
     previous = deepcopy(defaults)
     previous["_network_group"]["_values"]["ip_cidrs"].remove("fc00::/7")
@@ -114,7 +114,11 @@ def test_upgrade_preserves_edited_rule_lists(default_profile):
     default_profile.write_text(json.dumps(current))
 
     ensure_profiles_initialized(default_profile.parent)
-    assert json.loads(default_profile.read_text()) == current
+    merged = json.loads(default_profile.read_text())
+    merged_cidrs = merged["_network_group"]["_values"]["ip_cidrs"]
+    # User addition preserved AND newly shipped security CIDR set-delta merged (#385)
+    assert "203.0.113.0/24" in merged_cidrs
+    assert "fc00::/7" in merged_cidrs
 
 
 def test_profile_edits_survive_successive_updates(default_profile):
@@ -463,3 +467,23 @@ class TestStarterProfileUpgradeSafety:
         assert kept_ai["_environment_group"]["_values"]["custom_env_vars"] == {"USER_KEEP": "yes"}
         assert not (profiles_dir / "ai-gui-electron.json").exists()
         assert stamp_path.read_text(encoding="utf-8").strip().startswith("v2:")
+
+
+def test_detect_legacy_starter_security_regressions_flags_expanded_checks(tmp_path):
+    """Expanded legacy regression detection flags missing security CIDRs, allow_x11, pipewire_raw, clear_env, and dev_mode=full (#385)."""
+    from bui.core.default_profiles import detect_legacy_starter_security_regressions
+    from bui.core.model import SandboxConfig
+
+    cfg = SandboxConfig(command=["/bin/true"])
+    cfg.desktop.allow_x11 = True
+    cfg.desktop.allow_pipewire_raw = True
+    cfg.environment.clear_env = False
+    cfg.vfs.dev_mode = "full"
+    cfg.network.share_net = True
+    cfg.network.ip_mode = "blacklist"
+    cfg.network.ip_cidrs = ["10.0.0.0/8"]
+    warns = detect_legacy_starter_security_regressions(tmp_path / "ai-cli.json", cfg)
+    assert warns
+    joined = " ".join(warns)
+    for token in ("allow_x11", "allow_pipewire_raw", "clear_env", "dev_mode", "169.254.0.0/16"):
+        assert token in joined

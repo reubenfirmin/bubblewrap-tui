@@ -68,12 +68,15 @@ def build_dns_proxy_config(
     iptables_path: str = "",
     ip6tables_path: str = "",
     is_multicall: bool = False,
+    v4_is_multicall: bool | None = None,
+    v6_is_multicall: bool | None = None,
     blocked_cidrs: list[str] | None = None,
     allowed_cidrs: list[str] | None = None,
     ip_mode: str = "off",
 ) -> dict[str, Any]:
     """Build a JSON-serializable configuration dict for ``dns_proxy_script.py``."""
     from bui.core.model.network_filter import FilterMode
+    from bui.core.net.iptables import resolve_family_multicall
 
     if hostname_filter.mode == FilterMode.WHITELIST:
         mode = "whitelist"
@@ -93,6 +96,13 @@ def build_dns_proxy_config(
 
     upstream_dns = _validate_dns_server(upstream_dns)
     effective_deny = list(deny_hosts) if deny_hosts is not None else list(hostname_filter.deny_hosts)
+    resolved_v4_mc, resolved_v6_mc = resolve_family_multicall(
+        iptables_path or None,
+        ip6tables_path or None,
+        is_multicall,
+    )
+    eff_v4_mc = resolved_v4_mc if v4_is_multicall is None else bool(v4_is_multicall)
+    eff_v6_mc = resolved_v6_mc if v6_is_multicall is None else bool(v6_is_multicall)
 
     return {
         "upstream_dns": upstream_dns,
@@ -104,7 +114,9 @@ def build_dns_proxy_config(
         "log_file": log_file,
         "iptables_path": iptables_path or "",
         "ip6tables_path": ip6tables_path or "",
-        "is_multicall": bool(is_multicall),
+        "is_multicall": bool(eff_v4_mc or eff_v6_mc),
+        "v4_is_multicall": eff_v4_mc,
+        "v6_is_multicall": eff_v6_mc,
         "blocked_cidrs": list(blocked_cidrs or []),
         "allowed_cidrs": list(allowed_cidrs or []),
         "ip_mode": str(ip_mode or "off"),

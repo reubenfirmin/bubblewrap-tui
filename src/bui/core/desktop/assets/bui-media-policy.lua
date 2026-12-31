@@ -114,26 +114,30 @@ local function is_stream_target_allowed (app_id, dir, mtype, tmc, capture_sink, 
   return false
 end
 
--- ObjectManagers for resolving port/node owners and tearing down disallowed active links
-local clients_om = ObjectManager {
-  Interest { type = "client" },
-}
-local nodes_om = ObjectManager {
-  Interest { type = "node" },
-}
-local ports_om = ObjectManager {
-  Interest { type = "port" },
-}
-local links_om = ObjectManager {
-  Interest { type = "link" },
-}
-clients_om:activate ()
-nodes_om:activate ()
-ports_om:activate ()
-links_om:activate ()
+-- Synchronized standard-event-source ObjectManagers (replaces unsynchronized
+-- local ObjectManager instances to eliminate object-visibility races, #361).
+local function get_sync_om (name, source)
+  if source ~= nil then
+    local ok, om = pcall (function ()
+      return source:call ("get-object-manager", name)
+    end)
+    if ok and om ~= nil then
+      return om
+    end
+  end
+  local ok, om = pcall (cutils.get_object_manager, name)
+  if ok and om ~= nil then
+    return om
+  end
+  return nil
+end
 
-local function find_client_by_id (cid)
+local function find_client_by_id (cid, source)
   if cid == nil then
+    return nil
+  end
+  local clients_om = get_sync_om ("client", source)
+  if clients_om == nil then
     return nil
   end
   return clients_om:lookup {
@@ -141,8 +145,12 @@ local function find_client_by_id (cid)
   }
 end
 
-local function find_node_by_id (nid)
+local function find_node_by_id (nid, source)
   if nid == nil then
+    return nil
+  end
+  local nodes_om = get_sync_om ("node", source)
+  if nodes_om == nil then
     return nil
   end
   return nodes_om:lookup {
@@ -150,8 +158,12 @@ local function find_node_by_id (nid)
   }
 end
 
-local function find_port_by_id (pid)
+local function find_port_by_id (pid, source)
   if pid == nil then
+    return nil
+  end
+  local ports_om = get_sync_om ("port", source)
+  if ports_om == nil then
     return nil
   end
   return ports_om:lookup {
@@ -159,17 +171,59 @@ local function find_port_by_id (pid)
   }
 end
 
-local function is_raw_link_allowed (out_node, in_node, out_port, in_port)
-  local out_client = out_node and find_client_by_id (out_node.properties["client.id"]) or nil
-  local in_client = in_node and find_client_by_id (in_node.properties["client.id"]) or nil
+local function has_any_bui_client (source)
+  local clients_om = get_sync_om ("client", source)
+  if clients_om == nil then
+    return true
+  end
+  for client in clients_om:iterate () do
+    if is_bui_client (client) then
+      return true
+    end
+  end
+  return false
+end
+
+local function is_raw_link_allowed (out_node, in_node, out_port, in_port, source, opts)
+  local require_ports = (opts == nil or opts.require_ports ~= false)
+
+  if out_node == nil and out_port ~= nil then
+    out_node = find_node_by_id (obj_prop (out_port, "node.id"), source)
+  end
+  if in_node == nil and in_port ~= nil then
+    in_node = find_node_by_id (obj_prop (in_port, "node.id"), source)
+  end
+
+  local out_cid = out_node and obj_prop (out_node, "client.id") or nil
+  local in_cid = in_node and obj_prop (in_node, "client.id") or nil
+  local out_client = find_client_by_id (out_cid, source)
+  local in_client = find_client_by_id (in_cid, source)
   local out_is_bui = is_bui_client (out_client)
   local in_is_bui = is_bui_client (in_client)
   local out_app = client_app_id (out_client)
   local in_app = client_app_id (in_client)
 
-  -- Ignore links unrelated to bui clients
+  local out_client_missing = (out_cid ~= nil and out_client == nil)
+  local in_client_missing = (in_cid ~= nil and in_client == nil)
+
+  -- Ignore links unrelated to bui clients ONLY when both endpoints resolve cleanly;
+  -- fail closed on unresolved nodes/clients whenever any bui client exists (#361).
   if not out_is_bui and not in_is_bui then
+    if out_node == nil or in_node == nil or out_client_missing or in_client_missing then
+      return not has_any_bui_client (source)
+    end
     return true
+  end
+
+  -- Fail closed whenever node, client, or (for raw links) port metadata is nil (#361).
+  if out_node == nil or in_node == nil then
+    return false
+  end
+  if out_client_missing or in_client_missing then
+    return false
+  end
+  if require_ports and (out_port == nil or in_port == nil) then
+    return false
   end
 
   -- Never allow intra- or cross-compartment links between two bui clients
@@ -181,7 +235,10 @@ local function is_raw_link_allowed (out_node, in_node, out_port, in_port)
   if is_audio_group_node (out_node) or is_audio_group_node (in_node) then
     return false
   end
-  if is_monitor_eavesdrop_port (out_port, out_node) or is_monitor_eavesdrop_port (in_port, in_node) then
+  if out_port ~= nil and is_monitor_eavesdrop_port (out_port, out_node) then
+    return false
+  end
+  if in_port ~= nil and is_monitor_eavesdrop_port (in_port, in_node) then
     return false
   end
 
@@ -190,11 +247,11 @@ local function is_raw_link_allowed (out_node, in_node, out_port, in_port)
     if out_app == nil then
       return false
     end
-    local omc = out_node.properties["media.class"] or ""
-    local imc = in_node and (in_node.properties["media.class"] or "") or ""
+    local omc = obj_prop (out_node, "media.class") or ""
+    local imc = obj_prop (in_node, "media.class") or ""
     local is_audio = (omc == "Stream/Output/Audio")
     return is_audio
-        and not cutils.parseBool (out_node.properties["stream.monitor"])
+        and not cutils.parseBool (obj_prop (out_node, "stream.monitor"))
         and is_allowed (out_app, "speaker")
         and (is_speaker_class (imc) or imc == "Audio/Duplex")
   else
@@ -202,10 +259,10 @@ local function is_raw_link_allowed (out_node, in_node, out_port, in_port)
     if in_app == nil then
       return false
     end
-    local imc = in_node.properties["media.class"] or ""
-    local omc = out_node and (out_node.properties["media.class"] or "") or ""
-    if cutils.parseBool (in_node.properties["stream.capture.sink"])
-        or cutils.parseBool (in_node.properties["stream.monitor"]) then
+    local imc = obj_prop (in_node, "media.class") or ""
+    local omc = obj_prop (out_node, "media.class") or ""
+    if cutils.parseBool (obj_prop (in_node, "stream.capture.sink"))
+        or cutils.parseBool (obj_prop (in_node, "stream.monitor")) then
       return false
     end
     if imc == "Stream/Input/Audio" then
@@ -217,28 +274,76 @@ local function is_raw_link_allowed (out_node, in_node, out_port, in_port)
   end
 end
 
-local function enforce_bui_node_class (node)
+local function has_role_based_policy_prop (tbl)
+  if tbl == nil then
+    return nil
+  end
+  for k, v in pairs (tbl) do
+    if type (k) == "string"
+        and k:match ("^policy%.role%-based%.")
+        and v ~= nil and v ~= "" then
+      return k
+    end
+  end
+  return nil
+end
+
+local function has_disallowed_bui_node_prop (node)
+  if node == nil then
+    return false, nil
+  end
+  if is_audio_group_node (node) then
+    return true, "session.audio-group"
+  end
+  if cutils.parseBool (obj_prop (node, "node.exclusive")) then
+    return true, "node.exclusive"
+  end
+  if cutils.parseBool (obj_prop (node, "item.node.encoded-only")) then
+    return true, "item.node.encoded-only"
+  end
+  if cutils.parseBool (obj_prop (node, "filter.smart")) then
+    return true, "filter.smart"
+  end
+  local lg = obj_prop (node, "node.link-group")
+  if lg ~= nil and lg ~= "" then
+    return true, "node.link-group"
+  end
+  local role_key = has_role_based_policy_prop (node.properties)
+      or has_role_based_policy_prop (node["global-properties"])
+  if role_key ~= nil then
+    return true, role_key
+  end
+  return false, nil
+end
+
+local function enforce_bui_node_class (node, source)
   local cid = obj_prop (node, "client.id")
-  local client = find_client_by_id (cid)
+  local client = find_client_by_id (cid, source)
   if not is_bui_client (client) then
-    return
+    return false
   end
   local mc = obj_prop (node, "media.class") or ""
-  if not is_allowed_bui_node_class (mc) or is_audio_group_node (node) then
-    log:warning (node, "Destroying disallowed node created by bui client: " .. tostring (mc))
+  local bad_prop, bad_key = has_disallowed_bui_node_prop (node)
+  if not is_allowed_bui_node_class (mc) or bad_prop then
+    log:warning (node, "Destroying disallowed node created by bui client: class="
+        .. tostring (mc) .. " prop=" .. tostring (bad_key))
     node:request_destroy ()
+    return true
   end
+  return false
 end
 
 local watched_bui_nodes = {}
 
-local function watch_and_enforce_bui_node (node)
+local function watch_and_enforce_bui_node (node, source)
   local cid = obj_prop (node, "client.id")
-  local client = find_client_by_id (cid)
+  local client = find_client_by_id (cid, source)
   if not is_bui_client (client) then
-    return
+    return false
   end
-  enforce_bui_node_class (node)
+  if enforce_bui_node_class (node, source) then
+    return true
+  end
   local nid = node["bound-id"]
   if nid ~= nil and not watched_bui_nodes[nid] then
     watched_bui_nodes[nid] = true
@@ -246,49 +351,27 @@ local function watch_and_enforce_bui_node (node)
       enforce_bui_node_class (n)
     end)
   end
+  return false
 end
 
--- Immediately destroy any bui-owned node outside the strict Stream/* allowlist
--- (including empty media.class or fake Audio/Sink/Source) and re-check on property updates (#209, #309, #337).
-nodes_om:connect ("object-added", function (_, node)
-  watch_and_enforce_bui_node (node)
-end)
-
-nodes_om:connect ("object-removed", function (_, node)
-  local nid = node["bound-id"]
-  if nid ~= nil then
-    watched_bui_nodes[nid] = nil
-  end
-end)
-
--- Immediately sever any disallowed link as soon as it appears in the graph (#209, #309).
-links_om:connect ("object-added", function (_, link)
-  local lp = link.properties
-  local out_node = find_node_by_id (lp["link.output.node"])
-  local in_node = find_node_by_id (lp["link.input.node"])
-  local out_port = find_port_by_id (lp["link.output.port"])
-  local in_port = find_port_by_id (lp["link.input.port"])
-  if not is_raw_link_allowed (out_node, in_node, out_port, in_port) then
-    log:info (link, "Severing disallowed bui media link on object-added")
-    link:request_destroy ()
-  end
-end)
-
-local function sever_disallowed_links ()
-  for link in links_om:iterate () do
-    local lp = link.properties
-    local out_node = find_node_by_id (lp["link.output.node"])
-    local in_node = find_node_by_id (lp["link.input.node"])
-    local out_port = find_port_by_id (lp["link.output.port"])
-    local in_port = find_port_by_id (lp["link.input.port"])
-    if not is_raw_link_allowed (out_node, in_node, out_port, in_port) then
-      log:info (link, "Severing disallowed bui media link")
-      link:request_destroy ()
+local function sever_disallowed_links (source)
+  local links_om = get_sync_om ("link", source)
+  if links_om ~= nil then
+    for link in links_om:iterate () do
+      local lp = link.properties
+      local out_node = find_node_by_id (lp["link.output.node"], source)
+      local in_node = find_node_by_id (lp["link.input.node"], source)
+      local out_port = find_port_by_id (lp["link.output.port"], source)
+      local in_port = find_port_by_id (lp["link.input.port"], source)
+      if not is_raw_link_allowed (out_node, in_node, out_port, in_port, source, { require_ports = true }) then
+        log:info (link, "Severing disallowed bui media link")
+        link:request_destroy ()
+      end
     end
   end
 
-  local ok_si, si_om = pcall (cutils.get_object_manager, "session-item")
-  if ok_si and si_om ~= nil then
+  local si_om = get_sync_om ("session-item", source)
+  if si_om ~= nil then
     for silink in si_om:iterate { type = "SiLink" } do
       local lp = silink.properties
       local out_si = si_om:lookup {
@@ -301,7 +384,20 @@ local function sever_disallowed_links ()
       }
       local out_node = out_si and out_si:get_associated_proxy ("node") or nil
       local in_node = in_si and in_si:get_associated_proxy ("node") or nil
-      if not is_raw_link_allowed (out_node, in_node) then
+      local disallowed = false
+      if out_si == nil or in_si == nil or out_node == nil or in_node == nil then
+        -- Fail closed on incomplete SiLink endpoints whenever a bui client is involved/present (#361)
+        local out_c = out_node and find_client_by_id (obj_prop (out_node, "client.id"), source) or nil
+        local in_c = in_node and find_client_by_id (obj_prop (in_node, "client.id"), source) or nil
+        if is_bui_client (out_c) or is_bui_client (in_c) or has_any_bui_client (source) then
+          disallowed = true
+        end
+      else
+        disallowed = not is_raw_link_allowed (
+          out_node, in_node, nil, nil, source, { require_ports = false }
+        )
+      end
+      if disallowed then
         if lp:get_boolean ("is.role.policy.link") then
           lutils.clearPriorityMediaRoleLink (silink)
         end
@@ -318,6 +414,101 @@ local function sever_disallowed_links ()
     end
   end
 end
+
+local function enforce_existing_bui_nodes (source)
+  local nodes_om = get_sync_om ("node", source)
+  if nodes_om == nil then
+    return
+  end
+  for node in nodes_om:iterate () do
+    watch_and_enforce_bui_node (node, source)
+  end
+end
+
+-- Synchronized SimpleEventHook on node-added BEFORE node/create-item:
+-- immediately destroys disallowed bui nodes and halts processing so no SessionItem
+-- or auto-link is ever created for pipelined disallowed nodes (#361).
+SimpleEventHook {
+  name = "node/bui-enforce-node-class",
+  before = {
+    "node/create-item",
+    "node/suspend-node",
+    "node/suspend-node-fast-start",
+  },
+  interests = {
+    EventInterest {
+      Constraint { "event.type", "=", "node-added" },
+    },
+  },
+  execute = function (event)
+    local node = event:get_subject ()
+    local source = event:get_source ()
+    if watch_and_enforce_bui_node (node, source) then
+      event:stop_processing ()
+    end
+  end,
+}:register ()
+
+SimpleEventHook {
+  name = "node/bui-cleanup-watched-node",
+  interests = {
+    EventInterest {
+      Constraint { "event.type", "=", "node-removed" },
+    },
+  },
+  execute = function (event)
+    local node = event:get_subject ()
+    local nid = node["bound-id"]
+    if nid ~= nil then
+      watched_bui_nodes[nid] = nil
+    end
+  end,
+}:register ()
+
+-- Synchronized SimpleEventHook on link-added: fails closed on any disallowed or
+-- incomplete link involving a bui client (#361).
+SimpleEventHook {
+  name = "link/bui-enforce-link",
+  interests = {
+    EventInterest {
+      Constraint { "event.type", "=", "link-added" },
+    },
+  },
+  execute = function (event)
+    local link = event:get_subject ()
+    local source = event:get_source ()
+    local lp = link.properties
+    local out_node = find_node_by_id (lp["link.output.node"], source)
+    local in_node = find_node_by_id (lp["link.input.node"], source)
+    local out_port = find_port_by_id (lp["link.output.port"], source)
+    local in_port = find_port_by_id (lp["link.input.port"], source)
+    if not is_raw_link_allowed (out_node, in_node, out_port, in_port, source, { require_ports = true }) then
+      log:info (link, "Severing disallowed bui media link on link-added")
+      link:request_destroy ()
+      event:stop_processing ()
+    end
+  end,
+}:register ()
+
+-- Synchronized SimpleEventHook on client-added: enforces nodes/links if any objects
+-- raced client visibility (#361).
+SimpleEventHook {
+  name = "client/bui-enforce-client-added",
+  after = "client/select-access-trigger",
+  interests = {
+    EventInterest {
+      Constraint { "event.type", "=", "client-added" },
+    },
+  },
+  execute = function (event)
+    local client = event:get_subject ()
+    local source = event:get_source ()
+    if is_bui_client (client) then
+      enforce_existing_bui_nodes (source)
+      sever_disallowed_links (source)
+    end
+  end,
+}:register ()
 
 -- 1. Strict ALLOWLIST PermissionManager: default Perm.NONE on everything;
 --    explicitly allow only Core, client-node factory (no adapter/link-factory),
@@ -354,8 +545,18 @@ bui_pm:add_interest_match (
   Interest { type = "client" }
 )
 
--- Metadata (single allowlist rule): read-only default/settings only; bui-media & sm-objects stay Perm.NONE
-bui_pm:add_interest_match_simple (Perm.R,
+-- Metadata (single allowlist rule): read-only default/settings ONLY when at least one
+-- media class is allowed (muted clients get Perm.NONE, #379); bui-media & sm-objects stay Perm.NONE
+bui_pm:add_interest_match (
+  function (_, client, _)
+    local app_id = client_app_id (client)
+    if is_allowed (app_id, "speaker")
+        or is_allowed (app_id, "mic")
+        or is_allowed (app_id, "camera") then
+      return Perm.R
+    end
+    return Perm.NONE
+  end,
   Interest {
     type = "metadata",
     Constraint { "metadata.name", "c", "default", "settings" },
@@ -363,7 +564,7 @@ bui_pm:add_interest_match_simple (Perm.R,
 )
 
 -- Nodes (single non-overlapping callback): own nodes + explicitly toggled host media classes only;
--- unconditionally deny WirePlumber audio-group loopback nodes (#309).
+-- unconditionally deny WirePlumber audio-group loopback nodes and fail closed on unknown owner clients (#309, #361).
 bui_pm:add_interest_match (
   function (_, client, object)
     if is_audio_group_node (object) then
@@ -374,8 +575,11 @@ bui_pm:add_interest_match (
     if cid == oid then
       return Perm.ALL
     end
-    if is_bui_client (find_client_by_id (oid)) then
-      return Perm.NONE
+    if oid ~= nil then
+      local owner_client = find_client_by_id (oid)
+      if owner_client == nil or is_bui_client (owner_client) then
+        return Perm.NONE
+      end
     end
     local app_id = client_app_id (client)
     local mc = obj_prop (object, "media.class") or ""
@@ -393,8 +597,8 @@ bui_pm:add_interest_match (
   Interest { type = "node" }
 )
 
--- Ports (single non-overlapping callback): unconditionally deny .monitor ports & audio-group nodes;
--- allow only ports of own nodes or allowed direction on toggled host media nodes.
+-- Ports (single non-overlapping callback): unconditionally deny .monitor ports, audio-group nodes,
+-- and unresolved owner nodes/clients; allow only ports of own nodes or allowed direction on toggled host media nodes (#361).
 bui_pm:add_interest_match (
   function (_, client, object)
     if cutils.parseBool (obj_prop (object, "port.monitor")) then
@@ -409,8 +613,11 @@ bui_pm:add_interest_match (
     if oid == cid then
       return Perm.ALL
     end
-    if is_bui_client (find_client_by_id (oid)) then
-      return Perm.NONE
+    if oid ~= nil then
+      local owner_client = find_client_by_id (oid)
+      if owner_client == nil or is_bui_client (owner_client) then
+        return Perm.NONE
+      end
     end
     local app_id = client_app_id (client)
     local mc = obj_prop (owner, "media.class") or ""
@@ -639,19 +846,22 @@ SimpleEventHook {
     end
 
     local allowed = false
-    if not target_is_bui and si_is_bui and target ~= nil then
-      local app_id = client_app_id (si_client)
-      local target_ag = (target_node and obj_prop (target_node, "session.audio-group"))
-          or target.properties["session.audio-group"]
-      allowed = is_stream_target_allowed (
-        app_id,
-        si_props["item.node.direction"],
-        si_props["media.type"],
-        target.properties["media.class"] or "",
-        cutils.parseBool (si_props["stream.capture.sink"]),
-        cutils.parseBool (si_props["stream.monitor"]),
-        target_ag
-      )
+    if not target_is_bui and si_is_bui and target ~= nil and target_node ~= nil then
+      local target_cid = obj_prop (target_node, "client.id")
+      if target_cid == nil or target_client ~= nil then
+        local app_id = client_app_id (si_client)
+        local target_ag = (target_node and obj_prop (target_node, "session.audio-group"))
+            or target.properties["session.audio-group"]
+        allowed = is_stream_target_allowed (
+          app_id,
+          si_props["item.node.direction"],
+          si_props["media.type"],
+          target.properties["media.class"] or "",
+          cutils.parseBool (si_props["stream.capture.sink"]),
+          cutils.parseBool (si_props["stream.monitor"]),
+          target_ag
+        )
+      end
     end
 
     if not allowed then
@@ -734,8 +944,12 @@ bui_meta:activate (Features.ALL, function (m, e)
   publish_readiness ()
 end)
 
-local function attach_existing_bui_clients ()
+local function attach_existing_bui_clients (source)
   if not pm_ready then
+    return
+  end
+  local clients_om = get_sync_om ("client", source)
+  if clients_om == nil then
     return
   end
   for client in clients_om:iterate () do
@@ -748,26 +962,84 @@ local function attach_existing_bui_clients ()
   end
 end
 
-local function enforce_existing_bui_nodes ()
-  for node in nodes_om:iterate () do
-    watch_and_enforce_bui_node (node)
+local sync_om_signals_attached = {
+  client = false,
+  node = false,
+  port = false,
+  link = false,
+}
+
+local function attach_sync_om_signals (source)
+  local clients_om = get_sync_om ("client", source)
+  if clients_om ~= nil and not sync_om_signals_attached.client then
+    sync_om_signals_attached.client = true
+    clients_om:connect ("object-added", function (_, client)
+      if is_bui_client (client) then
+        if pm_ready then
+          client:update_properties {
+            ["pipewire.access.effective"] = "bui-restricted",
+          }
+          client:attach_permission_manager (bui_pm)
+        end
+        enforce_existing_bui_nodes (source)
+        sever_disallowed_links (source)
+      end
+    end)
+    clients_om:connect ("installed", function ()
+      attach_existing_bui_clients (source)
+      enforce_existing_bui_nodes (source)
+      sever_disallowed_links (source)
+    end)
+  end
+
+  local ports_om = get_sync_om ("port", source)
+  if ports_om ~= nil and not sync_om_signals_attached.port then
+    sync_om_signals_attached.port = true
+    ports_om:connect ("object-added", function ()
+      if pm_ready then
+        bui_pm:update_permissions ()
+      end
+      sever_disallowed_links (source)
+    end)
+    ports_om:connect ("installed", function ()
+      if pm_ready then
+        bui_pm:update_permissions ()
+      end
+      sever_disallowed_links (source)
+    end)
+  end
+
+  local nodes_om = get_sync_om ("node", source)
+  if nodes_om ~= nil and not sync_om_signals_attached.node then
+    sync_om_signals_attached.node = true
+    nodes_om:connect ("installed", function ()
+      enforce_existing_bui_nodes (source)
+      sever_disallowed_links (source)
+    end)
+  end
+
+  local links_om = get_sync_om ("link", source)
+  if links_om ~= nil and not sync_om_signals_attached.link then
+    sync_om_signals_attached.link = true
+    links_om:connect ("installed", function ()
+      sever_disallowed_links (source)
+    end)
   end
 end
 
-clients_om:connect ("installed", function ()
-  attach_existing_bui_clients ()
-  enforce_existing_bui_nodes ()
-  sever_disallowed_links ()
-end)
-
-nodes_om:connect ("installed", function ()
-  enforce_existing_bui_nodes ()
-  sever_disallowed_links ()
-end)
-
-links_om:connect ("installed", function ()
-  sever_disallowed_links ()
-end)
+-- Attach synchronized OM signals as soon as standard-event-source starts emitting events (#361)
+SimpleEventHook {
+  name = "client/bui-attach-sync-om-signals",
+  before = "client/bui-enforce-client-added",
+  interests = {
+    EventInterest {
+      Constraint { "event.type", "c", "client-added", "node-added", "link-added" },
+    },
+  },
+  execute = function (event)
+    attach_sync_om_signals (event:get_source ())
+  end,
+}:register ()
 
 bui_pm:activate (Features.ALL, function (_, e)
   if e then
@@ -778,6 +1050,7 @@ bui_pm:activate (Features.ALL, function (_, e)
     return
   end
   pm_ready = true
+  attach_sync_om_signals ()
   attach_existing_bui_clients ()
   enforce_existing_bui_nodes ()
   sever_disallowed_links ()

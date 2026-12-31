@@ -48,11 +48,12 @@ class AuditResult:
     # Reverse DNS cache (IP -> hostname if we saw the query)
     ip_to_hostname: dict[str, str] = field(default_factory=dict)
 
-    # Bounds and anti-spoofing telemetry (#219)
+    # Bounds and anti-spoofing telemetry (#219, #385)
     truncated: bool = False
     truncation_reason: str = ""
     packets_processed: int = 0
     untrusted_dns_responses_ignored: int = 0
+    warnings: list[str] = field(default_factory=list)
 
     def total_connections(self) -> int:
         """Total number of outbound public packets."""
@@ -190,13 +191,18 @@ def parse_pcap(
             max_pcap_bytes=max_pcap_bytes,
         )
     except ImportError:
-        # dpkt not installed, try basic parsing
-        return _parse_basic(
+        # dpkt not installed, fall back to basic parsing and record explicit warning (#385)
+        result = _parse_basic(
             pcap_path,
             max_packets=max_packets,
             max_entries=max_entries,
             max_pcap_bytes=max_pcap_bytes,
         )
+        result.warnings.append(
+            "dpkt is not installed; fell back to basic packet parsing "
+            "(DNS hostname attribution, inbound traffic tracking, and IPv6 direction tracking are unavailable)."
+        )
+        return result
 
 
 def _open_regular_pcap(pcap_path: Path) -> BinaryIO:
@@ -490,6 +496,206 @@ def _unwrap_dns_payload(transport: object, dpkt_mod: object) -> bytes | None:
     return None
 
 
+_DNS_TYPE_A = 1
+_DNS_TYPE_CNAME = 5
+_DNS_TYPE_AAAA = 28
+_MAX_DNS_QUESTIONS = 16
+_MAX_DNS_ANSWERS = 128
+_MAX_DNS_CNAME_CHAIN = 16
+_MAX_DNS_POINTER_HOPS = 16
+
+
+def _parse_dns_name(
+    data: bytes,
+    offset: int,
+    *,
+    depth: int = 0,
+    visited: set[int] | None = None,
+) -> tuple[str, int, bool]:
+    """Bounded stdlib RFC 1035 wire name decoder rejecting loops and forward pointers (#385)."""
+    if visited is None:
+        visited = set()
+    if depth > _MAX_DNS_POINTER_HOPS or offset < 0 or offset >= len(data):
+        return "", offset, False
+    if offset in visited:
+        return "", offset, False
+    visited.add(offset)
+
+    labels: list[str] = []
+    total_len = 0
+    while True:
+        if offset >= len(data):
+            return "", offset, False
+        length = data[offset]
+        if length == 0:
+            offset += 1
+            break
+        top_bits = length & 0xC0
+        if top_bits == 0xC0:
+            if offset + 2 > len(data):
+                return "", offset, False
+            pointer = struct.unpack("!H", data[offset : offset + 2])[0] & 0x3FFF
+            # Reject pointers into header, self-pointers, and forward pointers.
+            if pointer < 12 or pointer >= offset or pointer >= len(data):
+                return "", offset, False
+            suffix, _, ok = _parse_dns_name(data, pointer, depth=depth + 1, visited=visited)
+            if not ok:
+                return "", offset, False
+            if suffix:
+                labels.append(suffix)
+            offset += 2
+            break
+        if top_bits != 0:
+            return "", offset, False
+        offset += 1
+        if offset + length > len(data):
+            return "", offset, False
+        raw_label = data[offset : offset + length]
+        try:
+            label = raw_label.decode("ascii")
+        except UnicodeDecodeError:
+            return "", offset, False
+        if not label or any(ord(ch) < 0x21 or ord(ch) > 0x7E or ch == "." for ch in label):
+            return "", offset, False
+        total_len += len(label) + 1
+        if total_len > 254:
+            return "", offset, False
+        labels.append(label)
+        offset += length
+
+    hostname = ".".join(labels)
+    if len(hostname) > 253:
+        return "", offset, False
+    return hostname, offset, True
+
+
+def _parse_dns_message(
+    data: bytes,
+) -> tuple[int, bool, int, list[str], list[tuple[str, int, bytes | str]]] | None:
+    """Bounded stdlib RFC 1035 DNS parser supporting DNSSEC/HTTPS/SVCB RRs via rdlength skipping (#385).
+
+    Returns ``(txid, is_response, rcode, qnames, answers)`` or ``None`` if malformed.
+    Each answer entry is ``(owner_name, rr_type, value)`` where ``value`` is raw
+    ``bytes`` for A/AAAA (validated length 4/16) or decoded target ``str`` for CNAME.
+    """
+    if len(data) < 12:
+        return None
+    txid, flags, qdcount, ancount, _nscount, _arcount = struct.unpack("!HHHHHH", data[:12])
+    is_response = bool(flags & 0x8000)
+    rcode = flags & 0x000F
+
+    if qdcount > _MAX_DNS_QUESTIONS or ancount > _MAX_DNS_ANSWERS:
+        return None
+
+    offset = 12
+    qnames: list[str] = []
+    for _ in range(qdcount):
+        qname, offset, ok = _parse_dns_name(data, offset)
+        if not ok or offset + 4 > len(data):
+            return None
+        offset += 4  # qtype + qclass
+        if qname:
+            qnames.append(qname)
+
+    answers: list[tuple[str, int, bytes | str]] = []
+    if is_response and rcode == 0:
+        for _ in range(ancount):
+            owner, offset, ok = _parse_dns_name(data, offset)
+            if not ok or offset + 10 > len(data):
+                break
+            rr_type, _rr_class, _ttl, rdlength = struct.unpack("!HHIH", data[offset : offset + 10])
+            offset += 10
+            rdata_end = offset + rdlength
+            if rdata_end > len(data):
+                break
+            if rr_type == _DNS_TYPE_A:
+                if rdlength == 4:
+                    answers.append((owner, rr_type, data[offset:rdata_end]))
+            elif rr_type == _DNS_TYPE_AAAA:
+                if rdlength == 16:
+                    answers.append((owner, rr_type, data[offset:rdata_end]))
+            elif rr_type == _DNS_TYPE_CNAME:
+                cname_target, _, cname_ok = _parse_dns_name(data, offset)
+                if cname_ok and cname_target:
+                    answers.append((owner, rr_type, cname_target))
+            # All other RR types (OPT, RRSIG, DNSKEY, DS, NSEC, HTTPS, SVCB, TXT, ...)
+            # are skipped cleanly via rdlength without failing the response.
+            offset = rdata_end
+
+    return txid, is_response, rcode, qnames, answers
+
+
+def _apply_parsed_dns_response(
+    parsed: tuple[int, bool, int, list[str], list[tuple[str, int, bytes | str]]],
+    result: AuditResult,
+    *,
+    max_entries: int = DEFAULT_MAX_ENTRIES,
+    expected_qnames: set[str] | None = None,
+) -> None:
+    """Record verified hostname -> IP mappings from a parsed DNS response (#316, #385)."""
+    _txid, is_response, rcode, qnames, answers = parsed
+    if not is_response or rcode != 0:
+        return
+
+    for hostname in qnames:
+        norm_hostname = hostname.lower().rstrip(".")
+        if not norm_hostname:
+            continue
+        if expected_qnames is not None and norm_hostname not in expected_qnames:
+            continue
+
+        # Follow CNAME chain strictly rooted at norm_hostname with bounded depth (#316, #385).
+        authorized_names: set[str] = {norm_hostname}
+        for _ in range(_MAX_DNS_CNAME_CHAIN):
+            added = False
+            for rr_owner_raw, rr_type, val in answers:
+                if rr_type != _DNS_TYPE_CNAME or not isinstance(val, str):
+                    continue
+                rr_owner = rr_owner_raw.lower().rstrip(".")
+                cname_target = val.lower().rstrip(".")
+                if (
+                    rr_owner in authorized_names
+                    and cname_target
+                    and cname_target not in authorized_names
+                ):
+                    authorized_names.add(cname_target)
+                    added = True
+                    if len(authorized_names) > _MAX_DNS_CNAME_CHAIN:
+                        break
+            if not added or len(authorized_names) > _MAX_DNS_CNAME_CHAIN:
+                break
+
+        ips: list[str] = []
+        for rr_owner_raw, rr_type, val in answers:
+            rr_owner = rr_owner_raw.lower().rstrip(".")
+            if rr_owner not in authorized_names or not isinstance(val, (bytes, bytearray)):
+                continue
+            if rr_type == _DNS_TYPE_A and len(val) == 4:
+                ip = socket.inet_ntoa(bytes(val))
+            elif rr_type == _DNS_TYPE_AAAA and len(val) == 16:
+                ip = socket.inet_ntop(socket.AF_INET6, bytes(val))
+            else:
+                continue
+            ips.append(ip)
+            if ip not in result.ip_to_hostname:
+                if len(result.ip_to_hostname) < max_entries:
+                    result.ip_to_hostname[ip] = hostname
+                else:
+                    _mark_truncated(
+                        result,
+                        f"exceeded max DNS mapping limit ({max_entries:,})",
+                    )
+
+        if ips:
+            if hostname in result.dns_queries or len(result.dns_queries) < max_entries:
+                result.dns_queries[hostname] = ips
+            else:
+                _mark_truncated(
+                    result,
+                    f"exceeded max DNS query limit ({max_entries:,})",
+                )
+
+
 def _extract_dns_from_transport(
     transport: object,
     dpkt_mod: object,
@@ -506,7 +712,7 @@ def _extract_dns_from_transport(
         return
 
     payload = _unwrap_dns_payload(transport, dpkt_mod)
-    if not payload:
+    if not payload or len(payload) < 12:
         return
 
     src_norm = _normalize_ip(src_ip) if src_ip is not None else None
@@ -514,60 +720,55 @@ def _extract_dns_from_transport(
 
     # Track outbound queries so spoofed unsolicited responses cannot poison attribution.
     if transport.dport == 53 and pending_queries is not None and src_norm and dst_norm:
-        try:
-            dns_q = dpkt_mod.dns.DNS(payload)  # type: ignore[attr-defined]
-            if dns_q.qr == dpkt_mod.dns.DNS_Q:  # type: ignore[attr-defined]
-                key = (src_norm, dst_norm, int(transport.sport), int(dns_q.id))
-                qnames = {
-                    str(q.name).lower().rstrip(".")
-                    for q in dns_q.qd
-                    if getattr(q, "name", None)
-                }
-                if qnames:
-                    if key in pending_queries:
-                        existing_qnames = pending_queries[key]
-                        for qn in qnames:
-                            if len(existing_qnames) >= MAX_PENDING_QNAMES_PER_KEY:
-                                break
-                            existing_qnames.add(qn)
-                    else:
-                        if max_entries > 0:
+        if (payload[2] & 0x80) == 0:
+            parsed_q = _parse_dns_message(payload)
+            if parsed_q is not None:
+                txid, is_resp, _rcode, qnames_list, _answers = parsed_q
+                if not is_resp:
+                    key = (src_norm, dst_norm, int(transport.sport), int(txid))
+                    qnames = {qn.lower().rstrip(".") for qn in qnames_list if qn}
+                    if qnames:
+                        if key in pending_queries:
+                            existing_qnames = pending_queries[key]
+                            for qn in qnames:
+                                if len(existing_qnames) >= MAX_PENDING_QNAMES_PER_KEY:
+                                    break
+                                existing_qnames.add(qn)
+                        elif max_entries > 0:
                             while len(pending_queries) >= max_entries:
                                 pending_queries.pop(next(iter(pending_queries)))
                             pending_queries[key] = set(list(qnames)[:MAX_PENDING_QNAMES_PER_KEY])
-        except (dpkt_mod.dpkt.Error, OSError, ValueError, IndexError, KeyError, struct.error):  # type: ignore[attr-defined]
-            pass
 
     if transport.sport != 53:
         return
 
-    try:
-        dns_r = dpkt_mod.dns.DNS(payload)  # type: ignore[attr-defined]
-    except (dpkt_mod.dpkt.Error, OSError, ValueError, IndexError, KeyError, struct.error):  # type: ignore[attr-defined]
-        return
-    if dns_r.qr != dpkt_mod.dns.DNS_R:  # type: ignore[attr-defined]
+    # Check DNS response bit via constant-time header inspection BEFORE parsing names/RRs.
+    if (payload[2] & 0x80) == 0:
         return
 
-    # Reject responses from untrusted source IPs when resolver allowlist is known.
+    # Reject responses from untrusted source IPs BEFORE parsing untrusted DNS bytes (#385).
     if trusted_dns_ips is not None and (src_norm is None or src_norm not in trusted_dns_ips):
         result.untrusted_dns_responses_ignored += 1
         return
 
+    parsed_r = _parse_dns_message(payload)
+    if parsed_r is None:
+        return
+    txid_r, is_resp_r, _rcode_r, qnames_r, _answers_r = parsed_r
+    if not is_resp_r:
+        return
+
     expected_qnames: set[str] | None = None
     if pending_queries is not None and src_norm and dst_norm:
-        key = (dst_norm, src_norm, int(transport.dport), int(dns_r.id))
+        key = (dst_norm, src_norm, int(transport.dport), int(txid_r))
         expected_qnames = pending_queries.get(key)
-        resp_qnames = {
-            str(q.name).lower().rstrip(".")
-            for q in dns_r.qd
-            if getattr(q, "name", None)
-        }
+        resp_qnames = {qn.lower().rstrip(".") for qn in qnames_r if qn}
         if not expected_qnames or not (resp_qnames & expected_qnames):
             result.untrusted_dns_responses_ignored += 1
             return
 
-    _parse_dns_response(
-        payload,
+    _apply_parsed_dns_response(
+        parsed_r,
         result,
         max_entries=max_entries,
         expected_qnames=expected_qnames,
@@ -581,83 +782,21 @@ def _parse_dns_response(
     max_entries: int = DEFAULT_MAX_ENTRIES,
     expected_qnames: set[str] | None = None,
 ) -> None:
-    """Parse DNS response to extract verified hostname -> IP mappings (#316).
+    """Parse DNS response to extract verified hostname -> IP mappings (#316, #385).
 
-    Enforces ``rcode == 0``, CNAME-chain ownership from the matched question name,
-    and strict per-RR ``len(rdata)`` checks (4 bytes for A, 16 bytes for AAAA).
+    Uses the bounded stdlib RFC 1035 parser (supporting DNSSEC/HTTPS/SVCB RRs),
+    enforcing ``rcode == 0``, bounded CNAME-chain ownership from the matched
+    question name, and strict per-RR ``len(rdata)`` checks (4 for A, 16 for AAAA).
     """
-    try:
-        import dpkt
-    except ImportError:
+    parsed = _parse_dns_message(data)
+    if parsed is None:
         return
-
-    try:
-        dns = dpkt.dns.DNS(data)
-
-        if dns.qr != dpkt.dns.DNS_R:
-            return
-        if getattr(dns, "rcode", 0) != getattr(dpkt.dns, "DNS_RCODE_NOERR", 0):
-            return
-
-        for q in dns.qd:
-            hostname = str(q.name)
-            norm_hostname = hostname.lower().rstrip(".")
-            if not norm_hostname:
-                continue
-            if expected_qnames is not None and norm_hostname not in expected_qnames:
-                continue
-
-            # Build CNAME chain strictly rooted at norm_hostname so unrelated RRs cannot poison attribution
-            authorized_names: set[str] = {norm_hostname}
-            changed = True
-            while changed:
-                changed = False
-                for rr in dns.an:
-                    if rr.type != dpkt.dns.DNS_CNAME:
-                        continue
-                    rr_owner = str(getattr(rr, "name", "") or "").lower().rstrip(".")
-                    cname_target = str(getattr(rr, "cname", "") or "").lower().rstrip(".")
-                    if rr_owner in authorized_names and cname_target and cname_target not in authorized_names:
-                        authorized_names.add(cname_target)
-                        changed = True
-
-            ips: list[str] = []
-            for rr in dns.an:
-                rr_owner = str(getattr(rr, "name", "") or "").lower().rstrip(".")
-                if rr_owner not in authorized_names:
-                    continue
-                rdata = getattr(rr, "rdata", b"") or b""
-                if rr.type == dpkt.dns.DNS_A:
-                    if len(rdata) != 4:
-                        continue
-                    ip = socket.inet_ntoa(rdata)
-                elif rr.type == dpkt.dns.DNS_AAAA:
-                    if len(rdata) != 16:
-                        continue
-                    ip = socket.inet_ntop(socket.AF_INET6, rdata)
-                else:
-                    continue
-                ips.append(ip)
-                if ip not in result.ip_to_hostname:
-                    if len(result.ip_to_hostname) < max_entries:
-                        result.ip_to_hostname[ip] = hostname
-                    else:
-                        _mark_truncated(
-                            result,
-                            f"exceeded max DNS mapping limit ({max_entries:,})",
-                        )
-
-            if ips:
-                if hostname in result.dns_queries or len(result.dns_queries) < max_entries:
-                    result.dns_queries[hostname] = ips
-                else:
-                    _mark_truncated(
-                        result,
-                        f"exceeded max DNS query limit ({max_entries:,})",
-                    )
-
-    except (dpkt.dpkt.Error, OSError, ValueError, IndexError, KeyError, struct.error):
-        pass  # DNS parsing is best-effort on arbitrary captured packets
+    _apply_parsed_dns_response(
+        parsed,
+        result,
+        max_entries=max_entries,
+        expected_qnames=expected_qnames,
+    )
 
 
 def _parse_basic(
@@ -873,6 +1012,12 @@ def print_audit_summary(
         print(
             f"\nWARNING: Audit analysis truncated ({reason}); summary is incomplete."
         )
+
+    if result.warnings:
+        from bui.core.fileutils import sanitize_terminal_text
+
+        for warn in result.warnings:
+            print(f"\nWARNING: {sanitize_terminal_text(warn)}")
 
     if result.untrusted_dns_responses_ignored > 0:
         print(

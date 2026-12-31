@@ -144,3 +144,90 @@ class TestOverlayConfigToArgs:
         assert args[1] == "/src"
         assert args[2] == "--tmp-overlay"
         assert args[3] == "/dest"
+
+
+class TestBatch6OverlayWorkDirValidation377:
+    """#377: validate_config() checks effective get_work_dir(), rejects /tmp/.overlay-work, overlaps, and duplicates."""
+
+    def test_rejects_synthesized_tmp_overlay_work_dir(self):
+        from bui.core.model import SandboxConfig
+        from bui.core.profiles import ProfileValidationError, validate_config
+
+        cfg = SandboxConfig(
+            command=["/bin/true"],
+            overlays=[
+                OverlayConfig(source="/usr", dest="/app", mode="persistent", write_dir="/tmp/upper"),
+            ],
+        )
+        with pytest.raises(ProfileValidationError, match="shared temp directory|/tmp/.overlay-work"):
+            validate_config(cfg)
+
+    def test_rejects_protected_work_dir_and_overlapping_write_or_source(self, tmp_path):
+        from bui.core.model import SandboxConfig
+        from bui.core.profiles import ProfileValidationError, validate_config
+
+        src_dir = tmp_path / "src"
+        upper_dir = tmp_path / "upper"
+        src_dir.mkdir()
+        upper_dir.mkdir()
+
+        # 1. work_dir inside write_dir -> rejected
+        cfg_in_write = SandboxConfig(
+            command=["/bin/true"],
+            overlays=[
+                OverlayConfig(
+                    source=str(src_dir),
+                    dest="/app",
+                    mode="persistent",
+                    write_dir=str(upper_dir),
+                    work_dir=str(upper_dir / "work"),
+                ),
+            ],
+        )
+        with pytest.raises(ProfileValidationError, match="disjoint from write_dir"):
+            validate_config(cfg_in_write)
+
+        # 2. work_dir inside source -> rejected
+        cfg_in_src = SandboxConfig(
+            command=["/bin/true"],
+            overlays=[
+                OverlayConfig(
+                    source=str(src_dir),
+                    dest="/app",
+                    mode="persistent",
+                    write_dir=str(upper_dir),
+                    work_dir=str(src_dir / "work"),
+                ),
+            ],
+        )
+        with pytest.raises(ProfileValidationError, match="disjoint from source"):
+            validate_config(cfg_in_src)
+
+        # 3. Duplicate synthesized work_dir across two persistent overlays -> rejected
+        u1 = tmp_path / "u1"
+        u2 = tmp_path / "u2"
+        u1.mkdir()
+        u2.mkdir()
+        cfg_dup = SandboxConfig(
+            command=["/bin/true"],
+            overlays=[
+                OverlayConfig(source=str(src_dir), dest="/app1", mode="persistent", write_dir=str(u1)),
+                OverlayConfig(source=str(src_dir), dest="/app2", mode="persistent", write_dir=str(u2)),
+            ],
+        )
+        with pytest.raises(ProfileValidationError, match="unique work_dir|overlaps"):
+            validate_config(cfg_dup)
+
+        # 4. Distinct private work_dirs pass validation cleanly
+        w1 = tmp_path / "w1"
+        w2 = tmp_path / "w2"
+        w1.mkdir()
+        w2.mkdir()
+        cfg_ok = SandboxConfig(
+            command=["/bin/true"],
+            overlays=[
+                OverlayConfig(source=str(src_dir), dest="/app1", mode="persistent", write_dir=str(u1), work_dir=str(w1)),
+                OverlayConfig(source=str(src_dir), dest="/app2", mode="persistent", write_dir=str(u2), work_dir=str(w2)),
+            ],
+        )
+        validate_config(cfg_ok)

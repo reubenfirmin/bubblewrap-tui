@@ -132,7 +132,7 @@ class TestShimExecutionCollisionAndCleanup:
         )
 
         assert shim.path.is_file()
-        assert stat.S_IMODE(shim.path.stat().st_mode) == 0o755
+        assert stat.S_IMODE(shim.path.stat().st_mode) == 0o700
         assert is_bui_shim(shim.path)
 
         # Run the actual generated POSIX shell script with tricky arguments
@@ -370,11 +370,19 @@ class TestShimCommandInjectionAndLauncherPath:
         assert list_shims(bin_dir=bin_dir) == []
         destroy_compartment("work", base_dir=comp_root, bin_dir=bin_dir)
 
-    def test_add_shim_embeds_resolved_absolute_launcher_path(self, tmp_path):
+    def test_add_shim_embeds_resolved_absolute_launcher_path(self, tmp_path, monkeypatch):
         comp_root = tmp_path / "compartments"
         bin_dir = tmp_path / "bin"
-        fake_launcher = tmp_path / "opt" / "bui-launch"
-        fake_launcher.parent.mkdir()
+        fake_venv = tmp_path / "venv"
+        fake_venv.mkdir(mode=0o755)
+        os.chmod(fake_venv, 0o755)
+        fake_venv_bin = fake_venv / "bin"
+        fake_venv_bin.mkdir(mode=0o755)
+        os.chmod(fake_venv_bin, 0o755)
+        fake_python = fake_venv_bin / "python"
+        fake_python.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_python.chmod(0o755)
+        fake_launcher = fake_venv_bin / "bui-launch"
         fake_launcher.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         fake_launcher.chmod(0o755)
 
@@ -383,9 +391,119 @@ class TestShimCommandInjectionAndLauncherPath:
         target_bin.chmod(0o755)
 
         create_compartment("work", policy="ai-cli", base_dir=comp_root)
-        with patch("bui.core.desktop.shims.shutil.which", return_value=str(fake_launcher)):
-            assert resolve_launcher_bin("bui-launch") == str(fake_launcher.resolve())
-            shim = add_shim("work", str(target_bin), base_dir=comp_root, bin_dir=bin_dir)
+        monkeypatch.setattr(sys, "executable", str(fake_python))
+        assert resolve_launcher_bin("bui-launch") == str(fake_launcher.resolve())
+        shim = add_shim("work", str(target_bin), base_dir=comp_root, bin_dir=bin_dir)
 
         script = shim.path.read_text(encoding="utf-8")
         assert f"exec {shlex.quote(str(fake_launcher.resolve()))} work --" in script
+
+    def test_path_hijacking_rejected_in_launcher_and_target_binary_resolution_362(
+        self, tmp_path, monkeypatch
+    ):
+        """Regression (#362 / F-13): poisoned ./bui-launch and world-writable PATH dirs are ignored."""
+        from bui.core.desktop.shims import resolve_trusted_bui_bin
+        from bui.manager import models as mgr_models
+
+        cwd_dir = tmp_path / "attacker-cwd"
+        cwd_dir.mkdir()
+        poisoned_launch = cwd_dir / "bui-launch"
+        poisoned_launch.write_text("#!/bin/sh\necho PWNED\n", encoding="utf-8")
+        poisoned_launch.chmod(0o755)
+        poisoned_tool = cwd_dir / "mycli"
+        poisoned_tool.write_text("#!/bin/sh\necho PWNED\n", encoding="utf-8")
+        poisoned_tool.chmod(0o755)
+
+        ww_dir = tmp_path / "world-writable"
+        ww_dir.mkdir()
+        os.chmod(ww_dir, 0o777)
+        ww_launch = ww_dir / "bui-launch"
+        ww_launch.write_text("#!/bin/sh\necho PWNED_WW\n", encoding="utf-8")
+        ww_launch.chmod(0o755)
+        ww_tool = ww_dir / "mycli"
+        ww_tool.write_text("#!/bin/sh\necho PWNED_WW\n", encoding="utf-8")
+        ww_tool.chmod(0o755)
+
+        trusted_bin = tmp_path / "trusted-bin"
+        trusted_bin.mkdir(mode=0o755)
+        real_tool = trusted_bin / "mycli"
+        real_tool.write_text("#!/bin/sh\necho REAL\n", encoding="utf-8")
+        real_tool.chmod(0o755)
+
+        # Fake sys.executable in an isolated dir with NO sibling bui-launch
+        iso_py_dir = tmp_path / "iso-py"
+        iso_py_dir.mkdir(mode=0o755)
+        iso_py = iso_py_dir / "python"
+        iso_py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        iso_py.chmod(0o755)
+
+        monkeypatch.chdir(cwd_dir)
+        monkeypatch.setattr(sys, "executable", str(iso_py))
+        monkeypatch.setenv("PATH", f".:{ww_dir}:{trusted_bin}")
+
+        # 1. Poisoned ./bui-launch and world-writable PATH entry must NEVER be selected
+        assert resolve_trusted_bui_bin("bui-launch") is None
+        assert resolve_launcher_bin("bui-launch") == "bui-launch"
+
+        # 2. spawn_compartment_launcher falls back to `python -I -m bui.cli.launch_cli`, never ./bui-launch
+        seen_cmds: list[list[str]] = []
+        with patch(
+            "bui.manager.models.subprocess.run",
+            side_effect=lambda cmd, **_kw: (seen_cmds.append(list(cmd)), subprocess.CompletedProcess(cmd, 0, "", ""))[1],
+        ):
+            ok, _ = mgr_models.spawn_compartment_launcher("demo", ["true"], detach=True, bind_cwd=False)
+        assert ok is True
+        assert seen_cmds and seen_cmds[0][:4] == [str(iso_py), "-I", "-m", "bui.cli.launch_cli"]
+
+        # 3. resolve_target_binary skips relative '.' and world-writable dir, picking trusted_bin/mycli
+        resolved_target, name = resolve_target_binary("mycli")
+        assert resolved_target == str(real_tool.resolve())
+        assert name == "mycli"
+
+        # 4. Sibling bui-launch next to sys.executable takes precedence over even a trusted PATH dir
+        sibling_launch = iso_py_dir / "bui-launch"
+        sibling_launch.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        sibling_launch.chmod(0o755)
+        other_launch = trusted_bin / "bui-launch"
+        other_launch.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        other_launch.chmod(0o755)
+        assert resolve_trusted_bui_bin("bui-launch") == sibling_launch.resolve()
+        assert resolve_launcher_bin("bui-launch") == str(sibling_launch.resolve())
+
+
+class TestShimSymlinkEscapeAndEnvValidation:
+    """Verify compartment-home symlink escape refusal and --bind-env validation (#383, #384)."""
+
+    def test_resolve_target_binary_refuses_symlink_escaping_compartment_home(self, tmp_path):
+        import os
+        from unittest.mock import patch
+        from bui.core.desktop.shims import ShimError, resolve_target_binary
+
+        comp_home = tmp_path / "comp-home"
+        comp_home.mkdir(mode=0o700)
+        outside = tmp_path / "outside-bin"
+        outside.write_text("#!/bin/sh\necho pwn\n", encoding="utf-8")
+        outside.chmod(0o755)
+
+        escape_link = comp_home / "evil"
+        escape_link.symlink_to(outside)
+
+        with pytest.raises(ShimError, match="escapes"):
+            resolve_target_binary(str(escape_link), compartment_home=comp_home)
+
+        local_bin = comp_home / ".local" / "bin"
+        local_bin.mkdir(parents=True, mode=0o700)
+        (local_bin / "tool").symlink_to(outside)
+        with (
+            patch.dict(os.environ, {"PATH": ""}),
+            pytest.raises(ShimError, match="escapes"),
+        ):
+            resolve_target_binary("tool", compartment_home=comp_home)
+
+    def test_render_shim_script_validates_bind_env_syntax(self):
+        from bui.core.desktop.shims import ShimError, render_shim_script
+
+        with pytest.raises(ShimError, match="VAR=VALUE"):
+            render_shim_script("demo", "/bin/true", extra_env=["NO_EQUALS"])
+        with pytest.raises(ShimError, match="VAR=VALUE"):
+            render_shim_script("demo", "/bin/true", extra_env=["=noname"])

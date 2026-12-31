@@ -708,14 +708,19 @@ class TestSecretExclusionAndCleanupCompatibility:
             secrets_handoff_token_file=tok_file,
         )
         raw_f = plan_f.read_text(encoding="utf-8")
-        net_state = json.loads((work_f / "net_state.json").read_text(encoding="utf-8"))
-        assert net_state["auth_token"] not in raw_f
+        net_state_raw = (work_f / "net_state.json").read_text(encoding="utf-8")
+        net_state = json.loads(net_state_raw)
+        assert "auth_token" not in net_state
+        auth_tok = Path(net_state["auth_token_file"]).read_text(encoding="utf-8").strip()
+        assert auth_tok
+        assert auth_tok not in raw_f
+        assert auth_tok not in net_state_raw
         assert tok_secret not in raw_f
         assert list(work_f.glob("*.sh")) == []
         cmd_f = build_pasta_bootstrap_cmd(plan_f)
         assert cmd_f[1] == "-I"
         assert Path(cmd_f[2]) == PASTA_BOOTSTRAP_SCRIPT
-        assert all(tok_secret not in a and net_state["auth_token"] not in a for a in cmd_f)
+        assert all(tok_secret not in a and auth_tok not in a for a in cmd_f)
 
         # Audit plan with direct secrets file
         work_a = tmp_path / "audit-dir"
@@ -961,3 +966,74 @@ class TestLivePastaBootstrap344:
         assert "failed during seccomp" in res.stderr
         assert list(work_dir.glob("*.sh")) == []
         assert not plan_path.exists()
+
+
+class TestControlServerReadiness365:
+    """#365: pasta_bootstrap.start_control_server() fails closed if control_server dies or never becomes ready."""
+
+    def test_start_control_server_fails_closed_on_early_exit_and_timeout_and_succeeds_on_ready(self, tmp_path):
+        from bui.core.net.pasta_bootstrap import BootstrapError, start_control_server
+
+        ready_path = tmp_path / "control_server.ready"
+        spawned: list[subprocess.Popen] = []
+
+        # 1. Early non-zero exit without ready marker -> fail closed
+        fail_script = tmp_path / "fail_ctrl.py"
+        fail_script.write_text("import sys\nsys.exit(7)\n", encoding="utf-8")
+        with pytest.raises(BootstrapError, match="control_server exited before ready"):
+            start_control_server(
+                {
+                    "python_executable": sys.executable,
+                    "script_path": str(fail_script),
+                    "args": [],
+                    "ready_path": str(ready_path),
+                    "ready_timeout_seconds": 1.0,
+                },
+                spawned,
+            )
+
+        # 2. Hangs without publishing ready marker -> timeout fail closed
+        hang_script = tmp_path / "hang_ctrl.py"
+        hang_script.write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
+        spawned2: list[subprocess.Popen] = []
+        try:
+            with pytest.raises(BootstrapError, match="control_server failed to become ready"):
+                start_control_server(
+                    {
+                        "python_executable": sys.executable,
+                        "script_path": str(hang_script),
+                        "args": [],
+                        "ready_path": str(ready_path),
+                        "ready_timeout_seconds": 0.2,
+                    },
+                    spawned2,
+                )
+        finally:
+            for p in spawned2:
+                p.kill()
+                p.wait(timeout=2.0)
+
+        # 3. Publishes ready marker -> succeeds cleanly
+        ok_script = tmp_path / "ok_ctrl.py"
+        ok_script.write_text(
+            f"from pathlib import Path\nimport time\nPath({str(ready_path)!r}).write_text('ready\\n')\ntime.sleep(10)\n",
+            encoding="utf-8",
+        )
+        spawned3: list[subprocess.Popen] = []
+        try:
+            proc = start_control_server(
+                {
+                    "python_executable": sys.executable,
+                    "script_path": str(ok_script),
+                    "args": [],
+                    "ready_path": str(ready_path),
+                    "ready_timeout_seconds": 2.0,
+                },
+                spawned3,
+            )
+            assert proc.poll() is None
+            assert ready_path.is_file()
+        finally:
+            for p in spawned3:
+                p.kill()
+                p.wait(timeout=2.0)

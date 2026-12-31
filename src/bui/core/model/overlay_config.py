@@ -28,7 +28,9 @@ class OverlayConfig:
 
     @classmethod
     def from_dict(cls, entry: Any) -> OverlayConfig:
-        """Strictly deserialize an ``OverlayConfig`` from JSON, ignoring internal flags (#308)."""
+        """Strictly deserialize an ``OverlayConfig`` from JSON, ignoring internal flags (#308, #356)."""
+        from bui.core.primitives.path_policy import validate_canonical_absolute_posix_path
+
         if not isinstance(entry, dict) or "dest" not in entry:
             raise ValueError(f"Invalid overlays entry: {entry!r}")
 
@@ -40,12 +42,26 @@ class OverlayConfig:
                 )
             return val
 
+        source = _req_str("source", "")
+        dest = _req_str("dest", "")
+        mode = _req_str("mode", "tmpfs")
+        write_dir = _req_str("write_dir", "")
+        work_dir = _req_str("work_dir", "")
+
+        validate_canonical_absolute_posix_path(dest, field_label="overlays entry 'dest'")
+        for field_name, val in (("source", source), ("write_dir", write_dir), ("work_dir", work_dir)):
+            if val:
+                validate_canonical_absolute_posix_path(
+                    val,
+                    field_label=f"overlays entry '{field_name}'",
+                )
+
         return cls(
-            source=_req_str("source", ""),
-            dest=_req_str("dest", ""),
-            mode=_req_str("mode", "tmpfs"),
-            write_dir=_req_str("write_dir", ""),
-            work_dir=_req_str("work_dir", ""),
+            source=source,
+            dest=dest,
+            mode=mode,
+            write_dir=write_dir,
+            work_dir=work_dir,
         )
 
     def get_work_dir(self) -> str:
@@ -56,13 +72,15 @@ class OverlayConfig:
             return str(Path(self.write_dir).parent / ".overlay-work")
         return ""
 
-    def to_args(self) -> list[str]:
+    def to_args(self, *, tmpfs_size_bytes: int | str | None = None) -> list[str]:
         """Convert to bwrap arguments."""
         if not self.dest:
             return []
 
         if self.mode == "tmpfs":
-            # Empty writable directory (RAM storage)
+            # Empty writable directory (RAM storage), honoring configured tmpfs_size (#385)
+            if tmpfs_size_bytes is not None and str(tmpfs_size_bytes):
+                return ["--size", str(tmpfs_size_bytes), "--tmpfs", self.dest]
             return ["--tmpfs", self.dest]
         elif self.mode == "overlay":
             # Writable layer on existing dir, changes in RAM

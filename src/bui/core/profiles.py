@@ -81,15 +81,16 @@ def check_protected_bind_path(
 
     Unconditionally refuses non-internal host binds exposing:
     - Root filesystem ``/``
-    - Host ``/tmp`` (and ``tempfile.gettempdir()``) or ``/tmp/bui-*`` internal helper dirs
-      (narrow non-bui subdirectories like ``/tmp/my-project`` remain allowed)
-    - ``/run``, ``/run/user``, ``/run/user/<uid>``, ``$XDG_RUNTIME_DIR``, and any path
-      at or beneath ``$XDG_RUNTIME_DIR/bui*`` or ``$XDG_STATE_HOME/bui/runtime``
+    - Host ``/tmp`` (and ``tempfile.gettempdir()``), ``/tmp/bui-*`` internal helper dirs,
+      and the entire ``/tmp/.X11-unix`` subtree (#346)
+    - The entire ``/run``, ``/var/run``, and ``$XDG_RUNTIME_DIR`` subtrees (for both RO
+      and RW binds and overlay sources, #346), as well as ``$XDG_STATE_HOME/bui/runtime``
     - ``bui``'s own state and config directories (``$XDG_STATE_HOME/bui``,
       ``$XDG_CONFIG_HOME/bui``) and ``$XDG_STATE_HOME`` itself
 
     Explicit ``$HOME`` and ``~/.config`` binds are not refused here (they emit
-    warnings in :func:`validate_config`).
+    warnings in :func:`validate_config` and receive automatic post-overlay masks
+    in :class:`~bui.core.bwrap.BubblewrapSerializer`).
     """
     from bui.core.detection import RuntimeDirError, get_runtime_dir
     from bui.core.primitives.path_policy import canonical_posix_path, is_within_path
@@ -125,12 +126,28 @@ def check_protected_bind_path(
             "secrets delivery path."
         )
 
-    # 2. Host /tmp (and $TMPDIR) as well as /tmp/bui-* internal helper directories
+    # 2. Host /tmp (and $TMPDIR), /tmp/bui-* internal helper directories,
+    #    and the entire /tmp/.X11-unix subtree (#346)
     tmp_roots: list[Path] = []
     for raw_tmp in (Path("/tmp"), Path(tempfile.gettempdir())):
         for form in _path_forms(raw_tmp):
             if form not in tmp_roots:
                 tmp_roots.append(form)
+
+    x11_roots: list[Path] = []
+    for raw_x11 in (Path("/tmp/.X11-unix"), *(r / ".X11-unix" for r in tmp_roots)):
+        for form in _path_forms(raw_x11):
+            if form not in x11_roots:
+                x11_roots.append(form)
+
+    for p in (*src_forms, dest_norm):
+        for x11_root in x11_roots:
+            if is_within_path(p, x11_root):
+                return (
+                    f"Blocked: binding '{path}' exposes host X11/XWayland sockets "
+                    "(/tmp/.X11-unix), which allow keylogging and input injection. "
+                    "Use the policy's Display / allow_x11 setting only if you explicitly accept raw X11 access."
+                )
 
     for p in src_forms:
         if p in tmp_roots:
@@ -154,41 +171,33 @@ def check_protected_bind_path(
                         "and runtime files."
                     )
 
-    # 3. Host /run, /run/user, /run/user/<uid>, $XDG_RUNTIME_DIR, $XDG_RUNTIME_DIR/bui*,
-    #    and any enclosing ancestor of $XDG_RUNTIME_DIR/bui (except explicit $HOME)
+    # 3. Entire /run, /var/run, and $XDG_RUNTIME_DIR subtrees (RO & RW, #346),
+    #    plus any enclosing ancestor of $XDG_RUNTIME_DIR (except explicit $HOME)
     uid_rt = Path(f"/run/user/{os.getuid()}")
-    runtime_ancestors: set[Path] = set()
+    blocked_runtime_roots: list[Path] = []
     for anc in (Path("/run"), Path("/var/run"), Path("/run/user"), uid_rt):
-        runtime_ancestors.update(_path_forms(anc))
+        for form in _path_forms(anc):
+            if form not in blocked_runtime_roots:
+                blocked_runtime_roots.append(form)
 
     user_rt_bases: list[Path] = list(_path_forms(uid_rt))
     env_rt = os.environ.get("XDG_RUNTIME_DIR", "").strip()
     if env_rt and Path(env_rt).is_absolute():
         for form in _path_forms(Path(env_rt)):
-            runtime_ancestors.add(form)
+            if form not in blocked_runtime_roots:
+                blocked_runtime_roots.append(form)
             if form not in user_rt_bases:
                 user_rt_bases.append(form)
     try:
         for form in _path_forms(Path(get_runtime_dir())):
-            runtime_ancestors.add(form)
+            if form not in blocked_runtime_roots:
+                blocked_runtime_roots.append(form)
             if form not in user_rt_bases:
                 user_rt_bases.append(form)
     except RuntimeDirError:
         pass
 
-    src_hits_rt_ancestor = any(p in runtime_ancestors for p in src_forms)
-    dest_hits_rt_ancestor = dest_norm in runtime_ancestors
-    if src_hits_rt_ancestor or dest_hits_rt_ancestor:
-        if dest is not None and dest_hits_rt_ancestor and not src_hits_rt_ancestor:
-            return (
-                f"Blocked: mounting onto '{dest_norm}' would shadow or expose host "
-                "runtime sockets (D-Bus, Wayland, PipeWire, and bui control sockets)."
-            )
-        return (
-            f"Blocked: binding '{path}' exposes host runtime sockets "
-            "(D-Bus, Wayland, PipeWire, and bui control sockets)."
-        )
-
+    # Check bui's private runtime dir first so diagnostics stay specific.
     for p in (*src_forms, dest_norm):
         for rt_base in user_rt_bases:
             if p != rt_base and is_within_path(p, rt_base):
@@ -199,6 +208,24 @@ def check_protected_bind_path(
                         f"({rt_base / rel.parts[0]}), which holds compartment control, "
                         "proxy, and secrets handoff sockets."
                     )
+
+    src_hits_rt_subtree = any(
+        is_within_path(p, root) for p in src_forms for root in blocked_runtime_roots
+    )
+    dest_hits_rt_subtree = any(
+        is_within_path(dest_norm, root) for root in blocked_runtime_roots
+    )
+    if src_hits_rt_subtree or dest_hits_rt_subtree:
+        if dest is not None and dest_hits_rt_subtree and not src_hits_rt_subtree:
+            return (
+                f"Blocked: mounting onto '{dest_norm}' would shadow or expose host "
+                "runtime sockets (D-Bus, Wayland, PipeWire, and bui control sockets)."
+            )
+        return (
+            f"Blocked: binding '{path}' exposes host runtime sockets "
+            "(/run, /var/run, or $XDG_RUNTIME_DIR — D-Bus, Wayland, PipeWire, systemd, "
+            "Docker, and bui control sockets)."
+        )
 
     for p in src_forms:
         if p in home_forms:
@@ -519,31 +546,63 @@ def validate_config(config: SandboxConfig, profile_name: str | None = None) -> l
         )
         config.vfs.dev_mode = "minimal"
 
-    # Validate overlay configs (#202: preserve copy-on-write RAM 'overlay' mode; #243 dest traversal)
+    # Refuse Direct --share-net when display isolation is active so XWayland's abstract
+    # Unix socket (@/tmp/.X11-unix/X*) is never reachable through the host network namespace (#358).
+    if (
+        config.desktop.allow_display
+        and (config.desktop.require_wayland_security_context or not config.desktop.allow_x11)
+        and config.network.share_net
+        and not config.network_filter.requires_pasta()
+    ):
+        raise ProfileValidationError(
+            f"{prefix}Direct host networking (--share-net) cannot be combined with isolated "
+            "display access (require_wayland_security_context=true or allow_x11=false) "
+            "because sharing the host network namespace exposes XWayland's abstract Unix "
+            "socket (@/tmp/.X11-unix/X*). Use Filter/Audit networking (pasta) or Offline "
+            "mode, or explicitly enable allow_x11=true with require_wayland_security_context=false."
+        )
+
+    # Validate overlay configs (#202: preserve copy-on-write RAM 'overlay' mode; #243, #356, #377)
+    import tempfile as _tempfile
+    from bui.core.primitives.path_policy import (
+        canonical_posix_path as _ov_canonical_posix_path,
+        is_within_path as _ov_is_within_path,
+        validate_canonical_absolute_posix_path,
+    )
+
+    shared_tmp_roots: set[Path] = {Path("/tmp"), Path("/var/tmp"), Path("/dev/shm")}
+    for extra_tmp in (Path("/tmp"), Path(_tempfile.gettempdir())):
+        shared_tmp_roots.add(_ov_canonical_posix_path(extra_tmp, abspath=False))
+        try:
+            shared_tmp_roots.add(extra_tmp.resolve())
+        except OSError:
+            pass
+
+    seen_overlay_work_dirs: list[tuple[int, Path, Path]] = []
+
     for i, overlay in enumerate(config.overlays):
         if overlay.mode not in ("tmpfs", "overlay", "persistent"):
             warnings.append(f"Overlay {i}: unknown mode '{overlay.mode}', using 'tmpfs'")
             overlay.mode = "tmpfs"
         dest_raw = getattr(overlay, "dest", "")
-        if (
-            not isinstance(dest_raw, str)
-            or not dest_raw
-            or "\x00" in dest_raw
-            or not dest_raw.startswith("/")
-            or any(part in (".", "..") for part in dest_raw.split("/"))
-        ):
-            raise ProfileValidationError(
-                f"{prefix}Overlay {i}: invalid dest {dest_raw!r} "
-                "(must be an absolute path without '.' or '..' components)"
+        try:
+            canon_dest = validate_canonical_absolute_posix_path(
+                dest_raw,
+                field_label="dest",
             )
-        canon_dest = os.path.normpath(dest_raw)
-        if canon_dest.startswith("//"):
-            canon_dest = "/" + canon_dest.lstrip("/")
-        if dest_raw != canon_dest:
-            raise ProfileValidationError(
-                f"{prefix}Overlay {i}: non-canonical dest {dest_raw!r} "
-                f"(use normalized path {canon_dest!r} without repeated or trailing slashes)"
-            )
+        except ValueError as e:
+            raise ProfileValidationError(f"{prefix}Overlay {i}: {e}") from e
+
+        for ov_field in ("source", "write_dir", "work_dir"):
+            raw_val = getattr(overlay, ov_field, "")
+            if raw_val:
+                try:
+                    validate_canonical_absolute_posix_path(
+                        raw_val,
+                        field_label=ov_field,
+                    )
+                except ValueError as e:
+                    raise ProfileValidationError(f"{prefix}Overlay {i}: {e}") from e
         # Validate overlay host paths and destinations against protected host boundaries (#308)
         if canon_dest == "/":
             raise ProfileValidationError(
@@ -559,24 +618,37 @@ def validate_config(config: SandboxConfig, profile_name: str | None = None) -> l
             if src_blocked:
                 raise ProfileValidationError(f"{prefix}Overlay {i} (source): {src_blocked}")
 
-        if overlay.mode == "persistent" and not getattr(overlay, "internal_compartment_storage", False):
+        effective_work_dir = overlay.get_work_dir() if overlay.mode == "persistent" else ""
+        is_internal = bool(getattr(overlay, "internal_compartment_storage", False))
+
+        if overlay.mode == "persistent" and not is_internal:
             if overlay.write_dir:
                 write_blocked = check_protected_bind_path(Path(overlay.write_dir), Path(canon_dest))
                 if write_blocked:
                     raise ProfileValidationError(
                         f"{prefix}Overlay {i} (write_dir): {write_blocked}"
                     )
-            if overlay.work_dir:
-                work_blocked = check_protected_bind_path(Path(overlay.work_dir), Path(canon_dest))
+            if effective_work_dir:
+                work_path = Path(effective_work_dir)
+                work_blocked = check_protected_bind_path(work_path, Path(canon_dest))
                 if work_blocked:
                     raise ProfileValidationError(
                         f"{prefix}Overlay {i} (work_dir): {work_blocked}"
                     )
+                # Forbid synthesizing or placing .overlay-work directly inside shared /tmp (#377).
+                work_parent_forms = {_ov_canonical_posix_path(work_path.parent, abspath=False)}
+                try:
+                    work_parent_forms.add(work_path.parent.resolve())
+                except OSError:
+                    pass
+                if any(wp in shared_tmp_roots for wp in work_parent_forms):
+                    raise ProfileValidationError(
+                        f"{prefix}Overlay {i} (work_dir): Blocked: refusing overlay work_dir "
+                        f"'{effective_work_dir}' inside shared temp directory '{work_path.parent}'. "
+                        "Place write_dir in a private subdirectory or set an explicit private work_dir."
+                    )
 
-        # Validate write_dir doesn't conflict with source/dest (would cause issues)
-        # Note: persistent overlays without write_dir are valid - compartments bind
-        # their persistent home/overlay dir there at runtime, while ad-hoc profile
-        # runs convert unbacked overlays to in-memory tmpfs/overlay mounts.
+        # Validate write_dir and effective work_dir disjointness and uniqueness (#377)
         if overlay.mode == "persistent" and overlay.write_dir:
             src = Path(overlay.source).resolve() if overlay.source else None
             dest = Path(overlay.dest).resolve() if overlay.dest else None
@@ -589,6 +661,45 @@ def validate_config(config: SandboxConfig, profile_name: str | None = None) -> l
                 raise ProfileValidationError(
                     f"Overlay {i}: write_dir cannot be same as mount point"
                 )
+            if effective_work_dir and (overlay.source or overlay.work_dir):
+                work_lex = _ov_canonical_posix_path(effective_work_dir, abspath=False)
+                work_res = Path(effective_work_dir).resolve()
+                write_lex = _ov_canonical_posix_path(overlay.write_dir, abspath=False)
+                if (
+                    _ov_is_within_path(work_res, write)
+                    or _ov_is_within_path(write, work_res)
+                    or _ov_is_within_path(work_lex, write_lex)
+                    or _ov_is_within_path(write_lex, work_lex)
+                ):
+                    raise ProfileValidationError(
+                        f"{prefix}Overlay {i}: work_dir '{effective_work_dir}' must be disjoint "
+                        f"from write_dir '{overlay.write_dir}'"
+                    )
+                if src is not None:
+                    src_lex = _ov_canonical_posix_path(overlay.source, abspath=False)
+                    if (
+                        _ov_is_within_path(work_res, src)
+                        or _ov_is_within_path(src, work_res)
+                        or _ov_is_within_path(work_lex, src_lex)
+                        or _ov_is_within_path(src_lex, work_lex)
+                    ):
+                        raise ProfileValidationError(
+                            f"{prefix}Overlay {i}: work_dir '{effective_work_dir}' must be disjoint "
+                            f"from source '{overlay.source}'"
+                        )
+                for prev_idx, prev_lex, prev_res in seen_overlay_work_dirs:
+                    if (
+                        _ov_is_within_path(work_res, prev_res)
+                        or _ov_is_within_path(prev_res, work_res)
+                        or _ov_is_within_path(work_lex, prev_lex)
+                        or _ov_is_within_path(prev_lex, work_lex)
+                    ):
+                        raise ProfileValidationError(
+                            f"{prefix}Overlay {i}: work_dir '{effective_work_dir}' overlaps "
+                            f"Overlay {prev_idx}'s work_dir '{prev_lex}'; each persistent overlay "
+                            "must use a unique work_dir"
+                        )
+                seen_overlay_work_dirs.append((i, work_lex, work_res))
 
     # Strictly validate all bound directories (types + incompatible flag combos) (#203)
     from bui.core.model.bound_directory import BoundDirectory

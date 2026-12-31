@@ -38,14 +38,33 @@ from bui.core.desktop.media_discovery import (  # noqa: F401 — re-exported for
     find_pw_metadata,
     get_wireplumber_policy_paths,
 )
-from bui.core.fileutils import write_text_atomic_replace
+from bui.core.fileutils import verify_owned_dir_chain, write_text_atomic_replace
 
 log = logging.getLogger(__name__)
 
 
 def render_wireplumber_conf() -> str:
-    """Render ``50-bui-media.conf`` registering ``bui-media-access.lua`` in WirePlumber 0.5."""
-    return """# Managed by bui (PipeWire-only mediated media controls, #209, #309)
+    """Render ``50-bui-media.conf`` registering ``bui-media-access.lua`` and static fail-closed fallback (#363)."""
+    return """# Managed by bui (PipeWire-only mediated media controls, #209, #309, #363)
+# Static fail-closed fallback: if bui-media-access.lua is unloaded or fails to
+# activate, bui SecurityContext clients receive Perm.NONE ("-") instead of
+# WirePlumber's permissive default_restricted_pm.
+access.rules = [
+  {
+    matches = [
+      {
+        pipewire.sec.engine = "bui"
+      }
+    ]
+    actions = {
+      update-props = {
+        access = "bui-restricted"
+        default_permissions = "-"
+      }
+    }
+  }
+]
+
 wireplumber.components = [
   {
     name = client/bui-media-access.lua, type = script/lua
@@ -62,6 +81,9 @@ wireplumber.components = [
 
 wireplumber.profiles = {
   main = {
+    script.bui.media-access = required
+  }
+  policy = {
     script.bui.media-access = required
   }
 }
@@ -148,18 +170,18 @@ def check_media_policy_status(
 
 
 def _refuse_symlink_target(path: Path) -> None:
-    """Refuse symlinked WirePlumber policy files or non-regular targets (#309)."""
+    """Refuse symlinked WirePlumber policy files or untrusted/symlinked parent chains (#309, #383)."""
+    try:
+        verify_owned_dir_chain(path.parent, allow_missing_leaf=True)
+    except (PermissionError, OSError) as exc:
+        raise PipeWireMediaError(
+            f"Refusing to use symlink/untrusted WirePlumber policy parent chain for {path.parent}: {exc}"
+        ) from exc
     if os.path.lexists(path):
         st = os.lstat(path)
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
             raise PipeWireMediaError(
                 f"Refusing to read or overwrite symlink/non-regular WirePlumber policy path: {path}"
-            )
-    if os.path.lexists(path.parent):
-        pst = os.lstat(path.parent)
-        if stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode):
-            raise PipeWireMediaError(
-                f"Refusing to use symlink/non-directory WirePlumber policy parent: {path.parent}"
             )
 
 
@@ -222,8 +244,10 @@ def install_wireplumber_policy(
     wrote_conf = False
     wrote_script = False
     try:
+        verify_owned_dir_chain(conf_path.parent, create_mode=0o755)
         write_text_atomic_replace(conf_path, render_wireplumber_conf(), 0o644, private_dir=False)
         wrote_conf = True
+        verify_owned_dir_chain(script_path.parent, create_mode=0o755)
         write_text_atomic_replace(script_path, render_wireplumber_lua_script(), 0o644, private_dir=False)
         wrote_script = True
     except BaseException as exc:

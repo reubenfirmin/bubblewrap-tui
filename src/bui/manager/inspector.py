@@ -393,6 +393,24 @@ class CompartmentInspectorScreen(Screen):
         if media_mode in ("raw", "mixed") and media_badge is not None:
             header.append(f"{sep}Media: ")
             header.append_text(media_badge)
+        unenforced: dict[str, str] = {}
+        for snap in self._snapshots:
+            r_limits = getattr(snap.instance, "resource_limits", None)
+            if r_limits and not bool(getattr(snap.instance, "limits_enforced", True)):
+                for k, v in r_limits.items():
+                    unenforced.setdefault(k, v)
+        if unenforced:
+            header.append(f"{sep}")
+            if is_compact:
+                header.append("⚠ Limits unenforced", style="bold #F59E0B")
+            else:
+                lim_desc = sanitize_terminal_text(
+                    ", ".join(f"{k}={v}" for k, v in unenforced.items())
+                )
+                header.append(
+                    f"⚠ Limits UNENFORCED (no systemd: {lim_desc})",
+                    style="bold #F59E0B",
+                )
         self.query_one("#inspector-header", Static).update(header)
 
     def _render_media(self, snapshot: MediaSnapshot) -> None:
@@ -656,7 +674,7 @@ class CompartmentInspectorScreen(Screen):
         # Re-check live snapshots right before killing so already-exited instances are not
         # respawned and newly started custom-override instances cannot bypass refusal (#341).
         # Fail closed if the live check itself fails rather than relying on stale snapshots.
-        target_ids = {s.instance.instance_id for s in restartable}
+        target_ids = list(dict.fromkeys(s.instance.instance_id for s in restartable))
         try:
             current_snaps = self.manager_app._sampler.sample_compartment_snapshots(
                 self.ctx, self.compartment_name

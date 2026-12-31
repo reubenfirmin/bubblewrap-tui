@@ -76,6 +76,7 @@ from bui.core.model.fields.network import (
 from bui.core.model.fields.desktop import (
     allow_dbus,
     dbus_raw,
+    allow_file_chooser,
     allow_display,
     prefer_wayland,
     require_wayland_security_context,

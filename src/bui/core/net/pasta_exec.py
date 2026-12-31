@@ -170,6 +170,7 @@ def execute_with_pasta(
     on_spawn: Callable[[int], None] | None = None,
     net_control_socket: Path | None = None,
     compact_header: bool = False,
+    sanitize_output: bool = False,
     **legacy_detach_kwargs: Any,
 ) -> int:
     """Execute bwrap with network filtering via pasta spawn mode.
@@ -189,6 +190,9 @@ def execute_with_pasta(
         if secret_keys is None and options.secret_keys:
             secret_keys = list(options.secret_keys)
         compact_header = options.compact_header
+        sanitize_output = options.sanitize_output
+    if sanitize_output:
+        use_pty = False
 
     eff_detach = DetachSpec.coerce(
         detach=detach,
@@ -324,6 +328,7 @@ def execute_with_pasta(
                 hdr_kwargs["secret_keys"] = secret_keys
             if compact_header:
                 hdr_kwargs["compact"] = True
+                hdr_kwargs["network_mode"] = "filter"
             print_execution_header(bwrap_cmd, **hdr_kwargs)
 
         # Invoke packaged pasta_bootstrap.py directly with private launch.json (#344).
@@ -345,6 +350,14 @@ def execute_with_pasta(
         shutil.rmtree(tmp_dir, ignore_errors=True)
         raise
 
+    from bui.core.runtime.scope import make_rlimit_nproc_preexec
+
+    nproc_preexec = (
+        make_rlimit_nproc_preexec(resource_limits)
+        if (resource_limits and not scope_unit)
+        else None
+    )
+
     sys.stdout.flush()
     sys.stderr.flush()
     if eff_detach is not None:
@@ -358,6 +371,7 @@ def execute_with_pasta(
             extra_log_details=discovery_warning_lines,
             extra_cleanup_paths=secrets_handoff.cleanup_paths(),
             extra_terminate_pids=secrets_handoff.terminate_targets(),
+            preexec_fn=nproc_preexec,
         )
 
     run_kwargs: dict[str, Any] = {}
@@ -367,11 +381,17 @@ def execute_with_pasta(
         run_kwargs["on_spawn"] = on_spawn
     try:
         if not use_pty:
+            if nproc_preexec is not None and _supports_preexec_fn(_run_without_pty):
+                run_kwargs["preexec_fn"] = nproc_preexec
+            if sanitize_output and _supports_kwarg(_run_without_pty, "sanitize_output"):
+                run_kwargs["sanitize_output"] = True
             return _run_without_pty(full_cmd, **run_kwargs)
         # PTY mode avoids terminal corruption when bwrap --new-session gets SIGINT (#369);
         # keep pasta itself alive on Ctrl-C while wrapper.sh restores SIGINT for bwrap (#307).
         if _supports_kwarg(_run_with_pty, "ignore_sigint"):
             run_kwargs["ignore_sigint"] = True
+        if nproc_preexec is not None and _supports_preexec_fn(_run_with_pty):
+            run_kwargs["preexec_fn"] = nproc_preexec
         return _run_with_pty(full_cmd, **run_kwargs)
     finally:
         secrets_handoff.stop()
@@ -471,45 +491,164 @@ def _build_audit_baseline_filter(
     )
 
 
-def _validate_custom_pcap_path(pcap_path: Path) -> None:
-    """Validate and enforce owner-only mode 0600 on custom audit capture paths before recording (#254)."""
-    flags = (
-        os.O_RDONLY
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-    )
+def _check_pcap_outside_sandbox_rw_mounts(pcap_path: Path, config: "SandboxConfig") -> None:
+    """Reject custom ``pcap_path`` resolving inside any sandbox RW bind or persistent overlay (#373)."""
+    from bui.core.primitives.path_policy import canonical_posix_path, is_within_path
+
+    pcap_abs = Path(os.path.abspath(str(pcap_path)))
+    pcap_forms: list[Path] = [canonical_posix_path(pcap_abs, abspath=False)]
     try:
-        fd = os.open(str(pcap_path), flags)
-    except FileNotFoundError:
-        return
+        pcap_parent_res = pcap_abs.parent.resolve() / pcap_abs.name
+        if pcap_parent_res not in pcap_forms:
+            pcap_forms.append(pcap_parent_res)
+    except OSError:
+        pass
+    try:
+        pcap_res = pcap_abs.resolve()
+        if pcap_res not in pcap_forms:
+            pcap_forms.append(pcap_res)
+    except OSError:
+        pass
+
+    rw_roots: list[tuple[str, Path]] = []
+    for bd in getattr(config, "bound_dirs", ()) or ():
+        if getattr(bd, "readonly", False) or getattr(bd, "empty_tmpfs", False) or getattr(bd, "device", False):
+            continue
+        rw_roots.append(("read-write bind", Path(bd.path)))
+    for ov in getattr(config, "overlays", ()) or ():
+        if getattr(ov, "mode", "") != "persistent":
+            continue
+        if getattr(ov, "write_dir", ""):
+            rw_roots.append(("persistent overlay write_dir", Path(ov.write_dir)))
+        work_dir = ov.get_work_dir() if hasattr(ov, "get_work_dir") else getattr(ov, "work_dir", "")
+        if work_dir:
+            rw_roots.append(("persistent overlay work_dir", Path(work_dir)))
+
+    for label, raw_root in rw_roots:
+        root_abs = Path(os.path.abspath(str(raw_root)))
+        root_forms: list[Path] = [canonical_posix_path(root_abs, abspath=False)]
+        try:
+            root_res = root_abs.resolve()
+            if root_res not in root_forms:
+                root_forms.append(root_res)
+        except OSError:
+            pass
+        for pf in pcap_forms:
+            for rf in root_forms:
+                if is_within_path(pf, rf):
+                    raise ValueError(
+                        f"Refusing audit capture path {pcap_path}: resolves inside sandbox "
+                        f"{label} ({raw_root}), where sandboxed code could tamper with the capture."
+                    )
+
+
+def _validate_custom_pcap_path(
+    pcap_path: Path,
+    *,
+    config: "SandboxConfig | None" = None,
+) -> None:
+    """Validate and enforce owner-only mode 0600 on custom audit capture paths before recording (#254, #373).
+
+    - Rejects targets inside sandbox RW mounts or persistent overlay write/work dirs.
+    - Rejects symlinked, foreign-owned, or world-writable parent directories (such as ``/tmp``).
+    - Verifies ``st_uid == os.getuid()`` on existing files and atomically pre-creates
+      non-existent targets via ``O_CREAT | O_EXCL | O_NOFOLLOW`` mode ``0600``.
+    """
+    if config is not None:
+        _check_pcap_outside_sandbox_rw_mounts(pcap_path, config)
+
+    my_uid = os.getuid()
+    pcap_abs = Path(os.path.abspath(str(pcap_path)))
+    parent = pcap_abs.parent
+    name = pcap_abs.name
+    if not name or name in (".", ".."):
+        raise ValueError(f"Invalid audit capture file path: {pcap_path}")
+
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_nonblock = getattr(os, "O_NONBLOCK", 0)
+    o_cloexec = getattr(os, "O_CLOEXEC", 0)
+
+    try:
+        parent_fd = os.open(str(parent), os.O_RDONLY | o_dir | o_nofollow | o_cloexec)
     except OSError as e:
-        if e.errno == errno.ELOOP:
-            raise ValueError(f"Refusing symlink audit capture path: {pcap_path}") from e
-        raise ValueError(f"Cannot safely open audit capture path {pcap_path}: {e}") from e
+        if e.errno == errno.ELOOP or (e.errno == errno.ENOTDIR and parent.is_symlink()):
+            raise ValueError(
+                f"Refusing symlinked parent directory for audit capture path: {parent}"
+            ) from e
+        raise ValueError(
+            f"Cannot safely open parent directory for audit capture path {pcap_path}: {e}"
+        ) from e
+
     try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise ValueError(f"Refusing non-regular audit capture path: {pcap_path}")
-        if stat.S_IMODE(st.st_mode) & 0o077:
+        pst = os.fstat(parent_fd)
+        if not stat.S_ISDIR(pst.st_mode):
+            raise ValueError(f"Audit capture parent path is not a directory: {parent}")
+        if pst.st_uid != my_uid:
+            raise ValueError(
+                f"Refusing audit capture path in directory owned by uid {pst.st_uid} "
+                f"(expected {my_uid}): {parent}"
+            )
+        if stat.S_IMODE(pst.st_mode) & stat.S_IWOTH:
+            raise ValueError(
+                f"Refusing audit capture path in world-writable directory "
+                f"({oct(stat.S_IMODE(pst.st_mode))}): {parent}"
+            )
+
+        try:
+            fd = os.open(name, os.O_RDONLY | o_nofollow | o_nonblock | o_cloexec, dir_fd=parent_fd)
+        except FileNotFoundError:
             try:
-                os.fchmod(fd, 0o600)
+                create_fd = os.open(
+                    name,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow | o_cloexec,
+                    0o600,
+                    dir_fd=parent_fd,
+                )
             except OSError as e:
                 raise ValueError(
-                    f"Cannot restrict existing audit capture path {pcap_path} to mode 0600: {e}"
+                    f"Cannot atomically pre-create audit capture path {pcap_path}: {e}"
                 ) from e
-            after = os.fstat(fd)
-            if stat.S_IMODE(after.st_mode) & 0o077:
+            try:
+                os.fchmod(create_fd, 0o600)
+            finally:
+                os.close(create_fd)
+            return
+        except OSError as e:
+            if e.errno == errno.ELOOP:
+                raise ValueError(f"Refusing symlink audit capture path: {pcap_path}") from e
+            raise ValueError(f"Cannot safely open audit capture path {pcap_path}: {e}") from e
+
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"Refusing non-regular audit capture path: {pcap_path}")
+            if st.st_uid != my_uid:
                 raise ValueError(
-                    f"Refusing audit capture path {pcap_path} with group/other permissions "
-                    f"({oct(stat.S_IMODE(after.st_mode))})"
+                    f"Refusing audit capture path owned by uid {st.st_uid} "
+                    f"(expected {my_uid}): {pcap_path}"
                 )
+            if stat.S_IMODE(st.st_mode) & 0o077:
+                try:
+                    os.fchmod(fd, 0o600)
+                except OSError as e:
+                    raise ValueError(
+                        f"Cannot restrict existing audit capture path {pcap_path} to mode 0600: {e}"
+                    ) from e
+                after = os.fstat(fd)
+                if stat.S_IMODE(after.st_mode) & 0o077:
+                    raise ValueError(
+                        f"Refusing audit capture path {pcap_path} with group/other permissions "
+                        f"({oct(stat.S_IMODE(after.st_mode))})"
+                    )
+        finally:
+            os.close(fd)
     finally:
-        os.close(fd)
+        os.close(parent_fd)
 
 
 def _harden_pcap_permissions(pcap_path: Path) -> bool:
-    """Enforce and verify mode 0600 on a regular non-symlink capture file (#254)."""
+    """Enforce and verify owner-only mode 0600 on a regular non-symlink capture file (#254, #373)."""
     flags = (
         os.O_RDONLY
         | getattr(os, "O_NOFOLLOW", 0)
@@ -522,7 +661,7 @@ def _harden_pcap_permissions(pcap_path: Path) -> bool:
         return False
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
             return False
         if stat.S_IMODE(st.st_mode) & 0o077:
             try:
@@ -554,6 +693,7 @@ def execute_with_audit(
     net_control_socket: Path | None = None,
     max_pcap_bytes: int | None = None,
     compact_header: bool = False,
+    sanitize_output: bool = False,
     **legacy_detach_kwargs: Any,
 ) -> int:
     """Execute bwrap with network auditing via pasta (keeping baseline host/LAN blocking) and summarize pcap."""
@@ -564,6 +704,7 @@ def execute_with_audit(
         detach = options.detach
         quiet = options.quiet
         compact_header = options.compact_header
+        sanitize_output = options.sanitize_output
 
     eff_detach = DetachSpec.coerce(
         detach=detach,
@@ -586,7 +727,7 @@ def execute_with_audit(
 
     nf = config.network_filter
     if nf.audit.pcap_path is not None:
-        _validate_custom_pcap_path(nf.audit.pcap_path)
+        _validate_custom_pcap_path(nf.audit.pcap_path, config=config)
     custom_dns = (nf.dns_server or "").strip()
     audit_warnings: list[str] = []
     audit_fw = _build_audit_baseline_filter(
@@ -620,7 +761,20 @@ def execute_with_audit(
     orig_umask = os.umask(0o077)
     os.umask(orig_umask)
     orig_fsize_soft, _orig_fsize_hard = resource.getrlimit(resource.RLIMIT_FSIZE)
-    audit_preexec = _make_audit_pasta_preexec(effective_max_pcap_bytes)
+    base_audit_preexec = _make_audit_pasta_preexec(effective_max_pcap_bytes)
+    from bui.core.runtime.scope import make_rlimit_nproc_preexec
+
+    audit_nproc_preexec = (
+        make_rlimit_nproc_preexec(resource_limits)
+        if (resource_limits and not scope_unit)
+        else None
+    )
+    if audit_nproc_preexec is not None:
+        def audit_preexec() -> None:
+            base_audit_preexec()
+            audit_nproc_preexec()
+    else:
+        audit_preexec = base_audit_preexec
 
     _audit_helper_names = (
         LAUNCH_PLAN_FILENAME,
@@ -788,7 +942,14 @@ def execute_with_audit(
 
     try:
         try:
-            if on_spawn is not None and hasattr(subprocess, "Popen"):
+            if sanitize_output:
+                audit_run_kw: dict[str, Any] = {"sanitize_output": True}
+                if on_spawn is not None:
+                    audit_run_kw["on_spawn"] = on_spawn
+                if _supports_preexec_fn(_run_without_pty):
+                    audit_run_kw["preexec_fn"] = audit_preexec
+                exit_code = _run_without_pty(full_cmd, **audit_run_kw)
+            elif on_spawn is not None and hasattr(subprocess, "Popen"):
                 popen_kw = {"preexec_fn": audit_preexec} if _supports_preexec_fn(subprocess.Popen) else {}
                 proc = subprocess.Popen(full_cmd, **popen_kw)
                 try:

@@ -28,12 +28,19 @@ class DNSForwarding:
         return "\n".join(lines) + "\n"
 
 
-def read_dns_forwarding(path: Path | None = None) -> DNSForwarding:
-    """Use the first host resolver of each family, preserving search options.
+def read_dns_forwarding(
+    path: Path | None = None,
+    *,
+    include_search_domains: bool = False,
+) -> DNSForwarding:
+    """Use the first host resolver of each family, stripping host search/domain by default (#385).
 
     In particular, a host loopback resolver must be contacted by pasta in the
     host namespace, not by a process using the sandbox's loopback interface.
-    No public DNS service is substituted when host DNS is missing.
+    Host ``search`` and ``domain`` directives are omitted by default to avoid
+    leaking corporate/LAN internal DNS suffixes into the sandbox (pass
+    ``include_search_domains=True`` to opt in). No public DNS service is
+    substituted when host DNS is missing.
     """
     path = path or Path("/etc/resolv.conf")
     try:
@@ -60,7 +67,9 @@ def read_dns_forwarding(path: Path | None = None) -> DNSForwarding:
                 alias = "169.254.53.53" if addr.version == 4 else "fd00::53"
                 servers.append((alias, str(addr)))
                 families.add(addr.version)
-        elif parts[0] in ("search", "domain", "options"):
+        elif parts[0] == "options":
+            options.append(line)
+        elif include_search_domains and parts[0] in ("search", "domain"):
             options.append(line)
 
     if not servers:

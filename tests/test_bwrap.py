@@ -474,14 +474,20 @@ class TestDesktopIntegration:
 
     @patch("bui.core.detection.detect_display_server")
     def test_allow_display(self, mock_display):
-        """allow_display binds display paths."""
+        """allow_display requires explicit allow_x11=True on X11-only hosts (#358)."""
         from bui.core.detection import DisplayServerInfo
         mock_display.return_value = DisplayServerInfo(
             type="x11",
             paths=["/tmp/.X11-unix"],
             env_vars=["DISPLAY"],
         )
-        config = make_config(desktop={"allow_display": True})
+        # Fail closed when allow_x11=False (default) even on X11-only hosts
+        config_blocked = make_config(desktop={"allow_display": True, "allow_x11": False})
+        args_blocked = BubblewrapSerializer(config_blocked).serialize()
+        assert "/tmp/.X11-unix" not in args_blocked
+
+        # Explicit opt-in allow_x11=True binds X11 socket
+        config = make_config(desktop={"allow_display": True, "allow_x11": True})
         args = BubblewrapSerializer(config).serialize()
         assert "/tmp/.X11-unix" in args
 
@@ -780,7 +786,7 @@ class TestArgumentOrdering:
             desktop={"allow_display": True, "allow_dbus": True, "dbus_raw": False},
             bound_dirs=[
                 BoundDirectory(path=Path("/home/user/repo"), readonly=False),
-                BoundDirectory(path=Path("//home/user/repo/.env"), readonly=True),
+                BoundDirectory(path=Path("/home/user/repo/.env"), readonly=True),
                 BoundDirectory(path=Path("/home/user/repo/secret"), empty_tmpfs=True),
             ],
             overlays=[
@@ -858,3 +864,71 @@ class TestBwrapMarkupEscaping:
         rendered_sum = render_markup(summary_colored)
         assert "[red]evil[/red]" in rendered_sum.plain
         assert "[bold]hi[/bold]" in rendered_sum.plain
+
+    def test_bwrap_colored_output_strips_ansi_and_osc_escapes_preserving_quotes_369(self):
+        """#369 (F-12): sanitize_terminal_text runs before escape_markup across bwrap_display.py."""
+        osc52 = "\x1b]52;c;;cHduZWQ=\x07"
+        hostile = f"[@click=app.run_sandbox][/red][link=file:///etc/passwd]x[/link]{osc52}"
+        cfg = SandboxConfig(command=["echo", hostile, '"quoted"'])
+        cfg.bound_dirs.append(BoundDirectory(path=Path(f"/tmp/safe-{hostile}"), readonly=True))
+        cfg.overlays.append(
+            OverlayConfig(
+                source=f"/tmp/src-{hostile}",
+                dest=f"/tmp/dst-{hostile}",
+                mode="persistent",
+                write_dir=f"/tmp/wr-{hostile}",
+            )
+        )
+
+        colored = BubblewrapSerializer(cfg).serialize_colored()
+        assert "\x1b" not in colored
+        assert "\x07" not in colored
+        rendered_cmd = render_markup(colored)
+        assert "\x1b" not in rendered_cmd.plain
+        assert '"quoted"' in rendered_cmd.plain
+        for span in rendered_cmd.spans:
+            assert not getattr(span.style, "link", None)
+            meta = getattr(span.style, "meta", None) or {}
+            assert "@click" not in meta
+
+        summary_colored = BubblewrapSummarizer(cfg).summarize_colored()
+        assert "\x1b" not in summary_colored
+        assert "\x07" not in summary_colored
+        rendered_sum = render_markup(summary_colored)
+        assert "\x1b" not in rendered_sum.plain
+        assert '"quoted"' in rendered_sum.plain
+        for span in rendered_sum.spans:
+            assert not getattr(span.style, "link", None)
+            meta = getattr(span.style, "meta", None) or {}
+            assert "@click" not in meta
+
+
+class TestTmpfsSizeDevSummaryAndHomeOverlayHardening:
+    """Verify tmpfs_size on /dev/shm and tmpfs overlays, dev_mode=full summary, and _has_home_overlay (#385)."""
+
+    def test_tmpfs_size_shm_overlays_dev_summary_and_non_root_home_overlay(self):
+        from bui.core.model.serializers import vfs_to_summary
+
+        cfg = SandboxConfig(command=["/bin/true"])
+        cfg.vfs.mount_tmp = True
+        cfg.vfs.mount_shm = True
+        cfg.vfs.tmpfs_size = "64M"
+        cfg.overlays = [OverlayConfig(source="", dest="/work", mode="tmpfs")]
+        args = BubblewrapSerializer(cfg).serialize()
+
+        size_str = str(64 * 1024 * 1024)
+        quads = list(zip(args, args[1:], args[2:], args[3:]))
+        assert ("--size", size_str, "--tmpfs", "/tmp") in quads
+        assert ("--size", size_str, "--tmpfs", "/dev/shm") in quads
+        assert ("--size", size_str, "--tmpfs", "/work") in quads
+
+        cfg.vfs.dev_mode = "full"
+        summary = vfs_to_summary(cfg.vfs) or ""
+        assert "MS_NODEV" in summary
+        assert "Full host device access" not in summary
+
+        cfg_uid = SandboxConfig(command=["/bin/true"])
+        cfg_uid.overlays = [OverlayConfig(source="", dest="/root", mode="tmpfs")]
+        ser = BubblewrapSerializer(cfg_uid)
+        assert ser._has_home_overlay("/home/alice") is False
+        assert ser._has_home_overlay("/root") is True

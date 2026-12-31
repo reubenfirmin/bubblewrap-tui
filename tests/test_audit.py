@@ -412,29 +412,16 @@ class TestParseDnsResponse:
         """DNS response correctly maps hostname to IP."""
         result = AuditResult()
 
-        # Create mock DNS response
-        mock_dns = MagicMock()
-        mock_dns.qr = mock_dpkt.dns.DNS_R
-        mock_dns.rcode = 0
-        mock_dpkt.dns.DNS_RCODE_NOERR = 0
-        mock_dpkt.dns.DNS_CNAME = 5
+        # Build a real RFC 1035 DNS A response packet (tested without dpkt.dns.DNS, #385)
+        qname_wire = b"\x07example\x03com\x00"
+        header = struct.pack("!HHHHHH", 0x1234, 0x8180, 1, 1, 0, 0)
+        question = qname_wire + struct.pack("!HH", 1, 1)
+        answer = b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 60, 4) + socket.inet_aton("93.184.216.34")
+        dns_packet = header + question + answer
 
-        mock_question = MagicMock()
-        mock_question.name = "example.com"
-        mock_dns.qd = [mock_question]
+        from bui.core.net.audit import _parse_dns_response
 
-        mock_answer = MagicMock()
-        mock_answer.name = "example.com"
-        mock_answer.type = mock_dpkt.dns.DNS_A
-        mock_answer.rdata = socket.inet_aton("93.184.216.34")
-        mock_dns.an = [mock_answer]
-
-        mock_dpkt.dns.DNS.return_value = mock_dns
-
-        with patch.dict("sys.modules", {"dpkt": mock_dpkt}):
-            from bui.core.net.audit import _parse_dns_response
-
-            _parse_dns_response(b"mock_data", result)
+        _parse_dns_response(dns_packet, result)
 
         assert result.ip_to_hostname.get("93.184.216.34") == "example.com"
         assert "example.com" in result.dns_queries
@@ -1337,3 +1324,135 @@ class TestAuditLoopbackRegressions:
         assert "Network auditing enabled" in out
         assert "NETWORK AUDIT RESULTS" in out
         assert created_dirs and (created_dirs[0] / "audit.pcap").exists()
+
+
+class TestBatch6CustomPcapProtection373:
+    """#373: Refuse --pcap inside RW mounts, foreign-owned files, symlinked/world-writable parents, and pre-create 0600."""
+
+    def test_refuses_pcap_inside_rw_bind_or_persistent_overlay_write_dir(self, tmp_path):
+        from bui.core.model import BoundDirectory, OverlayConfig
+        from bui.core.net.pasta_exec import _validate_custom_pcap_path
+
+        rw_dir = tmp_path / "cwd-rw"
+        rw_dir.mkdir(mode=0o700)
+        ov_upper = tmp_path / "ov-upper"
+        ov_upper.mkdir(mode=0o700)
+        ro_dir = tmp_path / "ro-dir"
+        ro_dir.mkdir(mode=0o700)
+
+        cfg = SandboxConfig(
+            command=["/bin/true"],
+            bound_dirs=[
+                BoundDirectory(path=rw_dir, readonly=False),
+                BoundDirectory(path=ro_dir, readonly=True),
+            ],
+            overlays=[
+                OverlayConfig(source="/usr", dest="/app", mode="persistent", write_dir=str(ov_upper)),
+            ],
+        )
+
+        # Inside RW bind -> refused
+        with pytest.raises(ValueError, match="read-write bind"):
+            _validate_custom_pcap_path(rw_dir / "capture.pcap", config=cfg)
+
+        # Inside persistent overlay write_dir -> refused
+        with pytest.raises(ValueError, match="persistent overlay write_dir"):
+            _validate_custom_pcap_path(ov_upper / "capture.pcap", config=cfg)
+
+        # Inside an outside private directory -> accepted & atomically pre-created 0600
+        safe_dir = tmp_path / "safe-out"
+        safe_dir.mkdir(mode=0o700)
+        safe_pcap = safe_dir / "out.pcap"
+        _validate_custom_pcap_path(safe_pcap, config=cfg)
+        assert safe_pcap.is_file() and not safe_pcap.is_symlink()
+        assert stat.S_IMODE(safe_pcap.stat().st_mode) == 0o600
+
+    def test_refuses_symlinked_world_writable_or_foreign_parent_and_foreign_file(self, tmp_path):
+        from bui.core.net.pasta_exec import _harden_pcap_permissions, _validate_custom_pcap_path
+
+        # 1. Symlinked parent directory -> refused
+        real_parent = tmp_path / "real_parent"
+        real_parent.mkdir(mode=0o700)
+        sym_parent = tmp_path / "sym_parent"
+        sym_parent.symlink_to(real_parent)
+        with pytest.raises(ValueError, match="symlinked parent"):
+            _validate_custom_pcap_path(sym_parent / "cap.pcap")
+
+        # 2. World-writable parent directory (/tmp or 0o777 dir) -> refused
+        ww_dir = tmp_path / "world_writable"
+        ww_dir.mkdir()
+        ww_dir.chmod(0o777)
+        try:
+            with pytest.raises(ValueError, match="world-writable"):
+                _validate_custom_pcap_path(ww_dir / "cap.pcap")
+        finally:
+            ww_dir.chmod(0o700)
+
+        with pytest.raises(ValueError, match="owned by uid|world-writable"):
+            _validate_custom_pcap_path(Path("/tmp") / "bui-test-refused-373.pcap")
+
+        # 3. Foreign-owned existing file -> refused by both _validate and _harden
+        existing = real_parent / "foreign.pcap"
+        existing.write_bytes(b"")
+        existing.chmod(0o600)
+        real_fstat = os.fstat
+        call_n = {"n": 0}
+
+        def _fake_fstat(fd: int):
+            st = real_fstat(fd)
+            call_n["n"] += 1
+            if stat.S_ISREG(st.st_mode):
+                return os.stat_result(
+                    (st.st_mode, st.st_ino, st.st_dev, st.st_nlink, os.getuid() + 1, st.st_gid, st.st_size, st.st_atime, st.st_mtime, st.st_ctime)
+                )
+            return st
+
+        with patch("bui.core.net.pasta_exec.os.fstat", side_effect=_fake_fstat):
+            with pytest.raises(ValueError, match="owned by uid"):
+                _validate_custom_pcap_path(existing)
+            assert _harden_pcap_permissions(existing) is False
+
+
+class TestAuditDnsStdlibParserPrefilterAndFallbackWarning:
+    """Verify stdlib DNS parser skips DNSSEC/HTTPS RRs, pre-filters untrusted DNS IPs, and warns on _parse_basic (#385)."""
+
+    def test_audit_dns_handles_https_rrs_untrusted_prefilter_and_basic_fallback_warning(self, tmp_path):
+        from bui.core.net.audit import (
+            AuditResult,
+            _extract_dns_from_transport,
+            _parse_dns_response,
+            parse_pcap,
+        )
+
+        qname = b"\x07example\x03com\x00"
+        hdr = struct.pack("!HHHHHH", 0xBEEF, 0x8180, 1, 3, 0, 0)
+        qsec = qname + struct.pack("!HH", 1, 1)
+        rr_https = b"\xc0\x0c" + struct.pack("!HHIH", 65, 1, 60, 4) + b"\x00\x01\x00\x00"
+        rr_rrsig = b"\xc0\x0c" + struct.pack("!HHIH", 46, 1, 60, 6) + b"\x01\x02\x03\x04\x05\x06"
+        rr_a = b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 60, 4) + socket.inet_aton("93.184.216.34")
+        pkt = hdr + qsec + rr_https + rr_rrsig + rr_a
+
+        res = AuditResult()
+        _parse_dns_response(pkt, res)
+        assert res.dns_queries == {"example.com": ["93.184.216.34"]}
+
+        import dpkt
+
+        udp = dpkt.udp.UDP(sport=53, dport=54321, data=pkt)
+        res2 = AuditResult()
+        with patch("bui.core.net.audit._parse_dns_message", side_effect=AssertionError("should not parse")):
+            _extract_dns_from_transport(
+                udp,
+                dpkt,
+                res2,
+                src_ip="8.8.8.8",
+                dst_ip="10.0.0.2",
+                trusted_dns_ips=frozenset({"127.0.0.1"}),
+            )
+        assert res2.untrusted_dns_responses_ignored == 1
+
+        pcap = tmp_path / "empty.pcap"
+        pcap.write_bytes(struct.pack("<IHHiIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 1))
+        with patch("bui.core.net.audit._parse_with_dpkt", side_effect=ImportError("no dpkt")):
+            basic_res = parse_pcap(pcap)
+        assert any("dpkt" in w for w in basic_res.warnings)

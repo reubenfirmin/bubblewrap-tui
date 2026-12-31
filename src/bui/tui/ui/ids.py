@@ -97,6 +97,7 @@ OPT_SSL_CERTS = "opt-ssl-certs"
 # Desktop options
 OPT_DBUS = "opt-dbus"
 OPT_DBUS_RAW = "opt-dbus-raw"
+OPT_FILE_CHOOSER = "opt-file-chooser"
 OPT_DISPLAY = "opt-display"
 OPT_PREFER_WAYLAND = "opt-prefer-wayland"
 OPT_REQUIRE_WAYLAND_SEC = "opt-require-wayland-sec"

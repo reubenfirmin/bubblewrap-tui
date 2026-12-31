@@ -27,6 +27,7 @@ from typing import Any, Callable
 
 KILLSWITCH_CHAIN = "BUI_KILLSWITCH"
 DNS_ALLOW_CHAIN = "BUI_DNS_ALLOW"
+DNS_DENY_CHAIN = "BUI_DNS_DENY"
 MAX_PLAN_BYTES = 2 * 1024 * 1024  # 2 MiB defensive cap
 SECCOMP_FD = 8
 SECRETS_FD = 9
@@ -91,6 +92,20 @@ def validate_launch_plan(data: Any) -> dict[str, Any]:
         if ip6t is not None and ("\n" in ip6t or "\r" in ip6t):
             raise BootstrapError("Invalid launch plan field 'firewall.ip6tables_path': contains newline")
         is_mc = bool(fw_raw.get("is_multicall", False))
+        v4_mc = (
+            bool(fw_raw["v4_is_multicall"])
+            if "v4_is_multicall" in fw_raw
+            else (True if "multi" in os.path.basename(ipt) else (False if (ip6t and "multi" in os.path.basename(ip6t)) else is_mc))
+        )
+        v6_mc = (
+            bool(fw_raw["v6_is_multicall"])
+            if "v6_is_multicall" in fw_raw
+            else (
+                False
+                if not ip6t
+                else (True if "multi" in os.path.basename(ip6t) else (False if "multi" in os.path.basename(ipt) else is_mc))
+            )
+        )
         v4_raw = fw_raw.get("v4_rules", [])
         v6_raw = fw_raw.get("v6_rules", [])
         if not isinstance(v4_raw, list) or not isinstance(v6_raw, list):
@@ -107,9 +122,12 @@ def validate_launch_plan(data: Any) -> dict[str, Any]:
             "iptables_path": ipt,
             "ip6tables_path": ip6t,
             "is_multicall": is_mc,
+            "v4_is_multicall": v4_mc,
+            "v6_is_multicall": v6_mc,
             "v4_rules": v4_rules,
             "v6_rules": v6_rules,
             "create_dns_allow_chain": bool(fw_raw.get("create_dns_allow_chain", False)),
+            "create_dns_deny_chain": bool(fw_raw.get("create_dns_deny_chain", False)),
         }
 
     dns_raw = data.get("dns_proxy")
@@ -134,6 +152,9 @@ def validate_launch_plan(data: Any) -> dict[str, Any]:
     if ctrl_raw is not None:
         if not isinstance(ctrl_raw, dict):
             raise BootstrapError("Invalid launch plan field 'control_server': expected object")
+        ctrl_timeout = ctrl_raw.get("ready_timeout_seconds", 5.0)
+        if not isinstance(ctrl_timeout, (int, float)) or isinstance(ctrl_timeout, bool) or ctrl_timeout <= 0:
+            raise BootstrapError("Invalid control_server.ready_timeout_seconds")
         control_server = {
             "python_executable": _validate_nonempty_str(
                 ctrl_raw.get("python_executable"), "control_server.python_executable"
@@ -142,6 +163,8 @@ def validate_launch_plan(data: Any) -> dict[str, Any]:
                 ctrl_raw.get("script_path"), "control_server.script_path"
             ),
             "args": _validate_str_list(ctrl_raw.get("args", []), "control_server.args", allow_empty=True),
+            "ready_path": _validate_optional_str(ctrl_raw.get("ready_path"), "control_server.ready_path"),
+            "ready_timeout_seconds": float(ctrl_timeout),
         }
 
     restore_umask = data.get("restore_umask")
@@ -266,12 +289,14 @@ def build_restore_ruleset(
     rules: list[list[str]],
     *,
     include_dns_allow_chain: bool = False,
+    include_dns_deny_chain: bool = False,
 ) -> str | None:
     """Build an atomic ``iptables-restore`` / ``ip6tables-restore`` payload.
 
     Returns ``None`` if any token contains whitespace (triggering safe argv fallback).
     """
     need_dns_chain = include_dns_allow_chain or any(DNS_ALLOW_CHAIN in r for r in rules)
+    need_deny_chain = include_dns_deny_chain or any(DNS_DENY_CHAIN in r for r in rules)
     lines = [
         "*filter",
         ":INPUT ACCEPT [0:0]",
@@ -281,6 +306,8 @@ def build_restore_ruleset(
     ]
     if need_dns_chain:
         lines.append(f":{DNS_ALLOW_CHAIN} - [0:0]")
+    if need_deny_chain:
+        lines.append(f":{DNS_DENY_CHAIN} - [0:0]")
     for rule in rules:
         if any(any(ch.isspace() for ch in tok) for tok in rule):
             return None
@@ -296,12 +323,17 @@ def _apply_family_firewall(
     ipv6: bool,
     is_multicall: bool,
     create_dns_allow_chain: bool,
+    create_dns_deny_chain: bool = False,
     run_fn: Callable[..., subprocess.CompletedProcess[Any]] = subprocess.run,
 ) -> None:
     if not rules:
         return
 
-    ruleset = build_restore_ruleset(rules, include_dns_allow_chain=create_dns_allow_chain)
+    ruleset = build_restore_ruleset(
+        rules,
+        include_dns_allow_chain=create_dns_allow_chain,
+        include_dns_deny_chain=create_dns_deny_chain,
+    )
     restore_cmd = _ipt_restore_cmd(tool_path, ipv6=ipv6, is_multicall=is_multicall)
     if ruleset is not None and restore_cmd is not None:
         try:
@@ -343,6 +375,10 @@ def _apply_family_firewall(
     if need_dns_chain:
         _run_ipt(["-N", DNS_ALLOW_CHAIN], check=False)
         _run_ipt(["-F", DNS_ALLOW_CHAIN])
+    need_deny_chain = create_dns_deny_chain or any(DNS_DENY_CHAIN in r for r in rules)
+    if need_deny_chain:
+        _run_ipt(["-N", DNS_DENY_CHAIN], check=False)
+        _run_ipt(["-F", DNS_DENY_CHAIN])
     for rule in rules:
         _run_ipt(rule)
     _run_ipt(["-P", "OUTPUT", "ACCEPT"])
@@ -353,28 +389,42 @@ def apply_firewall_plan(
     *,
     run_fn: Callable[..., subprocess.CompletedProcess[Any]] = subprocess.run,
 ) -> None:
-    """Apply structured IPv4 and IPv6 firewall rules atomically (fail-closed)."""
-    is_mc = bool(fw_plan.get("is_multicall", False))
+    """Apply structured IPv4 and IPv6 firewall rules atomically (fail-closed, per-family multicall, #385)."""
+    ipt = fw_plan["iptables_path"]
+    ip6t = fw_plan.get("ip6tables_path")
+    legacy_mc = bool(fw_plan.get("is_multicall", False))
+    v4_hint = bool(ipt and "multi" in os.path.basename(ipt))
+    v6_hint = bool(ip6t and "multi" in os.path.basename(ip6t))
+    if "v4_is_multicall" in fw_plan:
+        v4_mc = bool(fw_plan["v4_is_multicall"])
+    else:
+        v4_mc = v4_hint if (v4_hint or v6_hint) else legacy_mc
+    if "v6_is_multicall" in fw_plan:
+        v6_mc = bool(fw_plan["v6_is_multicall"])
+    else:
+        v6_mc = v6_hint if (v4_hint or v6_hint) else legacy_mc
     create_dns = bool(fw_plan.get("create_dns_allow_chain", False))
+    create_deny = bool(fw_plan.get("create_dns_deny_chain", False))
     v4_rules = fw_plan.get("v4_rules") or []
     v6_rules = fw_plan.get("v6_rules") or []
     if v4_rules:
         _apply_family_firewall(
-            fw_plan["iptables_path"],
+            ipt,
             v4_rules,
             ipv6=False,
-            is_multicall=is_mc,
+            is_multicall=v4_mc,
             create_dns_allow_chain=create_dns,
+            create_dns_deny_chain=create_deny,
             run_fn=run_fn,
         )
-    ip6t = fw_plan.get("ip6tables_path")
     if ip6t and v6_rules:
         _apply_family_firewall(
             ip6t,
             v6_rules,
             ipv6=True,
-            is_multicall=is_mc,
+            is_multicall=v6_mc,
             create_dns_allow_chain=create_dns,
+            create_dns_deny_chain=create_deny,
             run_fn=run_fn,
         )
 
@@ -493,8 +543,16 @@ def start_control_server(
     watch_pid: int | None = None,
     popen_fn: Callable[..., subprocess.Popen[Any]] = subprocess.Popen,
 ) -> subprocess.Popen[Any]:
-    """Start ``control_server.py`` detached in its own session watching our PID."""
+    """Start ``control_server.py`` detached in its own session and verify readiness (#365)."""
     effective_watch = os.getpid() if watch_pid is None else int(watch_pid)
+    ready_path_str = ctrl_plan.get("ready_path")
+    ready_path = Path(ready_path_str) if isinstance(ready_path_str, str) and ready_path_str else None
+    if ready_path is not None:
+        try:
+            ready_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
     cmd = [
         ctrl_plan["python_executable"],
         "-I",
@@ -511,7 +569,23 @@ def start_control_server(
         start_new_session=True,
     )
     spawned_procs.append(proc)
-    return proc
+
+    if ready_path is None:
+        return proc
+
+    timeout = float(ctrl_plan.get("ready_timeout_seconds", 5.0))
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if ready_path.is_file():
+            return proc
+        rc = proc.poll()
+        if rc is not None:
+            raise BootstrapError(f"control_server exited before ready (exit {rc})")
+        time.sleep(0.01)
+
+    if ready_path.is_file():
+        return proc
+    raise BootstrapError(f"control_server failed to become ready within {timeout:.1f}s")
 
 
 def attach_inherited_fd(file_path: str, target_fd: int) -> None:
@@ -578,15 +652,18 @@ def move_to_payload_cgroup(*, cgroup_root: Path = Path("/sys/fs/cgroup")) -> Non
 def restore_audit_limits(
     restore_umask: int | None,
     restore_fsize_soft: int | None,
+    *,
+    restore_sigxfsz: bool = False,
 ) -> None:
-    """Restore original umask, SIGXFSZ, and RLIMIT_FSIZE before exec'ing bwrap in Audit mode."""
+    """Restore original umask, SIGXFSZ, and RLIMIT_FSIZE before exec'ing bwrap in Audit mode (#385)."""
     if restore_umask is not None:
         os.umask(restore_umask)
-    if restore_fsize_soft is not None:
+    if restore_sigxfsz or restore_fsize_soft is not None:
         try:
             signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
         except (OSError, ValueError):
             pass
+    if restore_fsize_soft is not None:
         try:
             _cur_soft, cur_hard = resource.getrlimit(resource.RLIMIT_FSIZE)
             if restore_fsize_soft < 0:
@@ -645,9 +722,10 @@ def run_bootstrap(
 
         restore_umask = plan.get("restore_umask")
         restore_fsize = plan.get("restore_fsize_soft")
-        if restore_umask is not None or restore_fsize is not None:
+        is_audit_mode = plan.get("mode") == "audit"
+        if is_audit_mode or restore_umask is not None or restore_fsize is not None:
             stage = "audit_limits"
-            restore_audit_limits(restore_umask, restore_fsize)
+            restore_audit_limits(restore_umask, restore_fsize, restore_sigxfsz=is_audit_mode)
 
         if plan.get("restore_sigint"):
             stage = "sigint"

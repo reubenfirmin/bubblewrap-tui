@@ -357,8 +357,14 @@ class TestUnixControlSocketAndSecurity:
         assert ctrl is not None
         assert ctrl["script_path"].endswith("control_server.py")
         assert str(ctrl_sock) in ctrl["args"]
-        net_state = json.loads((work_tmp / "net_state.json").read_text(encoding="utf-8"))
-        assert net_state["auth_token"] not in raw_plan
+        net_state_raw = (work_tmp / "net_state.json").read_text(encoding="utf-8")
+        net_state = json.loads(net_state_raw)
+        assert "auth_token" not in net_state
+        token_path = Path(net_state["auth_token_file"])
+        token_val = token_path.read_text(encoding="utf-8").strip()
+        assert token_val
+        assert token_val not in raw_plan
+        assert token_val not in net_state_raw
 
         # Regression test: even when hostname_filter is OFF, live DNS proxy needs loopback port 53
         # accepted BEFORE 127.0.0.0/8 is dropped!
@@ -1472,7 +1478,7 @@ class TestDaemonPtySigintIsolation307:
         tok_path.write_text(ctrl_tok + "\n", encoding="utf-8")
         os.chmod(tok_path, 0o600)
         ctrl_init_path = tmp_path / "ctrl_init.json"
-        ctrl_init_path.write_text(json.dumps({"auth_token": ctrl_tok}), encoding="utf-8")
+        ctrl_init_path.write_text(json.dumps({"auth_token_file": str(tok_path)}), encoding="utf-8")
         os.chmod(ctrl_init_path, 0o600)
         dns_cfg_path = tmp_path / "dns_config.json"
         dns_ready_path = tmp_path / "dns.ready"
@@ -1626,3 +1632,241 @@ class TestDaemonPtySigintIsolation307:
                         os.kill(pid, signal.SIGTERM)
                     except (OSError, ValueError):
                         pass
+
+
+class TestBatch5ControlHardening357_365_367_370:
+    """#357, #365, #367, #370: DNS suppression, socket length, token isolation, Slowloris resilience, and CLI note."""
+
+    def test_controller_suppresses_upstream_dns_and_blocks_dns_reload_bypass_357(self):
+        # 1. ip_mode=whitelist + dns_mode=blacklist suppresses upstream DNS
+        ctrl = LiveNetController(
+            iptables_path="/sbin/iptables",
+            ip6tables_path="/sbin/ip6tables",
+            dns_rules_file=Path("/tmp/unused-rules-357.json"),
+            dns_aliases=["169.254.53.53"],
+            initial_state={
+                "ip_mode": "whitelist",
+                "ip_cidrs": ["198.51.100.1/32"],
+                "dns_mode": "blacklist",
+                "dns_hosts": ["bad.example"],
+            },
+            dry_run=True,
+        )
+        v4 = ctrl._build_family_rules(ipv6=False)
+        assert not any("169.254.53.53" in r and "ACCEPT" in r for r in v4)
+        assert not any("--mark" in r and "0x53" in r and "ACCEPT" in r for r in v4)
+        assert ["-A", "OUTPUT", "-j", "BUI_DNS_DENY"] in v4
+
+        # 2. ip_mode=blacklist + 0.0.0.0/0 suppresses upstream DNS
+        ctrl_bl = LiveNetController(
+            iptables_path="/sbin/iptables",
+            ip6tables_path="/sbin/ip6tables",
+            dns_rules_file=Path("/tmp/unused-rules-357b.json"),
+            dns_aliases=["169.254.53.53"],
+            initial_state={
+                "ip_mode": "blacklist",
+                "ip_cidrs": ["0.0.0.0/0", "::/0"],
+                "dns_mode": "off",
+            },
+            dry_run=True,
+        )
+        v4_bl = ctrl_bl._build_family_rules(ipv6=False)
+        assert not any("169.254.53.53" in r and "ACCEPT" in r for r in v4_bl)
+        assert not any("--mark" in r and "0x53" in r and "ACCEPT" in r for r in v4_bl)
+
+        # 3. _handle_dns_reload() cannot re-enable recursive DNS under ip_mode=whitelist
+        resp = ctrl.handle_request({"cmd": "dns.reload", "mode": "off", "hosts": []})
+        assert resp["ok"] is True
+        v4_after = ctrl._build_family_rules(ipv6=False)
+        assert not any("169.254.53.53" in r and "ACCEPT" in r for r in v4_after)
+        assert not any("--mark" in r and "0x53" in r and "ACCEPT" in r for r in v4_after)
+
+    def test_oversized_control_socket_path_rejected_and_ready_file_planned_365(self, tmp_path):
+        work_tmp = tmp_path / "work"
+        work_tmp.mkdir(mode=0o700)
+        long_sock = tmp_path / ("a" * 110 + ".sock")
+        assert len(os.fsencode(str(long_sock))) > 104
+
+        nf = NetworkFilter(mode=NetworkMode.FILTER)
+        with pytest.raises(ValueError, match="104-byte"):
+            create_launch_plan(
+                nf,
+                ["bwrap", "--", "/bin/true"],
+                "/sbin/iptables",
+                "/sbin/ip6tables",
+                False,
+                tmp_path=work_tmp,
+                control_socket_path=long_sock,
+            )
+
+        ctrl = LiveNetController(dry_run=True)
+        with pytest.raises(ValueError, match="104-byte"):
+            serve_control_socket(long_sock, ctrl)
+
+        short_sock = tmp_path / "ok.sock"
+        plan_path = create_launch_plan(
+            nf,
+            ["bwrap", "--", "/bin/true"],
+            "/sbin/iptables",
+            "/sbin/ip6tables",
+            False,
+            tmp_path=work_tmp,
+            control_socket_path=short_sock,
+        )
+        plan = json.loads(plan_path.read_text(encoding="utf-8"))
+        ctrl_plan = plan["control_server"]
+        assert ctrl_plan["ready_path"].endswith("control_server.ready")
+        assert "--ready-file" in ctrl_plan["args"]
+        net_state = json.loads((work_tmp / "net_state.json").read_text(encoding="utf-8"))
+        assert "auth_token" not in net_state
+        assert Path(net_state["auth_token_file"]).is_file()
+
+    def test_control_server_unlinks_net_state_and_rejects_bad_token_file_367(self, tmp_path, monkeypatch):
+        from bui.core.net import control_server as cs
+        from bui.core.net.port_forwarder import get_net_control_token_path
+
+        monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+        # 1. Symlinked auth_token_file -> rejected
+        sock = tmp_path / "c367.sock"
+        real_tok = get_net_control_token_path(sock)
+        real_tok.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        real_tok.write_text("secret123\n", encoding="utf-8")
+        real_tok.chmod(0o600)
+        sym_tok = tmp_path / "sym.token"
+        sym_tok.symlink_to(real_tok)
+        with pytest.raises(OSError):
+            cs._load_auth_token_file(sym_tok)
+
+        # 2. Permissive 0644 auth_token_file -> rejected
+        bad_mode_tok = tmp_path / "badmode.token"
+        bad_mode_tok.write_text("secret123\n", encoding="utf-8")
+        bad_mode_tok.chmod(0o644)
+        with pytest.raises(ValueError, match="permissive mode"):
+            cs._load_auth_token_file(bad_mode_tok)
+
+        # 3. Valid token file + net_state.json -> main() unlinks net_state.json and writes ready_file
+        ready = tmp_path / "c367.ready"
+        state_file = tmp_path / "net_state.json"
+        state_file.write_text(
+            json.dumps({"ip_mode": "off", "dns_mode": "off", "auth_token_file": str(real_tok)}),
+            encoding="utf-8",
+        )
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-I",
+                str(Path(cs.__file__).resolve()),
+                "--socket",
+                str(sock),
+                "--init-state",
+                str(state_file),
+                "--token-file",
+                str(real_tok),
+                "--ready-file",
+                str(ready),
+                "--dry-run",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            deadline = time.monotonic() + 5.0
+            while not ready.exists() and time.monotonic() < deadline:
+                assert proc.poll() is None, proc.stderr.read() if proc.stderr else ""
+                time.sleep(0.02)
+            assert ready.is_file()
+            assert not state_file.exists(), "net_state.json must be unlinked immediately on startup"
+            client = NetControlClient(sock, timeout=2.0)
+            assert client.status()["ok"] is True
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5.0)
+
+    def test_slowloris_peer_cannot_starve_network_cut_367(self, tmp_path, monkeypatch):
+        import socket as sock_mod
+        from bui.core.net.port_forwarder import get_net_control_token_path
+
+        monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+        sock_path = tmp_path / "slow367.sock"
+        tok_path = get_net_control_token_path(sock_path)
+        tok_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        tok_path.write_text("tok367\n", encoding="utf-8")
+        tok_path.chmod(0o600)
+        ready_path = tmp_path / "slow367.ready"
+        ctrl = LiveNetController(
+            iptables_path="/sbin/iptables",
+            ip6tables_path="/sbin/ip6tables",
+            dry_run=True,
+        )
+        stop_ev = threading.Event()
+        srv_thread = threading.Thread(
+            target=serve_control_socket,
+            kwargs={
+                "socket_path": sock_path,
+                "controller": ctrl,
+                "auth_token": "tok367",
+                "ready_file": ready_path,
+                "request_read_timeout": 0.5,
+            },
+            daemon=True,
+        )
+        srv_thread.start()
+        deadline = time.monotonic() + 3.0
+        while not ready_path.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert ready_path.exists()
+
+        # Open 2 unauthenticated slowloris peers that trickle partial JSON without '\n'
+        slow_sockets: list[sock_mod.socket] = []
+        try:
+            for _ in range(2):
+                s = sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM)
+                s.connect(str(sock_path))
+                s.sendall(b'{"cmd":"sta')
+                slow_sockets.append(s)
+
+            # Authenticated network.cut MUST complete immediately (<0.5s) despite active slowloris peers!
+            t0 = time.monotonic()
+            client = NetControlClient(sock_path, timeout=2.0)
+            res = client.cut_network()
+            elapsed = time.monotonic() - t0
+            assert res["ok"] is True and res["cut"] is True
+            assert elapsed < 0.5, f"network.cut starved by slowloris peer ({elapsed:.2f}s)"
+
+            # Slowloris peers must be closed by the bounded read deadline (<= 1.5s)
+            for s in slow_sockets:
+                s.settimeout(1.5)
+                # Server closes connection without response once read deadline expires
+                assert s.recv(1024) == b""
+        finally:
+            stop_ev.set()
+            for s in slow_sockets:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+
+    def test_cli_block_host_blacklist_emits_doh_and_hardcoded_ip_note_370(self, capsys):
+        from bui.cli.net import _cmd_dns_host_rule
+
+        inst = RunningInstance(
+            instance_id="bl1",
+            compartment="work",
+            command=["bash"],
+            root_pid=1234,
+            network_mode="filter",
+            net_control_socket="/tmp/fake.sock",
+        )
+        fake_client = type(
+            "_C",
+            (),
+            {"block_host": lambda self, h: {"ok": True, "dns": {"mode": "blacklist", "hosts": [h]}}},
+        )()
+        with patch("bui.cli.net.connect_instance_net_control", return_value=fake_client):
+            _cmd_dns_host_rule([inst], "evil.example", allow=False)
+        captured = capsys.readouterr()
+        assert "Blocked 'evil.example'" in captured.out
+        assert "BUI_DNS_DENY" in captured.err
+        assert "DNS-over-HTTPS (:443)" in captured.err
+        assert "hardcoded IPs" in captured.err

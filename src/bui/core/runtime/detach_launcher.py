@@ -187,6 +187,7 @@ def _reap_unready_holder(proc: subprocess.Popen[bytes]) -> None:
 def spawn_detach_holder(
     pid: int,
     *,
+    pid_starttime: int | None = None,
     hold_fds: tuple[int, ...] = (),
     cleanup_paths: tuple[str, ...] = (),
     terminate_pids: tuple[int | str, ...] = (),
@@ -224,12 +225,22 @@ def spawn_detach_holder(
     ):
         return None
 
+    eff_pid_starttime = (
+        pid_starttime if pid_starttime is not None else read_pid_starttime(pid)
+    )
     watch_pidfd: int | None = None
     pidfd_open = getattr(os, "pidfd_open", None)
     if callable(pidfd_open):
         try:
             watch_pidfd = int(pidfd_open(pid, 0))
-            os.set_inheritable(watch_pidfd, True)
+            if (
+                eff_pid_starttime is not None
+                and read_pid_starttime(pid) != eff_pid_starttime
+            ):
+                os.close(watch_pidfd)
+                watch_pidfd = None
+            else:
+                os.set_inheritable(watch_pidfd, True)
         except OSError:
             watch_pidfd = None
 
@@ -265,6 +276,8 @@ def spawn_detach_holder(
 
     holder_script = Path(__file__).resolve().with_name("detach_holder.py")
     cmd = [sys.executable, "-I", str(holder_script), "--pid", str(pid)]
+    if eff_pid_starttime is not None:
+        cmd.extend(["--pid-starttime", str(eff_pid_starttime)])
     if watch_pidfd is not None:
         cmd.extend(["--watch-pidfd", str(watch_pidfd)])
     for fd in valid_hold_fds:

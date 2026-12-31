@@ -318,7 +318,7 @@ class TestDnsLanSuffixAndTcp53:
             finally:
                 c1.close()
 
-            # 2. TXT query to allowed domain is NOT blocked (no QTYPE restriction)
+            # 2. TXT query to allowed domain is REFUSED by default in whitelist mode (#368)
             c2, s2 = socket.socketpair()
             try:
                 proxy._tcp_inflight_sem.acquire()
@@ -328,7 +328,7 @@ class TestDnsLanSuffixAndTcp53:
                 rlen = struct.unpack("!H", c2.recv(2))[0]
                 resp_txt = c2.recv(rlen)
                 assert resp_txt[:2] == b"\x33\x33"
-                assert (struct.unpack("!H", resp_txt[2:4])[0] & 0x000F) == 0  # NOERROR
+                assert (struct.unpack("!H", resp_txt[2:4])[0] & 0x000F) == 5  # REFUSED
             finally:
                 c2.close()
 

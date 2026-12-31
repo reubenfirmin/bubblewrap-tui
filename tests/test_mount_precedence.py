@@ -331,17 +331,26 @@ class TestCanonicalBindDestMountOrder:
     def test_validate_config_rejects_noncanonical_bind_dest(self, tmp_path, bad_dest, empty_tmpfs):
         src = tmp_path / "src"
         src.mkdir()
+        # BoundDirectory.__post_init__ rejects non-canonical / traversal dest immediately (#356)
+        with pytest.raises(ValueError, match="dest"):
+            BoundDirectory(
+                path=src,
+                dest=Path(bad_dest),
+                readonly=True,
+                empty_tmpfs=empty_tmpfs,
+            )
+        # Even if mutated post-construction, validate_config() also rejects it
+        bd = BoundDirectory(
+            path=src,
+            dest=Path("/home/sandbox/ro"),
+            readonly=True,
+            empty_tmpfs=empty_tmpfs,
+        )
+        object.__setattr__(bd, "dest", Path(bad_dest))
         cfg = SandboxConfig(
             command=["/bin/true"],
             overlays=[OverlayConfig(source="", dest="/home/sandbox", mode="tmpfs")],
-            bound_dirs=[
-                BoundDirectory(
-                    path=src,
-                    dest=Path(bad_dest),
-                    readonly=True,
-                    empty_tmpfs=empty_tmpfs,
-                )
-            ],
+            bound_dirs=[bd],
         )
         with pytest.raises(ProfileValidationError, match="dest"):
             validate_config(cfg)
@@ -376,18 +385,19 @@ class TestCanonicalBindDestMountOrder:
             "    pass\n"
             "Path('/home/sandbox/ok.txt').write_text('ok')\n"
         )
+        bd_ro = BoundDirectory(path=ro_src, dest=Path("/home/sandbox/ro"), readonly=True)
+        object.__setattr__(bd_ro, "dest", Path("//home/sandbox/ro"))
+        bd_sec = BoundDirectory(
+            path=Path("/home/sandbox/secret"),
+            dest=Path("/home/sandbox/secret"),
+            readonly=True,
+            empty_tmpfs=True,
+        )
+        object.__setattr__(bd_sec, "dest", Path("//home/sandbox/secret"))
         cfg = SandboxConfig(
             command=["/usr/bin/python3", "-c", script],
             overlays=[OverlayConfig(source="", dest="/home/sandbox", mode="tmpfs")],
-            bound_dirs=[
-                BoundDirectory(path=ro_src, dest=Path("//home/sandbox/ro"), readonly=True),
-                BoundDirectory(
-                    path=Path("/home/sandbox/secret"),
-                    dest=Path("//home/sandbox/secret"),
-                    readonly=True,
-                    empty_tmpfs=True,
-                ),
-            ],
+            bound_dirs=[bd_ro, bd_sec],
         )
         for sys_dir in ("/usr", "/bin", "/lib", "/lib64", "/sbin"):
             if Path(sys_dir).exists():
@@ -397,5 +407,143 @@ class TestCanonicalBindDestMountOrder:
         cfg.desktop.allow_display = False
         cfg.desktop.allow_audio = False
 
+        # Defense-in-depth: even if non-canonical dest bypassed construction, serializer rejects/normalizes cleanly
+        with pytest.raises(ValueError, match="non-canonical"):
+            cfg.build_command()
+
+        # With canonical dest, live bwrap enforces RO and empty_tmpfs survival over overlay
+        object.__setattr__(bd_ro, "dest", Path("/home/sandbox/ro"))
+        object.__setattr__(bd_sec, "dest", Path("/home/sandbox/secret"))
         res = subprocess.run(cfg.build_command(), text=True, capture_output=True, timeout=20)
         assert res.returncode == 0, res.stdout + res.stderr
+
+
+class TestProtectedBuiTreeAutoMasking346:
+    """#346 (F-04): Auto-mask bui config/state/runtime trees and ~/.local/bin under explicit binds."""
+
+    def test_auto_masks_emitted_for_home_and_xdg_config_binds_including_remapped_dest(
+        self, tmp_path, monkeypatch
+    ):
+        fake_home = tmp_path / "home"
+        cfg_bui = fake_home / ".config" / "bui"
+        state_bui = fake_home / ".local" / "state" / "bui"
+        local_bin = fake_home / ".local" / "bin"
+        rt_dir = fake_home / ".run"
+        rt_bui = rt_dir / "bui"
+        for d in (cfg_bui, state_bui, local_bin, rt_bui):
+            d.mkdir(parents=True, mode=0o700)
+        rt_dir.chmod(0o700)
+
+        monkeypatch.setenv("HOME", str(fake_home))
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(fake_home / ".config"))
+        monkeypatch.setenv("XDG_STATE_HOME", str(fake_home / ".local" / "state"))
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(rt_dir))
+
+        # 1. Explicit $HOME bind with remapped dest -> masks emitted at remapped dest paths
+        cfg = SandboxConfig(
+            command=["/bin/true"],
+            overlays=[OverlayConfig(source="", dest="/host-home", mode="tmpfs")],
+            bound_dirs=[
+                BoundDirectory(path=fake_home, dest=Path("/host-home"), readonly=False),
+            ],
+        )
+        args = BubblewrapSerializer(cfg).serialize()
+        overlay_idx = args.index("/host-home")
+        pairs = list(zip(args, args[1:]))
+        for rel in (".config/bui", ".local/state/bui", ".local/bin", ".run/bui"):
+            expected = f"/host-home/{rel}"
+            assert ("--tmpfs", expected) in pairs
+            assert ("--remount-ro", expected) in pairs
+            assert args.index(expected) > overlay_idx
+
+        # 2. Explicit ~/.config bind (remapped to /cfg) -> masks /cfg/bui
+        cfg2 = SandboxConfig(
+            command=["/bin/true"],
+            bound_dirs=[
+                BoundDirectory(path=fake_home / ".config", dest=Path("/cfg"), readonly=True),
+            ],
+        )
+        args2 = BubblewrapSerializer(cfg2).serialize()
+        pairs2 = list(zip(args2, args2[1:]))
+        assert ("--tmpfs", "/cfg/bui") in pairs2
+        assert ("--remount-ro", "/cfg/bui") in pairs2
+
+    @pytest.mark.skipif(not _can_run_live_bwrap(), reason="requires BUI_TEST_NETWORK=1 and bwrap")
+    @pytest.mark.parametrize("readonly", [True, False])
+    def test_live_bwrap_home_bind_masks_bui_secrets_policies_and_local_bin_346(
+        self, tmp_path, monkeypatch, readonly
+    ):
+        """Live (#346): RO and RW $HOME binds (including remapped dest) cannot read other
+        compartments' secrets.env or modify ~/.config/bui/policies or ~/.local/bin shims."""
+        fake_home = tmp_path / "home346"
+        other_comp = fake_home / ".local" / "state" / "bui" / "compartments" / "other"
+        policies_dir = fake_home / ".config" / "bui" / "policies"
+        local_bin = fake_home / ".local" / "bin"
+        other_comp.mkdir(parents=True)
+        policies_dir.mkdir(parents=True)
+        local_bin.mkdir(parents=True)
+
+        secrets_file = other_comp / "secrets.env"
+        secrets_file.write_text("SECRET_TOKEN=super-secret-value\n", encoding="utf-8")
+        policy_file = policies_dir / "untrusted.json"
+        policy_file.write_text('{"marker": "intact"}\n', encoding="utf-8")
+        shim_file = local_bin / "myshim"
+        shim_file.write_text("#!/bin/sh\necho real-shim\n", encoding="utf-8")
+        normal_file = fake_home / "notes.txt"
+        normal_file.write_text("hello-home\n", encoding="utf-8")
+
+        monkeypatch.setenv("HOME", str(fake_home))
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(fake_home / ".config"))
+        monkeypatch.setenv("XDG_STATE_HOME", str(fake_home / ".local" / "state"))
+
+        py_bin = "/usr/bin/python3" if Path("/usr/bin/python3").exists() else shutil.which("python3")
+        assert py_bin
+
+        probe = (
+            "from pathlib import Path\n"
+            f"roots = [Path({str(fake_home)!r}), Path('/remapped-home')]\n"
+            "for root in roots:\n"
+            "    assert (root / 'notes.txt').read_text() == 'hello-home\\n'\n"
+            "    # Other compartment secrets must be completely hidden (masked by empty RO tmpfs)\n"
+            "    assert not (root / '.local/state/bui/compartments/other/secrets.env').exists()\n"
+            "    assert list((root / '.local/state/bui').iterdir()) == []\n"
+            "    # Policies and ~/.local/bin shims must be hidden AND unmodifiable\n"
+            "    assert list((root / '.config/bui').iterdir()) == []\n"
+            "    assert list((root / '.local/bin').iterdir()) == []\n"
+            "    for target in (\n"
+            "        root / '.config/bui/pwned.json',\n"
+            "        root / '.local/state/bui/pwned',\n"
+            "        root / '.local/bin/sudo',\n"
+            "    ):\n"
+            "        try:\n"
+            "            target.write_text('pwn')\n"
+            "            raise SystemExit(f'Writable masked path: {target}')\n"
+            "        except OSError:\n"
+            "            pass\n"
+        )
+
+        sys_binds = [
+            BoundDirectory(path=Path(p), readonly=True)
+            for p in ("/usr", "/bin", "/lib", "/lib64", "/sbin")
+            if Path(p).exists()
+        ]
+        cfg = SandboxConfig(
+            command=[py_bin, "-c", probe],
+            overlays=[OverlayConfig(source="", dest="/home/sandbox", mode="tmpfs")],
+            bound_dirs=[
+                *sys_binds,
+                BoundDirectory(path=fake_home, readonly=readonly),
+                BoundDirectory(path=fake_home, dest=Path("/remapped-home"), readonly=readonly),
+            ],
+        )
+        cfg.network.share_net = False
+        cfg.desktop.allow_dbus = False
+        cfg.desktop.allow_display = False
+        cfg.desktop.allow_audio = False
+
+        res = subprocess.run(cfg.build_command(), capture_output=True, text=True, timeout=20)
+        assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
+        # Host files untouched
+        assert secrets_file.read_text(encoding="utf-8") == "SECRET_TOKEN=super-secret-value\n"
+        assert policy_file.read_text(encoding="utf-8") == '{"marker": "intact"}\n'
+        assert shim_file.read_text(encoding="utf-8") == "#!/bin/sh\necho real-shim\n"

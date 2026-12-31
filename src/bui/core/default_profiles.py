@@ -208,6 +208,7 @@ def build_starter_profiles() -> dict[str, dict]:
         "bind_fonts": False,
     })
     ai_cli["_environment_group"]["_values"]["keep_env_vars"] = ["TERM", "COLORTERM", "LANG"]
+    ai_cli["_environment_group"]["_values"]["secrets_delivery"] = "all"
 
     # 3. ai-gui-electron: Electron/Chromium AI harnesses (ChatGPT Desktop, Antigravity, VS Code)
     # Note: disable_userns is False so Chromium's internal renderer sandbox works
@@ -234,6 +235,7 @@ def build_starter_profiles() -> dict[str, dict]:
         "bind_fonts": True,
     })
     ai_gui_electron["_environment_group"]["_values"]["keep_env_vars"] = ["TERM", "LANG"]
+    ai_gui_electron["_environment_group"]["_values"]["secrets_delivery"] = "all"
     ai_gui_electron["_environment_group"]["_values"]["custom_env_vars"].update({
         "ELECTRON_OZONE_PLATFORM_HINT": "auto",
     })
@@ -259,6 +261,7 @@ def build_starter_profiles() -> dict[str, dict]:
         "bind_fonts": True,
     })
     browser["_environment_group"]["_values"]["keep_env_vars"] = ["TERM", "LANG"]
+    browser["_environment_group"]["_values"]["secrets_delivery"] = "all"
     browser["_environment_group"]["_values"]["custom_env_vars"].update({
         "ELECTRON_OZONE_PLATFORM_HINT": "auto",
         "MOZ_ENABLE_WAYLAND": "1",
@@ -321,6 +324,34 @@ def _sync_single_profile(profile_path: Path, baseline_path: Path, defaults: dict
         merged = current
     else:
         merged = merge_profile_defaults(previous, current, defaults)
+
+    # Set-delta merge newly shipped security blacklist CIDRs into user-edited
+    # blacklist ip_cidrs while preserving user additions and prior removals (#385).
+    prev_net = previous.get("_network_group", {}).get("_values", {}) if isinstance(previous.get("_network_group"), dict) else {}
+    cur_net = current.get("_network_group", {}).get("_values", {}) if isinstance(current.get("_network_group"), dict) else {}
+    def_net = defaults.get("_network_group", {}).get("_values", {}) if isinstance(defaults.get("_network_group"), dict) else {}
+    if (
+        prev_net.get("ip_mode") == "blacklist"
+        and cur_net.get("ip_mode") == "blacklist"
+        and def_net.get("ip_mode") == "blacklist"
+        and isinstance(prev_net.get("ip_cidrs"), list)
+        and isinstance(cur_net.get("ip_cidrs"), list)
+        and isinstance(def_net.get("ip_cidrs"), list)
+    ):
+        prev_set = set(prev_net["ip_cidrs"])
+        newly_added_security = [c for c in def_net["ip_cidrs"] if c not in prev_set]
+        if newly_added_security:
+            mrg_net = merged.setdefault("_network_group", {}).setdefault("_values", {})
+            existing = list(mrg_net.get("ip_cidrs", cur_net["ip_cidrs"]))
+            existing_set = set(existing)
+            changed_cidrs = False
+            for cidr in newly_added_security:
+                if cidr not in existing_set:
+                    existing.append(cidr)
+                    existing_set.add(cidr)
+                    changed_cidrs = True
+            if changed_cidrs:
+                mrg_net["ip_cidrs"] = existing
 
     # Never silently widen an existing policy's secret delivery from 'explicit' to 'all' on upgrade (#325).
     cur_env = current.get("_environment_group", {}).get("_values", {}) if isinstance(current.get("_environment_group"), dict) else {}
@@ -405,6 +436,40 @@ def detect_legacy_starter_security_regressions(
         return []
 
     issues: list[str] = []
+    starter_vals = starters[stem]
+    starter_net = starter_vals.get("_network_group", {}).get("_values", {})
+    starter_cidrs = set(starter_net.get("ip_cidrs") or ())
+
+    # Common security regressions across all built-in starters (#218, #385)
+    if getattr(config.desktop, "allow_x11", False):
+        issues.append("allow_x11 is true (shipped default: false)")
+    if getattr(config.desktop, "allow_pipewire_raw", False):
+        issues.append("allow_pipewire_raw is true (shipped default: false)")
+    if not getattr(config.environment, "clear_env", True):
+        issues.append("clear_env is false (shipped default: true)")
+    if getattr(config.vfs, "dev_mode", "minimal") == "full":
+        issues.append("dev_mode is 'full' (shipped default: 'minimal')")
+    if config.network.share_net:
+        if config.network.ip_mode == "off":
+            issues.append("ip_mode is 'off' (shipped default: private/LAN blacklist)")
+        elif config.network.ip_mode == "blacklist":
+            cur_cidrs = set(getattr(config.network, "ip_cidrs", ()) or ())
+            critical_cidrs = (
+                "169.254.0.0/16",
+                "100.64.0.0/10",
+                "fe80::/10",
+                "fc00::/7",
+                "64:ff9b::/96",
+                "::ffff:0.0.0.0/96",
+            )
+            missing_cidrs = [
+                c for c in critical_cidrs if c in starter_cidrs and c not in cur_cidrs
+            ]
+            if missing_cidrs:
+                issues.append(
+                    f"ip_cidrs missing shipped security CIDR(s): {', '.join(missing_cidrs)}"
+                )
+
     if stem == "untrusted":
         if config.process.bind_cwd:
             issues.append("bind_cwd is true (shipped default: false)")
@@ -416,8 +481,6 @@ def detect_legacy_starter_security_regressions(
             issues.append("seccomp_strict is false (shipped default: true)")
         if getattr(config.environment, "secrets_delivery", "all") != "explicit":
             issues.append("secrets_delivery is 'all' (shipped default: 'explicit')")
-        if config.network.share_net and config.network.ip_mode == "off":
-            issues.append("ip_mode is 'off' (shipped default: private/LAN blacklist)")
     elif stem == "browser":
         if config.process.bind_cwd:
             issues.append("bind_cwd is true (shipped default: false)")

@@ -215,3 +215,25 @@ assert list(logging.getLogger().handlers) == root_handlers_before
         result = _run_python(code)
         assert result.returncode == 0, f"TUI import side-effect check failed:\n{result.stderr}"
         assert not (state_dir / "bui").exists()
+
+
+class TestWorkflowAndDependencyPinHardening:
+    """Verify CI workflow fedora digest pin, live-wireplumber gate, tag quoting, and dep upper bounds (#382)."""
+
+    def test_workflows_pin_fedora_digest_require_wireplumber_and_validate_tag(self):
+        repo_root = Path(__file__).resolve().parents[1]
+        test_yml = (repo_root / ".github" / "workflows" / "test.yml").read_text(encoding="utf-8")
+        rel_yml = (repo_root / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+
+        assert "fedora:44@sha256:" in test_yml
+        assert "fedora:44@sha256:" in rel_yml
+        assert "needs: [test, live-sandbox, live-wireplumber]" in rel_yml
+        assert "json.dumps(tag)" in rel_yml
+        assert "ast.parse" in rel_yml
+
+    def test_pyproject_has_major_version_upper_bounds(self):
+        repo_root = Path(__file__).resolve().parents[1]
+        pyproject = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+        assert "textual>=7.3.0,<9.0" in pyproject
+        assert "dpkt>=1.9.8,<2.0" in pyproject
+        assert "pyseccomp>=0.1.2,<1.0" in pyproject

@@ -11,7 +11,11 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from bui.core.compartments.model import CompartmentError
+from bui.core.compartments.model import (
+    CompartmentError,
+    validate_media_id,
+    validate_secret_key,
+)
 
 KEYRING_SERVICE_ATTR = "bui-secrets"
 _SECRET_SERVICE_DEST = "org.freedesktop.secrets"
@@ -290,7 +294,10 @@ def _dbus_search_items(
     *,
     timeout: float = 5.0,
 ) -> tuple[list[str], list[str]]:
-    """Query Secret Service ``SearchItems`` without unlocking/decrypting; returns ``(unlocked, locked)`` (#236)."""
+    """Query Secret Service ``SearchItems`` without unlocking/decrypting; returns ``(unlocked, locked)`` (#236, #384)."""
+    media_id = validate_media_id(media_id)
+    if key is not None:
+        key = validate_secret_key(key)
     if not _has_session_bus():
         raise CompartmentError("No D-Bus session bus available to inspect Secret Service records.")
 

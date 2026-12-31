@@ -79,7 +79,7 @@ EXPECTED_STARTERS: dict[str, StarterExpectation] = {
         hostname_mode="off",
         blocks_loopback_cidr=True,
         allow_display=False,
-        require_wayland_security_context=False,
+        require_wayland_security_context=True,
         allow_dbus=False,
         dbus_raw=False,
         allow_gpu=False,
@@ -109,7 +109,7 @@ EXPECTED_STARTERS: dict[str, StarterExpectation] = {
         hostname_mode="off",
         blocks_loopback_cidr=False,
         allow_display=False,
-        require_wayland_security_context=False,
+        require_wayland_security_context=True,
         allow_dbus=False,
         dbus_raw=False,
         allow_gpu=False,
@@ -564,3 +564,43 @@ class TestStarterPermissionMatrixCI:
             and Path(ov.write_dir).resolve() == comp.get_home_dir(comp_root).resolve()
             for ov in cfg_after.overlays
         )
+
+    @pytest.mark.asyncio
+    async def test_manager_and_cli_default_to_identical_untrusted_policy_366(
+        self, tmp_path: Path
+    ):
+        """#366 (D-01): Fresh CLI and Manager compartment creation both default to 'untrusted'."""
+        from textual.widgets import Input, Select
+        from bui.cli.compartments import handle_compartment_command
+        from bui.manager.app import CompartmentManagerApp
+        from bui.manager.modals import NewCompartmentModal
+
+        comp_root = tmp_path / "compartments"
+        profiles_dir = tmp_path / "policies"
+
+        # 1. CLI default creation
+        handle_compartment_command(["create", "cli-default"], base_dir=comp_root)
+        cli_comp = load_compartment("cli-default", base_dir=comp_root)
+        assert cli_comp.policy == "untrusted"
+
+        # 2. Manager NewCompartmentModal default creation
+        app = CompartmentManagerApp(
+            base_dir=comp_root,
+            running_dir=tmp_path / "running",
+            proc_root=tmp_path / "proc",
+            profiles_dir=profiles_dir,
+            refresh_interval=0,
+        )
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            await pilot.press("n")
+            await pilot.pause()
+            assert isinstance(app.screen, NewCompartmentModal)
+            assert app.screen.query_one("#new-comp-policy", Select).value == "untrusted"
+            app.screen.query_one("#new-comp-name", Input).value = "mgr-default"
+            await pilot.click("#new-comp-create-btn")
+            await pilot.pause()
+
+        mgr_comp = load_compartment("mgr-default", base_dir=comp_root)
+        assert mgr_comp.policy == cli_comp.policy == "untrusted"
+        assert mgr_comp.disposable == cli_comp.disposable is False

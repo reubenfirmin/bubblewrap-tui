@@ -6,7 +6,8 @@ import re
 from pathlib import Path
 from typing import Any
 
-from bui.core.compartments.model import Compartment
+from bui.core.compartments.model import Compartment, CompartmentError
+from bui.core.fileutils import ensure_private_dir
 from bui.core.model.bound_directory import BoundDirectory
 from bui.core.model.overlay_config import OverlayConfig
 from bui.core.model.sandbox_config import SandboxConfig
@@ -68,6 +69,34 @@ def apply_compartment_to_config(
     host_home_dir: Path | None = None
     if compartment.disposable:
         home_overlay = OverlayConfig(source="", dest=home_dest, mode="tmpfs")
+        # Convert ALL remaining persistent overlays to strictly ephemeral in-memory
+        # mounts so disposable runs never write to <comp>/overlays/ or custom write_dirs (#374).
+        ephemeral_remaining: list[OverlayConfig] = []
+        for ov in remaining_overlays:
+            if ov.mode == "persistent":
+                if ov.source:
+                    ephemeral_remaining.append(
+                        OverlayConfig(
+                            source=ov.source,
+                            dest=ov.dest,
+                            mode="overlay",
+                            write_dir="",
+                            work_dir="",
+                        )
+                    )
+                else:
+                    ephemeral_remaining.append(
+                        OverlayConfig(
+                            source="",
+                            dest=ov.dest,
+                            mode="tmpfs",
+                            write_dir="",
+                            work_dir="",
+                        )
+                    )
+            else:
+                ephemeral_remaining.append(ov)
+        remaining_overlays = ephemeral_remaining
         # Disposable compartments must not auto-mount the host working directory RW (#186);
         # users can still opt in explicitly via `--bind-cwd`.
         config.process.bind_cwd = False
@@ -77,7 +106,13 @@ def apply_compartment_to_config(
     else:
         host_home_dir = compartment.get_home_dir(base_dir)
         if create_dirs:
-            host_home_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            try:
+                ensure_private_dir(compartment.get_dir(base_dir))
+                ensure_private_dir(host_home_dir)
+            except PermissionError as e:
+                raise CompartmentError(
+                    f"Refusing unsafe/symlinked compartment home directory {host_home_dir}: {e}"
+                ) from e
         home_overlay = OverlayConfig(
             source="",
             dest=home_dest,

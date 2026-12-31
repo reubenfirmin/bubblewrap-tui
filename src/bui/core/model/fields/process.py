@@ -54,7 +54,7 @@ chdir = UIField(
 )
 
 bind_cwd = UIField(
-    bool, True, "opt-bind-cwd",
+    bool, False, "opt-bind-cwd",
     "Bind CWD (compartments)",
     "Automatically bind current working directory RW in compartments (skips $HOME and /)",
     name="bind_cwd",
@@ -82,7 +82,7 @@ protect_git = UIField(
 )
 
 tasks_max = UIField(
-    str, "", "opt-tasks-max",
+    str, "512", "opt-tasks-max",
     "Max tasks (cgroup)",
     "systemd TasksMax limit to prevent fork bombs (e.g., 512)",
     name="tasks_max",

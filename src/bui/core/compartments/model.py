@@ -37,6 +37,45 @@ _VALID_NETWORK_MODES = {"off", "filter", "audit"}
 _VALID_FILTER_MODES = {"off", "whitelist", "blacklist"}
 VALID_SECRETS_BACKENDS = frozenset({"plaintext", "keyring"})
 
+_SECRET_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_RESERVED_SECRET_KEYS = frozenset({
+    "PATH",
+    "HOME",
+    "SHELL",
+    "IFS",
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "LD_AUDIT",
+    "LD_ORIGIN_PATH",
+    "LD_DYNAMIC_WEAK",
+    "ENV",
+    "BASH_ENV",
+    "PYTHONSTARTUP",
+    "PYTHONPATH",
+    "NODE_OPTIONS",
+    "PERL5OPT",
+    "RUBYOPT",
+    "BUI_COMPARTMENT",
+    "BUI_COLOR",
+})
+
+
+def validate_secret_key(key: str) -> str:
+    """Validate an environment variable name for a compartment secret (#236, #384)."""
+    if not isinstance(key, str):
+        raise CompartmentValidationError("Secret key must be a string")
+    cleaned = key.strip()
+    if not cleaned or cleaned != key or not _SECRET_KEY_RE.match(cleaned):
+        raise CompartmentValidationError(
+            f"Invalid secret key {key!r}: must be a valid POSIX env var name "
+            "(letters, digits, underscore; cannot start with a digit)."
+        )
+    if cleaned in _RESERVED_SECRET_KEYS:
+        raise CompartmentValidationError(
+            f"Secret key {cleaned!r} is reserved and cannot be overridden via secrets."
+        )
+    return cleaned
+
 
 from bui.core.model.errors import BuiError
 
@@ -390,18 +429,25 @@ class Compartment:
             )
         if not isinstance(self.secret_keys, list) or not all(isinstance(k, str) for k in self.secret_keys):
             raise CompartmentValidationError("Compartment secret_keys must be a list of strings")
+        self.secret_keys = [validate_secret_key(k) for k in self.secret_keys]
         if not isinstance(self.pending_keyring_purge, bool):
             raise CompartmentValidationError("Compartment pending_keyring_purge must be a boolean")
         if not isinstance(self.pending_keyring_purge_keys, list) or not all(
             isinstance(k, str) for k in self.pending_keyring_purge_keys
         ):
             raise CompartmentValidationError("Compartment pending_keyring_purge_keys must be a list of strings")
+        self.pending_keyring_purge_keys = [
+            validate_secret_key(k) for k in self.pending_keyring_purge_keys
+        ]
         if not isinstance(self.pending_keyring_unresolved_keys, list) or not all(
             isinstance(k, str) for k in self.pending_keyring_unresolved_keys
         ):
             raise CompartmentValidationError(
                 "Compartment pending_keyring_unresolved_keys must be a list of strings"
             )
+        self.pending_keyring_unresolved_keys = [
+            validate_secret_key(k) for k in self.pending_keyring_unresolved_keys
+        ]
 
     def get_dir(self, base_dir: Path | None = None) -> Path:
         """Return this compartment's root state directory."""

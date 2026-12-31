@@ -203,9 +203,9 @@ class TestSecretCliAndCompletion:
         create_compartment("tuneconsole", policy="ai-cli", base_dir=tmp_path)
         monkeypatch.setenv("HOST_GH_PAT", "ghp_from_host_env")
 
-        # --from-env
+        # --from-env (first plaintext secret requires --allow-plaintext non-interactively, #384)
         cli.handle_secret_command(
-            ["set", "tuneconsole", "GH_TOKEN", "--from-env", "HOST_GH_PAT"],
+            ["set", "tuneconsole", "GH_TOKEN", "--from-env", "HOST_GH_PAT", "--allow-plaintext"],
             base_dir=tmp_path,
         )
         out = capsys.readouterr().out
@@ -287,6 +287,9 @@ class TestSecretsInspectorTabUI:
             assert val_input.password is True
             val_input.value = "ghp_ui_secret_123"
             await pilot.click("#secret-ok-btn")
+            await pilot.pause()
+            # First plaintext secret requires explicit confirmation modal (#384)
+            await pilot.click("#confirm-ok-btn")
             await pilot.pause()
 
             assert load_compartment_secrets("tuneconsole", base_dir=comp_root) == {
@@ -573,3 +576,77 @@ class TestLockedSecretEditsAndIdentity:
         err_prep = capsys.readouterr().err
         assert "simulated prepare write failure" in err_prep
         assert store == {}
+
+
+class TestPlaintextConsentSecretsEnvAndHomeCloneWarning:
+    """Plaintext consent gate, secrets.env open hardening, secret_keys validation, and clone warning (#384)."""
+
+    def test_first_plaintext_secret_requires_consent_and_fails_closed_non_interactively(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        from bui.cli.secrets import handle_secret_command
+        from bui.core.compartments import create_compartment, load_compartment_secrets
+
+        create_compartment("plainbox", policy="ai-cli", base_dir=tmp_path)
+        monkeypatch.setenv("MY_TOK", "tok-val-1")
+
+        with (
+            patch("bui.cli.secrets.sys.stdin.isatty", return_value=False),
+            pytest.raises(SystemExit) as exc,
+        ):
+            handle_secret_command(
+                ["set", "plainbox", "API_KEY", "--from-env", "MY_TOK"],
+                base_dir=tmp_path,
+            )
+        assert exc.value.code == 1
+        assert "allow-plaintext" in capsys.readouterr().err
+        assert load_compartment_secrets("plainbox", base_dir=tmp_path) == {}
+
+        handle_secret_command(
+            ["set", "plainbox", "API_KEY", "--from-env", "MY_TOK", "--allow-plaintext"],
+            base_dir=tmp_path,
+        )
+        assert load_compartment_secrets("plainbox", base_dir=tmp_path) == {"API_KEY": "tok-val-1"}
+
+    def test_secrets_env_rejects_symlink_permissive_mode_and_nul(self, tmp_path):
+        from bui.core.compartments import CompartmentError, create_compartment
+        from bui.core.compartments.secrets import get_secrets_path, load_compartment_secrets
+
+        create_compartment("secbox", policy="ai-cli", base_dir=tmp_path)
+        sec_path = get_secrets_path("secbox", base_dir=tmp_path)
+
+        sec_path.write_text("API_KEY='abc'\n", encoding="utf-8")
+        os.chmod(sec_path, 0o644)
+        with pytest.raises(CompartmentError, match="insecure permissions"):
+            load_compartment_secrets("secbox", base_dir=tmp_path)
+
+        sec_path.write_bytes(b"API_KEY='ab\x00c'\n")
+        os.chmod(sec_path, 0o600)
+        with pytest.raises(CompartmentError, match="NUL"):
+            load_compartment_secrets("secbox", base_dir=tmp_path)
+
+        sec_path.unlink()
+        target = tmp_path / "real-secret"
+        target.write_text("API_KEY='abc'\n", encoding="utf-8")
+        os.chmod(target, 0o600)
+        sec_path.symlink_to(target)
+        with pytest.raises(CompartmentError, match="symlink"):
+            load_compartment_secrets("secbox", base_dir=tmp_path)
+
+    def test_compartment_rejects_invalid_secret_keys_and_clone_warns_on_nonempty_home(
+        self, tmp_path, capsys
+    ):
+        from bui.cli.compartments import handle_compartment_command
+        from bui.core.compartments import create_compartment
+        from bui.core.compartments.model import Compartment, CompartmentValidationError
+
+        for bad_key in ("PATH", "LD_PRELOAD", "BAD-KEY", "123BAD", "KEY\nINJECT"):
+            with pytest.raises(CompartmentValidationError):
+                Compartment(name="demo", policy="untrusted", secret_keys=[bad_key])
+
+        comp = create_compartment("srcbox", policy="ai-cli", base_dir=tmp_path)
+        (comp.get_home_dir(tmp_path) / "cookies.sqlite").write_text("session", encoding="utf-8")
+
+        handle_compartment_command(["clone", "srcbox", "dstbox"], base_dir=tmp_path)
+        err = capsys.readouterr().err
+        assert "cookies" in err.lower() or "token" in err.lower()

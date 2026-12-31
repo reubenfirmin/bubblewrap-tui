@@ -74,11 +74,14 @@ REQUIRED_LIVE_NODEIDS: tuple[str, ...] = (
     "tests/test_live_network.py::test_offline_profile_blocks_host_listeners[abstract-off]",
     "tests/test_live_network.py::test_pasta_scoped_auto_binds_after_host_port_released",
     "tests/test_live_network.py::test_live_a14_filter_and_audit_controlled_endpoints",
+    "tests/test_live_network.py::test_live_pasta_enforces_unshare_pid_when_profile_disables_it_359",
+    "tests/test_live_network.py::test_live_pasta_block_host_severs_active_tcp_connection_via_dns_deny_370",
     # Live packaged pasta_bootstrap.py tests (#344)
     "tests/test_pasta_bootstrap.py::TestLivePastaBootstrap344::test_live_filter_unusual_argv_unlink_and_cut_restore_zero_shell_scripts",
     "tests/test_pasta_bootstrap.py::TestLivePastaBootstrap344::test_live_failed_startup_writes_zero_shell_scripts",
     # Live seccomp netlink, pasta/audit hardening, GPU sysfs, and static port forwarding tests
     "tests/test_seccomp_filter.py::TestNetlinkExpansionAndSummary::test_live_bwrap_blocks_expanded_netlink_protocols",
+    "tests/test_seccomp_filter.py::TestSeccompHardening353::test_live_bwrap_blocks_sock_packet_exotic_ip_proto_getsockopt_and_userns_353",
     "tests/test_audit.py::TestAuditHardening::test_live_pasta_audit_enforces_recording_byte_cap_and_private_modes",
     "tests/test_audit.py::TestAuditHardening::test_live_shell_launch_carries_profile_max_pcap_bytes[False]",
     "tests/test_audit.py::TestAuditHardening::test_live_shell_launch_carries_profile_max_pcap_bytes[True]",
@@ -101,15 +104,22 @@ REQUIRED_LIVE_NODEIDS: tuple[str, ...] = (
     "tests/test_mount_precedence.py::TestLiveMountPrecedenceAndSeccompAllowlist::test_live_bwrap_ro_and_empty_tmpfs_survive_overlay_and_mediated_sockets_win",
     "tests/test_mount_precedence.py::TestLiveMountPrecedenceAndSeccompAllowlist::test_live_bwrap_seccomp_allowlist_blocks_unlisted_socket_and_netlink_families",
     "tests/test_mount_precedence.py::TestCanonicalBindDestMountOrder::test_live_bwrap_double_slash_ro_and_empty_tmpfs_survive_overlay",
+    "tests/test_mount_precedence.py::TestProtectedBuiTreeAutoMasking346::test_live_bwrap_home_bind_masks_bui_secrets_policies_and_local_bin_346[True]",
+    "tests/test_mount_precedence.py::TestProtectedBuiTreeAutoMasking346::test_live_bwrap_home_bind_masks_bui_secrets_policies_and_local_bin_346[False]",
     # Live git worktree/symlink/external-include & nested submodule protection tests (#247)
     "tests/test_git_protect_and_limits.py::TestLiveGitProtectionBypasses::test_live_bwrap_blocks_tampering_in_worktree_hook_symlink_and_subdir",
     "tests/test_git_protect_and_limits.py::TestGitProtectionSymlinkedAncestor::test_live_bwrap_blocks_hook_tampering_through_symlinked_ancestor",
     "tests/test_git_protect_and_limits.py::TestNestedRepoOuterHookProtection::test_live_bwrap_nested_submodule_preserves_outer_repo_hook_guard",
-    # Live DNS tunneling block tests (#244)
+    "tests/test_git_protect_and_limits.py::TestAlpha5Batch1GitProtection347_349_350_354_380::test_live_bwrap_protects_bare_repo_and_quarantines_planted_bare_repo_347",
+    # Live DNS tunneling block tests (#244, #357)
     *(
         f"tests/test_dns_proxy.py::TestLiveWhitelistDnsTunnelingBlocked::test_live_pasta_blocks_dns_tunneling_in_empty_and_ip_only_whitelists[{ctrl}-{case}]"
         for ctrl in ("False", "True")
         for case in ("ip_whitelist_empty", "hostname_whitelist_empty")
+    ),
+    *(
+        f"tests/test_dns_proxy.py::TestLiveWhitelistDnsTunnelingBlocked::test_live_pasta_blocks_dns_tunneling_for_default_route_and_ip_wl_host_bl_357[{case}]"
+        for case in ("default_route_blacklist_off", "default_route_blacklist_host_bl", "ip_whitelist_host_blacklist")
     ),
     # Live control-server block-host whitelist test (#257)
     "tests/test_net_control.py::TestLiveControlServerBlockHostWhitelist::test_live_pasta_block_host_removes_wildcard_and_subdomains_with_proxy_ack",
@@ -118,6 +128,7 @@ REQUIRED_LIVE_NODEIDS: tuple[str, ...] = (
     # Live bwrap security tests from the other live target files
     "tests/test_security_invariants.py::test_live_bwrap_overlapping_ro_binds_preserve_readonly",
     "tests/test_security_invariants.py::test_live_nested_ro_mount_preserved_with_protect_git_enabled",
+    "tests/test_security_invariants.py::test_live_bwrap_display_isolation_blocks_host_abstract_x11_socket_358",
     "tests/test_git_protect_and_limits.py::TestGitProtectionLiveBwrap::test_live_bwrap_blocks_git_tampering_renames_includes_and_symlink_roots",
     "tests/test_batch6_security.py::TestNetlinkSeccompAndUsernsSummary::test_live_bwrap_blocks_netlink_netfilter_even_with_nested_userns_enabled",
     "tests/test_final_audit_cleanup.py::TestShimMaskingInHostPath::test_live_bwrap_cannot_read_masked_bui_shim",
@@ -133,6 +144,7 @@ REQUIRED_LIVE_NODEIDS: tuple[str, ...] = (
     "tests/test_dbus_proxy_lifecycle.py::TestDBusProxyBranchesAndLive::test_dbus_proxy_validation_and_error_branches",
     "tests/test_dbus_proxy_lifecycle.py::TestDBusProxyBranchesAndLive::test_session_popen_failure_timeout_detach_and_force_kill",
     "tests/test_dbus_proxy_lifecycle.py::TestDBusProxyBranchesAndLive::test_real_dbus_daemon_and_xdg_dbus_proxy_lifecycle",
+    "tests/test_dbus_proxy_lifecycle.py::TestDBusProxyBranchesAndLive::test_live_notifications_policy_blocks_activation_token_and_close_notification_351",
     "tests/test_port_forwarder_lifecycle.py::TestPortForwarderAndControlServerLifecycle::test_inprocess_forwarder_expose_remap_cut_resume_and_unexpose",
     "tests/test_port_forwarder_lifecycle.py::TestPortForwarderAndControlServerLifecycle::test_daemon_crash_restart_failed_launches_and_static_port_not_found",
     *(

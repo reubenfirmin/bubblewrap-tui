@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING
 
+from rich.text import Text
 from textual import on
 from textual.app import ComposeResult
 from textual.containers import Container, Horizontal, Vertical, VerticalScroll
@@ -17,6 +18,7 @@ from bui.core.detection import (
     detect_display_server,
     find_gpu_paths,
 )
+from bui.core.fileutils import sanitize_terminal_text
 from bui.core.model import (
     DesktopConfig,
     HostnameConfig,
@@ -197,7 +199,12 @@ class SandboxTab(Vertical):
             if status.ready
             else f"Enforcement inactive: {status.reason}"
         )
-        yield Static(status_text, id="media-policy-status", classes="option-explanation")
+        yield Static(
+            sanitize_terminal_text(status_text),
+            id="media-policy-status",
+            classes="option-explanation",
+            markup=False,
+        )
         yield OptionCard(groups.allow_audio)
         yield OptionCard(groups.allow_speaker)
         yield OptionCard(groups.allow_camera)
@@ -248,8 +255,9 @@ class SandboxTab(Vertical):
                 checkbox.label = "Overlay /root"
                 explanation.update("Ephemeral /root directory")
             elif username:
-                checkbox.label = f"Overlay /home/{username}"
-                explanation.update(f"Ephemeral /home/{username} directory")
+                safe_user = sanitize_terminal_text(username)
+                checkbox.label = Text(f"Overlay /home/{safe_user}")
+                explanation.update(Text(f"Ephemeral /home/{safe_user} directory"))
             else:
                 checkbox.label = "Overlay /home/{user}"
                 explanation.update("Ephemeral home directory")
@@ -338,6 +346,16 @@ class SandboxTab(Vertical):
             self._handle_pid_link(cid, event.value)
         elif cid == ids.OPT_UNSHARE_UTS:
             self._handle_uts_toggle(event.value)
+        elif cid == ids.OPT_AUDIO and not event.value:
+            # Disabling master mediated PipeWire media also clears Speaker/Camera/Mic defaults (#364)
+            for media_id in (ids.OPT_SPEAKER, ids.OPT_CAMERA, ids.OPT_MIC):
+                try:
+                    cb = self.query_one(css(media_id), Checkbox)
+                    if cb.value:
+                        with cb.prevent(Checkbox.Changed):
+                            cb.value = False
+                except NoMatches:
+                    pass
         elif cid in (ids.OPT_SPEAKER, ids.OPT_CAMERA, ids.OPT_MIC) and event.value:
             # Enabling any media class default also enables the mediated PipeWire socket
             try:

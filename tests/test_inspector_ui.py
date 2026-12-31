@@ -1682,3 +1682,50 @@ class TestManagerProtectedBindRefusalUX321:
         err = capsys.readouterr().err
         assert "Blocked:" in err
         assert not (tmp_path / "compartments" / "bad-comp").exists()
+
+
+class TestPolicyTabDbusTalkValidationAndConfirmation:
+    """Verify PolicyTab validates dbus_talk entries and prompts confirmation on new --talk= grants (#385)."""
+
+    @pytest.mark.asyncio
+    async def test_policy_tab_validates_dbus_talk_and_prompts_confirmation(self, tmp_path):
+        from textual.widgets import Input
+        from bui.core.compartments import create_compartment, load_compartment
+        from bui.core.default_profiles import ensure_profiles_initialized
+        from bui.manager.app import CompartmentManagerApp
+        from bui.manager.modals import ConfirmActionModal
+
+        comp_root = tmp_path / "compartments"
+        prof_root = tmp_path / "policies"
+        ensure_profiles_initialized(prof_root)
+        create_compartment("talkbox", policy="ai-gui-electron", base_dir=comp_root)
+
+        app = CompartmentManagerApp(
+            base_dir=comp_root,
+            profiles_dir=prof_root,
+            running_dir=tmp_path / "running",
+        )
+        async with app.run_test(size=(140, 45)) as pilot:
+            await pilot.pause()
+            await pilot.press("enter")
+            await pilot.pause()
+            await pilot.click("#--content-tab-tab-policy")
+            await pilot.pause()
+
+            talk_inp = app.screen.query_one("#insp-dbus-talk", Input)
+            talk_inp.value = "not a valid bus name!!"
+            await pilot.click("#btn-save-policy")
+            await pilot.pause()
+            assert not isinstance(app.screen, ConfirmActionModal)
+            assert load_compartment("talkbox", base_dir=comp_root).dbus_talk == []
+
+            await pilot.pause(0.35)
+            talk_inp.value = "org.example.Service"
+            await pilot.click("#btn-save-policy")
+            await pilot.pause()
+            assert isinstance(app.screen, ConfirmActionModal)
+            assert load_compartment("talkbox", base_dir=comp_root).dbus_talk == []
+
+            await pilot.click("#confirm-ok-btn")
+            await pilot.pause()
+            assert load_compartment("talkbox", base_dir=comp_root).dbus_talk == ["org.example.Service"]

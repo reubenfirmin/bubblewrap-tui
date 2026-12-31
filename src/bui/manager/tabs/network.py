@@ -164,6 +164,7 @@ class NetworkTab(Vertical):
             net_statuses=self.net_statuses,
             listening_count=listening_count,
             exposed_count=exposed_count,
+            control_errors=poll.control_errors,
         )
         # Preserve per-instance mixed/failed DNS outcomes across delayed live refreshes (#311 / A13).
         if not self._last_dns_action_ok and self._last_dns_status_note:

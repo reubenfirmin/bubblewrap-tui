@@ -6,6 +6,7 @@ import os
 import pwd
 import re
 import shlex
+import stat
 from pathlib import Path
 
 from bui.core.model.errors import BuiError
@@ -33,13 +34,78 @@ _SUSPICIOUS_GIT_KEYS = (
     "driver",
     "credential.helper",
     "gpg.program",
+    "difffilter",
+    "recentobjectshook",
+    "packobjectshook",
+    "alternaterefscommand",
+    "templatedir",
+    "imap.tunnel",
+    "smtpserver",
+    "trailer",
+    "browser",
+)
+BARE_GIT_CONTROL_NAMES = (
+    "HEAD",
+    "config",
+    "config.worktree",
+    "commondir",
+    "hooks",
+    "info",
+    "modules",
+    "worktrees",
+)
+BARE_GIT_QUARANTINE_NAMES = (
+    "HEAD",
+    "config",
+    "config.worktree",
+    "commondir",
+    "hooks",
+)
+_BARE_GIT_CONFIG_READ_CAP = 65_536
+_BARE_GIT_CONFIG_SECTION_RE = re.compile(
+    r"(?m)^\s*\[\s*(?:core|remote|branch|include|includeif|filter|diff|merge|"
+    r"mergetool|difftool|credential|gpg|alias|user|init|submodule|pack|gc|"
+    r"http|url|fetch|push|pull|receive|uploadpack|sendemail|pager|interactive|"
+    r"trailer|imap|browser|man|web|gui|sequence)\b[^\]]*\]",
+    re.IGNORECASE,
+)
+_INLINE_PATH_LITERAL_RE = re.compile(
+    r"""(?<![A-Za-z0-9_])((?:\.\.?/|~/|/)[^\s'"`();,&|<>]+)""",
 )
 _GIT_BOOL_LITERALS = frozenset({"true", "false", "1", "0", "yes", "no", "on", "off"})
 _SHELL_BINARIES = frozenset({"sh", "bash", "dash", "zsh", "ash", "ksh", "mksh"})
 _PREFIX_WRAPPERS = frozenset({"exec", "command", "builtin", "nohup", "eval", "time", "nice", "timeout"})
-_EXEC_WRAPPERS = frozenset(
-    {"env", "python", "python3", "node", "perl", "ruby", *_SHELL_BINARIES, *_PREFIX_WRAPPERS}
-)
+_SCRIPT_RUNTIMES = frozenset({"python", "python3", "node", "perl", "ruby"})
+_EXEC_WRAPPERS = frozenset({"env", *_SCRIPT_RUNTIMES, *_SHELL_BINARIES, *_PREFIX_WRAPPERS})
+_COLON_PATH_ENV_VARS = frozenset({"LD_LIBRARY_PATH", "PYTHONPATH", "GIT_EXEC_PATH"})
+_SINGLE_PATH_ENV_VARS = frozenset({
+    "BASH_ENV",
+    "ENV",
+    "ZDOTDIR",
+    "LD_PRELOAD",
+    "GIT_TEMPLATE_DIR",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_SSH",
+    "GIT_ASKPASS",
+    "SSH_ASKPASS",
+})
+_SSH_EXEC_OPTION_NAMES = frozenset({
+    "proxycommand",
+    "localcommand",
+    "knownhostscommand",
+    "remotecommand",
+})
+_GITDIR_INTERNAL_SKIP_SUBDIRS = frozenset({
+    "hooks",
+    "objects",
+    "refs",
+    "logs",
+    "info",
+    "worktrees",
+    "branches",
+    "rr-cache",
+})
 
 
 class GitProtectionError(BuiError):
@@ -222,7 +288,11 @@ def _parse_git_config_text(text: str) -> list[tuple[str, str, str]]:
                 vc = text[i]
                 if not in_quotes:
                     if vc in (" ", "\t", "\r"):
-                        pending_space.append(vc)
+                        # Match Git config.c:parse_value(): never accumulate leading
+                        # whitespace before the first emitted character (including
+                        # after line continuations or leading empty "" quotes, #350).
+                        if out:
+                            pending_space.append(vc)
                         i += 1
                         continue
                     if vc == "\n":
@@ -368,53 +438,203 @@ def _parse_git_config_includes(config_file: Path) -> list[Path]:
     ]
 
 
+def _looks_like_git_config_bytes(raw: bytes) -> bool:
+    """Return True if ``raw`` contains a Git-structured ``[section]`` header."""
+    if not raw:
+        return False
+    text = raw.decode("utf-8", errors="replace")
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    return _BARE_GIT_CONFIG_SECTION_RE.search(text) is not None
+
+
+def _read_bounded_file_fd(dir_fd: int, name: str, max_bytes: int = _BARE_GIT_CONFIG_READ_CAP) -> bytes | None:
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_nonblock = getattr(os, "O_NONBLOCK", 0)
+    fd: int | None = None
+    try:
+        fd = os.open(name, os.O_RDONLY | o_nofollow | o_nonblock, dir_fd=dir_fd)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        chunks: list[bytes] = []
+        remaining = max_bytes
+        while remaining > 0:
+            chunk = os.read(fd, min(8192, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks)
+    except OSError:
+        return None
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def is_bare_git_dir_fd(dir_fd: int, *, dir_name: str = "") -> bool:
+    """Return True if pinned ``dir_fd`` has a bare Git repository layout (#347).
+
+    Matches directories (other than ``.git`` itself) containing ``HEAD`` alongside
+    at least one of ``objects/``, ``refs/``, ``commondir``, or Git-structured ``config``.
+    """
+    if dir_name == ".git":
+        return False
+    try:
+        hst = os.lstat("HEAD", dir_fd=dir_fd)
+    except OSError:
+        return False
+    if not (stat.S_ISREG(hst.st_mode) or stat.S_ISLNK(hst.st_mode)):
+        return False
+
+    for sub in ("objects", "refs"):
+        try:
+            sst = os.lstat(sub, dir_fd=dir_fd)
+            if stat.S_ISDIR(sst.st_mode) or stat.S_ISLNK(sst.st_mode):
+                return True
+        except OSError:
+            pass
+
+    try:
+        cst = os.lstat("commondir", dir_fd=dir_fd)
+        if stat.S_ISREG(cst.st_mode) or stat.S_ISLNK(cst.st_mode):
+            return True
+    except OSError:
+        pass
+
+    try:
+        cfg_st = os.lstat("config", dir_fd=dir_fd)
+    except OSError:
+        return False
+    if stat.S_ISLNK(cfg_st.st_mode):
+        return True
+    if stat.S_ISREG(cfg_st.st_mode):
+        raw = _read_bounded_file_fd(dir_fd, "config")
+        if raw is not None and _looks_like_git_config_bytes(raw):
+            return True
+    return False
+
+
+def is_bare_git_dir(dir_path: Path) -> bool:
+    """Return True if ``dir_path`` has a bare Git repository layout (#347)."""
+    if dir_path.name == ".git":
+        return False
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    fd: int | None = None
+    try:
+        fd = os.open(str(dir_path), os.O_RDONLY | o_dir | o_nofollow)
+        return is_bare_git_dir_fd(fd, dir_name=dir_path.name)
+    except OSError:
+        return False
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _is_git_dir_layout(path: Path) -> bool:
+    """Return True if ``path`` looks like a gitdir (used to scope internal-dir skips under ``modules/``, #380)."""
+    for marker in ("HEAD", "config", "commondir"):
+        try:
+            if os.path.lexists(path / marker):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _iter_submodule_git_dirs(modules_dir: Path) -> tuple[list[Path], list[tuple[Path, str]]]:
+    """Walk ``modules_dir`` returning ``(submodule_git_dirs, symlinked_entries)`` (#380).
+
+    Only skips Git internal storage subdirs (``objects``, ``refs``, ``logs``,
+    ``info``, ``hooks``, ``worktrees``, ``branches``) when ``current`` is itself
+    a submodule gitdir, so submodules literally named ``logs``/``info``/``hooks``
+    are never skipped.
+    """
+    git_dirs: list[Path] = []
+    symlink_entries: list[tuple[Path, str]] = []
+    if not modules_dir.is_dir() or modules_dir.is_symlink():
+        return git_dirs, symlink_entries
+
+    stack: list[Path] = [modules_dir]
+    visited = 0
+    while stack:
+        current = stack.pop()
+        visited += 1
+        if visited > _MAX_SUBMODULE_DIRS:
+            raise GitProtectionError(
+                f"Git submodule inspection of {modules_dir} exceeded {_MAX_SUBMODULE_DIRS} directories."
+            )
+        is_sub_gitdir = current != modules_dir and _is_git_dir_layout(current)
+        if is_sub_gitdir:
+            git_dirs.append(current)
+        try:
+            with os.scandir(current) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except OSError as e:
+            raise GitProtectionError(f"Unable to inspect {current}: {e}") from e
+        for entry in entries:
+            child = current / entry.name
+            if is_sub_gitdir:
+                if entry.name in ("HEAD", "config", "hooks", "config.worktree", "commondir", "info", "worktrees", "modules"):
+                    if entry.is_symlink():
+                        symlink_entries.append((child, "submodule git entry"))
+                    elif entry.name == "modules" and entry.is_dir(follow_symlinks=False):
+                        stack.append(child)
+                    continue
+                if entry.name in _GITDIR_INTERNAL_SKIP_SUBDIRS:
+                    continue
+                continue
+            # Namespace container directory (e.g. .git/modules or .git/modules/vendor):
+            # NEVER skip submodule names like logs/info/hooks/objects/refs/worktrees (#380).
+            if entry.is_symlink():
+                symlink_entries.append((child, "submodule directory"))
+            elif entry.is_dir(follow_symlinks=False):
+                stack.append(child)
+    return git_dirs, symlink_entries
+
+
+def _iter_worktrees_control_entries(worktrees_dir: Path, entries_out: list[tuple[Path, str]]) -> None:
+    if not worktrees_dir.is_dir() or worktrees_dir.is_symlink():
+        return
+    try:
+        wt_children = sorted(worktrees_dir.iterdir())
+    except OSError as e:
+        raise GitProtectionError(f"Unable to inspect {worktrees_dir}: {e}") from e
+    for wt in wt_children:
+        entries_out.append((wt, "git worktree entry"))
+        if wt.is_symlink() or not wt.is_dir():
+            continue
+        for fname in ("HEAD", "gitdir", "config.worktree", "commondir"):
+            entries_out.append((wt / fname, "git worktree file"))
+
+
 def _iter_git_dir_control_entries(git_dir: Path) -> list[tuple[Path, str]]:
     """Enumerate sensitive git control paths inside ``git_dir`` (direct, info, worktrees, modules)."""
     entries_out: list[tuple[Path, str]] = []
-    for name in ("config", "hooks", "config.worktree", "commondir", "info", "worktrees", "modules"):
+    for name in BARE_GIT_CONTROL_NAMES:
         entries_out.append((git_dir / name, "git control entry"))
 
     for info_name in ("attributes", "exclude"):
         entries_out.append((git_dir / "info" / info_name, "git info file"))
 
-    worktrees_dir = git_dir / "worktrees"
-    if worktrees_dir.is_dir() and not worktrees_dir.is_symlink():
-        try:
-            wt_children = sorted(worktrees_dir.iterdir())
-        except OSError as e:
-            raise GitProtectionError(f"Unable to inspect {worktrees_dir}: {e}") from e
-        for wt in wt_children:
-            entries_out.append((wt, "git worktree entry"))
-            if wt.is_symlink() or not wt.is_dir():
-                continue
-            for fname in ("gitdir", "config.worktree", "commondir"):
-                entries_out.append((wt / fname, "git worktree file"))
+    _iter_worktrees_control_entries(git_dir / "worktrees", entries_out)
 
-    modules_dir = git_dir / "modules"
-    if modules_dir.is_dir() and not modules_dir.is_symlink():
-        stack: list[Path] = [modules_dir]
-        visited_mods = 0
-        while stack:
-            current = stack.pop()
-            visited_mods += 1
-            if visited_mods > _MAX_SUBMODULE_DIRS:
-                raise GitProtectionError(
-                    f"Git submodule inspection of {modules_dir} exceeded {_MAX_SUBMODULE_DIRS} directories."
-                )
-            try:
-                with os.scandir(current) as it:
-                    entries = sorted(it, key=lambda e: e.name)
-            except OSError as e:
-                raise GitProtectionError(f"Unable to inspect {current}: {e}") from e
-            for entry in entries:
-                child = current / entry.name
-                if entry.name in ("config", "hooks", "config.worktree", "commondir"):
-                    entries_out.append((child, "submodule git entry"))
-                elif entry.name not in ("objects", "refs", "logs", "info", "worktrees"):
-                    if entry.is_symlink():
-                        entries_out.append((child, "submodule directory"))
-                    elif entry.is_dir(follow_symlinks=False):
-                        stack.append(child)
+    sub_git_dirs, sub_symlinks = _iter_submodule_git_dirs(git_dir / "modules")
+    entries_out.extend(sub_symlinks)
+    for sub_gd in sub_git_dirs:
+        for fname in ("HEAD", "config", "hooks", "config.worktree", "commondir", "info", "worktrees"):
+            entries_out.append((sub_gd / fname, "submodule git entry"))
+        for info_name in ("attributes", "exclude"):
+            entries_out.append((sub_gd / "info" / info_name, "submodule git info file"))
+        _iter_worktrees_control_entries(sub_gd / "worktrees", entries_out)
 
     return entries_out
 
@@ -428,130 +648,94 @@ def _validate_git_dir_symlinks(git_dir: Path) -> None:
             )
 
 
-def _collect_config_files_in_git_dir(git_dir: Path) -> list[tuple[Path, Path | None, bool]]:
-    """Return ``(config_file, specific_repo_root_or_None, allow_relative_when_root_none)`` (#312).
+def _collect_worktree_configs(
+    worktrees_dir: Path,
+    configs: list[tuple[Path, Path | None, bool]],
+) -> None:
+    if not worktrees_dir.is_dir() or worktrees_dir.is_symlink():
+        return
+    try:
+        for wt in sorted(worktrees_dir.iterdir()):
+            if wt.is_dir() and not wt.is_symlink():
+                wt_cfg = wt / "config.worktree"
+                if wt_cfg.is_file():
+                    wt_root: Path | None = None
+                    wt_gitdir = wt / "gitdir"
+                    if wt_gitdir.is_file() and not wt_gitdir.is_symlink():
+                        try:
+                            raw_content = wt_gitdir.read_bytes().decode("utf-8", errors="replace")
+                            raw_wt = raw_content.split("\n", 1)[0].rstrip("\r") if raw_content else ""
+                            if raw_wt:
+                                wt_p = Path(raw_wt)
+                                wt_resolved = _normalize_lexical(
+                                    wt_p if wt_p.is_absolute() else (wt / wt_p)
+                                )
+                                wt_root = wt_resolved.parent
+                        except OSError:
+                            pass
+                    # Always include wt_cfg even when wt_root is None (#312)
+                    configs.append((wt_cfg, wt_root, wt_root is not None))
+    except OSError as e:
+        raise GitProtectionError(f"Unable to inspect {worktrees_dir}: {e}") from e
 
-    Direct configs of ``git_dir`` resolve relative targets against ``git_dir``'s own
-    repo root (``allow_relative_when_root_none=True``). Nested worktree/submodule
-    configs whose own root could not be determined are still returned (never dropped)
-    with ``allow_relative_when_root_none=False`` so their ``[include]`` directives and
-    absolute/``~`` execution targets are always inspected without falsely resolving
-    submodule-relative paths against the parent repository root.
-    """
+
+def _collect_config_files_in_git_dir(git_dir: Path) -> list[tuple[Path, Path | None, bool]]:
+    """Return ``(config_file, specific_repo_root_or_None, allow_relative_when_root_none)`` (#312, #380)."""
     configs: list[tuple[Path, Path | None, bool]] = []
     for fname in ("config", "config.worktree"):
         candidate = git_dir / fname
         if candidate.is_file():
             configs.append((candidate, None, True))
 
-    worktrees_dir = git_dir / "worktrees"
-    if worktrees_dir.is_dir():
-        try:
-            for wt in sorted(worktrees_dir.iterdir()):
-                if wt.is_dir():
-                    wt_cfg = wt / "config.worktree"
-                    if wt_cfg.is_file():
-                        wt_root: Path | None = None
-                        wt_gitdir = wt / "gitdir"
-                        if wt_gitdir.is_file() and not wt_gitdir.is_symlink():
-                            try:
-                                raw_content = wt_gitdir.read_bytes().decode("utf-8", errors="replace")
-                                raw_wt = raw_content.split("\n", 1)[0].rstrip("\r") if raw_content else ""
-                                if raw_wt:
-                                    wt_p = Path(raw_wt)
-                                    wt_resolved = _normalize_lexical(
-                                        wt_p if wt_p.is_absolute() else (wt / wt_p)
-                                    )
-                                    wt_root = wt_resolved.parent
-                            except OSError:
-                                pass
-                        # Always include wt_cfg even when wt_root is None (#312)
-                        configs.append((wt_cfg, wt_root, wt_root is not None))
-        except OSError as e:
-            raise GitProtectionError(f"Unable to inspect {worktrees_dir}: {e}") from e
+    _collect_worktree_configs(git_dir / "worktrees", configs)
 
-    modules_dir = git_dir / "modules"
-    if modules_dir.is_dir():
-        stack: list[Path] = [modules_dir]
-        visited_mods = 0
-        while stack:
-            current = stack.pop()
-            visited_mods += 1
-            if visited_mods > _MAX_SUBMODULE_DIRS:
-                raise GitProtectionError(
-                    f"Git submodule config scan of {modules_dir} exceeded {_MAX_SUBMODULE_DIRS} directories."
-                )
-            mod_root: Path | None = None
-            mod_cfg = current / "config"
-            if mod_cfg.is_file():
-                # Never swallow GitProtectionError (#312)
-                for sec, key, val in _iter_git_config_items(mod_cfg):
-                    if sec == "core" and key == "worktree" and val:
-                        mod_root = _resolve_git_config_path(val, current, mod_cfg)
-                        break
-            # Always include submodule configs even when core.worktree is absent (#312)
-            for fname in ("config", "config.worktree"):
-                candidate = current / fname
-                if candidate.is_file():
-                    configs.append((candidate, mod_root, mod_root is not None))
-            try:
-                with os.scandir(current) as it:
-                    entries = sorted(it, key=lambda e: e.name)
-            except OSError as e:
-                raise GitProtectionError(f"Unable to inspect {current}: {e}") from e
-            for entry in entries:
-                if entry.name in ("hooks", "objects", "refs", "logs", "info", "worktrees"):
-                    continue
-                if not entry.is_symlink() and entry.is_dir(follow_symlinks=False):
-                    stack.append(current / entry.name)
+    sub_git_dirs, _ = _iter_submodule_git_dirs(git_dir / "modules")
+    for current in sub_git_dirs:
+        mod_root: Path | None = None
+        mod_cfg = current / "config"
+        if mod_cfg.is_file():
+            # Never swallow GitProtectionError (#312)
+            for sec, key, val in _iter_git_config_items(mod_cfg):
+                if sec == "core" and key == "worktree" and val:
+                    mod_root = _resolve_git_config_path(val, current, mod_cfg)
+                    break
+        # Always include submodule configs even when core.worktree is absent (#312)
+        for fname in ("config", "config.worktree"):
+            candidate = current / fname
+            if candidate.is_file():
+                configs.append((candidate, mod_root, mod_root is not None))
+        # Traverse submodule worktrees/* too (#380)
+        _collect_worktree_configs(current / "worktrees", configs)
 
     return configs
 
 
 def _collect_hooks_dirs_in_git_dir(git_dir: Path) -> list[Path]:
-    """Return ``hooks`` directories inside ``git_dir`` and its ``modules/**`` (#247)."""
+    """Return ``hooks`` directories inside ``git_dir`` and its ``modules/**`` (#247, #380)."""
     hooks_dirs: list[Path] = []
     root_hooks = git_dir / "hooks"
     if root_hooks.exists() or root_hooks.is_symlink():
         hooks_dirs.append(root_hooks)
 
-    modules_dir = git_dir / "modules"
-    if modules_dir.is_dir() and not modules_dir.is_symlink():
-        stack: list[Path] = [modules_dir]
-        visited_mods = 0
-        while stack:
-            current = stack.pop()
-            visited_mods += 1
-            if visited_mods > _MAX_SUBMODULE_DIRS:
-                raise GitProtectionError(
-                    f"Git submodule hooks scan of {modules_dir} exceeded {_MAX_SUBMODULE_DIRS} directories."
-                )
-            mod_hooks = current / "hooks"
-            if mod_hooks.exists() or mod_hooks.is_symlink():
-                hooks_dirs.append(mod_hooks)
-            try:
-                with os.scandir(current) as it:
-                    entries = sorted(it, key=lambda e: e.name)
-            except OSError as e:
-                raise GitProtectionError(f"Unable to inspect {current}: {e}") from e
-            for entry in entries:
-                if entry.name in ("hooks", "objects", "refs", "logs", "info", "worktrees"):
-                    continue
-                if not entry.is_symlink() and entry.is_dir(follow_symlinks=False):
-                    stack.append(current / entry.name)
+    sub_git_dirs, _ = _iter_submodule_git_dirs(git_dir / "modules")
+    for current in sub_git_dirs:
+        mod_hooks = current / "hooks"
+        if mod_hooks.exists() or mod_hooks.is_symlink():
+            hooks_dirs.append(mod_hooks)
 
     return hooks_dirs
 
 
 def _collect_commondir_files_in_git_dir(git_dir: Path) -> list[Path]:
-    """Return ``commondir`` files in ``git_dir``, its ``worktrees/*``, and ``modules/**``."""
+    """Return ``commondir`` files in ``git_dir``, its ``worktrees/*``, and ``modules/**`` (#380)."""
     commondirs: list[Path] = []
     root_common = git_dir / "commondir"
     if root_common.is_file():
         commondirs.append(root_common)
 
-    worktrees_dir = git_dir / "worktrees"
-    if worktrees_dir.is_dir():
+    def _add_worktree_commondirs(worktrees_dir: Path) -> None:
+        if not worktrees_dir.is_dir() or worktrees_dir.is_symlink():
+            return
         try:
             for wt in sorted(worktrees_dir.iterdir()):
                 if wt.is_symlink() or not wt.is_dir():
@@ -562,30 +746,14 @@ def _collect_commondir_files_in_git_dir(git_dir: Path) -> list[Path]:
         except OSError as e:
             raise GitProtectionError(f"Unable to inspect {worktrees_dir}: {e}") from e
 
-    modules_dir = git_dir / "modules"
-    if modules_dir.is_dir():
-        stack: list[Path] = [modules_dir]
-        visited_mods = 0
-        while stack:
-            current = stack.pop()
-            visited_mods += 1
-            if visited_mods > _MAX_SUBMODULE_DIRS:
-                raise GitProtectionError(
-                    f"Git submodule commondir scan of {modules_dir} exceeded {_MAX_SUBMODULE_DIRS} directories."
-                )
-            mod_common = current / "commondir"
-            if mod_common.is_file():
-                commondirs.append(mod_common)
-            try:
-                with os.scandir(current) as it:
-                    entries = sorted(it, key=lambda e: e.name)
-            except OSError as e:
-                raise GitProtectionError(f"Unable to inspect {current}: {e}") from e
-            for entry in entries:
-                if entry.name in ("hooks", "objects", "refs", "logs", "info", "worktrees"):
-                    continue
-                if not entry.is_symlink() and entry.is_dir(follow_symlinks=False):
-                    stack.append(current / entry.name)
+    _add_worktree_commondirs(git_dir / "worktrees")
+
+    sub_git_dirs, _ = _iter_submodule_git_dirs(git_dir / "modules")
+    for current in sub_git_dirs:
+        mod_common = current / "commondir"
+        if mod_common.is_file():
+            commondirs.append(mod_common)
+        _add_worktree_commondirs(current / "worktrees")
 
     return commondirs
 
@@ -774,6 +942,122 @@ def _is_shell_dash_c_flag(tok: str) -> bool:
     return tok.startswith("-") and not tok.startswith("--") and len(tok) >= 2 and "c" in tok[1:]
 
 
+def _extract_env_assignment_candidates(
+    tok: str,
+    *,
+    _depth: int,
+) -> list[tuple[str, bool]]:
+    """Inspect ``VAR=VALUE`` assignments in Git exec directives for PATH/loader/shell hijacks (#380)."""
+    var, val = tok.split("=", 1)
+    out: list[tuple[str, bool]] = []
+    if var == "PATH":
+        for comp in val.split(":"):
+            stripped = comp.strip()
+            if stripped in ("", "."):
+                raise GitProtectionError(
+                    f"Git execution directive adds current directory to PATH ({tok!r}); refusing fail-closed."
+                )
+            if stripped in ("$PATH", "${PATH}"):
+                continue
+            if "$" in stripped or "`" in stripped:
+                raise GitProtectionError(
+                    f"Git execution directive uses dynamic PATH component ({tok!r}); refusing fail-closed."
+                )
+            if "/" in stripped or stripped.startswith((".", "~")):
+                out.append((stripped, True))
+        return out
+    if var == "GIT_SSH_COMMAND" and val:
+        return _extract_command_path_candidates(val, _depth=_depth + 1)
+    if var in _COLON_PATH_ENV_VARS:
+        for comp in val.split(":"):
+            stripped = comp.strip()
+            if not stripped or stripped in (f"${var}", f"${{{var}}}"):
+                continue
+            if stripped == "." or "$" in stripped or "`" in stripped:
+                raise GitProtectionError(
+                    f"Git execution directive sets dynamic/CWD {var} ({tok!r}); refusing fail-closed."
+                )
+            if "/" in stripped or stripped.startswith((".", "~")):
+                out.append((stripped, True))
+        return out
+    if var in _SINGLE_PATH_ENV_VARS and val:
+        if "$" in val or "`" in val:
+            raise GitProtectionError(
+                f"Git execution directive sets dynamic {var} ({tok!r}); refusing fail-closed."
+            )
+        if "/" in val or val.startswith((".", "~")):
+            out.append((val, True))
+    return out
+
+
+def _extract_inline_code_candidates(code: str, *, _depth: int) -> list[tuple[str, bool]]:
+    """Extract pathlike literals and embedded commands from inline ``-e``/``-c`` scripts (#380)."""
+    out: list[tuple[str, bool]] = []
+    seen: set[str] = set()
+    for m in _INLINE_PATH_LITERAL_RE.finditer(code):
+        lit = m.group(1).rstrip(".,;:")
+        if lit and lit not in seen:
+            seen.add(lit)
+            out.append((lit, True))
+    try:
+        for cand, is_primary in _extract_command_path_candidates(code, _depth=_depth + 1):
+            if any(ch in cand for ch in "()[]{}"):
+                continue
+            if cand not in seen:
+                seen.add(cand)
+                out.append((cand, is_primary))
+    except GitProtectionError:
+        # Inline Perl/Python/Node code may contain non-shell quoting; path literals above still apply.
+        pass
+    return out
+
+
+def _extract_arg_path_candidates(
+    tok: str,
+    *,
+    _depth: int,
+    first_base: str = "",
+) -> list[tuple[str, bool]]:
+    """Extract pathlike targets from regular args, ``Option=path``, and attached flags (``-F/path``) (#380)."""
+    out: list[tuple[str, bool]] = []
+    if "=" in tok and not tok.startswith(("/", ".", "~")):
+        key_part, val_part = tok.split("=", 1)
+        norm_key = key_part.lstrip("-").lower()
+        ssh_key = norm_key[1:] if norm_key.startswith("o") and norm_key[1:] in _SSH_EXEC_OPTION_NAMES else norm_key
+        if ssh_key in _SSH_EXEC_OPTION_NAMES and val_part:
+            out.extend(_extract_command_path_candidates(val_part, _depth=_depth + 1))
+            return out
+        if val_part and ("/" in val_part or val_part.startswith((".", "~"))):
+            out.append((val_part, False))
+        return out
+
+    if tok.startswith("-") and not tok.startswith("--") and len(tok) > 2:
+        suffix = tok[2:]
+        if suffix.startswith(("/", ".", "~")) or "/" in suffix:
+            if tok[1] == "e" and first_base in ("ssh", "rsync", "git"):
+                out.extend(_extract_command_path_candidates(suffix, _depth=_depth + 1))
+            else:
+                out.append((suffix, False))
+        return out
+
+    if not tok.startswith("-") and ("/" in tok or tok.startswith((".", "~"))):
+        out.append((tok, False))
+    return out
+
+
+def _rebase_relative_candidates(
+    items: list[tuple[str, bool]],
+    chdir_target: str,
+) -> list[tuple[str, bool]]:
+    rebased: list[tuple[str, bool]] = []
+    for cand, is_primary in items:
+        if cand.startswith(("/", "~")):
+            rebased.append((cand, is_primary))
+        else:
+            rebased.append((os.path.join(chdir_target, cand), is_primary))
+    return rebased
+
+
 def _extract_single_segment_candidates(segment: str, *, _depth: int) -> list[tuple[str, bool]]:
     try:
         tokens = shlex.split(segment)
@@ -784,10 +1068,11 @@ def _extract_single_segment_candidates(segment: str, *, _depth: int) -> list[tup
 
     candidates: list[tuple[str, bool]] = []
     idx = 0
-    # Skip leading VAR=val assignments and prefix wrappers (exec, command, nohup, nice, timeout, ...)
+    # Inspect leading VAR=val assignments and prefix wrappers (exec, command, nohup, nice, timeout, ...)
     while idx < len(tokens):
         tok = tokens[idx]
         if "=" in tok and not tok.startswith(("/", ".", "~")):
+            candidates.extend(_extract_env_assignment_candidates(tok, _depth=_depth))
             idx += 1
             continue
         base = Path(tok).name
@@ -795,8 +1080,13 @@ def _extract_single_segment_candidates(segment: str, *, _depth: int) -> list[tup
             idx += 1
             # Handle options/args to prefix wrappers
             if base == "eval" and idx < len(tokens):
+                joined_eval = " ".join(tokens[idx:])
+                if "$" in joined_eval:
+                    raise GitProtectionError(
+                        f"Git execution directive uses dynamic eval ({joined_eval!r}); refusing fail-closed."
+                    )
                 candidates.extend(
-                    _extract_command_path_candidates(" ".join(tokens[idx:]), _depth=_depth + 1)
+                    _extract_command_path_candidates(joined_eval, _depth=_depth + 1)
                 )
                 return candidates
             if base == "nice":
@@ -833,46 +1123,93 @@ def _extract_single_segment_candidates(segment: str, *, _depth: int) -> list[tup
     first_base = Path(first).name
     is_first_pathlike = "/" in first or first.startswith((".", "~"))
 
+    # Shell source builtins: `. <file>` or `source <file>` (#380)
+    if first in (".", "source"):
+        pos = idx + 1
+        if pos < len(tokens) and tokens[pos] == "--":
+            pos += 1
+        if pos < len(tokens):
+            src_target = tokens[pos]
+            if "$" in src_target or "`" in src_target:
+                raise GitProtectionError(
+                    f"Git execution directive sources dynamic path ({src_target!r}); refusing fail-closed."
+                )
+            candidates.append((src_target, True))
+            for extra in tokens[pos + 1 :]:
+                candidates.extend(_extract_arg_path_candidates(extra, _depth=_depth))
+        return candidates
+
+    # Dynamic command execution in primary command position (e.g. ./$HOOK or $CMD) (#380)
+    if "$" in first:
+        raise GitProtectionError(
+            f"Git execution directive uses dynamic command token ({first!r}); refusing fail-closed."
+        )
+
     if first_base == "env":
         pos = idx + 1
+        chdir_target: str | None = None
+        sub_candidates: list[tuple[str, bool]] = []
         while pos < len(tokens):
             tok = tokens[pos]
             if tok == "--":
                 pos += 1
                 if pos < len(tokens):
-                    candidates.extend(
+                    sub_candidates.extend(
                         _extract_command_path_candidates(shlex.join(tokens[pos:]), _depth=_depth + 1)
                     )
                 break
             if tok in ("-S", "--split-string") and pos + 1 < len(tokens):
-                candidates.extend(
+                sub_candidates.extend(
                     _extract_command_path_candidates(tokens[pos + 1], _depth=_depth + 1)
                 )
                 pos += 2
                 continue
             if tok.startswith("--split-string="):
-                candidates.extend(
+                sub_candidates.extend(
                     _extract_command_path_candidates(tok.split("=", 1)[1], _depth=_depth + 1)
                 )
                 pos += 1
                 continue
             if tok.startswith("-S") and len(tok) > 2:
-                candidates.extend(
+                sub_candidates.extend(
                     _extract_command_path_candidates(tok[2:], _depth=_depth + 1)
                 )
                 pos += 1
                 continue
-            if tok in ("-u", "-C", "--unset", "--chdir") and pos + 1 < len(tokens):
+            if tok in ("-C", "--chdir") and pos + 1 < len(tokens):
+                chdir_target = tokens[pos + 1]
                 pos += 2
                 continue
-            if tok.startswith("-") or ("=" in tok and not tok.startswith(("/", ".", "~"))):
+            if tok.startswith("--chdir="):
+                chdir_target = tok.split("=", 1)[1]
+                pos += 1
+                continue
+            if tok.startswith("-C") and len(tok) > 2:
+                chdir_target = tok[2:]
+                pos += 1
+                continue
+            if tok in ("-u", "--unset") and pos + 1 < len(tokens):
+                pos += 2
+                continue
+            if "=" in tok and not tok.startswith(("-", "/", ".", "~")):
+                candidates.extend(_extract_env_assignment_candidates(tok, _depth=_depth))
+                pos += 1
+                continue
+            if tok.startswith("-"):
                 pos += 1
                 continue
             # Delegate remaining command argv recursively so primary local flag is preserved
-            candidates.extend(
+            sub_candidates.extend(
                 _extract_command_path_candidates(shlex.join(tokens[pos:]), _depth=_depth + 1)
             )
             break
+        if chdir_target is not None:
+            if "$" in chdir_target or "`" in chdir_target:
+                raise GitProtectionError(
+                    f"Git execution directive uses dynamic env -C directory ({chdir_target!r}); refusing fail-closed."
+                )
+            sub_candidates = _rebase_relative_candidates(sub_candidates, chdir_target)
+        candidates.extend(sub_candidates)
         return candidates
 
     if first_base in _SHELL_BINARIES:
@@ -893,6 +1230,7 @@ def _extract_single_segment_candidates(segment: str, *, _depth: int) -> list[tup
                 pos += 2
                 continue
             if tok.startswith("-") or ("=" in tok and not tok.startswith(("/", ".", "~"))):
+                candidates.extend(_extract_arg_path_candidates(tok, _depth=_depth, first_base=first_base))
                 pos += 1
                 continue
             if "/" in tok or tok.startswith((".", "~")):
@@ -908,13 +1246,20 @@ def _extract_single_segment_candidates(segment: str, *, _depth: int) -> list[tup
         found_primary = False
         while pos < len(tokens):
             tok = tokens[pos]
-            if tok == "-c" and pos + 1 < len(tokens):
-                candidates.extend(
-                    _extract_command_path_candidates(tokens[pos + 1], _depth=_depth + 1)
-                )
+            if tok in ("-c", "-e", "--eval") and pos + 1 < len(tokens):
+                candidates.extend(_extract_inline_code_candidates(tokens[pos + 1], _depth=_depth))
                 pos += 2
                 continue
+            if tok.startswith("--eval="):
+                candidates.extend(_extract_inline_code_candidates(tok.split("=", 1)[1], _depth=_depth))
+                pos += 1
+                continue
+            if tok.startswith(("-e", "-c")) and len(tok) > 2:
+                candidates.extend(_extract_inline_code_candidates(tok[2:], _depth=_depth))
+                pos += 1
+                continue
             if tok.startswith("-") or ("=" in tok and not tok.startswith(("/", ".", "~"))):
+                candidates.extend(_extract_arg_path_candidates(tok, _depth=_depth, first_base=first_base))
                 pos += 1
                 continue
             if "/" in tok or tok.startswith((".", "~")):
@@ -927,11 +1272,31 @@ def _extract_single_segment_candidates(segment: str, *, _depth: int) -> list[tup
 
     if is_first_pathlike:
         candidates.append((first, True))
-    for tok in tokens[idx + 1 :]:
-        if tok.startswith("-"):
+    pos = idx + 1
+    while pos < len(tokens):
+        tok = tokens[pos]
+        if tok == "-o" and pos + 1 < len(tokens):
+            opt_val = tokens[pos + 1]
+            # Handle both `-o ProxyCommand=/rw/x` and `-o "ProxyCommand /rw/x"`
+            opt_low = opt_val.lstrip().lower()
+            matched_ssh = False
+            for opt_name in _SSH_EXEC_OPTION_NAMES:
+                if opt_low.startswith(opt_name + "=") or opt_low.startswith(opt_name + " ") or opt_low.startswith(opt_name + "\t"):
+                    rhs = opt_val.lstrip()[len(opt_name) + 1 :].lstrip()
+                    if rhs:
+                        candidates.extend(_extract_command_path_candidates(rhs, _depth=_depth + 1))
+                    matched_ssh = True
+                    break
+            if not matched_ssh:
+                candidates.extend(_extract_arg_path_candidates(opt_val, _depth=_depth, first_base=first_base))
+            pos += 2
             continue
-        if "/" in tok or tok.startswith((".", "~")):
-            candidates.append((tok, False))
+        if tok == "-e" and pos + 1 < len(tokens):
+            candidates.extend(_extract_command_path_candidates(tokens[pos + 1], _depth=_depth + 1))
+            pos += 2
+            continue
+        candidates.extend(_extract_arg_path_candidates(tok, _depth=_depth, first_base=first_base))
+        pos += 1
     return candidates
 
 

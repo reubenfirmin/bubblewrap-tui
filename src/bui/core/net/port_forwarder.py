@@ -104,12 +104,14 @@ def _read_proc_comm_and_ppid(pid: int) -> tuple[str, int] | None:
 
 
 def _has_bwrap_ancestor(pid: int, *, max_depth: int = 64) -> bool:
-    """Return True if ``pid`` or any nearby parent process is ``bwrap``."""
+    """Return True if ``pid`` or any parent process is ``bwrap``, failing closed at depth cap (#385)."""
     cur = pid
     seen: set[int] = set()
     for _ in range(max_depth):
-        if cur <= 1 or cur in seen:
+        if cur <= 1:
             return False
+        if cur in seen:
+            return True
         seen.add(cur)
         info = _read_proc_comm_and_ppid(cur)
         if info is None:
@@ -118,7 +120,7 @@ def _has_bwrap_ancestor(pid: int, *, max_depth: int = 64) -> bool:
         if comm == "bwrap":
             return True
         cur = ppid
-    return False
+    return True
 
 
 def _read_bui_cgroup_scopes(pid: int | str) -> set[str] | None:
@@ -481,6 +483,7 @@ class _ForwardEntry:
 
 MAX_FORWARDER_CONNECTIONS = 128
 DEFAULT_SHUTDOWN_TIMEOUT = 2.0
+MAX_CONSECUTIVE_CUT_QUERY_FAILURES = 4
 
 
 class HostPortForwarderServer:
@@ -496,6 +499,7 @@ class HostPortForwarderServer:
         exit_when_empty: bool = True,
         max_connections: int = MAX_FORWARDER_CONNECTIONS,
         shutdown_timeout: float = DEFAULT_SHUTDOWN_TIMEOUT,
+        max_cut_query_failures: int = MAX_CONSECUTIVE_CUT_QUERY_FAILURES,
     ) -> None:
         self.control_socket = control_socket
         self.net_socket = net_socket
@@ -504,6 +508,8 @@ class HostPortForwarderServer:
         self.exit_when_empty = exit_when_empty
         self.max_connections = max(1, int(max_connections))
         self.shutdown_timeout = max(0.01, float(shutdown_timeout))
+        self._max_cut_query_failures = max(1, int(max_cut_query_failures))
+        self._consecutive_cut_failures: int = 0
         self._forwards: dict[tuple[str, int], _ForwardEntry] = {}
         self._stop_event = asyncio.Event()
         self._state_lock = asyncio.Lock()
@@ -1008,6 +1014,11 @@ class HostPortForwarderServer:
                         async with self._snapshot_lock:
                             resp = self._build_status_response()
                 elif cmd == "shutdown":
+                    async with self._state_lock:
+                        async with self._snapshot_lock:
+                            for entry in self._forwards.values():
+                                if entry.server is not None:
+                                    entry.server.close()
                     resp = {"ok": True, "forwards": []}
                     self._stop_event.set()
                 else:
@@ -1015,7 +1026,7 @@ class HostPortForwarderServer:
 
             writer.write((json.dumps(resp) + "\n").encode("utf-8"))
             await writer.drain()
-        except (OSError, asyncio.TimeoutError):
+        except (OSError, asyncio.TimeoutError, asyncio.LimitOverrunError, ValueError):
             pass
         finally:
             try:
@@ -1038,12 +1049,25 @@ class HostPortForwarderServer:
             cut_state = await loop.run_in_executor(
                 self._watch_executor, _query_net_cut_active, self.net_socket
             )
-            if cut_state is not None and cut_state != self._net_cut:
-                async with self._state_lock:
-                    if cut_state != self._net_cut:
-                        async with self._snapshot_lock:
-                            self._net_cut = cut_state
-                        await self._sync_suspension()
+            if cut_state is None:
+                self._consecutive_cut_failures += 1
+                if (
+                    self._consecutive_cut_failures >= self._max_cut_query_failures
+                    and not self._net_cut
+                ):
+                    async with self._state_lock:
+                        if not self._net_cut:
+                            async with self._snapshot_lock:
+                                self._net_cut = True
+                            await self._sync_suspension()
+            else:
+                self._consecutive_cut_failures = 0
+                if cut_state != self._net_cut:
+                    async with self._state_lock:
+                        if cut_state != self._net_cut:
+                            async with self._snapshot_lock:
+                                self._net_cut = cut_state
+                            await self._sync_suspension()
             await asyncio.sleep(0.25)
 
     async def serve(self) -> None:
