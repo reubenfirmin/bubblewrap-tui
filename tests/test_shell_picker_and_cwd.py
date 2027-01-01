@@ -598,6 +598,88 @@ class TestHostPathBinding:
         assert cfg.bound_dirs[-1].readonly is True
         assert str(local_bin) in cfg.environment.custom_env_vars["PATH"].split(os.pathsep)
 
+    def test_socket_scan_fails_closed_on_nested_socket_budget_exhaustion_and_unreadable_subtree_377(
+        self, tmp_path, monkeypatch
+    ):
+        """#377: Incomplete/unreadable socket scans fail closed and never approve wide node_modules/venv binds."""
+        import socket
+        import bui.core.host_path as host_path_mod
+        from bui.core.host_path import (
+            _dir_contains_socket,
+            _narrow_target_bind,
+            _scan_dir_for_sockets,
+        )
+
+        home = tmp_path / "home"
+        home.mkdir()
+
+        def _make_npm_pkg(label: str) -> tuple[Path, Path]:
+            nm = home / f".npm-{label}" / "lib" / "node_modules"
+            cli = nm / "pkg" / "bin" / "cli.js"
+            cli.parent.mkdir(parents=True)
+            cli.write_text("#!/usr/bin/env node\n", encoding="utf-8")
+            return nm, cli
+
+        # 1. Clean-tree control: completely readable, within budget, no sockets -> approved
+        clean_nm, clean_cli = _make_npm_pkg("clean")
+        assert _scan_dir_for_sockets(clean_nm) == "clean"
+        assert _dir_contains_socket(clean_nm) is False
+        assert _narrow_target_bind(clean_cli, home) == clean_nm
+
+        # 2. Nested Unix socket inside node_modules -> rejected
+        import tempfile
+
+        with tempfile.TemporaryDirectory(prefix="bui-hp-") as short_td:
+            short_home = Path(short_td) / "h"
+            sock_nm = short_home / "npm" / "node_modules"
+            sock_cli = sock_nm / "p" / "cli.js"
+            sock_sub = sock_nm / "p" / "r"
+            sock_sub.mkdir(parents=True)
+            sock_cli.write_text("#!/usr/bin/env node\n", encoding="utf-8")
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                srv.bind(str(sock_sub / "a.sock"))
+                assert _scan_dir_for_sockets(sock_nm) == "socket"
+                assert _dir_contains_socket(sock_nm) is True
+                assert _narrow_target_bind(sock_cli, short_home) is None
+            finally:
+                srv.close()
+
+        # 3. Exhausted depth budget -> incomplete -> fail closed (never returns clean)
+        deep_nm, deep_cli = _make_npm_pkg("deep")
+        (deep_nm / "a" / "b" / "c" / "d").mkdir(parents=True)
+        assert _scan_dir_for_sockets(deep_nm, max_depth=2) == "incomplete"
+        with monkeypatch.context() as mp:
+            mp.setattr(host_path_mod, "_SOCKET_SCAN_MAX_DEPTH", 2)
+            assert _narrow_target_bind(deep_cli, home) is None
+
+        # 4. Exhausted entry budget -> incomplete -> fail closed
+        many_nm, many_cli = _make_npm_pkg("many")
+        for i in range(12):
+            (many_nm / "pkg" / f"f{i}.js").write_text("x\n", encoding="utf-8")
+        assert _scan_dir_for_sockets(many_nm, max_entries=5) == "incomplete"
+        with monkeypatch.context() as mp:
+            mp.setattr(host_path_mod, "_SOCKET_SCAN_MAX_ENTRIES", 5)
+            assert _narrow_target_bind(many_cli, home) is None
+
+        # 5. Unreadable nested subtree inside venv -> incomplete -> fail closed
+        venv_root = home / ".venvs" / "tool"
+        venv_bin = venv_root / "bin"
+        venv_bin.mkdir(parents=True)
+        (venv_root / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+        venv_py = venv_bin / "python"
+        venv_py.write_text("#!/bin/sh\n", encoding="utf-8")
+        secret_sub = venv_root / "lib" / "locked"
+        secret_sub.mkdir(parents=True)
+        os.chmod(secret_sub, 0o000)
+        try:
+            if os.geteuid() != 0:
+                assert _scan_dir_for_sockets(venv_root) == "incomplete"
+                assert _dir_contains_socket(venv_root) is True
+                assert _narrow_target_bind(venv_py, home) is None
+        finally:
+            os.chmod(secret_sub, 0o700)
+
 
 class TestColoredCommandOutput:
     """Verify ANSI color-coded pasta/bwrap formatting and rounded banners."""

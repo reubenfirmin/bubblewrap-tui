@@ -124,10 +124,17 @@ class SectionBase:
         """
         valid_fields = {f.name: f for f in dc_fields(self)}
         for key, value in values.items():
-            if key not in valid_fields:
+            f = valid_fields.get(key)
+            if f is None:
                 continue
             current = getattr(self, key)
-            validated = self._coerce_and_validate_field(key, current, value)
+            if f.default_factory is not MISSING:
+                template = f.default_factory()
+            elif f.default is not MISSING:
+                template = f.default
+            else:
+                template = current
+            validated = self._coerce_and_validate_field(key, template, value)
             if isinstance(current, list) and isinstance(validated, list):
                 current.clear()
                 current.extend(validated)

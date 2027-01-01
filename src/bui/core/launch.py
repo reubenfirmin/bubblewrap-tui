@@ -478,11 +478,19 @@ def _resolve_live_media_preview(
     if not (config.desktop.wants_mediated_media or config.desktop.allow_display):
         return None
 
-    from bui.core.desktop.media_discovery import MediaReadError, PipeWireMediaError, read_media_state
+    from bui.core.desktop.media_discovery import (
+        BUI_MEDIA_POLICY_VERSION,
+        MediaReadError,
+        PipeWireMediaError,
+        read_media_state,
+    )
 
     try:
-        state = read_media_state()
+        state = read_media_state(raise_on_error=True)
     except (MediaReadError, PipeWireMediaError, OSError):
+        return ["live: unknown"]
+
+    if state.policy_version != BUI_MEDIA_POLICY_VERSION:
         return ["live: unknown"]
 
     comp_live = state.compartment_perms(media_id)
@@ -598,6 +606,7 @@ class LaunchOverrides:
     bind_env: tuple[str, ...] = ()
     detach: bool = False
     use_pty: bool = True
+    sanitize_output: bool = False
     quiet: bool = False
     compact_header: bool | None = None
 

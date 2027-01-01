@@ -119,14 +119,15 @@ jobs:
         run: |
           install -m 0755 "$(command -v uv)" /usr/local/bin/uv
           id -u ci >/dev/null 2>&1 || useradd -m ci
+          install -d -m 0700 -o ci -g ci /tmp/ci-uv-cache
           chown -R ci:ci "$GITHUB_WORKSPACE"
-          runuser -u ci -- uv sync --dev --locked
+          runuser -u ci -- env UV_CACHE_DIR=/tmp/ci-uv-cache uv sync --dev --locked
 
       - name: Verify live WirePlumber prerequisites
         run: |
           runuser -u ci -- wireplumber --version
-          runuser -u ci -- uv run python -c "from tests.test_pipewire_media import _live_pipewire_tools_available; assert _live_pipewire_tools_available(), 'Live PipeWire/WirePlumber >= 0.5.15 prerequisites missing'"
+          runuser -u ci -- env UV_CACHE_DIR=/tmp/ci-uv-cache uv run python -c "from tests.test_pipewire_media import _live_pipewire_tools_available; assert _live_pipewire_tools_available(), 'Live PipeWire/WirePlumber >= 0.5.15 prerequisites missing'"
 
       - name: Run live PipeWire + WirePlumber enforcement tests
         run: |
-          runuser -u ci -- env BUI_FAIL_ON_UNEXPECTED_SKIP=1 uv run pytest tests/test_pipewire_media.py::TestLivePipeWireWirePlumberEnforcement -v
+          runuser -u ci -- env UV_CACHE_DIR=/tmp/ci-uv-cache BUI_FAIL_ON_UNEXPECTED_SKIP=1 uv run pytest tests/test_pipewire_media.py::TestLivePipeWireWirePlumberEnforcement -v

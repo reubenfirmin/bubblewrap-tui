@@ -723,12 +723,21 @@ def install_manager_desktop_entry(
     effective_exec = exec_cmd
     if exec_cmd == "bui":
         trusted_bui = resolve_trusted_bui_bin("bui")
-        if trusted_bui is not None:
-            effective_exec = str(trusted_bui)
-            if any(ord(ch) < 32 or ord(ch) == 127 for ch in effective_exec):
-                raise ValueError(
-                    f"Resolved manager desktop entry exec_cmd contains control characters: {effective_exec!r}"
-                )
+        if trusted_bui is None:
+            raise DesktopEntryError(
+                "Could not find a trusted absolute executable for 'bui'; "
+                "refusing bare PATH fallback in Manager desktop entry"
+            )
+        effective_exec = str(trusted_bui)
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in effective_exec):
+            raise ValueError(
+                f"Resolved manager desktop entry exec_cmd contains control characters: {effective_exec!r}"
+            )
+    elif not os.path.isabs(exec_cmd.split()[0]):
+        raise DesktopEntryError(
+            f"Manager desktop entry exec_cmd must start with an absolute path (got {exec_cmd!r}); "
+            "refusing bare PATH fallback"
+        )
 
     my_uid = os.getuid()
     apps_dir = applications_dir if applications_dir is not None else get_applications_dir()
@@ -803,5 +812,5 @@ def ensure_manager_desktop_entry(
         ensure_private_dir(state_root)
         write_text_atomic_replace(sentinel, f"{desktop_path}\n", 0o600)
         return desktop_path
-    except (OSError, ValueError):
+    except (OSError, ValueError, DesktopEntryError):
         return None

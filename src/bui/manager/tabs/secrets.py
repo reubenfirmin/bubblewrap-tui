@@ -204,23 +204,44 @@ class SecretsTab(Vertical):
                     InspectorStatus(f"Saved secret '{sanitize_terminal_text(key)}' ({label})")
                 )
 
-            if self._backend == "plaintext" and not self._keys:
-                kr = detect_keyring_status()
-                note = (
-                    f"No unlocked encrypted keyring is active for '{sanitize_terminal_text(self.compartment_name)}' "
-                    f"({sanitize_terminal_text(kr.reason)}).\n\n"
-                    f"Store '{sanitize_terminal_text(key)}' unencrypted in mode 0600 secrets.env on disk?"
+            try:
+                live_comp = load_compartment(
+                    self.compartment_name, base_dir=self.ctx.base_dir
                 )
-                self.app.push_screen(
-                    ConfirmActionModal(
-                        "Store Secret in Plaintext (0600)?",
-                        note,
-                        confirm_label="Store Plaintext",
-                        confirm_variant="warning",
-                    ),
-                    lambda ok: _commit_secret() if ok else None,
+            except CompartmentError as e:
+                self.post_message(
+                    InspectorStatus(f"Error: {sanitize_terminal_text(str(e))}")
                 )
                 return
+
+            same_compartment = not self._media_id or live_comp.media_id == self._media_id
+            if same_compartment and live_comp.secrets_backend == "plaintext":
+                try:
+                    existing_keys = list_compartment_secret_keys(
+                        self.compartment_name, base_dir=self.ctx.base_dir
+                    )
+                except CompartmentError as e:
+                    self.post_message(
+                        InspectorStatus(f"Error: {sanitize_terminal_text(str(e))}")
+                    )
+                    return
+                if not existing_keys:
+                    kr = detect_keyring_status()
+                    note = (
+                        f"No unlocked encrypted keyring is active for '{sanitize_terminal_text(self.compartment_name)}' "
+                        f"({sanitize_terminal_text(kr.reason)}).\n\n"
+                        f"Store '{sanitize_terminal_text(key)}' unencrypted in mode 0600 secrets.env on disk?"
+                    )
+                    self.app.push_screen(
+                        ConfirmActionModal(
+                            "Store Secret in Plaintext (0600)?",
+                            note,
+                            confirm_label="Store Plaintext",
+                            confirm_variant="warning",
+                        ),
+                        lambda ok: _commit_secret() if ok else None,
+                    )
+                    return
 
             _commit_secret()
 

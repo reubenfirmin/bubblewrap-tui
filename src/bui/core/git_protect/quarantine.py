@@ -31,6 +31,7 @@ class GitProtectionSnapshot:
     rw_roots: tuple[Path, ...]
     known_git_entries: frozenset[Path]
     known_entry_inodes: tuple[tuple[str, int, int], ...] = ()
+    ro_git_dirs: frozenset[Path] = frozenset()
 
     def inode_map(self) -> dict[str, tuple[int, int]]:
         return {
@@ -48,6 +49,8 @@ class GitProtectionSnapshot:
                 path: [dev, ino]
                 for path, dev, ino in sorted(self.known_entry_inodes)
             }
+        if self.ro_git_dirs:
+            payload["ro_git_dirs"] = sorted(str(p) for p in self.ro_git_dirs)
         return payload
 
     @classmethod
@@ -55,8 +58,10 @@ class GitProtectionSnapshot:
         raw_roots = data.get("rw_roots")
         raw_known = data.get("known_git_entries")
         raw_inodes = data.get("known_entry_inodes")
+        raw_ro_dirs = data.get("ro_git_dirs")
         roots = tuple(Path(str(p)) for p in raw_roots) if isinstance(raw_roots, list) else ()
         known = frozenset(Path(str(p)) for p in raw_known) if isinstance(raw_known, list) else frozenset()
+        ro_dirs = frozenset(Path(str(p)) for p in raw_ro_dirs) if isinstance(raw_ro_dirs, list) else frozenset()
         inodes: list[tuple[str, int, int]] = []
         if isinstance(raw_inodes, dict):
             for k, v in sorted(raw_inodes.items()):
@@ -73,6 +78,7 @@ class GitProtectionSnapshot:
             rw_roots=roots,
             known_git_entries=known,
             known_entry_inodes=tuple(inodes),
+            ro_git_dirs=ro_dirs,
         )
 
 
@@ -377,6 +383,7 @@ def quarantine_new_git_entries(
     seen_new: set[str] = set()
     known_strs = {os.path.normpath(str(p)) for p in snapshot.known_git_entries}
     known_inodes = snapshot.inode_map()
+    ro_git_dir_strs = {os.path.normpath(str(p)) for p in snapshot.ro_git_dirs}
 
     def _record_diag(message: str) -> None:
         safe_msg = sanitize_terminal_text(message)
@@ -491,6 +498,19 @@ def quarantine_new_git_entries(
                     continue
 
                 current_path = root.joinpath(*rel_parts) if rel_parts else root
+                norm_cur = os.path.normpath(str(current_path))
+                # Do not descend into an unchanged whole-RO-bound git_dir (e.g. separate-git-dir
+                # protected via _protect_git_dir(), matching .git/), while still descending into
+                # writable subdirs of standalone bare repos (#347).
+                if norm_cur in ro_git_dir_strs:
+                    expected_dir_id = known_inodes.get(norm_cur)
+                    if expected_dir_id is not None:
+                        try:
+                            dst = os.fstat(dir_fd)
+                            if (dst.st_dev, dst.st_ino) == expected_dir_id:
+                                continue
+                        except OSError:
+                            pass
                 has_git = False
                 subdir_names: list[str] = []
                 try:
@@ -574,6 +594,24 @@ def quarantine_new_git_entries(
                                 _record_diag(
                                     f"could not quarantine bare git control entry ({ctrl_path}): {e}"
                                 )
+                    # Skip descending into pre-existing, unchanged RO-protected bare control subdirs
+                    # (matching _find_git_entries) so nested worktrees/* and modules/* aren't corrupted (#347).
+                    for sub_name in ("hooks", "info", "worktrees", "modules"):
+                        if sub_name not in subdir_names:
+                            continue
+                        norm_sub = os.path.normpath(str(current_path / sub_name))
+                        if norm_sub not in known_strs:
+                            continue
+                        expected_id = known_inodes.get(norm_sub)
+                        inode_changed = False
+                        if expected_id is not None:
+                            try:
+                                sst = os.lstat(sub_name, dir_fd=dir_fd)
+                                inode_changed = (sst.st_dev, sst.st_ino) != expected_id
+                            except OSError:
+                                inode_changed = True
+                        if not inode_changed:
+                            subdir_names.remove(sub_name)
                     if quarantined_bare_any:
                         _record_diag(
                             f"quarantined bare Git repository control entries planted in {current_path}; "

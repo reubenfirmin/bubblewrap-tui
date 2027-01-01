@@ -387,12 +387,21 @@ def resolve_trusted_bui_bin(name: str) -> Path | None:
 
 
 def resolve_launcher_bin(launcher_bin: str = "bui-launch") -> str:
-    """Resolve bare ``bui-launch``/``bui`` to a trusted absolute host path (#256, #362)."""
+    """Resolve bare ``bui-launch``/``bui`` to a trusted absolute host path, failing closed if absent (#256, #362)."""
     _validate_no_control_chars(launcher_bin, "launcher binary")
     if launcher_bin in ("bui-launch", "bui"):
         found = resolve_trusted_bui_bin(launcher_bin)
-        if found is not None:
-            return _validate_no_control_chars(str(found), "launcher binary")
+        if found is None:
+            raise ShimError(
+                f"Could not find a trusted absolute executable for {launcher_bin!r}; "
+                "refusing bare PATH fallback"
+            )
+        return _validate_no_control_chars(str(found), "launcher binary")
+    if not os.path.isabs(launcher_bin):
+        raise ShimError(
+            f"Launcher binary must be an absolute path (got {launcher_bin!r}); "
+            "refusing bare PATH fallback"
+        )
     return launcher_bin
 
 

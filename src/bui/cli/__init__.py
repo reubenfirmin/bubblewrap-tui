@@ -132,6 +132,7 @@ class ParsedArgs:
     bind_rw_paths: list[Path] = field(default_factory=list)
     detach: bool = False
     use_pty: bool = True
+    sanitize_output: bool = False
     quiet: bool = False
     no_secrets: bool = False
     secret_names: list[str] = field(default_factory=list)
@@ -166,6 +167,7 @@ class BuiHelpFormatter(argparse.RawDescriptionHelpFormatter):
             "  bui --secret <KEY>                    Inject only the named compartment secret (repeatable)",
             "  bui --detach, -d                      Launch detached without PTY (for GUI apps)",
             "  bui --no-pty                          Run foreground without allocating a PTY",
+            "  bui --sanitize-output                 Strip ANSI/OSC/CSI escapes from untrusted output",
             "  bui --list-policies                   List available policies (alias for `bui policy list`)",
             "  bui --clean [--dry-run]               Remove (or preview) temporary runtime files in /tmp",
             "  bui --uninstall [--keep-data] [--dry-run] Preview and cleanly remove all bui host files",
@@ -282,6 +284,7 @@ def _has_launch_options(args: argparse.Namespace) -> bool:
         or args.bind_env
         or args.detach
         or args.no_pty
+        or args.sanitize_output
         or args.no_secrets
         or args.secret
         or getattr(args, "compact_header", None) is not None
@@ -425,6 +428,8 @@ def parse_args() -> ParsedArgs:
     bind_paths = [Path(p).expanduser().resolve() for p in args.bind]
     bind_rw_paths = [Path(p).expanduser().resolve() for p in args.bind_rw]
 
+    sanitize_output = bool(args.sanitize_output)
+
     return ParsedArgs(
         command=command,
         profile_path=args.profile,
@@ -435,7 +440,8 @@ def parse_args() -> ParsedArgs:
         bind_cwd_explicit=args.bind_cwd,
         bind_rw_paths=bind_rw_paths,
         detach=args.detach,
-        use_pty=not args.no_pty,
+        use_pty=not (args.no_pty or sanitize_output),
+        sanitize_output=sanitize_output,
         quiet=args.quiet,
         no_secrets=args.no_secrets,
         secret_names=args.secret,
@@ -694,6 +700,7 @@ def main() -> None:
             bind_env=tuple(args.bind_env),
             detach=args.detach,
             use_pty=args.use_pty,
+            sanitize_output=args.sanitize_output,
             quiet=args.quiet,
             no_secrets=args.no_secrets,
             secret_names=tuple(args.secret_names),
@@ -735,6 +742,7 @@ def main() -> None:
             bind_env=launch_request.bind_env,
             detach=launch_request.detach,
             use_pty=launch_request.use_pty,
+            sanitize_output=launch_request.sanitize_output,
             quiet=launch_request.quiet,
             compact_header=launch_request.compact_header,
         )
@@ -753,6 +761,7 @@ def main() -> None:
                 app.config,
                 detach=editor_overrides.detach,
                 use_pty=editor_overrides.use_pty,
+                sanitize_output=editor_overrides.sanitize_output,
                 quiet=editor_overrides.quiet,
                 compact_header=editor_overrides.compact_header,
                 bind_host_command=False,

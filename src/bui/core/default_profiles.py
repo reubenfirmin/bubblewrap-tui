@@ -15,6 +15,7 @@ Installation and upgrades are handled strictly by ``uv`` (``uv tool install`` /
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -299,6 +300,22 @@ def _starter_digest(starters: dict[str, dict]) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
+def _get_section_values_dict(
+    data: dict[str, Any], wire_key: str, flat_key: str
+) -> dict[str, Any] | None:
+    """Return a profile section's values dict using ``_restore_group_values`` layout precedence (#385)."""
+    for key in (wire_key, flat_key):
+        if key in data:
+            raw = data[key]
+            if not isinstance(raw, dict):
+                return None
+            if "_values" in raw:
+                vals = raw["_values"]
+                return vals if isinstance(vals, dict) else None
+            return raw
+    return None
+
+
 def _sync_single_profile(profile_path: Path, baseline_path: Path, defaults: dict) -> bool:
     """Atomically 3-way merge ``defaults`` into an existing starter profile with history.
 
@@ -321,15 +338,16 @@ def _sync_single_profile(profile_path: Path, baseline_path: Path, defaults: dict
         return False
 
     if current == defaults:
-        merged = current
+        merged = copy.deepcopy(current)
     else:
-        merged = merge_profile_defaults(previous, current, defaults)
+        merged = copy.deepcopy(merge_profile_defaults(previous, current, defaults))
 
     # Set-delta merge newly shipped security blacklist CIDRs into user-edited
-    # blacklist ip_cidrs while preserving user additions and prior removals (#385).
-    prev_net = previous.get("_network_group", {}).get("_values", {}) if isinstance(previous.get("_network_group"), dict) else {}
-    cur_net = current.get("_network_group", {}).get("_values", {}) if isinstance(current.get("_network_group"), dict) else {}
-    def_net = defaults.get("_network_group", {}).get("_values", {}) if isinstance(defaults.get("_network_group"), dict) else {}
+    # blacklist ip_cidrs while preserving user additions and prior removals,
+    # supporting both wire (`_network_group._values`) and flat (`network`) layouts (#385).
+    prev_net = _get_section_values_dict(previous, "_network_group", "network") or {}
+    cur_net = _get_section_values_dict(current, "_network_group", "network") or {}
+    def_net = _get_section_values_dict(defaults, "_network_group", "network") or {}
     if (
         prev_net.get("ip_mode") == "blacklist"
         and cur_net.get("ip_mode") == "blacklist"
@@ -341,7 +359,9 @@ def _sync_single_profile(profile_path: Path, baseline_path: Path, defaults: dict
         prev_set = set(prev_net["ip_cidrs"])
         newly_added_security = [c for c in def_net["ip_cidrs"] if c not in prev_set]
         if newly_added_security:
-            mrg_net = merged.setdefault("_network_group", {}).setdefault("_values", {})
+            mrg_net = _get_section_values_dict(merged, "_network_group", "network")
+            if mrg_net is None:
+                mrg_net = merged.setdefault("_network_group", {}).setdefault("_values", {})
             existing = list(mrg_net.get("ip_cidrs", cur_net["ip_cidrs"]))
             existing_set = set(existing)
             changed_cidrs = False
@@ -354,10 +374,14 @@ def _sync_single_profile(profile_path: Path, baseline_path: Path, defaults: dict
                 mrg_net["ip_cidrs"] = existing
 
     # Never silently widen an existing policy's secret delivery from 'explicit' to 'all' on upgrade (#325).
-    cur_env = current.get("_environment_group", {}).get("_values", {}) if isinstance(current.get("_environment_group"), dict) else {}
-    mrg_env = merged.get("_environment_group", {}).get("_values", {}) if isinstance(merged.get("_environment_group"), dict) else {}
-    if cur_env.get("secrets_delivery") == "explicit" and mrg_env.get("secrets_delivery") != "explicit":
-        merged.setdefault("_environment_group", {}).setdefault("_values", {})["secrets_delivery"] = "explicit"
+    cur_env = _get_section_values_dict(current, "_environment_group", "environment") or {}
+    mrg_env = _get_section_values_dict(merged, "_environment_group", "environment")
+    if cur_env.get("secrets_delivery") == "explicit" and (
+        mrg_env is None or mrg_env.get("secrets_delivery") != "explicit"
+    ):
+        if mrg_env is None:
+            mrg_env = merged.setdefault("_environment_group", {}).setdefault("_values", {})
+        mrg_env["secrets_delivery"] = "explicit"
 
     try:
         if merged != current:

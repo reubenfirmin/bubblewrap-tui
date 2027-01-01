@@ -378,7 +378,50 @@ class TestPerLauncherScopePreservation348:
                 await pilot.click("#launch-ok-btn")
                 await pilot.pause()
 
-        assert len(dispatched) == 3
+                # 3d. Highlighting a verified managed entry WITHOUT Tab and toggling Bind CWD
+                # MUST preserve --no-secrets / --secret & extra_binds and keep preview == submit (#348)
+                await pilot.press("l")
+                await app.workers.wait_for_complete()
+                await pilot.pause()
+                assert isinstance(app.screen, LaunchCommandModal)
+                cmd_input = app.screen.query_one("#launch-cmd-input", Input)
+                cmd_input.value = "Tool NoSec"
+                await pilot.pause()
+                # Highlight synced without pressing Tab
+                assert app.screen.query_one("#launch-no-secrets", Checkbox).value is True
+                # Toggle Bind CWD only -> must NOT drop --no-secrets or extra_binds
+                app.screen.query_one("#launch-bind-cwd", Checkbox).value = True
+                await pilot.pause()
+                eff_preview = app.screen._effective_scope_for_preview()
+                assert eff_preview[0] is True  # bind_cwd
+                assert eff_preview[1] is True  # no_secrets preserved
+                assert eff_preview[2] == []
+                assert eff_preview[3] == [str(extra_dir)]
+                preview_hl = str(app.screen.query_one("#launch-permissions-preview", Static).render())
+                assert "--no-secrets" in preview_hl
+                assert str(extra_dir) in preview_hl
+                await pilot.click("#launch-ok-btn")
+                await pilot.pause()
+
+                # Same for --secret DEMO_A highlighted without Tab + toggling Bind CWD
+                await pilot.press("l")
+                await app.workers.wait_for_complete()
+                await pilot.pause()
+                assert isinstance(app.screen, LaunchCommandModal)
+                cmd_input = app.screen.query_one("#launch-cmd-input", Input)
+                cmd_input.value = "Tool DemoA"
+                await pilot.pause()
+                assert app.screen.query_one("#launch-secrets-input", Input).value == "DEMO_A"
+                app.screen.query_one("#launch-bind-cwd", Checkbox).value = True
+                await pilot.pause()
+                eff_demoa = app.screen._effective_scope_for_preview()
+                assert eff_demoa[0] is True
+                assert eff_demoa[1] is False
+                assert eff_demoa[2] == ["DEMO_A"]
+                await pilot.click("#launch-ok-btn")
+                await pilot.pause()
+
+        assert len(dispatched) == 5
         # Entry 1: --no-secrets + extra_binds, detached
         assert dispatched[0][1]["no_secrets"] is True
         assert dispatched[0][1]["detach"] is True
@@ -393,6 +436,15 @@ class TestPerLauncherScopePreservation348:
         assert dispatched[2][1]["detach"] is False
         assert dispatched[2][1]["extra_binds"] == [str(extra_dir)]
         assert dispatched[2][1]["extra_env"] == ["CUSTOM_MODE=isolated"]
+        # 3d: Highlighted without Tab + Bind CWD toggle keeps --no-secrets & extra_binds
+        assert dispatched[3][1]["bind_cwd"] is True
+        assert dispatched[3][1]["no_secrets"] is True
+        assert dispatched[3][1]["extra_binds"] == [str(extra_dir)]
+        assert "secret_names" not in dispatched[3][1]
+        # 3d: Highlighted without Tab + Bind CWD toggle keeps --secret DEMO_A
+        assert dispatched[4][1]["bind_cwd"] is True
+        assert dispatched[4][1]["secret_names"] == ["DEMO_A"]
+        assert "no_secrets" not in dispatched[4][1]
 
         # 4. Verify exact child env keys across direct, Manager foreground, Manager detached, and restart
         def _run_launch_and_capture(argv: list[str]) -> tuple[list[str], str | None, dict[str, str]]:
@@ -608,3 +660,292 @@ class TestPerLauncherScopePreservation348:
                 await pilot.pause()
                 assert len(dispatched) == 2
                 assert dispatched[1]["no_secrets"] is True
+
+    @pytest.mark.asyncio
+    async def test_live_manager_managed_entries_run_real_child_foreground_detached_and_restart_348(
+        self, tmp_path, monkeypatch
+    ):
+        """Live (#348): Connect Manager managed-entry selection to a real bwrap child for BOTH
+        distinct-scope entries in foreground & detached modes, plus real restart (reproducible
+        scope) and refusal for non-replayable CLI overrides."""
+        import json
+        from contextlib import nullcontext
+
+        from bui.core.compartments import set_compartment_secret, update_compartment
+        from bui.core.default_profiles import build_starter_profiles
+        from bui.core.model import BoundDirectory
+        from bui.core.runtime import kill_instance, list_running_instances
+        from bui.manager.inspector import CompartmentInspectorScreen
+        from helpers.dns import wait_for
+        from helpers.procfs import can_run_live_bwrap
+
+        if not can_run_live_bwrap(require_env=False):
+            pytest.skip("requires unprivileged bubblewrap user namespaces")
+
+        cfg_home = tmp_path / "xdg-cfg"
+        state_home = tmp_path / "xdg-state"
+        data_home = tmp_path / "xdg-data"
+        cache_home = tmp_path / "xdg-cache"
+        rt_dir = tmp_path / "xdg-rt"
+        for d in (cfg_home, state_home, data_home, cache_home, rt_dir):
+            d.mkdir(mode=0o700)
+
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(cfg_home))
+        monkeypatch.setenv("XDG_STATE_HOME", str(state_home))
+        monkeypatch.setenv("XDG_DATA_HOME", str(data_home))
+        monkeypatch.setenv("XDG_CACHE_HOME", str(cache_home))
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(rt_dir))
+        # Ensure keyring probe does not touch host D-Bus; plaintext store used in temp compartment
+        monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", f"unix:path={rt_dir / 'no-dbus.sock'}")
+
+        profiles_dir = cfg_home / "bui" / "policies"
+        profiles_dir.mkdir(parents=True, mode=0o700)
+        comp_root = state_home / "bui" / "compartments"
+        apps_dir = data_home / "applications"
+        bin_dir = tmp_path / "user-bin"
+        icons_dir = data_home / "icons" / "bui"
+        host_apps = tmp_path / "host-apps"
+        running_dir = rt_dir / "bui" / "running"
+
+        # Offline ai-cli derivative with secrets_delivery="all" so compartment WOULD inject
+        # both SYNTH_KEY_A and SYNTH_KEY_B unless scoped by the managed launcher!
+        policy_data = json.loads(json.dumps(build_starter_profiles()["ai-cli"]))
+        policy_data["_network_group"]["_values"]["share_net"] = False
+        policy_data["_process_group"]["_values"]["bind_host_path"] = False
+        policy_data["_process_group"]["_values"]["bind_cwd"] = False
+        policy_data["_environment_group"]["_values"]["secrets_delivery"] = "all"
+        (profiles_dir / "e2e-offline.json").write_text(
+            json.dumps(policy_data, indent=2), encoding="utf-8"
+        )
+
+        report_dir = tmp_path / "reports"
+        report_dir.mkdir(mode=0o700)
+        extra_bind_dir = tmp_path / "extra-only-entry1"
+        extra_bind_dir.mkdir(mode=0o700)
+        (extra_bind_dir / "marker.txt").write_text("extra-bind-ok", encoding="utf-8")
+
+        tools_dir = tmp_path / "tools"
+        tools_dir.mkdir(mode=0o755)
+        shared_tool = tools_dir / "shared-tool"
+        shared_tool.write_text(
+            "#!/usr/bin/python3\n"
+            "import json, os, pathlib, sys, time\n"
+            f"report_dir = pathlib.Path({str(report_dir)!r})\n"
+            f"extra_marker = pathlib.Path({str(extra_bind_dir / 'marker.txt')!r})\n"
+            "present_keys = sorted(k for k in ('SYNTH_KEY_A', 'SYNTH_KEY_B') if k in os.environ)\n"
+            "extra_visible = extra_marker.is_file() and extra_marker.read_text(encoding='utf-8') == 'extra-bind-ok'\n"
+            "rec = {'pid': os.getpid(), 'keys': present_keys, 'extra_visible': extra_visible, 'argv': sys.argv[1:]}\n"
+            "tag = sys.argv[1] if len(sys.argv) > 1 else 'run'\n"
+            "out = report_dir / f'{tag}-{os.getpid()}-{time.time_ns()}.json'\n"
+            "tmp = out.with_suffix('.tmp')\n"
+            "tmp.write_text(json.dumps(rec), encoding='utf-8')\n"
+            "os.replace(tmp, out)\n"
+            "if '--stay-alive' in sys.argv:\n"
+            "    time.sleep(30)\n",
+            encoding="utf-8",
+        )
+        os.chmod(shared_tool, 0o755)
+
+        create_compartment("work", policy="e2e-offline", base_dir=comp_root)
+        update_compartment(
+            "work",
+            lambda c: c.bound_dirs.extend(
+                [
+                    BoundDirectory(path=report_dir, readonly=False),
+                    BoundDirectory(path=tools_dir, readonly=True),
+                ]
+            ),
+            base_dir=comp_root,
+        )
+        set_compartment_secret("work", "SYNTH_KEY_A", "synth-val-a", base_dir=comp_root)
+        set_compartment_secret("work", "SYNTH_KEY_B", "synth-val-b", base_dir=comp_root)
+
+        # Two distinct managed .desktop entries pointing at the EXACT SAME shared_tool binary:
+        # Entry 1: --no-secrets + --bind extra_bind_dir (non-replayable override on restart)
+        # Entry 2: --secret SYNTH_KEY_A only, NO extra_bind_dir (reproducible on restart)
+        app_nosec = _write_desktop(
+            host_apps, "tool-nosec", "Tool NoSec", f"{shared_tool} entry1", comment="No secrets + extra bind"
+        )
+        app_keya = _write_desktop(
+            host_apps, "tool-keya", "Tool KeyA", f"{shared_tool} entry2", comment="SYNTH_KEY_A only"
+        )
+        app_nosec_hold = _write_desktop(
+            host_apps, "tool-nosec-hold", "Tool NoSec Hold", f"{shared_tool} hold1 --stay-alive"
+        )
+        app_keya_hold = _write_desktop(
+            host_apps, "tool-keya-hold", "Tool KeyA Hold", f"{shared_tool} hold2 --stay-alive"
+        )
+
+        add_desktop_entry(
+            "work", str(app_nosec), extra_binds=[extra_bind_dir], no_secrets=True,
+            base_dir=comp_root, applications_dir=apps_dir, icons_dir=icons_dir,
+        )
+        add_desktop_entry(
+            "work", str(app_keya), secret_names=["SYNTH_KEY_A"],
+            base_dir=comp_root, applications_dir=apps_dir, icons_dir=icons_dir,
+        )
+        add_desktop_entry(
+            "work", str(app_nosec_hold), extra_binds=[extra_bind_dir], no_secrets=True,
+            base_dir=comp_root, applications_dir=apps_dir, icons_dir=icons_dir,
+        )
+        add_desktop_entry(
+            "work", str(app_keya_hold), secret_names=["SYNTH_KEY_A"],
+            base_dir=comp_root, applications_dir=apps_dir, icons_dir=icons_dir,
+        )
+
+        def _read_reports(prefix: str) -> list[dict]:
+            return [
+                json.loads(p.read_text(encoding="utf-8"))
+                for p in sorted(report_dir.glob(f"{prefix}-*.json"))
+            ]
+
+        app = CompartmentManagerApp(
+            base_dir=comp_root,
+            running_dir=running_dir,
+            proc_root=Path("/proc"),
+            profiles_dir=profiles_dir,
+            applications_dir=apps_dir,
+            bin_dir=bin_dir,
+            host_desktop_dirs=[],
+            refresh_interval=0,
+        )
+
+        try:
+            async with app.run_test(size=(120, 38)) as pilot:
+                await pilot.pause()
+                # Only bypass Textual headless terminal driver suspend() for foreground runs;
+                # _spawn_launcher -> spawn_compartment_launcher -> bui-launch -> bwrap -> child all run LIVE!
+                with patch.object(app, "suspend", return_value=nullcontext()):
+                    async def _launch_entry(label: str, *, detach: bool, prefix: str, expect_count: int) -> dict:
+                        await pilot.press("l")
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        assert isinstance(app.screen, LaunchCommandModal)
+                        cmd_input = app.screen.query_one("#launch-cmd-input", Input)
+                        cmd_input.value = label
+                        await pilot.pause()
+                        await pilot.press("tab")
+                        await pilot.pause()
+                        app.screen.query_one("#launch-detach", Checkbox).value = detach
+                        await pilot.pause()
+                        await pilot.click("#launch-ok-btn")
+                        await pilot.pause()
+                        assert wait_for(
+                            lambda: len(_read_reports(prefix)) >= expect_count,
+                            timeout=10.0,
+                            interval=0.05,
+                        ), f"Real child report for {label} (detach={detach}) never appeared"
+                        return _read_reports(prefix)[-1]
+
+                    # 1. Entry 1 (Tool NoSec): DETACHED and FOREGROUND -> 0 secret keys, extra bind visible
+                    r1_det = await _launch_entry("Tool NoSec", detach=True, prefix="entry1", expect_count=1)
+                    assert r1_det["keys"] == []
+                    assert r1_det["extra_visible"] is True
+
+                    r1_fg = await _launch_entry("Tool NoSec", detach=False, prefix="entry1", expect_count=2)
+                    assert r1_fg["keys"] == []
+                    assert r1_fg["extra_visible"] is True
+
+                    # 2. Entry 2 (Tool KeyA): DETACHED and FOREGROUND -> ONLY SYNTH_KEY_A, NO extra bind
+                    r2_det = await _launch_entry("Tool KeyA", detach=True, prefix="entry2", expect_count=1)
+                    assert r2_det["keys"] == ["SYNTH_KEY_A"]
+                    assert r2_det["extra_visible"] is False
+
+                    r2_fg = await _launch_entry("Tool KeyA", detach=False, prefix="entry2", expect_count=2)
+                    assert r2_fg["keys"] == ["SYNTH_KEY_A"]
+                    assert r2_fg["extra_visible"] is False
+
+                    # 3. Real detached Restart with reproducible scope (Entry 2 Hold: --secret SYNTH_KEY_A)
+                    await _launch_entry("Tool KeyA Hold", detach=True, prefix="hold2", expect_count=1)
+                    assert wait_for(
+                        lambda: any(
+                            i.compartment == "work" and i.detached and i.secret_names == ["SYNTH_KEY_A"]
+                            for i in list_running_instances(running_dir=running_dir)
+                        ),
+                        timeout=5.0,
+                    )
+                    live_before = [
+                        i for i in list_running_instances(running_dir=running_dir)
+                        if i.compartment == "work" and i.detached and i.secret_names == ["SYNTH_KEY_A"]
+                    ]
+                    assert len(live_before) == 1
+                    orig_pid = live_before[0].root_pid
+                    assert live_before[0].has_custom_overrides is False
+
+                    screen = CompartmentInspectorScreen("work")
+                    app.push_screen(screen)
+                    await pilot.pause()
+                    screen.refresh_all(reload_form=False)
+                    await app.workers.wait_for_complete()
+                    await pilot.pause()
+                    restartable = [s for s in screen._snapshots if s.instance.detached and s.instance.command]
+                    assert len(restartable) == 1
+                    screen._execute_restart(restartable)
+                    await pilot.pause()
+
+                    # Wait for real restarted child to write its second report with ONLY SYNTH_KEY_A
+                    assert wait_for(
+                        lambda: len(_read_reports("hold2")) >= 2,
+                        timeout=10.0,
+                        interval=0.05,
+                    ), "Restarted real child did not produce report #2"
+                    hold2_reports = _read_reports("hold2")
+                    assert hold2_reports[-1]["keys"] == ["SYNTH_KEY_A"]
+                    assert hold2_reports[-1]["extra_visible"] is False
+                    assert wait_for(
+                        lambda: any(
+                            i.compartment == "work" and i.detached and i.root_pid != orig_pid
+                            for i in list_running_instances(running_dir=running_dir)
+                        ),
+                        timeout=5.0,
+                    )
+                    for inst in list_running_instances(running_dir=running_dir):
+                        kill_instance(inst, running_dir=running_dir)
+                    app.pop_screen()
+                    await pilot.pause()
+
+                    # 4. Real Refusal for non-replayable overrides (Entry 1 Hold: --bind extra_bind_dir)
+                    await _launch_entry("Tool NoSec Hold", detach=True, prefix="hold1", expect_count=1)
+                    hold1_first = _read_reports("hold1")[-1]
+                    assert hold1_first["keys"] == []
+                    assert hold1_first["extra_visible"] is True
+                    assert wait_for(
+                        lambda: any(
+                            i.compartment == "work" and i.detached and i.has_custom_overrides
+                            for i in list_running_instances(running_dir=running_dir)
+                        ),
+                        timeout=5.0,
+                    )
+                    overridden_insts = [
+                        i for i in list_running_instances(running_dir=running_dir)
+                        if i.compartment == "work" and i.detached and i.has_custom_overrides
+                    ]
+                    assert len(overridden_insts) == 1
+                    assert any("--bind" in r for r in overridden_insts[0].custom_override_reasons)
+                    orig_ov_pid = overridden_insts[0].root_pid
+
+                    screen2 = CompartmentInspectorScreen("work")
+                    app.push_screen(screen2)
+                    await pilot.pause()
+                    screen2.refresh_all(reload_form=False)
+                    await app.workers.wait_for_complete()
+                    await pilot.pause()
+                    screen2._on_restart_compartment()
+                    await pilot.pause()
+                    from textual.widgets import Static
+
+                    status_txt = str(screen2.query_one("#inspector-status", Static).render())
+                    assert "Blocked: cannot auto-restart" in status_txt
+                    # Original PID stayed alive and no second child was spawned
+                    still_live = [
+                        i for i in list_running_instances(running_dir=running_dir)
+                        if i.root_pid == orig_ov_pid
+                    ]
+                    assert len(still_live) == 1
+                    assert len(_read_reports("hold1")) == 1
+        finally:
+            for inst in list_running_instances(running_dir=running_dir):
+                try:
+                    kill_instance(inst, running_dir=running_dir)
+                except Exception:
+                    pass

@@ -1834,91 +1834,109 @@ def _detach_daemon_session() -> None:
         pass
 
 
-def _read_request_line_with_deadline(
-    conn: socket.socket,
-    *,
-    timeout: float = CONTROL_READ_DEADLINE_SECONDS,
-    max_bytes: int = 65536,
-) -> bytes:
-    """Read up to one JSON line within a single monotonic deadline (Slowloris defense, #367)."""
-    deadline = time.monotonic() + max(0.05, float(timeout))
-    data = b""
-    while b"\n" not in data and len(data) < max_bytes:
-        rem = deadline - time.monotonic()
-        if rem <= 0:
-            raise TimeoutError("Control request exceeded read deadline")
-        conn.settimeout(rem)
-        chunk = conn.recv(min(4096, max_bytes - len(data)))
-        if not chunk:
-            break
-        data += chunk
-    return data
+def _try_send_json_and_close(conn: socket.socket, resp: dict[str, Any]) -> None:
+    """Best-effort non-blocking JSON error write + close so slow peers never stall accept() (#367)."""
+    try:
+        conn.setblocking(False)
+        conn.send((json.dumps(resp) + "\n").encode("utf-8"))
+    except OSError:
+        pass
+    finally:
+        try:
+            conn.close()
+        except OSError:
+            pass
 
 
-def _handle_control_client(
+def _execute_control_request(
     conn: socket.socket,
+    controller: LiveNetController,
+    req: dict[str, Any],
+    req_sem: threading.Semaphore,
+) -> None:
+    """Execute one authenticated, already-parsed control request off the accept loop (#367)."""
+    try:
+        resp = controller.handle_request(req)
+        try:
+            conn.settimeout(2.0)
+            conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+        except OSError:
+            pass
+    except OSError:
+        pass
+    finally:
+        try:
+            conn.close()
+        except OSError:
+            pass
+        req_sem.release()
+
+
+def _dispatch_control_line(
+    conn: socket.socket,
+    line: str,
     controller: LiveNetController,
     *,
     auth_token: str | None,
     dial_sem: threading.Semaphore,
     dial_pool: ThreadPoolExecutor,
     req_sem: threading.Semaphore,
-    read_timeout: float,
+    req_pool: ThreadPoolExecutor,
 ) -> None:
-    """Process one control socket client with a strict total deadline off the accept loop (#367)."""
-    close_conn = True
-    try:
-        data = _read_request_line_with_deadline(conn, timeout=read_timeout)
-        line = data.split(b"\n", 1)[0].decode("utf-8", errors="replace").strip()
-        if not line:
-            return
+    """Validate JSON & auth immediately, then dispatch complete control requests (#367)."""
+    if not line:
         try:
-            req = json.loads(line)
-        except json.JSONDecodeError as e:
-            resp = {"ok": False, "error": f"Invalid JSON: {e}"}
-            conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
-            return
-
-        if auth_token is not None:
-            req_token = req.get("auth_token") if isinstance(req, dict) else None
-            if not isinstance(req_token, str) or not hmac.compare_digest(req_token, auth_token):
-                err_resp = {"ok": False, "error": "Unauthorized control request"}
-                try:
-                    conn.sendall((json.dumps(err_resp) + "\n").encode("utf-8"))
-                except OSError:
-                    pass
-                return
-
-        if isinstance(req, dict) and req.get("cmd") == "port.dial":
-            if not dial_sem.acquire(blocking=False):
-                err_resp = {"ok": False, "error": "Too many concurrent port dial requests"}
-                try:
-                    conn.sendall((json.dumps(err_resp) + "\n").encode("utf-8"))
-                except OSError:
-                    pass
-                return
-            close_conn = False
-            try:
-                dial_pool.submit(_handle_dial_connection, conn, controller, req, dial_sem)
-            except Exception:
-                dial_sem.release()
-                close_conn = True
-            return
-
-        resp = controller.handle_request(req if isinstance(req, dict) else {})
-        try:
-            conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+            conn.close()
         except OSError:
             pass
-    except (OSError, TimeoutError):
-        pass
-    finally:
-        if close_conn:
+        return
+    try:
+        req = json.loads(line)
+    except json.JSONDecodeError as e:
+        _try_send_json_and_close(conn, {"ok": False, "error": f"Invalid JSON: {e}"})
+        return
+
+    if auth_token is not None:
+        req_token = req.get("auth_token") if isinstance(req, dict) else None
+        if not isinstance(req_token, str) or not hmac.compare_digest(req_token, auth_token):
+            _try_send_json_and_close(conn, {"ok": False, "error": "Unauthorized control request"})
+            return
+
+    try:
+        conn.setblocking(True)
+    except OSError:
+        try:
+            conn.close()
+        except OSError:
+            pass
+        return
+
+    req_dict = req if isinstance(req, dict) else {}
+    if req_dict.get("cmd") == "port.dial":
+        if not dial_sem.acquire(blocking=False):
+            _try_send_json_and_close(conn, {"ok": False, "error": "Too many concurrent port dial requests"})
+            return
+        try:
+            dial_pool.submit(_handle_dial_connection, conn, controller, req_dict, dial_sem)
+        except Exception:
+            dial_sem.release()
             try:
                 conn.close()
             except OSError:
                 pass
+        return
+
+    if not req_sem.acquire(blocking=False):
+        _try_send_json_and_close(conn, {"ok": False, "error": "Too many concurrent control requests"})
+        return
+    try:
+        req_pool.submit(_execute_control_request, conn, controller, req_dict, req_sem)
+    except Exception:
         req_sem.release()
+        try:
+            conn.close()
+        except OSError:
+            pass
 
 
 def serve_control_socket(
@@ -1936,8 +1954,14 @@ def serve_control_socket(
     auth_token: str | None = None,
     auth_token_file: Path | None = None,
     ready_file: Path | None = None,
+    stop_event: threading.Event | None = None,
 ) -> None:
-    """Bind ``socket_path`` (mode 0600) and serve JSON-line requests until ``watch_pid`` exits."""
+    """Bind ``socket_path`` (mode 0600) and serve JSON-line requests until ``watch_pid`` exits.
+
+    Incoming request lines are read non-blockingly in the ``select()`` loop with
+    an absolute accept-time deadline so Slowloris or queued peers never occupy
+    request workers or starve authenticated ``network.cut`` commands (#367).
+    """
     encoded_sock = os.fsencode(str(socket_path))
     if len(encoded_sock) > 104:
         raise ValueError(
@@ -1954,6 +1978,7 @@ def serve_control_socket(
         srv.bind(str(socket_path))
         os.chmod(socket_path, 0o600)
         srv.listen(64)
+        srv.setblocking(False)
     finally:
         os.umask(old_umask)
 
@@ -1978,53 +2003,150 @@ def serve_control_socket(
     req_sem = threading.Semaphore(max(1, max_pending_requests))
     req_pool = ThreadPoolExecutor(max_workers=max(1, max_request_workers))
 
+    max_pending = max(1, max_pending_requests)
+    read_budget = max(0.05, float(request_read_timeout))
+    max_line_bytes = 65536
+    pending: dict[socket.socket, tuple[bytearray, float]] = {}
+
+    def _close_pending(c: socket.socket) -> None:
+        pending.pop(c, None)
+        try:
+            c.close()
+        except OSError:
+            pass
+
+    def _sweep_expired(now_ts: float) -> None:
+        expired = [c for c, (_buf, dl) in pending.items() if now_ts >= dl]
+        for c in expired:
+            _close_pending(c)
+
+    def _read_pending_socket(sock: socket.socket, now_ts: float) -> None:
+        entry = pending.get(sock)
+        if entry is None:
+            return
+        buf, deadline = entry
+        if now_ts >= deadline:
+            _close_pending(sock)
+            return
+        try:
+            chunk = sock.recv(min(4096, max_line_bytes - len(buf)))
+        except BlockingIOError:
+            return
+        except OSError:
+            _close_pending(sock)
+            return
+
+        if not chunk:
+            pending.pop(sock, None)
+            if not buf:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                return
+            line = bytes(buf).split(b"\n", 1)[0].decode("utf-8", errors="replace").strip()
+            _dispatch_control_line(
+                sock,
+                line,
+                controller,
+                auth_token=auth_token,
+                dial_sem=dial_sem,
+                dial_pool=dial_pool,
+                req_sem=req_sem,
+                req_pool=req_pool,
+            )
+            return
+
+        buf.extend(chunk)
+        if b"\n" in buf:
+            pending.pop(sock, None)
+            line = bytes(buf).split(b"\n", 1)[0].decode("utf-8", errors="replace").strip()
+            _dispatch_control_line(
+                sock,
+                line,
+                controller,
+                auth_token=auth_token,
+                dial_sem=dial_sem,
+                dial_pool=dial_pool,
+                req_sem=req_sem,
+                req_pool=req_pool,
+            )
+        elif len(buf) >= max_line_bytes:
+            _close_pending(sock)
+
+    def _drain_ready_pending(now_ts: float) -> None:
+        if not pending:
+            return
+        try:
+            ready, _, _ = select.select(list(pending.keys()), [], [], 0.0)
+        except (InterruptedError, OSError):
+            return
+        for c in ready:
+            _read_pending_socket(c, now_ts)
+
     try:
-        while running:
+        while running and not (stop_event is not None and stop_event.is_set()):
             if watch_pid > 0 and not _pid_alive(watch_pid):
                 break
+
+            now = time.monotonic()
+            _sweep_expired(now)
+
+            wait_s = 0.25 if stop_event is None else 0.05
+            if pending:
+                min_rem = min(dl - now for _buf, dl in pending.values())
+                wait_s = max(0.0, min(wait_s, min_rem))
+
+            read_list: list[socket.socket] = [srv, *pending.keys()]
             try:
-                readable, _, _ = select.select([srv], [], [], 0.25)
+                readable, _, _ = select.select(read_list, [], [], wait_s)
             except (InterruptedError, OSError):
                 continue
-            if not readable:
-                continue
-            try:
-                conn, _ = srv.accept()
-            except OSError:
-                continue
 
-            if not _verify_control_peer(conn):
-                try:
-                    conn.close()
-                except OSError:
-                    pass
-                continue
+            now = time.monotonic()
+            for sock in readable:
+                if sock is srv:
+                    accepted_this_tick = 0
+                    while accepted_this_tick < max_pending:
+                        try:
+                            conn, _ = srv.accept()
+                        except BlockingIOError:
+                            break
+                        except OSError:
+                            break
+                        accepted_this_tick += 1
+                        if not _verify_control_peer(conn):
+                            try:
+                                conn.close()
+                            except OSError:
+                                pass
+                            continue
+                        try:
+                            conn.setblocking(False)
+                        except OSError:
+                            try:
+                                conn.close()
+                            except OSError:
+                                pass
+                            continue
+                        accept_now = time.monotonic()
+                        _sweep_expired(accept_now)
+                        # Attempt immediate non-blocking read so fast complete requests
+                        # (e.g. network.cut) dispatch immediately without being evicted
+                        # by slow peers arriving in the same accept burst (#367).
+                        pending[conn] = (bytearray(), accept_now + read_budget)
+                        _read_pending_socket(conn, accept_now)
+                        if len(pending) > max_pending:
+                            _drain_ready_pending(accept_now)
+                            while len(pending) > max_pending:
+                                oldest = min(pending, key=lambda c: pending[c][1])
+                                _close_pending(oldest)
+                    continue
 
-            if not req_sem.acquire(blocking=False):
-                try:
-                    conn.close()
-                except OSError:
-                    pass
-                continue
-
-            try:
-                req_pool.submit(
-                    _handle_control_client,
-                    conn,
-                    controller,
-                    auth_token=auth_token,
-                    dial_sem=dial_sem,
-                    dial_pool=dial_pool,
-                    req_sem=req_sem,
-                    read_timeout=request_read_timeout,
-                )
-            except Exception:
-                req_sem.release()
-                try:
-                    conn.close()
-                except OSError:
-                    pass
+                _read_pending_socket(sock, now)
     finally:
+        for c in list(pending):
+            _close_pending(c)
         req_pool.shutdown(wait=False, cancel_futures=True)
         dial_pool.shutdown(wait=False, cancel_futures=True)
         srv.close()

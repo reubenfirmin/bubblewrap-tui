@@ -406,7 +406,16 @@ def ensure_private_dir(path: Path) -> Path:
             another user.
     """
     my_uid = os.getuid()
-    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        pre_st = os.lstat(path)
+    except FileNotFoundError:
+        pre_st = None
+    if pre_st is not None and (stat.S_ISLNK(pre_st.st_mode) or not stat.S_ISDIR(pre_st.st_mode)):
+        raise PermissionError(f"Refusing to use non-directory/symlink runtime path: {path}")
+    try:
+        path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    except FileExistsError as exc:
+        raise PermissionError(f"Refusing to use non-directory/symlink runtime path: {path}") from exc
     st = os.lstat(path)
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
         raise PermissionError(f"Refusing to use non-directory/symlink runtime path: {path}")

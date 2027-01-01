@@ -487,3 +487,54 @@ def test_detect_legacy_starter_security_regressions_flags_expanded_checks(tmp_pa
     joined = " ".join(warns)
     for token in ("allow_x11", "allow_pipewire_raw", "clear_env", "dev_mode", "169.254.0.0/16"):
         assert token in joined
+
+
+@pytest.mark.parametrize("layout", ["wire", "flat"])
+def test_sync_single_profile_cidr_set_delta_supports_wire_and_flat_network_layouts_385(
+    tmp_path, layout: str
+):
+    """#385: CIDR set-delta merge honors both `_network_group._values` and flat `network` layouts idempotently."""
+    import copy
+
+    starters = build_starter_profiles()
+    base_default = copy.deepcopy(starters["ai-cli"])
+    base_cidrs = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+    base_default["_network_group"]["_values"]["ip_mode"] = "blacklist"
+    base_default["_network_group"]["_values"]["ip_cidrs"] = list(base_cidrs)
+
+    # User edited blacklist: added 198.51.100.0/24 and deliberately removed 172.16.0.0/12
+    user_cidrs = ["10.0.0.0/8", "192.168.0.0/16", "198.51.100.0/24"]
+    user_profile = copy.deepcopy(base_default)
+    if layout == "wire":
+        user_profile["_network_group"]["_values"]["ip_cidrs"] = list(user_cidrs)
+    else:
+        net_vals = copy.deepcopy(user_profile.pop("_network_group")["_values"])
+        net_vals["ip_cidrs"] = list(user_cidrs)
+        user_profile["network"] = net_vals
+
+    # Upgraded defaults ship a new security CIDR (100.64.0.0/10)
+    new_default = copy.deepcopy(base_default)
+    new_default["_network_group"]["_values"]["ip_cidrs"] = [*base_cidrs, "100.64.0.0/10"]
+
+    profiles_dir = tmp_path / f"profiles-{layout}"
+    defaults_dir = profiles_dir / ".defaults"
+    defaults_dir.mkdir(parents=True, mode=0o700)
+    p_path = profiles_dir / "ai-cli.json"
+    b_path = defaults_dir / "ai-cli.json"
+    p_path.write_text(json.dumps(user_profile, indent=2), encoding="utf-8")
+    b_path.write_text(json.dumps(base_default, indent=2), encoding="utf-8")
+
+    # 1. First sync merges newly shipped 100.64.0.0/10 while preserving user addition and removal
+    assert _sync_single_profile(p_path, b_path, new_default) is True
+    loaded_cfg, _ = Profile(p_path).load(["/bin/true"])
+    assert loaded_cfg.network.ip_mode == "blacklist"
+    assert "198.51.100.0/24" in loaded_cfg.network.ip_cidrs
+    assert "100.64.0.0/10" in loaded_cfg.network.ip_cidrs
+    assert "172.16.0.0/12" not in loaded_cfg.network.ip_cidrs
+
+    # 2. Second sync with identical defaults is strictly idempotent (no duplicate or re-added removal)
+    after_first = p_path.read_text(encoding="utf-8")
+    assert _sync_single_profile(p_path, b_path, new_default) is True
+    assert p_path.read_text(encoding="utf-8") == after_first
+    loaded_cfg2, _ = Profile(p_path).load(["/bin/true"])
+    assert loaded_cfg2.network.ip_cidrs == loaded_cfg.network.ip_cidrs

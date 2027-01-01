@@ -12,7 +12,6 @@ from pathlib import Path
 from bui.core.compartments import (
     CompartmentError,
     detect_keyring_status,
-    get_secrets_path,
     has_leftover_plaintext_secrets,
     list_compartment_secret_keys,
     load_compartment,
@@ -92,8 +91,9 @@ def handle_secret_command(argv: list[str], *, base_dir: Path | None = None) -> N
             # a destroy+recreate during input is rejected (#230).
             comp = load_compartment(args.compartment, base_dir=base_dir)
             if comp.secrets_backend == "plaintext":
-                secrets_file = get_secrets_path(args.compartment, base_dir=base_dir)
-                is_first_plaintext = not os.path.lexists(secrets_file)
+                is_first_plaintext = not list_compartment_secret_keys(
+                    args.compartment, base_dir=base_dir
+                )
                 if is_first_plaintext:
                     kr = detect_keyring_status()
                     print(

@@ -1782,7 +1782,71 @@ class TestBatch6VfilesTrackingAndSigstopRace372_375:
         snap2 = inspect_instance(inst2, proc_root=proc_root, cgroup_root=tmp_path / "no-cg")
         assert snap2.status == "paused"
 
-    def test_make_rlimit_nproc_preexec_clamps_downward_only_375(self):
+        # Case 3: pasta instance with net_control_socket set — depth-2 infra helpers stay S
+        # while depth-3 payload PIDs are SIGSTOP-paused -> inspect_instance MUST report "paused" (#375).
+        pasta_proc_root = tmp_path / "proc_pasta"
+        (pasta_proc_root / "self" / "ns").mkdir(parents=True)
+        os.symlink("net:[100]", pasta_proc_root / "self" / "ns" / "net")
+        os.symlink("user:[100]", pasta_proc_root / "self" / "ns" / "user")
+
+        def _write_pasta_proc(
+            pid: int,
+            ppid: int,
+            name: str,
+            cmdline: bytes,
+            state: str,
+            starttime: int,
+            nspid: list[int],
+            netns: str,
+            userns: str,
+        ) -> None:
+            pdir = pasta_proc_root / str(pid)
+            (pdir / "ns").mkdir(parents=True, exist_ok=True)
+            stat_fields = [state, str(ppid)] + ["0"] * 17 + [str(starttime)] + ["0"] * 5
+            (pdir / "stat").write_text(f"{pid} ({name}) " + " ".join(stat_fields) + "\n")
+            (pdir / "status").write_text(
+                f"Name:\t{name}\nState:\t{state} (state)\nPPid:\t{ppid}\n"
+                f"NSpid:\t{' '.join(str(x) for x in nspid)}\n"
+            )
+            (pdir / "cmdline").write_bytes(cmdline)
+            for ns_name, ns_val in (("net", netns), ("user", userns)):
+                link = pdir / "ns" / ns_name
+                if link.is_symlink():
+                    link.unlink()
+                os.symlink(ns_val, link)
+
+        _write_pasta_proc(700, 1, "pasta", b"pasta\x00--netns\x00", "S", 2000, [700], "net:[100]", "user:[100]")
+        _write_pasta_proc(
+            701, 700, "python3", b"python3\x00-I\x00control_server.py\x00", "S", 2001, [701, 1], "net:[200]", "user:[200]"
+        )
+        _write_pasta_proc(
+            702, 701, "python3", b"python3\x00-I\x00dns_proxy_script.py\x00--config\x00/tmp/x\x00",
+            "S", 2002, [702, 2], "net:[200]", "user:[200]",
+        )
+        _write_pasta_proc(703, 701, "bwrap", b"bwrap\x00--unshare-pid\x00", "S", 2003, [703, 3], "net:[200]", "user:[200]")
+        _write_pasta_proc(704, 703, "worker", b"worker\x00", "T", 2004, [704, 4, 1], "net:[200]", "user:[300]")
+
+        pasta_inst = RunningInstance(
+            instance_id="pasta375",
+            compartment="work",
+            command=["worker"],
+            root_pid=700,
+            root_pid_starttime=2000,
+            net_control_socket=str(tmp_path / "control.sock"),
+        )
+        pasta_snap = inspect_instance(
+            pasta_inst, proc_root=pasta_proc_root, cgroup_root=tmp_path / "no-cg"
+        )
+        assert pasta_snap.status == "paused"
+
+        # If a depth-3 child is still running (S), status must return to "running"
+        _write_pasta_proc(705, 704, "worker", b"worker\x00", "S", 2005, [705, 5, 2], "net:[200]", "user:[300]")
+        pasta_snap2 = inspect_instance(
+            pasta_inst, proc_root=pasta_proc_root, cgroup_root=tmp_path / "no-cg"
+        )
+        assert pasta_snap2.status == "running"
+
+    def test_make_rlimit_nproc_preexec_clamps_downward_only_375(self, capfd):
         import resource as res_mod
         from bui.core.runtime.scope import make_rlimit_nproc_preexec
 
@@ -1800,8 +1864,20 @@ class TestBatch6VfilesTrackingAndSigstopRace372_375:
             fn()
         assert len(applied) == 1
         assert applied[0][0] == res_mod.RLIMIT_NPROC
-        assert 256 <= applied[0][1][0] <= 65536
-        assert applied[0][1][1] == 65536
+        soft_cap, hard_cap = applied[0][1]
+        assert 256 <= soft_cap <= 65536
+        # Both soft and hard limits must be lowered to cap so ulimit -Su cannot undo it (#375)
+        assert hard_cap == soft_cap
+
+        # Failure in setrlimit surfaces a warning on stderr instead of silent pass (#375)
+        with (
+            patch.object(res_mod, "getrlimit", return_value=(65536, 65536)),
+            patch.object(res_mod, "setrlimit", side_effect=OSError("EPERM denied")),
+        ):
+            fn()
+        captured = capfd.readouterr()
+        assert "Failed to apply RLIMIT_NPROC fallback" in captured.err
+        assert "EPERM denied" in captured.err
 
 
 class TestRegistryValidationAndCleanupXdgStateHome:

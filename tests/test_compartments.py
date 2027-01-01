@@ -837,40 +837,114 @@ class TestBatch6DisposableOverlaysResetAndLocks374:
     def test_compartment_lock_retries_when_lock_file_unlinked_mid_wait(self, tmp_path):
         import fcntl
         import threading
-        from bui.core.compartments.storage import compartment_lock, save_compartment
+        import bui.core.compartments.storage as storage_mod
+        from bui.core.compartments.storage import (
+            compartment_lock,
+            compartments_inventory_lock,
+            save_compartment,
+        )
 
         comp_root = tmp_path / "compartments"
         comp = create_compartment("lock-race", base_dir=comp_root)
         lock_file = comp_root / ".locks" / "lock-race.lock"
         lock_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
 
-        # Hold an exclusive flock on inode A, spawn waiter, unlink inode A before releasing!
+        # Hold an exclusive flock on inode A, wait deterministically until waiter
+        # opens inode A, unlink lock_file while KEEPING fd_a open (preventing inode
+        # reuse), release flock on fd_a, and verify waiter retries and holds flock
+        # on the replacement live inode B.
         fd_a = os.open(str(lock_file), os.O_CREAT | os.O_RDWR, 0o600)
-        fcntl.flock(fd_a, fcntl.LOCK_EX)
-        ino_a = os.fstat(fd_a).st_ino
+        try:
+            fcntl.flock(fd_a, fcntl.LOCK_EX)
+            st_a = os.fstat(fd_a)
+            dev_ino_a = (st_a.st_dev, st_a.st_ino)
 
-        waiter_started = threading.Event()
-        waiter_ino: list[int] = []
+            waiter_opened_a = threading.Event()
+            waiter_holding = threading.Event()
+            release_waiter = threading.Event()
+            open_inodes: list[tuple[int, int]] = []
+            waiter_errors: list[BaseException] = []
 
-        def _waiter() -> None:
-            waiter_started.set()
-            with compartment_lock("lock-race", base_dir=comp_root, shared=False):
-                waiter_ino.append(os.lstat(lock_file).st_ino)
+            real_open = storage_mod._open_compartment_lock_fd
 
-        t = threading.Thread(target=_waiter, daemon=True)
-        t.start()
-        waiter_started.wait(timeout=2.0)
-        import time
+            def _spy_open(name: str, *, base_dir=None):
+                fd, lp = real_open(name, base_dir=base_dir)
+                st = os.fstat(fd)
+                open_inodes.append((st.st_dev, st.st_ino))
+                if len(open_inodes) == 1:
+                    waiter_opened_a.set()
+                return fd, lp
 
-        time.sleep(0.08)
-        os.unlink(lock_file)
-        fcntl.flock(fd_a, fcntl.LOCK_UN)
-        os.close(fd_a)
-        t.join(timeout=3.0)
-        assert not t.is_alive()
-        assert len(waiter_ino) == 1 and waiter_ino[0] != ino_a
+            def _waiter() -> None:
+                try:
+                    with compartment_lock("lock-race", base_dir=comp_root, shared=False):
+                        waiter_holding.set()
+                        assert release_waiter.wait(timeout=3.0)
+                except BaseException as exc:
+                    waiter_errors.append(exc)
+                    waiter_holding.set()
+
+            with patch.object(storage_mod, "_open_compartment_lock_fd", side_effect=_spy_open):
+                t = threading.Thread(target=_waiter, daemon=True)
+                t.start()
+                assert waiter_opened_a.wait(timeout=3.0)
+                assert open_inodes[0] == dev_ino_a
+
+                # Unlink lock_file while fd_a stays open so inode A cannot be recycled.
+                os.unlink(lock_file)
+                fcntl.flock(fd_a, fcntl.LOCK_UN)
+
+                assert waiter_holding.wait(timeout=3.0)
+                assert waiter_errors == []
+
+                # Verify the replacement path exists with a distinct inode AND is locked by waiter.
+                probe_fd = os.open(str(lock_file), os.O_RDWR)
+                try:
+                    st_b = os.fstat(probe_fd)
+                    assert (st_b.st_dev, st_b.st_ino) != dev_ino_a
+                    with pytest.raises(BlockingIOError):
+                        fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                finally:
+                    os.close(probe_fd)
+
+                release_waiter.set()
+                t.join(timeout=3.0)
+                assert not t.is_alive()
+                assert waiter_errors == []
+                assert len(open_inodes) >= 2
+                assert open_inodes[-1] != dev_ino_a
+        finally:
+            try:
+                fcntl.flock(fd_a, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(fd_a)
 
         # save_compartment works cleanly both standalone and inside update_compartment
         comp.description = "guarded-save"
         save_compartment(comp, base_dir=comp_root)
         assert load_compartment("lock-race", base_dir=comp_root).description == "guarded-save"
+
+        # Same-thread shared -> exclusive upgrade must fail fast instead of self-deadlocking (#374)
+        upgrade_err: list[BaseException] = []
+
+        def _attempt_upgrades() -> None:
+            try:
+                with compartment_lock("lock-race", base_dir=comp_root, shared=True):
+                    with pytest.raises(CompartmentError, match="upgrade"):
+                        save_compartment(comp, base_dir=comp_root)
+                    with pytest.raises(CompartmentError, match="upgrade"):
+                        with compartment_lock("lock-race", base_dir=comp_root, shared=False):
+                            pass
+                with compartments_inventory_lock(base_dir=comp_root, shared=True):
+                    with pytest.raises(CompartmentError, match="upgrade"):
+                        with compartments_inventory_lock(base_dir=comp_root, shared=False):
+                            pass
+            except BaseException as exc:
+                upgrade_err.append(exc)
+
+        ut = threading.Thread(target=_attempt_upgrades, daemon=True)
+        ut.start()
+        ut.join(timeout=2.0)
+        assert not ut.is_alive(), "same-thread lock upgrade deadlocked"
+        assert upgrade_err == []

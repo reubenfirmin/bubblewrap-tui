@@ -531,8 +531,10 @@ def user_to_args(section: UserConfig) -> list[str]:
     args: list[str] = []
     if section.unshare_user:
         args.append("--unshare-user")
-        args.extend(["--uid", str(section.uid)])
-        args.extend(["--gid", str(section.gid)])
+        if section.uid is not None:
+            args.extend(["--uid", str(section.uid)])
+        if section.gid is not None:
+            args.extend(["--gid", str(section.gid)])
     return args
 
 
@@ -540,9 +542,11 @@ def user_to_summary(section: UserConfig) -> str | None:
     """Summarize user namespace identity."""
     if not section.unshare_user:
         return None
-    if section.username and section.uid > 0:
-        return f"Identity: {section.username} (UID {section.uid}, GID {section.gid}) with generated /etc/passwd"
-    return f"Identity: Runs as UID {section.uid}, GID {section.gid} inside sandbox"
+    uid_label = str(section.uid) if section.uid is not None else "default"
+    gid_label = str(section.gid) if section.gid is not None else "default"
+    if section.username and section.uid is not None and section.uid > 0:
+        return f"Identity: {section.username} (UID {uid_label}, GID {gid_label}) with generated /etc/passwd"
+    return f"Identity: Runs as UID {uid_label}, GID {gid_label} inside sandbox"
 
 
 # =============================================================================

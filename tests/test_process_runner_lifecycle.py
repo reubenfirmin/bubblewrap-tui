@@ -132,7 +132,7 @@ class TestProcessRunnerAndDetachHolder:
         assert format_file_link(log_file, osc8=True).startswith("\x1b]8;;file://")
         assert format_file_link(log_file, osc8=False).startswith("file://")
 
-    def test_run_with_pty_and_without_pty_lifecycle(self) -> None:
+    def test_run_with_pty_and_without_pty_lifecycle(self, tmp_path: Path) -> None:
         # _run_with_pty normal exit + stray FD closed in child + extra_pass_fds closed in parent
         stray_r, stray_w = os.pipe()
         pass_r, pass_w = os.pipe()
@@ -151,6 +151,19 @@ class TestProcessRunnerAndDetachHolder:
 
         assert _run_with_pty(["/no/such/binary-xyz"]) == 127
         assert _run_with_pty([sys.executable, "-c", "raise SystemExit(7)"]) == 7
+
+        # Failing preexec_fn in _run_with_pty fails closed before exec (never launches target, #375)
+        marker = tmp_path / "pty-preexec.marker"
+
+        def _bad_preexec() -> None:
+            raise RuntimeError("rlimit denied")
+
+        rc_pre = _run_with_pty(
+            [sys.executable, "-c", f"from pathlib import Path; Path({str(marker)!r}).write_text('ran')"],
+            preexec_fn=_bad_preexec,
+        )
+        assert rc_pre == 126
+        assert not marker.exists()
 
         # on_spawn exception reaps child cleanly
         spawned: list[int] = []
@@ -631,53 +644,80 @@ class TestBatch6DetachHolderHardening376:
             lingering.kill()
             lingering.wait(timeout=2.0)
 
-    def test_sigterm_to_detach_holder_runs_early_teardown_and_git_quarantine(self, tmp_path: Path):
+    @pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGHUP])
+    @pytest.mark.parametrize("with_log_pipe", [False, True])
+    def test_sigterm_to_detach_holder_runs_early_teardown_and_git_quarantine(
+        self, tmp_path: Path, sig: signal.Signals, with_log_pipe: bool
+    ):
         from bui.core.git_protect.quarantine import GitProtectionSnapshot, write_git_snapshot_file
         from bui.core.runtime import detach_holder
 
-        rw_root = tmp_path / "proj-term"
+        rw_root = tmp_path / f"proj-{sig.name}-{int(with_log_pipe)}"
         rw_root.mkdir()
         snap_path = write_git_snapshot_file(
             GitProtectionSnapshot(rw_roots=(rw_root,), known_git_entries=frozenset())
         )
         (rw_root / ".git").mkdir()
-        temp_dir = tmp_path / "bui-net-term376"
+        temp_dir = tmp_path / f"bui-net-term376-{sig.name}-{int(with_log_pipe)}"
         temp_dir.mkdir(mode=0o700)
-        log_file = tmp_path / "term.log"
+        log_file = tmp_path / f"term-{sig.name}-{int(with_log_pipe)}.log"
 
         watched = subprocess.Popen(["/bin/sleep", "30"])
         ready_r, ready_w = os.pipe()
         os.set_inheritable(ready_w, True)
-        holder = subprocess.Popen(
-            [
-                sys.executable,
-                "-I",
-                str(Path(detach_holder.__file__).resolve()),
-                "--pid",
-                str(watched.pid),
-                "--log-path",
-                str(log_file),
-                "--git-snapshot",
-                str(snap_path),
-                "--cleanup",
-                str(temp_dir),
-                "--ready-fd",
-                str(ready_w),
-            ],
-            pass_fds=(ready_w,),
-        )
+        pass_fds: list[int] = [ready_w]
+        cmd = [
+            sys.executable,
+            "-I",
+            str(Path(detach_holder.__file__).resolve()),
+            "--pid",
+            str(watched.pid),
+            "--log-path",
+            str(log_file),
+            "--git-snapshot",
+            str(snap_path),
+            "--cleanup",
+            str(temp_dir),
+            "--ready-fd",
+            str(ready_w),
+        ]
+        pidfd: int | None = None
+        if hasattr(os, "pidfd_open"):
+            pidfd = os.pidfd_open(watched.pid, 0)
+            os.set_inheritable(pidfd, True)
+            pass_fds.append(pidfd)
+            cmd.extend(["--watch-pidfd", str(pidfd)])
+        log_r: int | None = None
+        log_w: int | None = None
+        if with_log_pipe:
+            log_r, log_w = os.pipe()
+            os.set_inheritable(log_r, True)
+            pass_fds.append(log_r)
+            cmd.extend(["--log-pipe-fd", str(log_r)])
+
+        holder = subprocess.Popen(cmd, pass_fds=tuple(pass_fds))
         os.close(ready_w)
+        if pidfd is not None:
+            os.close(pidfd)
+        if log_r is not None:
+            os.close(log_r)
         try:
             assert os.read(ready_r, 16).startswith(b"OK")
-            holder.send_signal(signal.SIGTERM)
-            assert holder.wait(timeout=5.0) == 0
+            t0 = time.monotonic()
+            holder.send_signal(sig)
+            assert holder.wait(timeout=3.0) == 0
+            assert (time.monotonic() - t0) < 2.5
+            # Watched process is still alive — holder truly woke from signal
+            assert watched.poll() is None
             assert not (rw_root / ".git").exists()
             assert list(rw_root.glob("*bui-quarantined*"))
             assert not temp_dir.exists()
             log_text = log_file.read_text(encoding="utf-8")
-            assert "SIGTERM" in log_text and "early teardown" in log_text
+            assert sig.name in log_text and "early teardown" in log_text
         finally:
             os.close(ready_r)
+            if log_w is not None:
+                os.close(log_w)
             watched.kill()
             watched.wait(timeout=2.0)
             if holder.poll() is None:
@@ -894,6 +934,36 @@ class TestStreamSanitizerSecretsFdRedactionAndDetachHolderBranches:
             assert detach_holder._is_watched_pid_alive(1, expected_starttime=None) is True
         detach_holder._wait_for_pid_poll(os.getpid(), pid_starttime=999999999999)
         detach_holder._wait_for_pid_poll(os.getpid(), should_stop=lambda: True)
+
+        # Exercise stop_fd wakeup pipe paths across all three wait helpers (#376)
+        wr, ww = os.pipe()
+        try:
+            os.write(ww, b"\x01")
+            lr, lw = os.pipe()
+            pr, pw = os.pipe()
+            try:
+                detach_holder._relay_log_and_wait(
+                    pid=os.getpid(),
+                    watch_pidfd=pr,
+                    log_pipe_fd=lr,
+                    log_path=None,
+                    max_log_bytes=4096,
+                    stop_fd=wr,
+                )
+            finally:
+                os.close(lw)
+                os.close(pw)
+
+            pr2, pw2 = os.pipe()
+            try:
+                detach_holder._wait_for_pidfd(pr2, stop_fd=wr)
+            finally:
+                os.close(pw2)
+
+            detach_holder._wait_for_pid_poll(os.getpid(), stop_fd=wr)
+        finally:
+            os.close(wr)
+            os.close(ww)
 
         # Exercise _relay_log_and_wait error branches (InterruptedError, BlockingIOError, OSError)
         r_err, w_err = os.pipe()

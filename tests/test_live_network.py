@@ -628,8 +628,52 @@ def test_live_a14_filter_and_audit_controlled_endpoints(tmp_path, monkeypatch):
     rt_dir.mkdir(mode=0o700)
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(rt_dir))
 
-    # Avoid real systemd user scope dependency in isolated test runs
-    monkeypatch.setattr("bui.core.net.pasta_exec._wrap_scope_if_needed", lambda cmd, *_a, **_kw: cmd)
+    # Helper executed inside pasta's netns (with CAP_NET_ADMIN) to run the exact
+    # unmodified bootstrap + bwrap command and capture kernel iptables/ip6tables
+    # OUTPUT DROP packet counters immediately after exit (#316).
+    counter_wrapper = tmp_path / "capture_fw_counters.py"
+    counter_wrapper.write_text(
+        """
+import json, pathlib, shutil, subprocess, sys
+out_path = pathlib.Path(sys.argv[1])
+sep = sys.argv.index("--")
+inner_cmd = sys.argv[sep + 1:]
+proc = subprocess.run(inner_cmd)
+def _run(cmd):
+    if not cmd or not cmd[0]:
+        return ""
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=3.0)
+        return r.stdout
+    except Exception:
+        return ""
+ipt = shutil.which("iptables")
+ip6t = shutil.which("ip6tables")
+ip_bin = shutil.which("ip")
+out_path.write_text(json.dumps({
+    "v4_output": _run([ipt, "-L", "OUTPUT", "-n", "-v", "-x"]) if ipt else "",
+    "v6_output": _run([ip6t, "-L", "OUTPUT", "-n", "-v", "-x"]) if ip6t else "",
+    "v4_routes": _run([ip_bin, "-4", "route"]) if ip_bin else "",
+    "v6_routes": _run([ip_bin, "-6", "route"]) if ip_bin else "",
+}), encoding="utf-8")
+raise SystemExit(proc.returncode)
+""",
+        encoding="utf-8",
+    )
+
+    def _parse_drop_counters(table_text: str) -> dict[str, int]:
+        """Parse `iptables/ip6tables -L OUTPUT -n -v -x` -> {dest_cidr: packet_count} for DROP rules."""
+        counts: dict[str, int] = {}
+        for line in table_text.splitlines():
+            parts = line.split()
+            # IPv4: pkts bytes target prot opt in out source destination (9 fields)
+            # IPv6: pkts bytes target prot in out source destination (8 fields)
+            if len(parts) >= 8 and parts[0].isdigit() and parts[2] == "DROP":
+                dest = parts[8] if len(parts) >= 9 else parts[7]
+                if dest == "::1":
+                    dest = "::1/128"
+                counts[dest] = counts.get(dest, 0) + int(parts[0])
+        return counts
 
     def _run_probe(
         *,
@@ -640,8 +684,9 @@ def test_live_a14_filter_and_audit_controlled_endpoints(tmp_path, monkeypatch):
         extra_cidrs: list[str],
         tag: str,
         host_connect_expose: bool = False,
-    ) -> tuple[dict[str, object], dict[str, object]]:
+    ) -> tuple[dict[str, object], dict[str, object], dict[str, object]]:
         res_file = tmp_path / f"res-{tag}.json"
+        fw_file = tmp_path / f"fw-{tag}.json"
         ready_file = tmp_path / f"ready-{tag}"
         done_file = tmp_path / f"done-{tag}"
 
@@ -658,8 +703,16 @@ def tcp_probe(family, host, port, timeout=0.4, expect_reply=False):
             data = s.recv(64).decode("utf-8", errors="replace")
             return f"ALLOWED:{{data}}"
         return "ALLOWED"
+    except TimeoutError:
+        return "DROP_TIMEOUT"
     except OSError as e:
-        return f"BLOCKED:{{e.errno}}"
+        if e.errno == errno.ETIMEDOUT:
+            return "DROP_TIMEOUT"
+        if e.errno == errno.ECONNREFUSED:
+            return "REFUSED"
+        if e.errno in (errno.ENETUNREACH, errno.EHOSTUNREACH):
+            return f"UNREACH:{{e.errno}}"
+        return f"ERR:{{e.errno}}"
     finally:
         s.close()
 
@@ -699,7 +752,7 @@ out["lan_v4"] = tcp_probe(socket.AF_INET, "192.168.1.1", 80, timeout=0.35)
 out["linklocal_v4"] = tcp_probe(socket.AF_INET, "169.254.169.254", 80, timeout=0.35)
 out["vpn_cgnat_v4"] = tcp_probe(socket.AF_INET, "100.64.0.1", 80, timeout=0.35)
 out["ula_v6"] = tcp_probe(socket.AF_INET6, "fc00::1", 80, timeout=0.35)
-out["vpn_ula_v6"] = tcp_probe(socket.AF_INET6, "fd12:3456:789a::1", 80, timeout=0.35)
+out["vpn_v6"] = tcp_probe(socket.AF_INET6, "2001:db8:42::1", 80, timeout=0.35)
 
 if {bool(expose_ports)!r}:
     esrv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -776,25 +829,41 @@ pathlib.Path({str(res_file)!r}).write_text(json.dumps(out))
             ht = threading.Thread(target=_probe_exposed_from_host, daemon=True)
             ht.start()
         try:
-            if mode == "filter":
-                rc = execute_with_pasta(
-                    cfg,
-                    vfiles.get_file_map(),
-                    lambda c, fm: c.build_command(fm),
-                    sandbox_name=None,
-                    overlay_dirs=[],
-                    use_pty=False,
-                    quiet=True,
-                )
-            else:
-                rc = execute_with_audit(
-                    cfg,
-                    vfiles.get_file_map(),
-                    lambda c, fm: c.build_command(fm),
-                    sandbox_name=None,
-                    overlay_dirs=[],
-                    quiet=True,
-                )
+            def _wrap_scope_capture(cmd: list[str], *_a, **_kw) -> list[str]:
+                from bui.core.net.filtering import resolve_pasta_python_executable
+
+                sep_idx = cmd.index("--")
+                py_bin = resolve_pasta_python_executable()
+                return [
+                    *cmd[: sep_idx + 1],
+                    py_bin,
+                    str(counter_wrapper),
+                    str(fw_file),
+                    "--",
+                    *cmd[sep_idx + 1 :],
+                ]
+
+            with monkeypatch.context() as mp:
+                mp.setattr("bui.core.net.pasta_exec._wrap_scope_if_needed", _wrap_scope_capture)
+                if mode == "filter":
+                    rc = execute_with_pasta(
+                        cfg,
+                        vfiles.get_file_map(),
+                        lambda c, fm: c.build_command(fm),
+                        sandbox_name=None,
+                        overlay_dirs=[],
+                        use_pty=False,
+                        quiet=True,
+                    )
+                else:
+                    rc = execute_with_audit(
+                        cfg,
+                        vfiles.get_file_map(),
+                        lambda c, fm: c.build_command(fm),
+                        sandbox_name=None,
+                        overlay_dirs=[],
+                        quiet=True,
+                    )
             assert rc == 0, f"probe {tag} exited {rc}"
         finally:
             if ht is not None:
@@ -802,13 +871,20 @@ pathlib.Path({str(res_file)!r}).write_text(json.dumps(out))
                 ht.join(timeout=5.0)
             vfiles.cleanup()
 
-        return json.loads(res_file.read_text(encoding="utf-8")), host_meta
+        fw_raw = json.loads(fw_file.read_text(encoding="utf-8"))
+        fw_info = {
+            "v4_drops": _parse_drop_counters(fw_raw["v4_output"]),
+            "v6_drops": _parse_drop_counters(fw_raw["v6_output"]),
+            "v4_routes": fw_raw["v4_routes"],
+            "v6_routes": fw_raw["v6_routes"],
+        }
+        return json.loads(res_file.read_text(encoding="utf-8")), host_meta, fw_info
 
     try:
-        vpn_cidrs = ["100.64.0.0/10", "fd12:3456:789a::/48"]
+        vpn_cidrs = ["100.64.0.0/10", "2001:db8:42::/48"]
 
         # 1. Filter (untrusted default: allow_loopback=False, no forwards)
-        f_def, _ = _run_probe(
+        f_def, _, f_def_fw = _run_probe(
             mode="filter",
             allow_loopback=False,
             host_ports=[],
@@ -816,19 +892,45 @@ pathlib.Path({str(res_file)!r}).write_text(json.dumps(out))
             extra_cidrs=vpn_cidrs,
             tag="filter-default",
         )
-        assert f_def["sandbox_lo_v4"].startswith("BLOCKED:")
-        assert f_def["sandbox_lo_v6"].startswith("BLOCKED:")
-        assert f_def["host_v4"].startswith("BLOCKED:")
+        # Sandbox & host loopback probes MUST be dropped by iptables/ip6tables (not merely refused/unrouted)
+        assert f_def["sandbox_lo_v4"] == "DROP_TIMEOUT"
+        assert f_def["sandbox_lo_v6"] == "DROP_TIMEOUT"
+        assert f_def["host_v4"] == "DROP_TIMEOUT"
         if "host_v6" in f_def:
-            assert f_def["host_v6"].startswith("BLOCKED:")
-        assert f_def["lan_v4"].startswith("BLOCKED:")
-        assert f_def["linklocal_v4"].startswith("BLOCKED:")
-        assert f_def["vpn_cgnat_v4"].startswith("BLOCKED:")
-        assert f_def["ula_v6"].startswith("BLOCKED:")
-        assert f_def["vpn_ula_v6"].startswith("BLOCKED:")
+            assert f_def["host_v6"] == "DROP_TIMEOUT"
+        assert f_def_fw["v4_drops"].get("127.0.0.0/8", 0) >= 2
+        assert f_def_fw["v6_drops"].get("::1/128", 0) >= 1
 
-        # 2. Filter (allow_loopback=True + both forwarding directions)
-        f_fwd, f_fwd_host = _run_probe(
+        # Verify kernel iptables DROP rules & packet counters for LAN, link-local, and VPN CGNAT
+        assert "192.168.0.0/16" in f_def_fw["v4_drops"]
+        assert "169.254.0.0/16" in f_def_fw["v4_drops"]
+        assert "100.64.0.0/10" in f_def_fw["v4_drops"]
+        if "default " in str(f_def_fw["v4_routes"]):
+            assert f_def["lan_v4"] == "DROP_TIMEOUT"
+            assert f_def["linklocal_v4"] == "DROP_TIMEOUT"
+            assert f_def["vpn_cgnat_v4"] == "DROP_TIMEOUT"
+            assert f_def_fw["v4_drops"]["192.168.0.0/16"] >= 1
+            assert f_def_fw["v4_drops"]["169.254.0.0/16"] >= 1
+            assert f_def_fw["v4_drops"]["100.64.0.0/10"] >= 1
+        else:
+            assert not str(f_def["lan_v4"]).startswith("ALLOWED")
+            assert not str(f_def["linklocal_v4"]).startswith("ALLOWED")
+            assert not str(f_def["vpn_cgnat_v4"]).startswith("ALLOWED")
+
+        # IPv6 ULA & VPN rules MUST be installed; assert exact DROP packet counters when IPv6 route exists
+        assert "fc00::/7" in f_def_fw["v6_drops"]
+        assert "2001:db8:42::/48" in f_def_fw["v6_drops"]
+        if "default " in str(f_def_fw["v6_routes"]):
+            assert f_def["ula_v6"] == "DROP_TIMEOUT"
+            assert f_def["vpn_v6"] == "DROP_TIMEOUT"
+            assert f_def_fw["v6_drops"]["fc00::/7"] >= 1
+            assert f_def_fw["v6_drops"]["2001:db8:42::/48"] >= 1
+        else:
+            assert not str(f_def["ula_v6"]).startswith("ALLOWED")
+            assert not str(f_def["vpn_v6"]).startswith("ALLOWED")
+
+        # 2. Filter (allow_loopback=True + both forwarding directions — positive allow-case controls!)
+        f_fwd, f_fwd_host, f_fwd_fw = _run_probe(
             mode="filter",
             allow_loopback=True,
             host_ports=[host_v4_port],
@@ -841,11 +943,14 @@ pathlib.Path({str(res_file)!r}).write_text(json.dumps(out))
         assert f_fwd["sandbox_lo_v6"] == "ALLOWED:LO_OK"
         assert f_fwd["host_v4"] == "ALLOWED:HOST_V4_OK"
         assert f_fwd_host["host_to_sandbox"] == "ALLOWED:SANDBOX_OK"
-        assert f_fwd["lan_v4"].startswith("BLOCKED:")
-        assert f_fwd["vpn_cgnat_v4"].startswith("BLOCKED:")
+        if "default " in str(f_fwd_fw["v4_routes"]):
+            assert f_fwd["lan_v4"] == "DROP_TIMEOUT"
+            assert f_fwd["vpn_cgnat_v4"] == "DROP_TIMEOUT"
+            assert f_fwd_fw["v4_drops"]["192.168.0.0/16"] >= 1
+            assert f_fwd_fw["v4_drops"]["100.64.0.0/10"] >= 1
 
         # 3. Audit (allow_loopback=False + configured forwards MUST be stripped + capture retained)
-        a_def, a_def_host = _run_probe(
+        a_def, a_def_host, a_def_fw = _run_probe(
             mode="audit",
             allow_loopback=False,
             host_ports=[host_v4_port],
@@ -854,18 +959,33 @@ pathlib.Path({str(res_file)!r}).write_text(json.dumps(out))
             tag="audit-default",
             host_connect_expose=True,
         )
-        assert a_def["sandbox_lo_v4"].startswith("BLOCKED:")
-        assert a_def["sandbox_lo_v6"].startswith("BLOCKED:")
-        assert a_def["host_v4"].startswith("BLOCKED:")
+        assert a_def["sandbox_lo_v4"] == "DROP_TIMEOUT"
+        assert a_def["sandbox_lo_v6"] == "DROP_TIMEOUT"
+        assert a_def["host_v4"] == "DROP_TIMEOUT"
         if "host_v6" in a_def:
-            assert a_def["host_v6"].startswith("BLOCKED:")
-        assert a_def_host["host_to_sandbox"].startswith("BLOCKED:")
-        assert a_def["lan_v4"].startswith("BLOCKED:")
-        assert a_def["linklocal_v4"].startswith("BLOCKED:")
-        assert a_def["ula_v6"].startswith("BLOCKED:")
+            assert a_def["host_v6"] == "DROP_TIMEOUT"
+        assert a_def_fw["v4_drops"].get("127.0.0.0/8", 0) >= 2
+        assert a_def_fw["v6_drops"].get("::1/128", 0) >= 1
+        assert str(a_def_host["host_to_sandbox"]).startswith("BLOCKED:")
+        assert "192.168.0.0/16" in a_def_fw["v4_drops"]
+        assert "169.254.0.0/16" in a_def_fw["v4_drops"]
+        assert "fc00::/7" in a_def_fw["v6_drops"]
+        if "default " in str(a_def_fw["v4_routes"]):
+            assert a_def["lan_v4"] == "DROP_TIMEOUT"
+            assert a_def["linklocal_v4"] == "DROP_TIMEOUT"
+            assert a_def_fw["v4_drops"]["192.168.0.0/16"] >= 1
+            assert a_def_fw["v4_drops"]["169.254.0.0/16"] >= 1
+        else:
+            assert not str(a_def["lan_v4"]).startswith("ALLOWED")
+            assert not str(a_def["linklocal_v4"]).startswith("ALLOWED")
+        if "default " in str(a_def_fw["v6_routes"]):
+            assert a_def["ula_v6"] == "DROP_TIMEOUT"
+            assert a_def_fw["v6_drops"]["fc00::/7"] >= 1
+        else:
+            assert not str(a_def["ula_v6"]).startswith("ALLOWED")
 
-        # 4. Audit (allow_loopback=True -> sandbox loopback allowed, host services still blocked)
-        a_lo, _ = _run_probe(
+        # 4. Audit (allow_loopback=True -> sandbox loopback allowed, host services still unreachable)
+        a_lo, _, _ = _run_probe(
             mode="audit",
             allow_loopback=True,
             host_ports=[],
@@ -875,7 +995,7 @@ pathlib.Path({str(res_file)!r}).write_text(json.dumps(out))
         )
         assert a_lo["sandbox_lo_v4"] == "ALLOWED:LO_OK"
         assert a_lo["sandbox_lo_v6"] == "ALLOWED:LO_OK"
-        assert a_lo["host_v4"].startswith("BLOCKED:")
+        assert a_lo["host_v4"] == "REFUSED"
 
         # 5. Audit capture retained after exit in private helpers dir with mode 0600 and preserved by cleanup planner
         audit_pcaps = sorted((rt_dir / "bui" / "helpers").glob("bui-audit-*/audit.pcap"))

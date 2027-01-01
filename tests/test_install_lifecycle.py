@@ -1114,38 +1114,87 @@ class TestBatch6UninstallHardening371:
 
     def test_swapped_config_dir_inode_and_symlinked_parent_prevent_deletion(self, tmp_path):
         import shutil
-        from bui.core.install_lifecycle import _safe_unlink_owned_file
+        from bui.core.install_lifecycle import (
+            _read_owned_regular_file_verified,
+            _safe_unlink_owned_file,
+        )
 
-        paths = _make_paths(tmp_path)
+        # 1. Deterministic distinct-inode swap (even when replacement contains bui markers):
+        #    original directory is moved aside so its inode remains allocated and cannot be reused.
+        paths = _make_paths(tmp_path / "distinct_inode")
         maybe_run_first_run_setup(paths=paths, assume_yes=True, output_fn=lambda _m: None)
         plan = plan_uninstall(paths=paths)
         assert plan.config_dir == paths.config_dir
         assert paths.config_dir in plan.dir_identities
+        orig_ident = plan.dir_identities[paths.config_dir]
+        moved_aside = paths.config_dir.parent / "bui-moved-aside"
 
-        # Swap config_dir with a fresh directory (different inode) during confirmation -> NOT deleted!
-        def _swap_config(_prompt: str) -> str:
-            shutil.rmtree(paths.config_dir)
+        def _swap_distinct_inode(_prompt: str) -> str:
+            paths.config_dir.rename(moved_aside)
             paths.config_dir.mkdir(mode=0o700)
-            (paths.config_dir / "precious.txt").write_text("swapped-in")
+            (paths.config_dir / "policies").mkdir(mode=0o700)
+            (paths.config_dir / "precious.txt").write_text("distinct-inode-swapped")
+            new_st = os.lstat(paths.config_dir)
+            assert (new_st.st_dev, new_st.st_ino) != orig_ident
             return "y"
 
         rc = run_uninstall(
             paths=paths,
-            input_fn=_swap_config,
+            input_fn=_swap_distinct_inode,
             output_fn=lambda _m: None,
             uninstall_package=False,
         )
         assert rc == 0
-        assert (paths.config_dir / "precious.txt").read_text() == "swapped-in"
+        assert (paths.config_dir / "precious.txt").read_text() == "distinct-inode-swapped"
+        assert moved_aside.is_dir()
 
-        # _safe_unlink_owned_file refuses when parent dir is a symlink (O_DIRECTORY | O_NOFOLLOW)
+        # 2. Replacement without markers (both rmtree+mkdir and in-place marker removal on same inode):
+        paths_rm = _make_paths(tmp_path / "rmtree_recreate")
+        maybe_run_first_run_setup(paths=paths_rm, assume_yes=True, output_fn=lambda _m: None)
+
+        def _rmtree_and_recreate(_prompt: str) -> str:
+            shutil.rmtree(paths_rm.config_dir)
+            paths_rm.config_dir.mkdir(mode=0o700)
+            (paths_rm.config_dir / "precious.txt").write_text("recreated-no-markers")
+            return "y"
+
+        rc_rm = run_uninstall(
+            paths=paths_rm,
+            input_fn=_rmtree_and_recreate,
+            output_fn=lambda _m: None,
+            uninstall_package=False,
+        )
+        assert rc_rm == 0
+        assert (paths_rm.config_dir / "precious.txt").read_text() == "recreated-no-markers"
+
+        paths_inplace = _make_paths(tmp_path / "inplace_no_markers")
+        maybe_run_first_run_setup(paths=paths_inplace, assume_yes=True, output_fn=lambda _m: None)
+
+        def _strip_markers_inplace(_prompt: str) -> str:
+            for child in list(paths_inplace.config_dir.iterdir()):
+                if child.is_dir():
+                    shutil.rmtree(child)
+                else:
+                    child.unlink()
+            (paths_inplace.config_dir / "precious.txt").write_text("same-inode-no-markers")
+            return "y"
+
+        rc_ip = run_uninstall(
+            paths=paths_inplace,
+            input_fn=_strip_markers_inplace,
+            output_fn=lambda _m: None,
+            uninstall_package=False,
+        )
+        assert rc_ip == 0
+        assert (paths_inplace.config_dir / "precious.txt").read_text() == "same-inode-no-markers"
+
+        # 3. _safe_unlink_owned_file refuses when parent dir is a symlink (O_DIRECTORY | O_NOFOLLOW)
         real_dir = tmp_path / "real_parent"
         real_dir.mkdir()
         target = real_dir / "shim"
         target.write_text("#!/bin/sh\n")
         sym_parent = tmp_path / "sym_parent"
         sym_parent.symlink_to(real_dir)
-        from bui.core.install_lifecycle import _read_owned_regular_file_verified
 
         verified = _read_owned_regular_file_verified(target, os.getuid())
         assert verified is not None
@@ -1156,3 +1205,39 @@ class TestBatch6UninstallHardening371:
         )
         assert removed is False and mismatched is True
         assert target.exists()
+
+    def test_tmp_plan_identities_recorded_and_swapped_tmp_helper_skipped(self, tmp_path):
+        import time
+
+        paths = _make_paths(tmp_path / "tmp_ident")
+        stale_helper = paths.tmp_dir / "bui-net-stale01"
+        stale_helper.mkdir(mode=0o700)
+        (stale_helper / "dns.ready").write_text("ok", encoding="utf-8")
+        old_time = time.time() - 3600
+        os.utime(stale_helper, (old_time, old_time))
+
+        plan = plan_uninstall(paths=paths)
+        assert stale_helper in plan.tmp_dirs
+        assert stale_helper in plan.dir_identities
+        orig_st = os.lstat(stale_helper)
+        assert plan.dir_identities[stale_helper] == (orig_st.st_dev, orig_st.st_ino)
+
+        moved_aside = paths.tmp_dir / "keep-old-inode"
+
+        def _swap_helper_during_confirm(_prompt: str) -> str:
+            stale_helper.rename(moved_aside)
+            stale_helper.mkdir(mode=0o700)
+            (stale_helper / "dns.ready").write_text("fresh-sandbox", encoding="utf-8")
+            (stale_helper / "resolv.conf").write_text("nameserver 127.0.0.1\n", encoding="utf-8")
+            return "y"
+
+        out: list[str] = []
+        rc = run_uninstall(
+            paths=paths,
+            input_fn=_swap_helper_during_confirm,
+            output_fn=out.append,
+            uninstall_package=False,
+        )
+        assert rc == 0
+        assert (stale_helper / "dns.ready").read_text(encoding="utf-8") == "fresh-sandbox"
+        assert str(stale_helper) in "\n".join(out)

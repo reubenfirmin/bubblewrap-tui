@@ -277,18 +277,22 @@ def make_rlimit_nproc_preexec(
     target_limit = (current_tasks + tasks_max) if current_tasks is not None else max(tasks_max, 512)
 
     def _apply_nproc_fallback() -> None:
+        cap = target_limit
         try:
             soft, hard = resource.getrlimit(resource.RLIMIT_NPROC)
-            eff_hard = hard
-            if eff_hard != resource.RLIM_INFINITY:
-                cap = min(target_limit, eff_hard)
-            else:
-                cap = target_limit
+            if hard != resource.RLIM_INFINITY:
+                cap = min(cap, hard)
             if soft != resource.RLIM_INFINITY:
                 cap = min(cap, soft)
             if cap > 0:
-                resource.setrlimit(resource.RLIMIT_NPROC, (cap, eff_hard))
-        except (OSError, ValueError):
-            pass
+                resource.setrlimit(resource.RLIMIT_NPROC, (cap, cap))
+        except (OSError, ValueError) as exc:
+            try:
+                os.write(
+                    2,
+                    f"Warning: Failed to apply RLIMIT_NPROC fallback ({cap}): {exc}\n".encode(),
+                )
+            except OSError:
+                pass
 
     return _apply_nproc_fallback

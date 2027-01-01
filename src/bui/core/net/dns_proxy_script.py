@@ -16,7 +16,7 @@ Uses only Python stdlib so it runs directly inside pasta's namespace via:
 from __future__ import annotations
 
 import argparse
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
 import ipaddress
 import json
@@ -558,15 +558,112 @@ class GrantTable:
         self.flush_seq: int = 0
         self.grant_seqs: dict[tuple[bool, str], int] = {}
         self.pending_removals: dict[tuple[bool, str], int] = {}
+        self._inflight_ops: dict[tuple[bool, str], threading.Event] = {}
+        self._deferred_rollbacks: deque[list[tuple[bool, str, int | None]]] = deque()
+        self._deferred_revokes: deque[tuple[list[str], list[str]]] = deque()
+        self._drain_lock = threading.Lock()
+        self._drain_active = False
+        self._drain_needed = False
 
     def _effective_max_entries(self) -> int:
         return MAX_DYNAMIC_ALLOW_IPS if self._max_entries is None else self._max_entries
 
+    def _try_claim_ip_slot_locked(self, key: tuple[bool, str]) -> threading.Event | None:
+        """Claim an exclusive per-IP in-flight slot if free (caller holds ``self.lock``, #417)."""
+        existing = self._inflight_ops.get(key)
+        if existing is not None and not existing.is_set():
+            return None
+        ev = threading.Event()
+        self._inflight_ops[key] = ev
+        return ev
+
+    def _release_ip_slot(
+        self,
+        key: tuple[bool, str],
+        ev: threading.Event,
+        *,
+        deadline: float | None = None,
+    ) -> None:
+        """Release a per-IP in-flight slot without blocking past ``deadline`` (#417, #418)."""
+        ev.set()
+        if deadline is None:
+            with self.lock:
+                if self._inflight_ops.get(key) is ev:
+                    self._inflight_ops.pop(key, None)
+        elif _acquire_lock_with_deadline(self.lock, deadline, clock=self._clock):
+            try:
+                if self._inflight_ops.get(key) is ev:
+                    self._inflight_ops.pop(key, None)
+            finally:
+                self.lock.release()
+
+    def _prune_stale_inflight_locked(self) -> None:
+        """Remove completed set-Event entries left behind by timed-out slot releases (#418)."""
+        for k in [k for k, ev in self._inflight_ops.items() if ev.is_set()]:
+            self._inflight_ops.pop(k, None)
+
+    def _apply_rollback_batch_locked(self, batch: list[tuple[bool, str, int | None]]) -> None:
+        for is_v6, norm, seq in batch:
+            cache = self.allowed_v6 if is_v6 else self.allowed_v4
+            if seq is None:
+                self.grant_seq += 1
+                eff_seq = self.grant_seq
+                cache.pop(norm, None)
+                self.grant_seqs.pop((is_v6, norm), None)
+            else:
+                eff_seq = seq
+                if self.grant_seqs.get((is_v6, norm)) == seq:
+                    cache.pop(norm, None)
+                    self.grant_seqs.pop((is_v6, norm), None)
+            if eff_seq > self.pending_removals.get((is_v6, norm), 0):
+                self.pending_removals[(is_v6, norm)] = eff_seq
+
+    def _apply_deferred_queues_locked(self) -> None:
+        """Reconcile lock-free deferred rollbacks/revokes queued by deadline-bounded workers (#418)."""
+        while self._deferred_rollbacks:
+            self._apply_rollback_batch_locked(self._deferred_rollbacks.popleft())
+        while self._deferred_revokes:
+            ipv4s, ipv6s = self._deferred_revokes.popleft()
+            for is_v6, ips, cache in ((False, ipv4s, self.allowed_v4), (True, ipv6s, self.allowed_v6)):
+                for raw in ips:
+                    try:
+                        norm = str(ipaddress.ip_address(raw))
+                    except ValueError:
+                        continue
+                    cache.pop(norm, None)
+                    self.grant_seqs.pop((is_v6, norm), None)
+                    self.grant_seq += 1
+                    self.pending_removals[(is_v6, norm)] = self.grant_seq
+
+    def _record_pending_or_defer(
+        self,
+        batch: list[tuple[bool, str, int | None]],
+        *,
+        deadline: float | None = None,
+    ) -> None:
+        if not batch:
+            return
+        if deadline is None:
+            with self.lock:
+                self._apply_rollback_batch_locked(batch)
+        elif _acquire_lock_with_deadline(self.lock, deadline, clock=self._clock):
+            try:
+                self._apply_rollback_batch_locked(batch)
+            finally:
+                self.lock.release()
+        else:
+            self._deferred_rollbacks.append(list(batch))
+
     def flush(self) -> bool:
         """Clear ``BUI_DNS_ALLOW`` rules and cache without holding locks across ``iptables`` (#193, #368)."""
         with self.lock:
+            self._apply_deferred_queues_locked()
+            self._prune_stale_inflight_locked()
             self.flush_seq += 1
             snap_seq = self.grant_seq
+            inflight_at_start = {
+                k for k, ev in self._inflight_ops.items() if not ev.is_set()
+            }
             active = {
                 False: self._has_family(False),
                 True: self._has_family(True),
@@ -594,7 +691,7 @@ class GrantTable:
                     for k in [
                         k
                         for k, seq in list(self.pending_removals.items())
-                        if k[0] == is_v6 and seq <= snap_seq
+                        if k[0] == is_v6 and seq <= snap_seq and k not in inflight_at_start
                     ]:
                         self.pending_removals.pop(k, None)
                 else:
@@ -602,66 +699,107 @@ class GrantTable:
         return all_ok
 
     def delete_rule(self, is_v6: bool, ip: str, *, timeout: float | None = None) -> bool:
+        """Delete all ``BUI_DNS_ALLOW`` rules for ``ip`` via bounded ``-D``/``-C`` loop (#193, #417)."""
         suffix = "/128" if is_v6 else "/32"
         cidr = f"{ip}{suffix}"
         op_deadline = (self._clock() + timeout) if timeout is not None else None
-        rem = timeout
-        if self._run_ipt(is_v6, ["-D", DNS_ALLOW_CHAIN, "-d", cidr, "-j", "ACCEPT"], rem):
-            return True
-        if op_deadline is not None:
-            rem = op_deadline - self._clock()
-            if rem <= 0:
+        still_exists: bool | None = None
+        for _ in range(8):
+            rem = (op_deadline - self._clock()) if op_deadline is not None else None
+            if rem is not None and rem <= 0:
                 return False
-        # Confirm rule is actually absent before dropping cache tracking (#193)
-        exists = self._rule_exists(is_v6, cidr, rem)
-        return exists is False
-
-    def drain_pending_removals_locked(self, *, timeout: float | None = 2.0) -> None:
-        """Retry deferred rollback removals until deleted/absent or superseded by a newer grant (#193)."""
-        for (is_v6, ip_norm), req_seq in list(self.pending_removals.items()):
-            if self.grant_seqs.get((is_v6, ip_norm), 0) > req_seq:
-                if self.pending_removals.get((is_v6, ip_norm)) == req_seq:
-                    self.pending_removals.pop((is_v6, ip_norm), None)
-                continue
-            if not self._has_family(is_v6):
-                if self.pending_removals.get((is_v6, ip_norm)) == req_seq:
-                    self.pending_removals.pop((is_v6, ip_norm), None)
-                continue
-            if self.delete_rule(is_v6, ip_norm, timeout=timeout):
-                if self.pending_removals.get((is_v6, ip_norm)) == req_seq:
-                    self.pending_removals.pop((is_v6, ip_norm), None)
+            deleted = self._run_ipt(is_v6, ["-D", DNS_ALLOW_CHAIN, "-d", cidr, "-j", "ACCEPT"], rem)
+            rem = (op_deadline - self._clock()) if op_deadline is not None else None
+            if rem is not None and rem <= 0:
+                return False
+            still_exists = self._rule_exists(is_v6, cidr, rem)
+            if not deleted or still_exists is not True:
+                break
+        return still_exists is False
 
     def drain_pending_removals(self, *, timeout: float | None = 2.0) -> None:
+        """Retry deferred removals without holding ``self.lock`` across ``iptables`` (#193, #417, #418)."""
         with self.lock:
-            self.drain_pending_removals_locked(timeout=timeout)
+            self._apply_deferred_queues_locked()
+            snapshot = list(self.pending_removals.items())
+
+        for (is_v6, ip_norm), req_seq in snapshot:
+            key = (is_v6, ip_norm)
+            with self.lock:
+                if self.grant_seqs.get(key, 0) > req_seq or not self._has_family(is_v6):
+                    if self.pending_removals.get(key) == req_seq:
+                        self.pending_removals.pop(key, None)
+                    continue
+                slot_ev = self._try_claim_ip_slot_locked(key)
+                if slot_ev is None:
+                    # Active allow_ips/prune/revoke owns this IP; retry later (#417).
+                    continue
+            try:
+                if self.delete_rule(is_v6, ip_norm, timeout=timeout):
+                    with self.lock:
+                        if self.pending_removals.get(key) == req_seq:
+                            self.pending_removals.pop(key, None)
+            finally:
+                self._release_ip_slot(key, slot_ev)
 
     def drain_pending_removals_async(self) -> None:
-        if not self.pending_removals:
-            return
-        threading.Thread(target=self.drain_pending_removals, daemon=True).start()
+        with self._drain_lock:
+            self._drain_needed = True
+            if self._drain_active:
+                return
+            self._drain_active = True
 
-    def prune_expired_locked(self, is_v6: bool, now: float) -> None:
-        cache = self.allowed_v6 if is_v6 else self.allowed_v4
-        expired = [ip for ip, exp in cache.items() if exp <= now]
-        for old_ip in expired:
-            if self.delete_rule(is_v6, old_ip):
-                cache.pop(old_ip, None)
-                self.grant_seqs.pop((is_v6, old_ip), None)
+        def _worker() -> None:
+            try:
+                while True:
+                    with self._drain_lock:
+                        if not self._drain_needed and not self._deferred_rollbacks and not self._deferred_revokes:
+                            self._drain_active = False
+                            return
+                        self._drain_needed = False
+                    self.drain_pending_removals()
+            except Exception:
+                with self._drain_lock:
+                    self._drain_active = False
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def prune_expired(self, now: float | None = None) -> None:
-        """Drain pending removals and expire idle TTL entries across both families."""
+        """Drain pending removals and expire idle TTL entries without holding ``self.lock`` across ``iptables`` (#418)."""
         self.drain_pending_removals()
+        with self.lock:
+            self._prune_stale_inflight_locked()
         ts = self._clock() if now is None else now
         for is_v6 in (False, True):
             if not self._has_family(is_v6):
                 continue
             with self.lock:
-                self.prune_expired_locked(is_v6, ts)
+                cache = self.allowed_v6 if is_v6 else self.allowed_v4
+                expired_ips = [ip for ip, exp in cache.items() if exp <= ts]
+            for old_ip in expired_ips:
+                key = (is_v6, old_ip)
+                with self.lock:
+                    cache = self.allowed_v6 if is_v6 else self.allowed_v4
+                    if cache.get(old_ip, ts + 1) > ts:
+                        continue
+                    slot_ev = self._try_claim_ip_slot_locked(key)
+                    if slot_ev is None:
+                        continue
+                try:
+                    if self.delete_rule(is_v6, old_ip, timeout=2.0):
+                        with self.lock:
+                            cache = self.allowed_v6 if is_v6 else self.allowed_v4
+                            if cache.get(old_ip, ts + 1) <= ts:
+                                cache.pop(old_ip, None)
+                                self.grant_seqs.pop(key, None)
+                finally:
+                    self._release_ip_slot(key, slot_ev)
 
     def revoke_ips(self, ipv4s: list[str], ipv6s: list[str]) -> None:
         """Remove specific IPs from ``BUI_DNS_ALLOW`` outside ``_state_lock`` (#368)."""
-        targets: list[tuple[bool, str]] = []
+        targets: list[tuple[bool, str, int]] = []
         with self.lock:
+            self._apply_deferred_queues_locked()
             for is_v6, ips, cache in ((False, ipv4s, self.allowed_v4), (True, ipv6s, self.allowed_v6)):
                 for raw in ips:
                     try:
@@ -671,16 +809,51 @@ class GrantTable:
                     cache.pop(norm, None)
                     self.grant_seqs.pop((is_v6, norm), None)
                     self.grant_seq += 1
-                    self.pending_removals[(is_v6, norm)] = self.grant_seq
-                    targets.append((is_v6, norm))
-        for is_v6, norm in targets:
+                    seq = self.grant_seq
+                    self.pending_removals[(is_v6, norm)] = seq
+                    targets.append((is_v6, norm, seq))
+        for is_v6, norm, seq in targets:
+            key = (is_v6, norm)
             if not self._has_family(is_v6):
                 with self.lock:
-                    self.pending_removals.pop((is_v6, norm), None)
+                    if self.pending_removals.get(key) == seq:
+                        self.pending_removals.pop(key, None)
                 continue
-            if self.delete_rule(is_v6, norm, timeout=2.0):
-                with self.lock:
-                    self.pending_removals.pop((is_v6, norm), None)
+            with self.lock:
+                if self.grant_seqs.get(key, 0) > seq:
+                    if self.pending_removals.get(key) == seq:
+                        self.pending_removals.pop(key, None)
+                    continue
+                slot_ev = self._try_claim_ip_slot_locked(key)
+            if slot_ev is None:
+                continue
+            try:
+                if self.delete_rule(is_v6, norm, timeout=2.0):
+                    with self.lock:
+                        if self.pending_removals.get(key) == seq:
+                            self.pending_removals.pop(key, None)
+            finally:
+                self._release_ip_slot(key, slot_ev)
+
+    def revoke_ips_async(self, ipv4s: list[str], ipv6s: list[str]) -> None:
+        """Schedule non-blocking revocation off deadline-bounded request workers (#418)."""
+        if self.lock.acquire(blocking=False):
+            try:
+                for is_v6, ips, cache in ((False, ipv4s, self.allowed_v4), (True, ipv6s, self.allowed_v6)):
+                    for raw in ips:
+                        try:
+                            norm = str(ipaddress.ip_address(raw))
+                        except ValueError:
+                            continue
+                        cache.pop(norm, None)
+                        self.grant_seqs.pop((is_v6, norm), None)
+                        self.grant_seq += 1
+                        self.pending_removals[(is_v6, norm)] = self.grant_seq
+            finally:
+                self.lock.release()
+        else:
+            self._deferred_revokes.append((list(ipv4s), list(ipv6s)))
+        self.drain_pending_removals_async()
 
     def allow_ips(
         self,
@@ -695,8 +868,9 @@ class GrantTable:
     ) -> tuple[bool, bool]:
         """Insert approved public IPs into ``BUI_DNS_ALLOW`` with TTL expiry and LRU eviction.
 
-        Releases ``self.lock`` across ``iptables`` subprocesses so slow firewall
-        invocations never stall ``flush()`` / ``SIGHUP`` reload acks (#368).
+        Deduplicates concurrent per-IP inserts, never holds ``self.lock`` across
+        ``iptables``, and enforces ``deadline`` strictly without unbounded lock
+        fallbacks (#368, #417, #418).
         Returns ``(committed_ok, should_drain_async)``.
         """
         ts = self._clock() if now is None else now
@@ -704,9 +878,11 @@ class GrantTable:
             return False, False
 
         max_entries = self._effective_max_entries()
-        candidates: list[tuple[bool, str, float, bool]] = []
+        requested: list[tuple[bool, str, float]] = []
+        seen_requested: set[tuple[bool, str]] = set()
         expired_to_delete: list[tuple[bool, str]] = []
         try:
+            self._apply_deferred_queues_locked()
             start_flush_seq = self.flush_seq
             for is_v6, ips, ttls in ((False, ipv4s, v4_ttls or {}), (True, ipv6s, v6_ttls or {})):
                 if not self._has_family(is_v6):
@@ -726,148 +902,231 @@ class GrantTable:
                     if not skip_blacklist_check and self._is_ip_blacklisted(ip_obj):
                         continue
                     norm = str(ip_obj)
+                    key = (is_v6, norm)
+                    if key in seen_requested:
+                        continue
+                    seen_requested.add(key)
                     raw_ttl = ttls.get(raw_ip, ttls.get(norm, DEFAULT_DYNAMIC_TTL_SECONDS))
                     clamped_ttl = max(MIN_DYNAMIC_TTL_SECONDS, min(int(raw_ttl), MAX_DYNAMIC_TTL_SECONDS))
                     expires_at = ts + clamped_ttl
-                    if norm in cache:
-                        cache[norm] = max(cache[norm], expires_at)
-                        cache.move_to_end(norm)
-                        self.grant_seq += 1
-                        self.grant_seqs[(is_v6, norm)] = self.grant_seq
-                        self.pending_removals.pop((is_v6, norm), None)
-                        continue
-                    candidates.append((is_v6, norm, expires_at, (is_v6, norm) in self.pending_removals))
+                    requested.append((is_v6, norm, expires_at))
         finally:
             self.lock.release()
 
-        # Perform expired cleanups outside locks
+        # Perform expired cleanups outside locks when no deadline is set
         for is_v6, old_ip in expired_to_delete:
-            if self.delete_rule(is_v6, old_ip):
-                with self.lock:
-                    cache = self.allowed_v6 if is_v6 else self.allowed_v4
-                    if cache.get(old_ip, ts + 1) <= ts:
-                        cache.pop(old_ip, None)
-                        self.grant_seqs.pop((is_v6, old_ip), None)
+            key = (is_v6, old_ip)
+            with self.lock:
+                cache = self.allowed_v6 if is_v6 else self.allowed_v4
+                if cache.get(old_ip, ts + 1) > ts:
+                    continue
+                slot_ev = self._try_claim_ip_slot_locked(key)
+            if slot_ev is None:
+                continue
+            try:
+                if self.delete_rule(is_v6, old_ip):
+                    with self.lock:
+                        cache = self.allowed_v6 if is_v6 else self.allowed_v4
+                        if cache.get(old_ip, ts + 1) <= ts:
+                            cache.pop(old_ip, None)
+                            self.grant_seqs.pop(key, None)
+            finally:
+                self._release_ip_slot(key, slot_ev)
 
-        added_rules: list[tuple[bool, str, int]] = []
-        rollback_rules: list[tuple[bool, str, int]] = []
+        added_rules: list[tuple[bool, str, int | None]] = []
         timed_out = False
+        failed_insert = False
         indeterminate_appends = False
         flushed_mid_insert = False
 
-        for is_v6, norm, expires_at, was_pending in candidates:
+        for is_v6, norm, expires_at in requested:
+            key = (is_v6, norm)
             suffix = "/128" if is_v6 else "/32"
-            reused_existing = False
-            if was_pending:
-                chk_rem = (deadline - self._clock()) if deadline is not None else None
-                if chk_rem is not None and chk_rem <= 0:
+
+            # Serialize per-IP inserts so concurrent queries never append duplicate rules (#417).
+            slot_ev: threading.Event | None = None
+            slot_seq: int = 0
+            already_cached = False
+            was_pending = False
+            while True:
+                if not _acquire_lock_with_deadline(self.lock, deadline, clock=self._clock):
                     timed_out = True
                     break
-                exists = self._rule_exists(is_v6, f"{norm}{suffix}", chk_rem)
-                if deadline is not None and self._clock() >= deadline:
-                    timed_out = True
-                    break
-                if exists is True:
-                    reused_existing = True
-                elif exists is False:
-                    with self.lock:
-                        self.pending_removals.pop((is_v6, norm), None)
+                wait_ev: threading.Event | None = None
+                try:
+                    self._apply_deferred_queues_locked()
+                    if self.flush_seq != start_flush_seq:
+                        flushed_mid_insert = True
+                        break
+                    cache = self.allowed_v6 if is_v6 else self.allowed_v4
+                    existing_op = self._inflight_ops.get(key)
+                    if existing_op is not None and not existing_op.is_set():
+                        wait_ev = existing_op
+                    elif norm in cache and cache[norm] > ts:
+                        cache[norm] = max(cache[norm], expires_at)
+                        cache.move_to_end(norm)
+                        self.grant_seq += 1
+                        self.grant_seqs[key] = self.grant_seq
+                        self.pending_removals.pop(key, None)
+                        already_cached = True
+                        break
+                    else:
+                        slot_ev = threading.Event()
+                        self._inflight_ops[key] = slot_ev
+                        self.grant_seq += 1
+                        slot_seq = self.grant_seq
+                        was_pending = key in self.pending_removals
+                        if norm in cache:
+                            # Expired entry retained after an indeterminate prune/delete: force
+                            # a -C probe so a deleted rule is re-added while a still-present
+                            # rule is reused without duplication (#417).
+                            cache.pop(norm, None)
+                            self.grant_seqs.pop(key, None)
+                            if slot_seq > self.pending_removals.get(key, 0):
+                                self.pending_removals[key] = slot_seq
+                            was_pending = True
+                        break
+                finally:
+                    self.lock.release()
+
+                if deadline is not None:
+                    rem = deadline - self._clock()
+                    if rem <= 0 or not wait_ev.wait(timeout=rem):
+                        timed_out = True
+                        break
                 else:
-                    if deadline is not None:
-                        timed_out = True
-                        break
-                    continue
+                    wait_ev.wait()
 
-            if not reused_existing:
-                rem = (deadline - self._clock()) if deadline is not None else None
-                if rem is not None and rem <= 0:
-                    timed_out = True
-                    break
-                ok = self._run_ipt(
-                    is_v6,
-                    ["-A", DNS_ALLOW_CHAIN, "-d", f"{norm}{suffix}", "-j", "ACCEPT"],
-                    rem,
-                )
-            else:
-                ok = True
-
-            evict_candidates: list[str] = []
-            if not _acquire_lock_with_deadline(self.lock, deadline, clock=self._clock):
-                with self.lock:
-                    self.grant_seq += 1
-                    rollback_rules.append((is_v6, norm, self.grant_seq))
-                timed_out = True
-                break
-            try:
-                self.grant_seq += 1
-                seq = self.grant_seq
-                if self.flush_seq != start_flush_seq:
-                    # A reload flushed BUI_DNS_ALLOW while iptables -A was in flight (#368).
-                    rollback_rules.append((is_v6, norm, seq))
-                    flushed_mid_insert = True
-                    break
-                if deadline is not None and self._clock() >= deadline:
-                    rollback_rules.append((is_v6, norm, seq))
-                    timed_out = True
-                    break
-                if not ok:
-                    if deadline is not None:
-                        rollback_rules.append((is_v6, norm, seq))
-                        timed_out = True
-                        break
-                    self.pending_removals[(is_v6, norm)] = seq
-                    indeterminate_appends = True
-                    continue
-
-                cache = self.allowed_v6 if is_v6 else self.allowed_v4
-                cache[norm] = expires_at
-                self.grant_seqs[(is_v6, norm)] = seq
-                self.pending_removals.pop((is_v6, norm), None)
-                added_rules.append((is_v6, norm, seq))
-                while len(cache) > max_entries:
-                    old_ip = next(iter(cache))
-                    if old_ip == norm:
-                        break
-                    evict_candidates.append(old_ip)
-                    cache.pop(old_ip, None)
-                    self.grant_seqs.pop((is_v6, old_ip), None)
-            finally:
-                self.lock.release()
-
-            for old_ip in evict_candidates:
-                ev_rem = (deadline - self._clock()) if deadline is not None else None
-                if ev_rem is not None and ev_rem <= 0:
-                    timed_out = True
-                    with self.lock:
-                        self.grant_seq += 1
-                        self.pending_removals[(is_v6, old_ip)] = self.grant_seq
-                    break
-                evicted = self.delete_rule(is_v6, old_ip, timeout=ev_rem)
-                if not evicted:
-                    with self.lock:
-                        self.grant_seq += 1
-                        self.pending_removals[(is_v6, old_ip)] = self.grant_seq
-                    indeterminate_appends = True
-                    if deadline is not None:
-                        timed_out = True
-                        break
-                elif deadline is not None and self._clock() >= deadline:
-                    timed_out = True
-                    break
             if timed_out or flushed_mid_insert:
                 break
+            if already_cached:
+                continue
 
-        if timed_out or flushed_mid_insert:
-            with self.lock:
-                for is_v6, norm, seq in added_rules + rollback_rules:
+            assert slot_ev is not None
+            evict_candidates: list[tuple[str, int, threading.Event | None]] = []
+            try:
+                reused_existing = False
+                if was_pending:
+                    chk_rem = (deadline - self._clock()) if deadline is not None else None
+                    if chk_rem is not None and chk_rem <= 0:
+                        timed_out = True
+                        break
+                    exists = self._rule_exists(is_v6, f"{norm}{suffix}", chk_rem)
+                    if deadline is not None and self._clock() >= deadline:
+                        timed_out = True
+                        break
+                    if exists is True:
+                        reused_existing = True
+                    elif exists is None:
+                        self._record_pending_or_defer([(is_v6, norm, slot_seq)], deadline=deadline)
+                        failed_insert = True
+                        break
+
+                if not reused_existing:
+                    rem = (deadline - self._clock()) if deadline is not None else None
+                    if rem is not None and rem <= 0:
+                        timed_out = True
+                        break
+                    ok = self._run_ipt(
+                        is_v6,
+                        ["-A", DNS_ALLOW_CHAIN, "-d", f"{norm}{suffix}", "-j", "ACCEPT"],
+                        rem,
+                    )
+                else:
+                    ok = True
+
+                if not _acquire_lock_with_deadline(self.lock, deadline, clock=self._clock):
+                    # Record rollback using pre-allocated slot_seq BEFORE releasing slot_ev
+                    # so waking waiters see was_pending=True and newer grants are never clobbered (#417, #418).
+                    self._record_pending_or_defer([(is_v6, norm, slot_seq)], deadline=deadline)
+                    timed_out = True
+                    break
+                try:
+                    self.grant_seq += 1
+                    seq = self.grant_seq
+                    if self.flush_seq != start_flush_seq:
+                        self.pending_removals[key] = max(self.pending_removals.get(key, 0), seq)
+                        flushed_mid_insert = True
+                        break
+                    if deadline is not None and self._clock() >= deadline:
+                        self.pending_removals[key] = max(self.pending_removals.get(key, 0), seq)
+                        timed_out = True
+                        break
+                    if not ok:
+                        # Record pending removal BEFORE releasing slot_ev, roll back partial grants,
+                        # and return committed_ok=False even when deadline is None (#417).
+                        self.pending_removals[key] = max(self.pending_removals.get(key, 0), seq)
+                        failed_insert = True
+                        break
+
                     cache = self.allowed_v6 if is_v6 else self.allowed_v4
-                    if self.grant_seqs.get((is_v6, norm)) == seq:
-                        cache.pop(norm, None)
-                        self.grant_seqs.pop((is_v6, norm), None)
-                    self.pending_removals[(is_v6, norm)] = seq
+                    cache[norm] = expires_at
+                    self.grant_seqs[key] = seq
+                    self.pending_removals.pop(key, None)
+                    added_rules.append((is_v6, norm, seq))
+                    while len(cache) > max_entries:
+                        old_ip = next(iter(cache))
+                        if old_ip == norm:
+                            break
+                        old_key = (is_v6, old_ip)
+                        cache.pop(old_ip, None)
+                        self.grant_seqs.pop(old_key, None)
+                        self.grant_seq += 1
+                        evict_seq = self.grant_seq
+                        self.pending_removals[old_key] = evict_seq
+                        evict_slot = self._try_claim_ip_slot_locked(old_key)
+                        evict_candidates.append((old_ip, evict_seq, evict_slot))
+                finally:
+                    self.lock.release()
+            finally:
+                self._release_ip_slot(key, slot_ev, deadline=deadline)
 
-        committed_ok = (not timed_out) and (not flushed_mid_insert)
-        return committed_ok, (timed_out or flushed_mid_insert or indeterminate_appends)
+            try:
+                for old_ip, evict_seq, evict_slot in evict_candidates:
+                    old_key = (is_v6, old_ip)
+                    if evict_slot is None:
+                        # Another op owns old_ip's slot; pending_removals[old_key] is already queued.
+                        indeterminate_appends = True
+                        continue
+                    try:
+                        ev_rem = (deadline - self._clock()) if deadline is not None else None
+                        if ev_rem is not None and ev_rem <= 0:
+                            timed_out = True
+                            break
+                        evicted = self.delete_rule(is_v6, old_ip, timeout=ev_rem)
+                        if evicted:
+                            if deadline is None:
+                                with self.lock:
+                                    if self.pending_removals.get(old_key) == evict_seq:
+                                        self.pending_removals.pop(old_key, None)
+                            elif _acquire_lock_with_deadline(self.lock, deadline, clock=self._clock):
+                                try:
+                                    if self.pending_removals.get(old_key) == evict_seq:
+                                        self.pending_removals.pop(old_key, None)
+                                finally:
+                                    self.lock.release()
+                            if deadline is not None and self._clock() >= deadline:
+                                timed_out = True
+                                break
+                        else:
+                            indeterminate_appends = True
+                            if deadline is not None:
+                                timed_out = True
+                                break
+                    finally:
+                        self._release_ip_slot(old_key, evict_slot, deadline=deadline)
+            finally:
+                for rem_ip, _rem_seq, rem_slot in evict_candidates:
+                    if rem_slot is not None and not rem_slot.is_set():
+                        self._release_ip_slot((is_v6, rem_ip), rem_slot, deadline=deadline)
+            if timed_out or flushed_mid_insert or failed_insert:
+                break
+
+        if timed_out or flushed_mid_insert or failed_insert:
+            self._record_pending_or_defer(added_rules, deadline=deadline)
+
+        committed_ok = (not timed_out) and (not flushed_mid_insert) and (not failed_insert)
+        return committed_ok, (timed_out or flushed_mid_insert or failed_insert or indeterminate_appends)
 
 
 class _ReloadCoordinator:
@@ -901,6 +1160,16 @@ class _ReloadCoordinator:
             self.pending_flush_retry = True
             self.pending_ack_generation = generation
         return self._run_attempt(my_epoch, generation, need_flush=True)
+
+    def has_pending_work(self) -> bool:
+        with self._lock:
+            return bool(self.pending_flush_retry or self.pending_ack_generation is not None)
+
+    def request_flush_retry(self) -> None:
+        """Schedule a flush retry under lock and invalidate any in-flight flush attempt (#370)."""
+        with self._lock:
+            self._epoch += 1
+            self.pending_flush_retry = True
 
     def retry_pending_flush(self) -> bool:
         """Retry pending firewall flush and/or unacknowledged ack publication (#272)."""
@@ -1025,6 +1294,10 @@ class DnsProxy:
 
         self._state_lock = threading.Lock()
         self._deny_lock = threading.Lock()
+        self._deny_sync_exec_lock = threading.Lock()
+        self._deny_sync_lock = threading.Lock()
+        self._deny_sync_active = False
+        self._deny_sync_needed = False
         self._resolved_history: OrderedDict[str, tuple[set[str], set[str]]] = OrderedDict()
         self._denied_v4: set[str] = set()
         self._denied_v6: set[str] = set()
@@ -1055,7 +1328,7 @@ class DnsProxy:
         self._pending_removals = self._grants.pending_removals
 
         self._reload_coordinator = _ReloadCoordinator(
-            flush_fn=lambda: self.flush_dynamic_allowlist(),
+            flush_fn=lambda: self._apply_reload_firewall_sync(),
             write_ack_fn=lambda gen: self._write_ack_atomic(gen),
         )
 
@@ -1300,54 +1573,86 @@ class DnsProxy:
             return True
         return False
 
-    def _sync_dns_deny_chain(self, *, force_reapply: bool = False) -> None:
+    def _apply_reload_firewall_sync(self) -> bool:
+        """Synchronize ``BUI_DNS_DENY`` and flush ``BUI_DNS_ALLOW``; return True iff both succeed (#370)."""
+        deny_ok = self._sync_dns_deny_chain(force_reapply=True)
+        allow_ok = self.flush_dynamic_allowlist()
+        return bool(deny_ok and allow_ok)
+
+    def _sync_dns_deny_chain(self, *, force_reapply: bool = False) -> bool:
         """Synchronize ``BUI_DNS_DENY`` chain to drop all known IPs of blocked hostnames (#370).
 
-        Never holds ``_state_lock`` or ``_deny_lock`` across ``iptables`` subprocesses.
+        Serialized via ``_deny_sync_exec_lock`` and generation-checked so a stale
+        async snapshot cannot race with a newer block->unblock reload; never holds
+        ``_state_lock`` or ``_deny_lock`` across ``iptables`` subprocesses.
+        Returns ``True`` iff every required insertion and removal succeeded and
+        no newer rule generation arrived mid-sync.
         """
-        with self._state_lock:
-            want_v4: set[str] = set()
-            want_v6: set[str] = set()
-            for host, (v4s, v6s) in self._resolved_history.items():
-                if self._is_host_explicitly_denied_locked(host):
-                    for ip in v4s:
-                        if len(want_v4) < MAX_DENY_IPS:
-                            want_v4.add(ip)
-                    for ip in v6s:
-                        if len(want_v6) < MAX_DENY_IPS:
-                            want_v6.add(ip)
+        with self._deny_sync_exec_lock:
+            with self._state_lock:
+                snap_gen = self._generation
+                want_v4: set[str] = set()
+                want_v6: set[str] = set()
+                for host, (v4s, v6s) in self._resolved_history.items():
+                    if self._is_host_explicitly_denied_locked(host):
+                        for ip in v4s:
+                            if len(want_v4) < MAX_DENY_IPS:
+                                want_v4.add(ip)
+                        for ip in v6s:
+                            if len(want_v6) < MAX_DENY_IPS:
+                                want_v6.add(ip)
 
-        for is_v6, want in ((False, want_v4), (True, want_v6)):
-            if self._ipt_base_cmd(is_v6) is None:
-                with self._deny_lock:
-                    (self._denied_v6 if is_v6 else self._denied_v4).clear()
-                    (self._denied_v6 if is_v6 else self._denied_v4).update(want)
-                continue
-            suffix = "/128" if is_v6 else "/32"
-            with self._deny_lock:
-                current = set(self._denied_v6 if is_v6 else self._denied_v4)
-            to_add = want if force_reapply else (want - current)
-            to_remove = current - want
-
-            for ip in sorted(to_add):
-                cidr = f"{ip}{suffix}"
-                exists = self._deny_rule_exists(is_v6, cidr, timeout=2.0)
-                if exists is True:
+            all_ok = True
+            for is_v6, want in ((False, want_v4), (True, want_v6)):
+                if self._ipt_base_cmd(is_v6) is None:
                     with self._deny_lock:
-                        (self._denied_v6 if is_v6 else self._denied_v4).add(ip)
+                        (self._denied_v6 if is_v6 else self._denied_v4).clear()
+                        (self._denied_v6 if is_v6 else self._denied_v4).update(want)
                     continue
-                if self._run_ipt(is_v6, ["-A", DNS_DENY_CHAIN, "-d", cidr, "-j", "DROP"], timeout=2.0):
-                    with self._deny_lock:
-                        (self._denied_v6 if is_v6 else self._denied_v4).add(ip)
+                suffix = "/128" if is_v6 else "/32"
+                with self._deny_lock:
+                    current = set(self._denied_v6 if is_v6 else self._denied_v4)
+                to_add = want if force_reapply else (want - current)
+                to_remove = current - want
 
-            for ip in sorted(to_remove):
-                cidr = f"{ip}{suffix}"
-                removed = self._run_ipt(is_v6, ["-D", DNS_DENY_CHAIN, "-d", cidr, "-j", "DROP"], timeout=2.0)
-                if not removed:
-                    removed = self._deny_rule_exists(is_v6, cidr, timeout=2.0) is False
-                if removed:
-                    with self._deny_lock:
-                        (self._denied_v6 if is_v6 else self._denied_v4).discard(ip)
+                for ip in sorted(to_add):
+                    cidr = f"{ip}{suffix}"
+                    exists = self._deny_rule_exists(is_v6, cidr, timeout=2.0)
+                    if exists is True:
+                        with self._deny_lock:
+                            (self._denied_v6 if is_v6 else self._denied_v4).add(ip)
+                        continue
+                    if exists is None:
+                        # Indeterminate check (e.g. xtables lock rc=4): retry instead of
+                        # risking a duplicate DROP rule (#370).
+                        all_ok = False
+                        continue
+                    if self._run_ipt(is_v6, ["-A", DNS_DENY_CHAIN, "-d", cidr, "-j", "DROP"], timeout=2.0):
+                        with self._deny_lock:
+                            (self._denied_v6 if is_v6 else self._denied_v4).add(ip)
+                    else:
+                        all_ok = False
+
+                for ip in sorted(to_remove):
+                    cidr = f"{ip}{suffix}"
+                    still_exists: bool | None = None
+                    for _ in range(8):
+                        if not self._run_ipt(is_v6, ["-D", DNS_DENY_CHAIN, "-d", cidr, "-j", "DROP"], timeout=2.0):
+                            still_exists = self._deny_rule_exists(is_v6, cidr, timeout=2.0)
+                            break
+                        still_exists = self._deny_rule_exists(is_v6, cidr, timeout=2.0)
+                        if still_exists is not True:
+                            break
+                    if still_exists is False:
+                        with self._deny_lock:
+                            (self._denied_v6 if is_v6 else self._denied_v4).discard(ip)
+                    else:
+                        all_ok = False
+
+            with self._state_lock:
+                if self._generation != snap_gen:
+                    return False
+            return all_ok
 
     def allow_resolved_ips(
         self,
@@ -1438,7 +1743,10 @@ class DnsProxy:
             else:
                 still_allowed = False
             if not still_allowed:
-                self._grants.revoke_ips(approved_v4, approved_v6)
+                if deadline is not None:
+                    self._grants.revoke_ips_async(approved_v4, approved_v6)
+                else:
+                    self._grants.revoke_ips(approved_v4, approved_v6)
                 committed = False
 
         if should_drain_async:
@@ -1617,10 +1925,10 @@ class DnsProxy:
         with self._state_lock:
             return self._should_block_locked(hostname)
 
-    def reload_rules(self, *_args: Any) -> None:
+    def reload_rules(self, *_args: Any) -> bool:
         """Reload mode, hosts, deny_hosts, and blocked_cidrs atomically from ``rules_file``."""
         if not self.rules_file:
-            return
+            return False
         try:
             with open(self.rules_file, "r", encoding="utf-8") as f:
                 data = json.load(f)
@@ -1653,12 +1961,12 @@ class DnsProxy:
                         self._generation = max(self._generation + 1, generation)
                     else:
                         self._generation += 1
-                # Synchronize BUI_DNS_DENY before flushing/acking so newly blocked hosts
-                # immediately sever active flows before `bui net block-host` returns (#370).
-                self._sync_dns_deny_chain(force_reapply=True)
-                self._reload_coordinator.flush_and_ack(generation)
+                # Synchronize BUI_DNS_DENY and flush BUI_DNS_ALLOW before writing ack so
+                # failures withhold acknowledgement and retry via _ReloadCoordinator (#370).
+                return self._reload_coordinator.flush_and_ack(generation)
         except (OSError, json.JSONDecodeError, ValueError):
             pass
+        return False
 
     def _write_log_entry(self, entry: str) -> None:
         try:
@@ -1734,6 +2042,40 @@ class DnsProxy:
                 pass
             return
         self._write_log_entry(entry)
+
+    def _schedule_dns_deny_sync_async(self, *, request_retry: bool = False) -> None:
+        """Run ``_sync_dns_deny_chain()`` and retry pending reload ack off deadline workers (#370, #418)."""
+        if request_retry:
+            self._reload_coordinator.request_flush_retry()
+        with self._deny_sync_lock:
+            self._deny_sync_needed = True
+            if self._deny_sync_active:
+                return
+            self._deny_sync_active = True
+
+        def _worker() -> None:
+            try:
+                while True:
+                    with self._deny_sync_lock:
+                        if not self._deny_sync_needed:
+                            self._deny_sync_active = False
+                            return
+                        self._deny_sync_needed = False
+                    if self._reload_coordinator.has_pending_work():
+                        self._reload_coordinator.retry_pending_flush()
+                    else:
+                        with self._state_lock:
+                            gen_before = self._generation
+                        if not self._sync_dns_deny_chain():
+                            with self._state_lock:
+                                gen_unchanged = self._generation == gen_before
+                            if gen_unchanged and not self._reload_coordinator.has_pending_work():
+                                self._reload_coordinator.request_flush_retry()
+            except Exception:
+                with self._deny_sync_lock:
+                    self._deny_sync_active = False
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _process_query(
         self,
@@ -1830,8 +2172,14 @@ class DnsProxy:
                 deadline=deadline,
             )
             if not committed:
-                if deadline is not None and time.monotonic() >= deadline:
-                    return b""
+                if deadline is not None:
+                    if self._generation != query_gen:
+                        self._schedule_dns_deny_sync_async(request_retry=True)
+                    if time.monotonic() >= deadline:
+                        return b""
+                else:
+                    if not self._sync_dns_deny_chain():
+                        self._reload_coordinator.request_flush_retry()
                 self.log_query(qname, True, deadline=deadline, mode=current_mode)
                 return make_nxdomain(data)
 
@@ -1852,7 +2200,10 @@ class DnsProxy:
             self._state_lock.release()
         if recheck_blocked:
             if ipv4s or ipv6s:
-                self._sync_dns_deny_chain()
+                if deadline is not None:
+                    self._schedule_dns_deny_sync_async(request_retry=True)
+                elif not self._sync_dns_deny_chain():
+                    self._reload_coordinator.request_flush_retry()
             self.log_query(qname, True, deadline=deadline, mode=recheck_mode)
             return make_nxdomain(data)
 

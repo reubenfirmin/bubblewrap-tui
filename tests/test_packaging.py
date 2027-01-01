@@ -230,6 +230,11 @@ class TestWorkflowAndDependencyPinHardening:
         assert "needs: [test, live-sandbox, live-wireplumber]" in rel_yml
         assert "json.dumps(tag)" in rel_yml
         assert "ast.parse" in rel_yml
+        for wf_name, yml in (("test.yml", test_yml), ("release.yml", rel_yml)):
+            assert "install -d -m 0700 -o ci -g ci /tmp/ci-uv-cache" in yml, wf_name
+            for line in yml.splitlines():
+                if "runuser -u ci" in line and " uv " in line:
+                    assert "UV_CACHE_DIR=/tmp/ci-uv-cache" in line, f"{wf_name}: {line}"
 
     def test_pyproject_has_major_version_upper_bounds(self):
         repo_root = Path(__file__).resolve().parents[1]

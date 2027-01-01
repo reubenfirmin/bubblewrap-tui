@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 from bui.core.git_protect.config_parser import (
     BARE_GIT_CONTROL_NAMES,
+    BARE_GIT_QUARANTINE_NAMES,
     GitProtectionError,
     _GIT_BOOL_LITERALS,
     _MAX_INCLUDE_DEPTH,
@@ -24,6 +25,7 @@ from bui.core.git_protect.config_parser import (
     _resolve_symlink_hops,
     _validate_git_dir_symlinks,
     is_bare_git_dir,
+    is_bare_git_dir_fd,
 )
 from bui.core.git_protect.quarantine import GitProtectionSnapshot, _MAX_SCAN_DIRS
 from bui.core.model.bound_directory import BoundDirectory
@@ -47,12 +49,32 @@ def _is_under_any(path: Path, roots: set[Path]) -> bool:
 def _find_rw_mounts_for(
     target: Path,
     rw_mounts: list[tuple[Path, Path, Path]],
+    *,
+    include_nested: bool = False,
 ) -> list[tuple[Path, Path, Path, Path]]:
     """Return deepest matching ``(host_root, sandbox_root, resolved_root, canonical_host_target)``
     for each distinct sandbox destination containing ``target``.
+
+    When ``include_nested=True``, also matches narrower RW mounts (e.g. single-file
+    or subdirectory ``--bind-rw`` mounts) whose host root lies strictly inside
+    ``target`` so protected Git control/hooks/template directories cannot be
+    bypassed by binding an individual file inside them (#380).
     """
     norm_target = _normalize_lexical(target)
     best_by_dest: dict[Path, tuple[int, Path, Path, Path, Path]] = {}
+
+    resolved_target_cache: Path | None = None
+    resolved_target_computed = False
+
+    def _get_resolved_target() -> Path | None:
+        nonlocal resolved_target_cache, resolved_target_computed
+        if not resolved_target_computed:
+            resolved_target_computed = True
+            try:
+                resolved_target_cache = norm_target.resolve(strict=False)
+            except OSError:
+                resolved_target_cache = None
+        return resolved_target_cache
 
     for host_root, sandbox_root, resolved_root in rw_mounts:
         norm_root = _normalize_lexical(host_root)
@@ -69,12 +91,18 @@ def _find_rw_mounts_for(
             except OSError:
                 pass
             if rel is None:
-                try:
-                    resolved_target = norm_target.resolve(strict=False)
-                    if resolved_target == resolved_root or resolved_root in resolved_target.parents:
-                        rel = resolved_target.relative_to(resolved_root)
-                except OSError:
-                    pass
+                resolved_target = _get_resolved_target()
+                if resolved_target is not None and (
+                    resolved_target == resolved_root or resolved_root in resolved_target.parents
+                ):
+                    rel = resolved_target.relative_to(resolved_root)
+            if rel is None and include_nested:
+                if norm_target in norm_root.parents:
+                    rel = Path(".")
+                else:
+                    resolved_target = _get_resolved_target()
+                    if resolved_target is not None and resolved_target in resolved_root.parents:
+                        rel = Path(".")
         if rel is None:
             continue
 
@@ -87,7 +115,9 @@ def _find_rw_mounts_for(
 
     return [
         (host_root, sandbox_root, resolved_root, canonical_host)
-        for _depth, host_root, sandbox_root, resolved_root, canonical_host in best_by_dest.values()
+        for _dest, (_depth, host_root, sandbox_root, resolved_root, canonical_host) in sorted(
+            best_by_dest.items(), key=lambda item: (len(item[0].parts), str(item[0]))
+        )
     ]
 
 
@@ -246,8 +276,8 @@ def _protect_single_target_ro(
     binds: list[BoundDirectory],
     added_targets: list[Path],
 ) -> None:
-    """Bind ``target_path`` read-only on every matching RW mount view (and reject RW symlink hops, #354)."""
-    matches = _find_rw_mounts_for(target_path, rw_mounts)
+    """Bind ``target_path`` read-only on every matching RW mount view (and reject RW symlink hops, #354, #380)."""
+    matches = _find_rw_mounts_for(target_path, rw_mounts, include_nested=True)
     if not matches:
         # Even if the lexical and final resolved paths sit outside RW mounts, an
         # intermediate symlink hop inside an RW mount lets sandboxed code redirect it (#354).
@@ -257,31 +287,33 @@ def _protect_single_target_ro(
     for host_root, sandbox_root, _resolved_root, canonical in matches:
         _ensure_no_symlink_components(host_root, canonical)
         _assert_no_rw_symlink_hops(target_path, label=label, rw_mounts=rw_mounts)
+        sandbox_target = _dest_for(canonical, host_root, sandbox_root) or canonical
         if not canonical.exists():
-            if require_exists:
+            if require_exists and not _is_under_any(sandbox_target, protected_ro_sandbox_dirs):
                 raise GitProtectionError(
                     f"Git config {config_file} sets {label} to non-existent in-workspace path {canonical}. "
                     "Refusing RW mount because sandboxed code could create it and execute host code."
                 )
             return
-        sandbox_target = _dest_for(canonical, host_root, sandbox_root) or canonical
+        effective_non_rw = set(protected_non_rw_dests) | protected_ro_sandbox_dirs
         if empty_tmpfs_dests and _is_under_any(_normalize_lexical(sandbox_target), set(empty_tmpfs_dests)):
             _anchor_ancestors(
                 host_root,
                 sandbox_root,
                 canonical,
                 binds,
-                protected_non_rw_dests=protected_non_rw_dests,
+                protected_non_rw_dests=effective_non_rw,
                 rw_mounts=rw_mounts,
             )
             continue
-        if not _is_under_any(sandbox_target, protected_ro_sandbox_dirs):
+        is_direct_rw_root = _normalize_lexical(canonical) == _normalize_lexical(host_root)
+        if is_direct_rw_root or not _is_under_any(sandbox_target, protected_ro_sandbox_dirs):
             _anchor_ancestors(
                 host_root,
                 sandbox_root,
                 canonical,
                 binds,
-                protected_non_rw_dests=protected_non_rw_dests,
+                protected_non_rw_dests=effective_non_rw,
                 rw_mounts=rw_mounts,
             )
             binds.append(
@@ -335,7 +367,7 @@ def _check_symlink_hops_against_rw(
             binds=binds,
             added_targets=added_targets,
         )
-    elif _find_rw_mounts_for(final_target, rw_mounts):
+    elif _find_rw_mounts_for(final_target, rw_mounts, include_nested=True):
         raise GitProtectionError(
             f"Refusing RW mount: external {label} symlink ({symlink_path}) resolves into "
             f"writable workspace at {final_target}."
@@ -379,7 +411,9 @@ def _protect_hooks_dir_symlinks(
             label=label,
             rw_mounts=rw_mounts,
         )
-        if resolved_hooks != _normalize_lexical(hooks_dir) and _find_rw_mounts_for(resolved_hooks, rw_mounts):
+        if resolved_hooks != _normalize_lexical(hooks_dir) and _find_rw_mounts_for(
+            resolved_hooks, rw_mounts, include_nested=True
+        ):
             _protect_single_target_ro(
                 resolved_hooks,
                 config_file=hooks_dir,
@@ -701,13 +735,14 @@ def _protect_config_includes(
                 )
 
             sandbox_target = _dest_for(canonical_inc, host_root, sandbox_root) or canonical_inc
+            effective_non_rw = set(protected_non_rw_dests) | protected_ro_sandbox_dirs
             if empty_tmpfs_dests and _is_under_any(_normalize_lexical(sandbox_target), set(empty_tmpfs_dests)):
                 _anchor_ancestors(
                     host_root,
                     sandbox_root,
                     canonical_inc,
                     binds,
-                    protected_non_rw_dests=protected_non_rw_dests,
+                    protected_non_rw_dests=effective_non_rw,
                     rw_mounts=rw_mounts,
                 )
                 continue
@@ -717,7 +752,7 @@ def _protect_config_includes(
                     sandbox_root,
                     canonical_inc,
                     binds,
-                    protected_non_rw_dests=protected_non_rw_dests,
+                    protected_non_rw_dests=effective_non_rw,
                     rw_mounts=rw_mounts,
                 )
                 binds.append(
@@ -783,6 +818,8 @@ def _protect_commondir_files(
     protected_non_rw_dests: set[Path] | frozenset[Path],
     empty_tmpfs_dests: set[Path] | frozenset[Path],
     protect_parent_root: bool = True,
+    whole_ro_git_dirs: set[Path] | None = None,
+    visited_git_dirs: set[Path] | None = None,
 ) -> None:
     for commondir_file in _collect_commondir_files_in_git_dir(norm_git_dir):
         candidates = _resolve_commondir_targets(commondir_file)
@@ -819,8 +856,14 @@ def _protect_commondir_files(
                     repo_root=effective_root,
                     protected_non_rw_dests=protected_non_rw_dests,
                     empty_tmpfs_dests=empty_tmpfs_dests,
+                    whole_ro_git_dirs=whole_ro_git_dirs,
+                    visited_git_dirs=visited_git_dirs,
                 )
-                if protect_parent_root and canonical_common.parent != effective_root:
+                if (
+                    protect_parent_root
+                    and canonical_common.name == ".git"
+                    and canonical_common.parent != effective_root
+                ):
                     _protect_git_dir(
                         canonical_common,
                         rw_mounts,
@@ -832,6 +875,8 @@ def _protect_commondir_files(
                         repo_root=canonical_common.parent,
                         protected_non_rw_dests=protected_non_rw_dests,
                         empty_tmpfs_dests=empty_tmpfs_dests,
+                        whole_ro_git_dirs=whole_ro_git_dirs,
+                        visited_git_dirs=visited_git_dirs,
                     )
             elif common_target.is_dir():
                 any_valid = True
@@ -846,6 +891,8 @@ def _protect_commondir_files(
                     repo_root=effective_root,
                     protected_non_rw_dests=protected_non_rw_dests,
                     empty_tmpfs_dests=empty_tmpfs_dests,
+                    whole_ro_git_dirs=whole_ro_git_dirs,
+                    visited_git_dirs=visited_git_dirs,
                 )
         if not any_valid and first_missing_rw is not None:
             raise GitProtectionError(
@@ -866,14 +913,18 @@ def _protect_git_dir(
     protected_non_rw_dests: set[Path] | frozenset[Path] = frozenset(),
     empty_tmpfs_dests: set[Path] | frozenset[Path] = frozenset(),
     discovered_repo_roots: list[Path] | None = None,
+    whole_ro_git_dirs: set[Path] | None = None,
+    visited_git_dirs: set[Path] | None = None,
 ) -> None:
     """Mount ``git_dir`` read-only on every matching RW view, anchor ancestors, validate symlinks, and guard includes/commondir."""
     norm_git_dir = _normalize_lexical(git_dir)
-    gitdir_rw_matches = _find_rw_mounts_for(norm_git_dir, rw_mounts)
+    gitdir_rw_matches = _find_rw_mounts_for(norm_git_dir, rw_mounts, include_nested=True)
     if gitdir_rw_matches and git_dir.is_symlink():
         raise GitProtectionError(f"Refusing to mount symlinked .git directory: {git_dir}")
     if not git_dir.is_dir():
         return
+    if visited_git_dirs is not None:
+        visited_git_dirs.add(norm_git_dir)
 
     # Match Git's setup.c: for a main repo without explicit linked-worktree root,
     # core.worktree in <git_dir>/config sets the repository's worktree toplevel (#312).
@@ -898,23 +949,25 @@ def _protect_git_dir(
     for host_root, sandbox_root, _resolved_root, canonical_git in gitdir_rw_matches:
         _ensure_no_symlink_components(host_root, canonical_git)
         sandbox_target = _dest_for(canonical_git, host_root, sandbox_root) or canonical_git
+        effective_non_rw = set(protected_non_rw_dests) | protected_ro_sandbox_dirs
         if empty_tmpfs_dests and _is_under_any(_normalize_lexical(sandbox_target), set(empty_tmpfs_dests)):
             _anchor_ancestors(
                 host_root,
                 sandbox_root,
                 canonical_git,
                 binds,
-                protected_non_rw_dests=protected_non_rw_dests,
+                protected_non_rw_dests=effective_non_rw,
                 rw_mounts=rw_mounts,
             )
             continue
-        if not _is_under_any(sandbox_target, protected_ro_sandbox_dirs):
+        is_direct_rw_root = _normalize_lexical(canonical_git) == _normalize_lexical(host_root)
+        if is_direct_rw_root or not _is_under_any(sandbox_target, protected_ro_sandbox_dirs):
             _anchor_ancestors(
                 host_root,
                 sandbox_root,
                 canonical_git,
                 binds,
-                protected_non_rw_dests=protected_non_rw_dests,
+                protected_non_rw_dests=effective_non_rw,
                 rw_mounts=rw_mounts,
             )
             binds.append(
@@ -926,10 +979,14 @@ def _protect_git_dir(
                 )
             )
             added_targets.append(canonical_git)
-        protected_ro_sandbox_dirs.add(_normalize_lexical(sandbox_target))
+        if canonical_git.is_dir():
+            protected_ro_sandbox_dirs.add(_normalize_lexical(sandbox_target))
 
     if gitdir_rw_matches:
         _validate_git_dir_symlinks(norm_git_dir)
+        if whole_ro_git_dirs is not None:
+            for _hr, _sr, _rr, canonical_git in _find_rw_mounts_for(norm_git_dir, rw_mounts):
+                whole_ro_git_dirs.add(_normalize_lexical(canonical_git))
     else:
         # External/enclosing git_dir: reject any sensitive control symlink whose hop or
         # target resolves back into a writable mount (#312).
@@ -971,6 +1028,8 @@ def _protect_git_dir(
         protected_non_rw_dests=protected_non_rw_dests,
         empty_tmpfs_dests=empty_tmpfs_dests,
         protect_parent_root=True,
+        whole_ro_git_dirs=whole_ro_git_dirs,
+        visited_git_dirs=visited_git_dirs,
     )
 
     for cfg_file, cfg_repo_root, allow_rel_when_none in _collect_config_files_in_git_dir(norm_git_dir):
@@ -992,6 +1051,59 @@ def _protect_git_dir(
         )
 
 
+def _record_preexisting_bare_ref_entries(
+    bare_dir: Path,
+    recorded_bare_controls: list[Path],
+    *,
+    max_dirs: int = 8192,
+) -> None:
+    """Snapshot pre-existing bare-like ref/reflog entries inside ``<bare>/refs`` and ``<bare>/logs``.
+
+    Real standalone bare mirrors with remote tracking branches such as ``hooks/*`` or
+    ``objects/*`` alongside ``refs/remotes/origin/HEAD`` (and ``logs/refs/remotes/origin/HEAD``)
+    trigger ``is_bare_git_dir_fd()`` during post-exit quarantine; recording their pre-launch
+    entries/inodes prevents false corruption on clean exit while still quarantining newly
+    planted ``config`` files, newly planted bare repos, or inode-replaced entries (#347).
+    """
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    recorded_set = set(recorded_bare_controls)
+    scanned = 0
+    for sub in ("refs", "logs"):
+        sub_root = bare_dir / sub
+        if not sub_root.is_dir() or sub_root.is_symlink():
+            continue
+        queue: list[Path] = [sub_root]
+        while queue and scanned < max_dirs:
+            cur = queue.pop(0)
+            scanned += 1
+            fd: int | None = None
+            try:
+                fd = os.open(str(cur), os.O_RDONLY | o_dir | o_nofollow)
+                if is_bare_git_dir_fd(fd, dir_name=cur.name):
+                    for ctrl_name in BARE_GIT_QUARANTINE_NAMES:
+                        try:
+                            os.lstat(ctrl_name, dir_fd=fd)
+                        except OSError:
+                            continue
+                        cand = cur / ctrl_name
+                        if cand not in recorded_set:
+                            recorded_set.add(cand)
+                            recorded_bare_controls.append(cand)
+                with os.scandir(fd) as it:
+                    for entry in it:
+                        if entry.is_dir(follow_symlinks=False):
+                            queue.append(cur / entry.name)
+            except OSError:
+                continue
+            finally:
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+
+
 def _protect_bare_git_dir(
     bare_dir: Path,
     rw_mounts: list[tuple[Path, Path, Path]],
@@ -1005,11 +1117,14 @@ def _protect_bare_git_dir(
     empty_tmpfs_dests: set[Path] | frozenset[Path] = frozenset(),
     discovered_repo_roots: list[Path] | None = None,
     recorded_bare_controls: list[Path] | None = None,
+    whole_ro_git_dirs: set[Path] | None = None,
+    visited_git_dirs: set[Path] | None = None,
 ) -> None:
     """Protect a bare Git repository directory by RO-binding its control entries and inspecting configs/hooks (#347)."""
     norm_bare = _normalize_lexical(bare_dir)
     bare_rw_matches = _find_rw_mounts_for(norm_bare, rw_mounts)
-    if bare_rw_matches and bare_dir.is_symlink():
+    bare_nested_matches = _find_rw_mounts_for(norm_bare, rw_mounts, include_nested=True)
+    if bare_nested_matches and bare_dir.is_symlink():
         raise GitProtectionError(f"Refusing to mount symlinked bare git directory: {bare_dir}")
     if not bare_dir.is_dir():
         return
@@ -1023,6 +1138,12 @@ def _protect_bare_git_dir(
                 configured_wt = _resolve_git_config_path(val, norm_bare, main_cfg)
         if configured_wt is not None:
             effective_root = configured_wt
+
+    if bare_rw_matches and recorded_bare_controls is not None:
+        for candidate, _desc in _iter_git_dir_control_entries(norm_bare):
+            if os.path.lexists(candidate) and candidate not in recorded_bare_controls:
+                recorded_bare_controls.append(candidate)
+        _record_preexisting_bare_ref_entries(norm_bare, recorded_bare_controls)
 
     inspect_key = (norm_bare, effective_root)
     if inspect_key in inspected_git_dirs:
@@ -1041,8 +1162,6 @@ def _protect_bare_git_dir(
                 raise GitProtectionError(
                     f"Refusing to mount bare git repository with symlinked {ctrl_name}: {ctrl_path}"
                 )
-            if recorded_bare_controls is not None:
-                recorded_bare_controls.append(ctrl_path)
             _protect_single_target_ro(
                 ctrl_path,
                 config_file=norm_bare,
@@ -1056,6 +1175,30 @@ def _protect_bare_git_dir(
                 added_targets=added_targets,
             )
     else:
+        if bare_nested_matches:
+            # Narrower RW bind(s) inside an enclosing bare repo (e.g. --bind-rw /bare/hooks/pre-commit, #380).
+            for ctrl_name in BARE_GIT_CONTROL_NAMES:
+                ctrl_path = norm_bare / ctrl_name
+                if not os.path.lexists(ctrl_path):
+                    continue
+                if ctrl_path.is_symlink():
+                    if _find_rw_mounts_for(ctrl_path, rw_mounts, include_nested=True):
+                        raise GitProtectionError(
+                            f"Refusing to mount bare git repository with symlinked {ctrl_name}: {ctrl_path}"
+                        )
+                    continue
+                _protect_single_target_ro(
+                    ctrl_path,
+                    config_file=norm_bare,
+                    label=f"bare git control entry ({ctrl_name})",
+                    require_exists=False,
+                    rw_mounts=rw_mounts,
+                    protected_ro_sandbox_dirs=protected_ro_sandbox_dirs,
+                    protected_non_rw_dests=protected_non_rw_dests,
+                    empty_tmpfs_dests=empty_tmpfs_dests,
+                    binds=binds,
+                    added_targets=added_targets,
+                )
         for candidate, desc in _iter_git_dir_control_entries(norm_bare):
             if candidate.is_symlink():
                 _check_symlink_hops_against_rw(
@@ -1094,6 +1237,8 @@ def _protect_bare_git_dir(
         protected_non_rw_dests=protected_non_rw_dests,
         empty_tmpfs_dests=empty_tmpfs_dests,
         protect_parent_root=False,
+        whole_ro_git_dirs=whole_ro_git_dirs,
+        visited_git_dirs=visited_git_dirs,
     )
 
     for cfg_file, cfg_repo_root, allow_rel_when_none in _collect_config_files_in_git_dir(norm_bare):
@@ -1126,19 +1271,23 @@ def _protect_git_pointer_file(
     *,
     protected_non_rw_dests: set[Path] | frozenset[Path] = frozenset(),
     empty_tmpfs_dests: set[Path] | frozenset[Path] = frozenset(),
+    discovered_repo_roots: list[Path] | None = None,
+    whole_ro_git_dirs: set[Path] | None = None,
+    visited_git_dirs: set[Path] | None = None,
 ) -> None:
     """Protect a ``.git`` pointer file (``gitdir: ...``) and its in-workspace target gitdir."""
     norm_file = _normalize_lexical(git_file)
     for host_root, sandbox_root, _resolved_root, canonical_file in _find_rw_mounts_for(norm_file, rw_mounts):
         _ensure_no_symlink_components(host_root, canonical_file)
         sandbox_target = _dest_for(canonical_file, host_root, sandbox_root) or canonical_file
+        effective_non_rw = set(protected_non_rw_dests) | protected_ro_sandbox_dirs
         if empty_tmpfs_dests and _is_under_any(_normalize_lexical(sandbox_target), set(empty_tmpfs_dests)):
             _anchor_ancestors(
                 host_root,
                 sandbox_root,
                 canonical_file,
                 binds,
-                protected_non_rw_dests=protected_non_rw_dests,
+                protected_non_rw_dests=effective_non_rw,
                 rw_mounts=rw_mounts,
             )
             continue
@@ -1148,7 +1297,7 @@ def _protect_git_pointer_file(
                 sandbox_root,
                 canonical_file,
                 binds,
-                protected_non_rw_dests=protected_non_rw_dests,
+                protected_non_rw_dests=effective_non_rw,
                 rw_mounts=rw_mounts,
             )
             binds.append(
@@ -1208,6 +1357,9 @@ def _protect_git_pointer_file(
             repo_root=norm_file.parent,
             protected_non_rw_dests=protected_non_rw_dests,
             empty_tmpfs_dests=empty_tmpfs_dests,
+            discovered_repo_roots=discovered_repo_roots,
+            whole_ro_git_dirs=whole_ro_git_dirs,
+            visited_git_dirs=visited_git_dirs,
         )
     elif resolved_gitdir.is_dir():
         _protect_git_dir(
@@ -1221,6 +1373,9 @@ def _protect_git_pointer_file(
             repo_root=norm_file.parent,
             protected_non_rw_dests=protected_non_rw_dests,
             empty_tmpfs_dests=empty_tmpfs_dests,
+            discovered_repo_roots=discovered_repo_roots,
+            whole_ro_git_dirs=whole_ro_git_dirs,
+            visited_git_dirs=visited_git_dirs,
         )
 
 
@@ -1324,15 +1479,20 @@ def _host_global_git_config_files() -> list[Path]:
 
 
 def _collect_git_protected_binds(
-    repo_root: Path,
-    rw_mounts: list[tuple[Path, Path, Path]] | None = None,
+    roots: list[tuple[Path, bool, tuple[Path, ...]]],
+    rw_mounts: list[tuple[Path, Path, Path]],
     *,
     max_dirs: int = _MAX_SCAN_DIRS,
     protected_non_rw_dests: set[Path] | frozenset[Path] = frozenset(),
     empty_tmpfs_dests: set[Path] | frozenset[Path] = frozenset(),
-    scan_children: bool = True,
-) -> tuple[list[BoundDirectory], list[Path], list[Path]]:
-    """Return ``(binds_to_add, protected_ro_targets, discovered_git_and_bare_entries)``."""
+) -> tuple[list[BoundDirectory], list[Path], list[Path], set[Path]]:
+    """Return ``(binds_to_add, protected_ro_targets, discovered_git_and_bare_entries, whole_ro_git_dirs)``.
+
+    Shares ``whole_ro_git_dirs``, ``protected_ro_sandbox_dirs``, ``inspected_git_dirs``,
+    ``visited_configs``, and ``discovered_repo_roots`` across all ``rw_mounts``, scanning
+    enclosing ancestors + ``.git`` dirs + ``.git`` pointer files across every RW mount
+    before inspecting standalone bare repos and global configs (#347).
+    """
     binds: list[BoundDirectory] = []
     protected_targets: list[Path] = []
     protected_ro_sandbox_dirs: set[Path] = set()
@@ -1340,25 +1500,29 @@ def _collect_git_protected_binds(
     visited_configs: set[tuple[Path, Path, bool]] = set()
     discovered_repo_roots: list[Path] = []
     recorded_bare_controls: list[Path] = []
-
-    if rw_mounts is None:
-        rw_mounts = [(repo_root, repo_root, repo_root.resolve())]
-
-    try:
-        canonical_root = repo_root.resolve(strict=True)
-    except OSError as e:
-        raise GitProtectionError(f"Cannot resolve writable mount root {repo_root}: {e}") from e
+    whole_ro_git_dirs: set[Path] = set()
+    visited_git_dirs: set[Path] = set()
 
     candidate_ancestors: list[Path] = []
     seen_ancestors: set[Path] = set()
-    for base in (canonical_root, _normalize_lexical(repo_root)):
-        for anc in base.parents:
-            if anc == Path("/"):
-                break
-            if anc not in seen_ancestors:
-                seen_ancestors.add(anc)
-                candidate_ancestors.append(anc)
+    for repo_root, _scan_children, extra_ancestor_roots in roots:
+        try:
+            canonical_root = repo_root.resolve(strict=True)
+        except OSError as e:
+            raise GitProtectionError(f"Cannot resolve writable mount root {repo_root}: {e}") from e
+        for base in (
+            canonical_root,
+            _normalize_lexical(repo_root),
+            *(_normalize_lexical(extra_root) for extra_root in extra_ancestor_roots),
+        ):
+            for anc in base.parents:
+                if anc == Path("/"):
+                    break
+                if anc not in seen_ancestors:
+                    seen_ancestors.add(anc)
+                    candidate_ancestors.append(anc)
 
+    bare_ancestors: list[Path] = []
     for ancestor in candidate_ancestors:
         parent_git = ancestor / ".git"
         try:
@@ -1387,6 +1551,8 @@ def _collect_git_protected_binds(
                         protected_non_rw_dests=protected_non_rw_dests,
                         empty_tmpfs_dests=empty_tmpfs_dests,
                         discovered_repo_roots=discovered_repo_roots,
+                        whole_ro_git_dirs=whole_ro_git_dirs,
+                        visited_git_dirs=visited_git_dirs,
                     )
                     continue
                 if stat.S_ISREG(pst.st_mode):
@@ -1400,6 +1566,9 @@ def _collect_git_protected_binds(
                         visited_configs,
                         protected_non_rw_dests=protected_non_rw_dests,
                         empty_tmpfs_dests=empty_tmpfs_dests,
+                        discovered_repo_roots=discovered_repo_roots,
+                        whole_ro_git_dirs=whole_ro_git_dirs,
+                        visited_git_dirs=visited_git_dirs,
                     )
                     continue
                 raise GitProtectionError(
@@ -1412,24 +1581,26 @@ def _collect_git_protected_binds(
                     f"Failed to inspect enclosing git metadata {parent_git}: {e}"
                 ) from e
         elif is_bare_git_dir(ancestor):
-            _protect_bare_git_dir(
-                ancestor,
-                rw_mounts,
-                protected_ro_sandbox_dirs,
-                inspected_git_dirs,
-                binds,
-                protected_targets,
-                visited_configs,
-                protected_non_rw_dests=protected_non_rw_dests,
-                empty_tmpfs_dests=empty_tmpfs_dests,
-                discovered_repo_roots=discovered_repo_roots,
-                recorded_bare_controls=recorded_bare_controls,
-            )
+            bare_ancestors.append(ancestor)
 
     entries: list[Path] = []
+    seen_entries: set[Path] = set()
     bare_dirs: list[Path] = []
-    if scan_children:
-        entries, bare_dirs = _find_git_entries(repo_root, max_dirs=max_dirs)
+    seen_bare_dirs: set[Path] = set()
+    for repo_root, scan_children, _extra in roots:
+        if not scan_children:
+            continue
+        r_entries, r_bare_dirs = _find_git_entries(repo_root, max_dirs=max_dirs)
+        for e in r_entries:
+            ne = _normalize_lexical(e)
+            if ne not in seen_entries:
+                seen_entries.add(ne)
+                entries.append(e)
+        for b in r_bare_dirs:
+            nb = _normalize_lexical(b)
+            if nb not in seen_bare_dirs:
+                seen_bare_dirs.add(nb)
+                bare_dirs.append(b)
 
     dir_entries = [e for e in entries if e.is_dir()]
     file_entries = [e for e in entries if e.is_file()]
@@ -1446,6 +1617,8 @@ def _collect_git_protected_binds(
             protected_non_rw_dests=protected_non_rw_dests,
             empty_tmpfs_dests=empty_tmpfs_dests,
             discovered_repo_roots=discovered_repo_roots,
+            whole_ro_git_dirs=whole_ro_git_dirs,
+            visited_git_dirs=visited_git_dirs,
         )
 
     for git_file in file_entries:
@@ -1459,9 +1632,18 @@ def _collect_git_protected_binds(
             visited_configs,
             protected_non_rw_dests=protected_non_rw_dests,
             empty_tmpfs_dests=empty_tmpfs_dests,
+            discovered_repo_roots=discovered_repo_roots,
+            whole_ro_git_dirs=whole_ro_git_dirs,
+            visited_git_dirs=visited_git_dirs,
         )
 
-    for bare_dir in bare_dirs:
+    for bare_dir in (*bare_ancestors, *bare_dirs):
+        norm_bare = _normalize_lexical(bare_dir)
+        if norm_bare in whole_ro_git_dirs or norm_bare in visited_git_dirs:
+            # Already protected via _protect_git_dir() (e.g. separate-git-dir referenced
+            # by work/.git across any RW mount); do not re-inspect as a standalone bare repo
+            # with repo_root=sep-gitdir (#347).
+            continue
         _protect_bare_git_dir(
             bare_dir,
             rw_mounts,
@@ -1474,6 +1656,8 @@ def _collect_git_protected_binds(
             empty_tmpfs_dests=empty_tmpfs_dests,
             discovered_repo_roots=discovered_repo_roots,
             recorded_bare_controls=recorded_bare_controls,
+            whole_ro_git_dirs=whole_ro_git_dirs,
+            visited_git_dirs=visited_git_dirs,
         )
 
     # Inspect readable host global/system git configs against each repo root and RW mount (#312, #380)
@@ -1486,10 +1670,15 @@ def _collect_git_protected_binds(
                 if parent not in actual_repo_roots:
                     actual_repo_roots.append(parent)
         for anc in candidate_ancestors:
-            if os.path.lexists(anc / ".git") or is_bare_git_dir(anc):
-                norm_anc = _normalize_lexical(anc)
+            norm_anc = _normalize_lexical(anc)
+            if os.path.lexists(anc / ".git") or (
+                norm_anc not in whole_ro_git_dirs
+                and norm_anc not in visited_git_dirs
+                and is_bare_git_dir(anc)
+            ):
                 if norm_anc not in actual_repo_roots:
                     actual_repo_roots.append(norm_anc)
+        actual_repo_root_set = set(actual_repo_roots)
         for gcfg in global_configs:
             # RO-bind global/system git configs that reside inside any RW mount (#380).
             _protect_single_target_ro(
@@ -1504,23 +1693,7 @@ def _collect_git_protected_binds(
                 binds=binds,
                 added_targets=protected_targets,
             )
-            if actual_repo_roots:
-                for r_root in actual_repo_roots:
-                    _protect_config_includes(
-                        gcfg,
-                        rw_mounts,
-                        protected_ro_sandbox_dirs,
-                        binds,
-                        protected_targets,
-                        visited_configs,
-                        repo_root=r_root,
-                        protected_non_rw_dests=protected_non_rw_dests,
-                        empty_tmpfs_dests=empty_tmpfs_dests,
-                        allow_relative_targets=True,
-                    )
-            else:
-                # Non-git RW mount: still guard global [include]/[includeIf] and absolute/~ exec paths
-                # that point inside the RW mount, without falsely requiring repo-relative .githooks.
+            for r_root in actual_repo_roots:
                 _protect_config_includes(
                     gcfg,
                     rw_mounts,
@@ -1528,14 +1701,31 @@ def _collect_git_protected_binds(
                     binds,
                     protected_targets,
                     visited_configs,
-                    repo_root=_normalize_lexical(repo_root),
+                    repo_root=r_root,
                     protected_non_rw_dests=protected_non_rw_dests,
                     empty_tmpfs_dests=empty_tmpfs_dests,
-                    allow_relative_targets=False,
+                    allow_relative_targets=True,
                 )
+            # Non-git RW mounts (even alongside a git repo mount): still guard global
+            # [include]/[includeIf] and absolute/~ exec paths pointing inside those RW mounts.
+            for repo_root, _scan_children, _extra in roots:
+                norm_rr = _normalize_lexical(repo_root)
+                if norm_rr not in actual_repo_root_set:
+                    _protect_config_includes(
+                        gcfg,
+                        rw_mounts,
+                        protected_ro_sandbox_dirs,
+                        binds,
+                        protected_targets,
+                        visited_configs,
+                        repo_root=norm_rr,
+                        protected_non_rw_dests=protected_non_rw_dests,
+                        empty_tmpfs_dests=empty_tmpfs_dests,
+                        allow_relative_targets=False,
+                    )
 
-    all_known_entries = [*entries, *recorded_bare_controls]
-    return binds, protected_targets, all_known_entries
+    all_known_entries = [*entries, *recorded_bare_controls, *sorted(whole_ro_git_dirs)]
+    return binds, protected_targets, all_known_entries, whole_ro_git_dirs
 
 
 def apply_git_protection(
@@ -1557,6 +1747,16 @@ def apply_git_protection(
     }
     rw_mounts: list[tuple[Path, Path, Path]] = []
     rw_dir_roots: list[Path] = []
+    lexical_roots_by_canonical: dict[Path, list[Path]] = {}
+
+    def _record_lexical_root(resolved_path: Path, raw_path: Path) -> None:
+        norm_resolved = _normalize_lexical(resolved_path)
+        norm_raw = _normalize_lexical(raw_path)
+        if norm_raw == norm_resolved:
+            return
+        bucket = lexical_roots_by_canonical.setdefault(norm_resolved, [])
+        if norm_raw not in bucket:
+            bucket.append(norm_raw)
 
     def _register_rw_root(raw_path: Path, sandbox_dest: Path, *, label: str) -> None:
         try:
@@ -1569,15 +1769,18 @@ def apply_git_protection(
                     )
                 rw_mounts.append((resolved, sandbox_dest, resolved))
                 rw_dir_roots.append(resolved)
+                _record_lexical_root(resolved, raw_path)
             else:
                 if raw_path.is_dir():
                     resolved = raw_path.resolve(strict=True)
                     rw_mounts.append((resolved, sandbox_dest, resolved))
                     rw_dir_roots.append(resolved)
+                    _record_lexical_root(resolved, raw_path)
                 elif raw_path.is_file():
                     # Include single-file RW binds in target matching (#380)
                     resolved = raw_path.resolve(strict=True)
                     rw_mounts.append((resolved, sandbox_dest, resolved))
+                    _record_lexical_root(resolved, raw_path)
         except GitProtectionError:
             raise
         except OSError as e:
@@ -1635,20 +1838,32 @@ def apply_git_protection(
     seen_targets: set[Path] = set()
     known_entries: set[Path] = set()
     known_inodes: dict[str, tuple[int, int]] = {}
+    all_ro_git_dirs: set[Path] = set()
     scanned_roots: set[Path] = set()
+    root_specs: list[tuple[Path, bool, tuple[Path, ...]]] = []
     for host_root, _sandbox_root, _resolved_root in rw_mounts:
         norm_root = _normalize_lexical(host_root)
         if norm_root in scanned_roots:
             continue
         scanned_roots.add(norm_root)
-        binds, targets, entries = _collect_git_protected_binds(
-            host_root,
+        root_specs.append(
+            (
+                host_root,
+                host_root.is_dir(),
+                tuple(lexical_roots_by_canonical.get(norm_root, ())),
+            )
+        )
+
+    pending_binds: list[BoundDirectory] = []
+    if root_specs:
+        binds, targets, entries, ro_git_dirs = _collect_git_protected_binds(
+            root_specs,
             rw_mounts=rw_mounts,
             max_dirs=max_dirs,
             protected_non_rw_dests=protected_non_rw_dests,
             empty_tmpfs_dests=empty_tmpfs_dests,
-            scan_children=host_root.is_dir(),
         )
+        all_ro_git_dirs.update(ro_git_dirs)
         for entry in entries:
             norm_entry = _normalize_lexical(entry)
             known_entries.add(norm_entry)
@@ -1657,21 +1872,33 @@ def apply_git_protection(
                 known_inodes[os.path.normpath(str(norm_entry))] = (est.st_dev, est.st_ino)
             except OSError:
                 pass
-        for bd in binds:
-            if bd.layer_after_overlays and not bd.readonly and not bd.empty_tmpfs and overlay_dests:
-                dest_norm = _normalize_lexical(bd.dest or bd.path)
-                if any(dest_norm in ov.parents for ov in overlay_dests):
-                    bd.layer_after_overlays = False
-            key = (bd.dest or bd.path, bd.readonly, bd.empty_tmpfs)
-            if key in existing_keys:
-                continue
-            config.bound_dirs.append(bd)
-            existing_keys.add(key)
+        pending_binds.extend(binds)
 
         for target in targets:
             if target not in seen_targets:
                 seen_targets.add(target)
                 added.append(target)
+
+    # Never emit an RW ancestor anchor at or beneath any RO/empty_tmpfs-protected directory
+    # (even when narrower RW binds precede outer RW repo binds, #380).
+    all_ro_guard_dests = set(ro_dests) | {
+        _normalize_lexical(bd.dest or bd.path)
+        for bd in pending_binds
+        if bd.readonly or bd.empty_tmpfs
+    }
+    for bd in pending_binds:
+        dest_norm = _normalize_lexical(bd.dest or bd.path)
+        if not bd.readonly and not bd.empty_tmpfs:
+            if _is_under_any(dest_norm, all_ro_guard_dests):
+                continue
+            if bd.layer_after_overlays and overlay_dests:
+                if any(dest_norm in ov.parents for ov in overlay_dests):
+                    bd.layer_after_overlays = False
+        key = (bd.dest or bd.path, bd.readonly, bd.empty_tmpfs)
+        if key in existing_keys:
+            continue
+        config.bound_dirs.append(bd)
+        existing_keys.add(key)
 
     config.git_protection_snapshot = GitProtectionSnapshot(
         rw_roots=tuple(dict.fromkeys(rw_dir_roots)),
@@ -1679,5 +1906,6 @@ def apply_git_protection(
         known_entry_inodes=tuple(
             (path, dev, ino) for path, (dev, ino) in sorted(known_inodes.items())
         ),
+        ro_git_dirs=frozenset(all_ro_git_dirs),
     )
     return added

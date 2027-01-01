@@ -475,8 +475,9 @@ def _run_with_pty(
         if preexec_fn is not None:
             try:
                 preexec_fn()
-            except Exception:
-                pass
+            except Exception as e:
+                os.write(2, f"Error: preexec_fn failed before executing {cmd[0]}: {e}\n".encode())
+                os._exit(126)
         try:
             os.execvp(cmd[0], cmd)
         except OSError as e:

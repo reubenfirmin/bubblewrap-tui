@@ -190,7 +190,7 @@ Default paths below follow `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `XDG_DATA_HOME`,
 - `~/.local/state/bui/compartments/` — Compartment metadata, persistent homes, plaintext `secrets.env` (if used), and detached `launch.log`.
 - `~/.local/share/applications/` and `~/.local/share/icons/bui/` — Managed `.desktop` launchers and badged icons. Optional `bui media setup` writes WirePlumber files under config/data roots.
 - `~/.local/bin/` — Managed CLI shims (`uv` places `bui` / `bui-launch` in `uv tool dir --bin`).
-- `~/.cache/bui/update_check.json` — Update check cache. Runtime records, private per-launch `pasta` helper data (`launch.json`, DNS/control state), and default Audit captures live under `$XDG_RUNTIME_DIR/bui/` (with a private fallback under `$XDG_STATE_HOME/bui/runtime/`); read-only virtual files (`/etc/passwd`, `/etc/group`, `seccomp.bpf`) stage briefly in `/tmp/bui-vfiles-*` (`$TMPDIR`, mode `0700`).
+- `~/.cache/bui/update_check.json` — Update check cache. Runtime records, private per-launch `pasta` helper data (`launch.json`, DNS/control state), default Audit captures, and short-lived virtual files (`/etc/passwd`, `/etc/group`, `seccomp.bpf` in `helpers/bui-vfiles-*`) live under `$XDG_RUNTIME_DIR/bui/` (mode `0700`, with a private fallback under `$XDG_STATE_HOME/bui/runtime/`).
 
 | Data | After exit | Clone | Reset | Successful destroy |
 | --- | --- | --- | --- | --- |

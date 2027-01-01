@@ -1944,15 +1944,59 @@ class TestCompletionAllowlistSanitizeFlagAndUiSanitization:
             cands = complete_words(["bui", "--compartment", ""], 2, base_dir=tmp_path)
         assert cands == ["safe-box", "good_1.2"]
 
-    def test_cli_parses_sanitize_output_flag_and_ui_sanitizes_osc52(self):
-        import argparse
-        from bui.cli.registry import add_common_launch_args
+    def test_cli_parses_sanitize_output_flag_and_ui_sanitizes_osc52(self, monkeypatch):
+        from bui.cli import main, parse_args
         from bui.manager.tabs.network_models import format_network_summary
 
-        parser = argparse.ArgumentParser()
-        add_common_launch_args(parser)
-        parsed = parser.parse_args(["--sanitize-output"])
-        assert parsed.sanitize_output is True
+        # Top-level parse_args() preserves --sanitize-output and disables PTY (#381)
+        monkeypatch.setattr(sys, "argv", ["bui", "--policy", "untrusted", "--sanitize-output", "--", "/bin/true"])
+        parsed_pol = parse_args()
+        assert parsed_pol.sanitize_output is True
+        assert parsed_pol.use_pty is False
+
+        monkeypatch.setattr(sys, "argv", ["bui", "-c", "work", "--sanitize-output", "--", "/bin/true"])
+        parsed_comp = parse_args()
+        assert parsed_comp.sanitize_output is True
+        assert parsed_comp.use_pty is False
+
+        # Conflict refusal: --clean --sanitize-output and bare --sanitize-output must not open Manager
+        monkeypatch.setattr(sys, "argv", ["bui", "--clean", "--sanitize-output"])
+        with pytest.raises(SystemExit) as exc_clean:
+            parse_args()
+        assert exc_clean.value.code == 2
+
+        monkeypatch.setattr(sys, "argv", ["bui", "--sanitize-output"])
+        with pytest.raises(SystemExit) as exc_bare:
+            parse_args()
+        assert exc_bare.value.code == 0
+
+        # main() forwards sanitize_output=True + use_pty=False to both profile and compartment runners
+        called_profile: dict[str, object] = {}
+        called_comp: dict[str, object] = {}
+        monkeypatch.setattr("bui.cli.maybe_run_first_run_setup", lambda **_kw: True)
+        monkeypatch.setattr("bui.core.update_check.maybe_check_and_notify", lambda *_a, **_kw: None)
+        monkeypatch.setattr(
+            "bui.cli.run_profile_command",
+            lambda **kw: (called_profile.update(kw), 0)[1],
+        )
+        monkeypatch.setattr(
+            "bui.cli.run_compartment_command",
+            lambda **kw: (called_comp.update(kw), 0)[1],
+        )
+
+        monkeypatch.setattr(sys, "argv", ["bui", "--policy", "untrusted", "--sanitize-output", "--", "/bin/true"])
+        with pytest.raises(SystemExit) as exc_run_pol:
+            main()
+        assert exc_run_pol.value.code == 0
+        assert called_profile.get("sanitize_output") is True
+        assert called_profile.get("use_pty") is False
+
+        monkeypatch.setattr(sys, "argv", ["bui", "-c", "work", "--sanitize-output", "--", "/bin/true"])
+        with pytest.raises(SystemExit) as exc_run_comp:
+            main()
+        assert exc_run_comp.value.code == 0
+        assert called_comp.get("sanitize_output") is True
+        assert called_comp.get("use_pty") is False
 
         rendered, _is_cut = format_network_summary(
             compartment=None,

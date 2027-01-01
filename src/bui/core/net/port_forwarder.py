@@ -1076,12 +1076,18 @@ class HostPortForwarderServer:
 
         loop = asyncio.get_running_loop()
         # Synchronize initial network-cut state BEFORE opening the control socket so
-        # an early 'expose' request cannot briefly serve while the network is cut (#316).
+        # an early 'expose' request cannot briefly serve while the network is cut.
+        # Fail closed when the first status check is unavailable (None): remain
+        # suspended until a subsequent status check confirms cut=False (#316).
         initial_cut = await loop.run_in_executor(
             self._watch_executor, _query_net_cut_active, self.net_socket
         )
-        if initial_cut is not None:
+        if initial_cut is None:
+            self._net_cut = True
+            self._consecutive_cut_failures = self._max_cut_query_failures
+        else:
             self._net_cut = initial_cut
+            self._consecutive_cut_failures = 0
 
         old_umask = os.umask(0o177)
         try:

@@ -441,9 +441,50 @@ class TestShimCommandInjectionAndLauncherPath:
         monkeypatch.setattr(sys, "executable", str(iso_py))
         monkeypatch.setenv("PATH", f".:{ww_dir}:{trusted_bin}")
 
-        # 1. Poisoned ./bui-launch and world-writable PATH entry must NEVER be selected
+        # 1. Poisoned ./bui-launch, ./bui, and world-writable PATH entries must NEVER be selected,
+        #    and shim / desktop / Manager entry generation MUST fail closed instead of emitting bare names!
         assert resolve_trusted_bui_bin("bui-launch") is None
-        assert resolve_launcher_bin("bui-launch") == "bui-launch"
+        with pytest.raises(ShimError, match="trusted absolute executable"):
+            resolve_launcher_bin("bui-launch")
+
+        comp_root = tmp_path / "compartments-362"
+        create_compartment("demo", policy="ai-cli", base_dir=comp_root)
+        shim_out_dir = tmp_path / "out-shims"
+        with pytest.raises(ShimError, match="trusted absolute executable"):
+            add_shim("demo", str(real_tool), base_dir=comp_root, bin_dir=shim_out_dir)
+        assert not (shim_out_dir / "mycli").exists()
+
+        from bui.core.desktop.entries import (
+            DesktopEntryError,
+            add_desktop_entry,
+            install_manager_desktop_entry,
+        )
+
+        host_apps = tmp_path / "host-apps"
+        host_apps.mkdir(mode=0o755)
+        src_desktop = host_apps / "mycli.desktop"
+        src_desktop.write_text(
+            f"[Desktop Entry]\nType=Application\nName=MyCLI\nExec={real_tool}\n",
+            encoding="utf-8",
+        )
+        out_apps = tmp_path / "out-apps"
+        out_apps.mkdir(mode=0o755)
+        with pytest.raises(DesktopEntryError, match="trusted absolute executable"):
+            add_desktop_entry(
+                "demo",
+                str(src_desktop),
+                base_dir=comp_root,
+                applications_dir=out_apps,
+                icons_dir=tmp_path / "icons",
+            )
+        assert list(out_apps.glob("*.desktop")) == []
+
+        poisoned_bui = cwd_dir / "bui"
+        poisoned_bui.write_text("#!/bin/sh\necho PWNED\n", encoding="utf-8")
+        poisoned_bui.chmod(0o755)
+        with pytest.raises(DesktopEntryError, match="trusted absolute executable"):
+            install_manager_desktop_entry(applications_dir=out_apps)
+        assert not (out_apps / "bui.desktop").exists()
 
         # 2. spawn_compartment_launcher falls back to `python -I -m bui.cli.launch_cli`, never ./bui-launch
         seen_cmds: list[list[str]] = []
@@ -460,15 +501,31 @@ class TestShimCommandInjectionAndLauncherPath:
         assert resolved_target == str(real_tool.resolve())
         assert name == "mycli"
 
-        # 4. Sibling bui-launch next to sys.executable takes precedence over even a trusted PATH dir
+        # 4. Sibling bui-launch & bui next to sys.executable take precedence and write absolute paths
         sibling_launch = iso_py_dir / "bui-launch"
         sibling_launch.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         sibling_launch.chmod(0o755)
+        sibling_bui = iso_py_dir / "bui"
+        sibling_bui.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        sibling_bui.chmod(0o755)
         other_launch = trusted_bin / "bui-launch"
         other_launch.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         other_launch.chmod(0o755)
         assert resolve_trusted_bui_bin("bui-launch") == sibling_launch.resolve()
         assert resolve_launcher_bin("bui-launch") == str(sibling_launch.resolve())
+
+        shim = add_shim("demo", str(real_tool), base_dir=comp_root, bin_dir=shim_out_dir)
+        assert f"exec {shlex.quote(str(sibling_launch.resolve()))} demo" in shim.path.read_text(encoding="utf-8")
+        entry = add_desktop_entry(
+            "demo",
+            str(src_desktop),
+            base_dir=comp_root,
+            applications_dir=out_apps,
+            icons_dir=tmp_path / "icons",
+        )
+        assert f"Exec={sibling_launch.resolve()} demo" in entry.path.read_text(encoding="utf-8")
+        mgr_desktop = install_manager_desktop_entry(applications_dir=out_apps)
+        assert f"Exec={sibling_bui.resolve()}\n" in mgr_desktop.read_text(encoding="utf-8")
 
 
 class TestShimSymlinkEscapeAndEnvValidation:

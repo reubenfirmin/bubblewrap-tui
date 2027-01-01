@@ -1799,7 +1799,7 @@ class TestBatch5ControlHardening357_365_367_370:
             ip6tables_path="/sbin/ip6tables",
             dry_run=True,
         )
-        stop_ev = threading.Event()
+        stop_event = threading.Event()
         srv_thread = threading.Thread(
             target=serve_control_socket,
             kwargs={
@@ -1807,7 +1807,10 @@ class TestBatch5ControlHardening357_365_367_370:
                 "controller": ctrl,
                 "auth_token": "tok367",
                 "ready_file": ready_path,
-                "request_read_timeout": 0.5,
+                "max_request_workers": 2,
+                "max_pending_requests": 4,
+                "request_read_timeout": 0.45,
+                "stop_event": stop_event,
             },
             daemon=True,
         )
@@ -1817,35 +1820,107 @@ class TestBatch5ControlHardening357_365_367_370:
             time.sleep(0.02)
         assert ready_path.exists()
 
-        # Open 2 unauthenticated slowloris peers that trickle partial JSON without '\n'
+        # 1. Saturate max_pending_requests (4) > max_request_workers (2) with slow peers
+        #    that trickle continuously past 1.5s (so a buggy sliding per-recv timeout would
+        #    stay alive past 1.0s and FAIL this test, #367).
         slow_sockets: list[sock_mod.socket] = []
+        burst_sockets: list[sock_mod.socket] = []
+        trickle_stop = threading.Event()
         try:
-            for _ in range(2):
+            accept_t0 = time.monotonic()
+            for _ in range(4):
                 s = sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM)
                 s.connect(str(sock_path))
-                s.sendall(b'{"cmd":"sta')
+                s.sendall(b"{")
                 slow_sockets.append(s)
 
-            # Authenticated network.cut MUST complete immediately (<0.5s) despite active slowloris peers!
-            t0 = time.monotonic()
+            # Synchronize: kernel AF_UNIX listen backlog is FIFO, so a completed status probe
+            # proves all 4 slow peers ahead of it have already been accept()ed.
             client = NetControlClient(sock_path, timeout=2.0)
+            probe = client.status()
+            assert probe["ok"] is True
+
+            # Trickle continuously every 60ms for up to 2.0s until server closes them
+            def _trickle() -> None:
+                end_at = time.monotonic() + 2.0
+                while time.monotonic() < end_at and not trickle_stop.wait(0.06):
+                    for s in slow_sockets:
+                        try:
+                            s.sendall(b" ")
+                        except OSError:
+                            pass
+
+            trickle_thread = threading.Thread(target=_trickle, daemon=True)
+            trickle_thread.start()
+
+            # Even with all 4 pending slots occupied (> 2 workers), an authenticated
+            # network.cut MUST complete immediately (<0.3s)!
+            t0 = time.monotonic()
             res = client.cut_network()
             elapsed = time.monotonic() - t0
             assert res["ok"] is True and res["cut"] is True
-            assert elapsed < 0.5, f"network.cut starved by slowloris peer ({elapsed:.2f}s)"
+            assert elapsed < 0.3, f"network.cut starved by slowloris peers ({elapsed:.2f}s)"
 
-            # Slowloris peers must be closed by the bounded read deadline (<= 1.5s)
+            # Every slowloris peer MUST be closed by its absolute accept-time deadline
+            # (~0.45s) despite continuous trickling past 1.5s!
             for s in slow_sockets:
-                s.settimeout(1.5)
-                # Server closes connection without response once read deadline expires
-                assert s.recv(1024) == b""
+                s.settimeout(1.2)
+                try:
+                    data = s.recv(1024)
+                    assert data == b""
+                except (ConnectionResetError, BrokenPipeError):
+                    pass
+            total_close = time.monotonic() - accept_t0
+            assert total_close < 1.0, (
+                f"Continuously trickling slow peers exceeded absolute accept-time deadline ({total_close:.2f}s)"
+            )
+            trickle_stop.set()
+            trickle_thread.join(timeout=1.0)
+
+            # 2. Accept-burst self-eviction test: queue an authenticated control command
+            #    immediately followed by >= max_pending (6) slow peers in the same burst;
+            #    the authenticated request MUST NOT be evicted (#367).
+            cut_sock = sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM)
+            try:
+                cut_sock.settimeout(2.0)
+                cut_sock.connect(str(sock_path))
+                cut_sock.sendall(
+                    (json.dumps({"cmd": "network.restore", "auth_token": "tok367"}) + "\n").encode("utf-8")
+                )
+                for _ in range(6):
+                    bs = sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM)
+                    bs.connect(str(sock_path))
+                    bs.sendall(b"{")
+                    burst_sockets.append(bs)
+                burst_reply = json.loads(cut_sock.recv(4096).decode("utf-8"))
+                assert burst_reply["ok"] is True and burst_reply["cut"] is False
+            finally:
+                cut_sock.close()
+
+            # 3. Incremental valid authenticated request arriving BEFORE deadline succeeds cleanly
+            inc = sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM)
+            try:
+                inc.settimeout(1.5)
+                inc.connect(str(sock_path))
+                payload = (json.dumps({"cmd": "status", "auth_token": "tok367"}) + "\n").encode("utf-8")
+                mid = len(payload) // 2
+                inc.sendall(payload[:mid])
+                time.sleep(0.05)
+                inc.sendall(payload[mid:])
+                reply = json.loads(inc.recv(4096).decode("utf-8"))
+                assert reply["ok"] is True and reply["cut"] is False
+            finally:
+                inc.close()
         finally:
-            stop_ev.set()
-            for s in slow_sockets:
+            trickle_stop.set()
+            for s in (*slow_sockets, *burst_sockets):
                 try:
                     s.close()
                 except OSError:
                     pass
+            stop_event.set()
+            srv_thread.join(timeout=2.0)
+            assert not srv_thread.is_alive()
 
     def test_cli_block_host_blacklist_emits_doh_and_hardcoded_ip_note_370(self, capsys):
         from bui.cli.net import _cmd_dns_host_rule

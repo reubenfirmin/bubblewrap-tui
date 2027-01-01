@@ -389,12 +389,18 @@ class TestDBusProxySocketpairFileChooserAndAddressHardening:
         for rule in FILE_CHOOSER_DBUS_CALL:
             assert rule in optin_rules
 
-        args_off = build_dbus_proxy_args("unix:path=/run/user/1000/bus", "/tmp/p/bus", sync_fd=9)
+        args_off = build_dbus_proxy_args(
+            "unix:path=/run/user/1000/bus",
+            "/tmp/p/bus",
+            proxy_bin="/usr/bin/xdg-dbus-proxy",
+            sync_fd=9,
+        )
         assert not any("FileChooser" in a for a in args_off)
 
         args_on = build_dbus_proxy_args(
             "unix:path=/run/user/1000/bus",
             "/tmp/p/bus",
+            proxy_bin="/usr/bin/xdg-dbus-proxy",
             sync_fd=9,
             allow_file_chooser=True,
         )

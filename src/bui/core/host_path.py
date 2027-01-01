@@ -117,36 +117,65 @@ def _is_blocked_path(
     return any(_is_within(path, root) for root in _BLOCKED_SYSTEM_ROOTS)
 
 
-def _dir_contains_socket(
+_SOCKET_SCAN_MAX_DEPTH = 16
+_SOCKET_SCAN_MAX_ENTRIES = 10_000
+
+
+def _scan_dir_for_sockets(
     directory: Path,
     *,
-    max_depth: int = 0,
-    max_entries: int = 10_000,
-) -> bool:
-    """Return True if ``directory`` (or bounded descendants up to ``max_depth``) contains a Unix socket (#377)."""
+    max_depth: int | None = None,
+    max_entries: int | None = None,
+) -> str:
+    """Scan ``directory`` within depth and entry budgets for Unix domain sockets (#377).
+
+    Returns ``"clean"`` only when the entire directory tree was readable and
+    exhaustively scanned within budget with zero sockets found; returns
+    ``"socket"`` if any socket is found, or ``"incomplete"`` on depth/entry
+    budget exhaustion or any unreadable subdirectory/entry so callers fail closed.
+    """
+    depth_limit = _SOCKET_SCAN_MAX_DEPTH if max_depth is None else max_depth
+    entry_limit = _SOCKET_SCAN_MAX_ENTRIES if max_entries is None else max_entries
     queue: list[tuple[Path, int]] = [(directory, 0)]
     scanned = 0
-    while queue and scanned < max_entries:
+    while queue:
         cur, depth = queue.pop(0)
         try:
             with os.scandir(cur) as it:
                 for entry in it:
                     scanned += 1
+                    if scanned > entry_limit:
+                        return "incomplete"
                     try:
                         st = entry.stat(follow_symlinks=False)
                     except OSError:
-                        continue
+                        return "incomplete"
                     if stat.S_ISSOCK(st.st_mode):
-                        return True
-                    if depth < max_depth and stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+                        return "socket"
+                    if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+                        if depth >= depth_limit:
+                            return "incomplete"
                         queue.append((Path(entry.path), depth + 1))
-                    if scanned >= max_entries:
-                        break
         except OSError:
-            if depth == 0:
-                return True
-            continue
-    return False
+            return "incomplete"
+    return "clean"
+
+
+def _dir_contains_socket(
+    directory: Path,
+    *,
+    max_depth: int | None = None,
+    max_entries: int | None = None,
+) -> bool:
+    """Return True if ``directory`` contains a Unix socket or cannot be verified completely clean (#377)."""
+    return (
+        _scan_dir_for_sockets(
+            directory,
+            max_depth=max_depth,
+            max_entries=max_entries,
+        )
+        != "clean"
+    )
 
 
 def _narrow_target_bind(
@@ -167,7 +196,7 @@ def _narrow_target_bind(
         return Path("/nix/store")
 
     # Node/npm packages: bind the enclosing node_modules directory (read-only),
-    # verifying it is not blocked and contains no Unix sockets (#377).
+    # verifying it is not blocked and completely socket-free within budget (#377).
     parts = resolved.parts
     if "node_modules" in parts:
         idx = parts.index("node_modules")
@@ -177,19 +206,19 @@ def _narrow_target_bind(
             and not _is_blocked_path(
                 nm_dir, home_dir, dynamic_subtrees=dynamic_subtrees, dynamic_exact=dynamic_exact
             )
-            and not _dir_contains_socket(nm_dir, max_depth=3)
+            and not _dir_contains_socket(nm_dir)
         ):
             return nm_dir
         return None
 
     # Python virtualenvs (uv tools, pipx, venv): bind only that single venv root,
-    # verifying it is not blocked and contains no Unix sockets (#377).
+    # verifying it is not blocked and completely socket-free within budget (#377).
     if len(resolved.parents) >= 2:
         venv_root = resolved.parent.parent
         if (venv_root / "pyvenv.cfg").is_file():
             if not _is_blocked_path(
                 venv_root, home_dir, dynamic_subtrees=dynamic_subtrees, dynamic_exact=dynamic_exact
-            ) and not _dir_contains_socket(venv_root, max_depth=3):
+            ) and not _dir_contains_socket(venv_root):
                 return venv_root
             return None
 

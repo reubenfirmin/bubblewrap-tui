@@ -656,7 +656,8 @@ class TestPortForwarderHardening:
                 srv._stop_event.set()
                 await serve_task
 
-        asyncio.run(_run())
+        with patch("bui.core.net.port_forwarder._query_net_cut_active", return_value=False):
+            asyncio.run(_run())
 
     def test_cancelled_relay_closes_late_dial_socket_and_watch_loop_not_starved(self, tmp_path):
         async def _run():
@@ -812,7 +813,8 @@ class TestPortForwarderUnexposeWindowAndClientRebind:
                 srv._stop_event.set()
                 await serve_task
 
-        asyncio.run(_run())
+        with patch("bui.core.net.port_forwarder._query_net_cut_active", return_value=False):
+            asyncio.run(_run())
 
 
 class TestPauseResumePersistentDrainAndCliPartialUnexpose:
@@ -888,7 +890,8 @@ class TestPauseResumePersistentDrainAndCliPartialUnexpose:
                 srv._stop_event.set()
                 await serve_task
 
-        asyncio.run(_run())
+        with patch("bui.core.net.port_forwarder._query_net_cut_active", return_value=False):
+            asyncio.run(_run())
 
     def test_cli_unexpose_and_lifecycle_surface_incomplete_forwarder_outcomes(self, tmp_path, capsys):
         import argparse
@@ -1008,7 +1011,8 @@ class TestPausedDrainRecoveryAndUnreachableForwarder:
                 srv._stop_event.set()
                 await serve_task
 
-        asyncio.run(_run())
+        with patch("bui.core.net.port_forwarder._query_net_cut_active", return_value=False):
+            asyncio.run(_run())
 
     def test_unreachable_forwarder_socket_raises_and_warns_in_lifecycle(self, tmp_path, capsys):
         from bui.core.net.port_forwarder import (
@@ -1924,13 +1928,14 @@ class TestUnexposeAmbiguousLiveAndTimeoutPersist292:
             loop_holder.append(loop)
 
             async def _main() -> None:
-                task = asyncio.create_task(server.serve())
-                for _ in range(100):
-                    if fwd_sock.exists():
-                        break
-                    await asyncio.sleep(0.02)
-                ready.set()
-                await task
+                with patch("bui.core.net.port_forwarder._query_net_cut_active", return_value=False):
+                    task = asyncio.create_task(server.serve())
+                    for _ in range(100):
+                        if fwd_sock.exists():
+                            break
+                        await asyncio.sleep(0.02)
+                    ready.set()
+                    await task
 
             try:
                 loop.run_until_complete(_main())

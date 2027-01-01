@@ -40,6 +40,7 @@ LIVE_TEST_TARGETS: tuple[str, ...] = (
     "tests/test_net_control.py",
     "tests/test_runtime.py",
     "tests/test_compartments.py::TestConcurrentCompartmentUsage::test_concurrent_live_bwrap_in_same_compartment",
+    "tests/test_launch_suggest.py::TestPerLauncherScopePreservation348::test_live_manager_managed_entries_run_real_child_foreground_detached_and_restart_348",
     "tests/test_dns_proxy_lifecycle.py",
     "tests/test_dbus_proxy_lifecycle.py",
     "tests/test_port_forwarder_lifecycle.py",
@@ -106,11 +107,16 @@ REQUIRED_LIVE_NODEIDS: tuple[str, ...] = (
     "tests/test_mount_precedence.py::TestCanonicalBindDestMountOrder::test_live_bwrap_double_slash_ro_and_empty_tmpfs_survive_overlay",
     "tests/test_mount_precedence.py::TestProtectedBuiTreeAutoMasking346::test_live_bwrap_home_bind_masks_bui_secrets_policies_and_local_bin_346[True]",
     "tests/test_mount_precedence.py::TestProtectedBuiTreeAutoMasking346::test_live_bwrap_home_bind_masks_bui_secrets_policies_and_local_bin_346[False]",
+    "tests/test_mount_precedence.py::TestProtectedBuiTreeAutoMasking346::test_live_bwrap_home_auto_masks_preserve_nested_overlays_order_and_symlinks_346",
     # Live git worktree/symlink/external-include & nested submodule protection tests (#247)
     "tests/test_git_protect_and_limits.py::TestLiveGitProtectionBypasses::test_live_bwrap_blocks_tampering_in_worktree_hook_symlink_and_subdir",
     "tests/test_git_protect_and_limits.py::TestGitProtectionSymlinkedAncestor::test_live_bwrap_blocks_hook_tampering_through_symlinked_ancestor",
+    "tests/test_git_protect_and_limits.py::TestGitProtectionSymlinkedAncestor::test_live_bwrap_outbound_symlinked_repo_subdir_blocks_hook_tampering_414[False]",
+    "tests/test_git_protect_and_limits.py::TestGitProtectionSymlinkedAncestor::test_live_bwrap_outbound_symlinked_repo_subdir_blocks_hook_tampering_414[True]",
     "tests/test_git_protect_and_limits.py::TestNestedRepoOuterHookProtection::test_live_bwrap_nested_submodule_preserves_outer_repo_hook_guard",
     "tests/test_git_protect_and_limits.py::TestAlpha5Batch1GitProtection347_349_350_354_380::test_live_bwrap_protects_bare_repo_and_quarantines_planted_bare_repo_347",
+    "tests/test_git_protect_and_limits.py::TestAlpha5Batch1GitProtection347_349_350_354_380::test_live_bwrap_single_file_rw_bind_inside_git_keeps_hooks_and_file_readonly_380[False]",
+    "tests/test_git_protect_and_limits.py::TestAlpha5Batch1GitProtection347_349_350_354_380::test_live_bwrap_single_file_rw_bind_inside_git_keeps_hooks_and_file_readonly_380[True]",
     # Live DNS tunneling block tests (#244, #357)
     *(
         f"tests/test_dns_proxy.py::TestLiveWhitelistDnsTunnelingBlocked::test_live_pasta_blocks_dns_tunneling_in_empty_and_ip_only_whitelists[{ctrl}-{case}]"
@@ -133,8 +139,9 @@ REQUIRED_LIVE_NODEIDS: tuple[str, ...] = (
     "tests/test_batch6_security.py::TestNetlinkSeccompAndUsernsSummary::test_live_bwrap_blocks_netlink_netfilter_even_with_nested_userns_enabled",
     "tests/test_final_audit_cleanup.py::TestShimMaskingInHostPath::test_live_bwrap_cannot_read_masked_bui_shim",
     "tests/test_final_audit_cleanup.py::TestFailClosedSecretsAndCliScoping::test_live_bwrap_sources_and_unlinks_secrets_file",
-    # Concurrent live compartment test
+    # Concurrent live compartment test & real-child Manager scope/restart e2e (#348)
     "tests/test_compartments.py::TestConcurrentCompartmentUsage::test_concurrent_live_bwrap_in_same_compartment",
+    "tests/test_launch_suggest.py::TestPerLauncherScopePreservation348::test_live_manager_managed_entries_run_real_child_foreground_detached_and_restart_348",
     # All 23 proxy, D-Bus, forwarder, process runner, and detach holder lifecycle tests
     "tests/test_dns_proxy_lifecycle.py::TestDnsProxyLifecycle::test_inprocess_dns_proxy_udp_tcp_reload_timeout_recovery_and_shutdown[127.0.0.1]",
     "tests/test_dns_proxy_lifecycle.py::TestDnsProxyLifecycle::test_inprocess_dns_proxy_udp_tcp_reload_timeout_recovery_and_shutdown[::1]",

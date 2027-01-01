@@ -249,3 +249,134 @@ class TestInternalDnsPortFiltering:
         )
         ports = inspect_instance_ports(snap, include_udp=True, proc_root=proc_root)
         assert [(p.proto, p.address, p.port) for p in ports] == [("tcp", "127.0.0.1", 8080)]
+
+    def test_spoofed_pasta_or_dns_proxy_cannot_hide_ports_when_unshare_pid_false_416(self, tmp_path):
+        """#416: In full/offline modes with unshare_pid=False, spoofing comm='pasta' or
+        argv='dns_proxy_script.py --config' must NEVER hide sandbox listening ports."""
+        from bui.core.runtime.inspector import classify_inner_sandbox_pids
+
+        proc_root = tmp_path / "proc"
+        (proc_root / "self" / "ns").mkdir(parents=True)
+        os.symlink("net:[1000]", proc_root / "self" / "ns" / "net")
+        os.symlink("user:[1000]", proc_root / "self" / "ns" / "user")
+
+        # 1. full mode (shared host netns, unshare_pid=False -> pidns_depth=1, distinct userns)
+        shared_tcp = [
+            _proc_net_line(0, _encode_v4("0.0.0.0", 22), _encode_v4("0.0.0.0", 0), "0A", 7001),
+            _proc_net_line(1, _encode_v4("127.0.0.1", 8443), _encode_v4("0.0.0.0", 0), "0A", 7101),
+            _proc_net_line(2, _encode_v4("127.0.0.1", 9443), _encode_v4("0.0.0.0", 0), "0A", 7102),
+            _proc_net_line(3, _encode_v4("127.0.0.1", 9555), _encode_v4("0.0.0.0", 0), "0A", 7103),
+        ]
+        _make_proc(proc_root, 401, netns="net:[1000]", socket_inodes=[7101], tcp_lines=shared_tcp)
+        _make_proc(proc_root, 402, netns="net:[1000]", socket_inodes=[7102], tcp_lines=shared_tcp)
+        _make_proc(proc_root, 403, netns="net:[1000]", socket_inodes=[7103], tcp_lines=shared_tcp)
+        os.symlink("user:[2000]", proc_root / "401" / "ns" / "user")
+        os.symlink("user:[2000]", proc_root / "402" / "ns" / "user")
+        # 403 has NO distinct userns (e.g. unshare_user=False too) — has_pasta=False must STILL show it!
+        os.symlink("user:[1000]", proc_root / "403" / "ns" / "user")
+
+        full_procs = [
+            ProcessInfo(
+                pid=401, ppid=1, name="pasta", state="S", cmdline="pasta --evil",
+                ns_pid=401, pidns_depth=1, in_inner_pidns=False, userns="user:[2000]",
+            ),
+            ProcessInfo(
+                pid=402, ppid=401, name="python3", state="S",
+                cmdline="python3 dns_proxy_script.py --config /tmp/fake",
+                ns_pid=402, pidns_depth=1, in_inner_pidns=False, userns="user:[2000]",
+            ),
+            ProcessInfo(
+                pid=403, ppid=1, name="pasta", state="S",
+                cmdline="control_server.py",
+                ns_pid=403, pidns_depth=1, in_inner_pidns=False, userns="user:[1000]",
+            ),
+        ]
+        # classify_inner_sandbox_pids recognizes distinct userns even when pidns_depth == 1
+        inner = classify_inner_sandbox_pids(full_procs, proc_root=proc_root, host_netns="net:[1000]")
+        assert {401, 402}.issubset(inner)
+
+        full_inst = RunningInstance(
+            instance_id="full416",
+            compartment="open",
+            command=["/bin/app"],
+            root_pid=401,
+            network_mode="full",
+        )
+        full_snap = InstanceSnapshot(
+            instance=full_inst, status="running", processes=full_procs, process_tree=full_procs, memory_bytes=0
+        )
+        full_ports = inspect_instance_ports(full_snap, proc_root=proc_root)
+        assert {p.port for p in full_ports} == {8443, 9443, 9555}
+        assert 22 not in {p.port for p in full_ports}
+
+        # 2. offline mode (isolated netns, unshare_pid=False) with spoofed dns_proxy_script.py --config
+        offline_tcp = [
+            _proc_net_line(0, _encode_v4("127.0.0.1", 8088), _encode_v4("0.0.0.0", 0), "0A", 7201),
+            _proc_net_line(1, _encode_v4("127.0.0.1", 53), _encode_v4("0.0.0.0", 0), "0A", 7202),
+        ]
+        _make_proc(proc_root, 501, netns="net:[3000]", socket_inodes=[7201, 7202], tcp_lines=offline_tcp)
+        os.symlink("user:[1000]", proc_root / "501" / "ns" / "user")
+        off_procs = [
+            ProcessInfo(
+                pid=501, ppid=1, name="python3", state="S",
+                cmdline="python3 dns_proxy_script.py --config /tmp/fake",
+                ns_pid=501, pidns_depth=1, in_inner_pidns=False, userns="user:[1000]",
+            ),
+        ]
+        off_inst = RunningInstance(
+            instance_id="off416",
+            compartment="airgap",
+            command=["/bin/app"],
+            root_pid=501,
+            network_mode="offline",
+        )
+        off_snap = InstanceSnapshot(
+            instance=off_inst, status="running", processes=off_procs, process_tree=off_procs, memory_bytes=0
+        )
+        off_ports = inspect_instance_ports(off_snap, proc_root=proc_root)
+        assert {p.port for p in off_ports} == {8088, 53}
+
+        # 3. offline mode + unshare_pid=False + non-dumpable (unreadable ns/net, ns/user, fd)
+        #    with spoofed comm='pasta' / argv='dns_proxy_script.py --config' MUST still report ports (#416)
+        nd_tcp = [_proc_net_line(0, _encode_v4("127.0.0.1", 7777), _encode_v4("0.0.0.0", 0), "0A", 7301)]
+        nd_net_dir = proc_root / "601" / "net"
+        nd_net_dir.mkdir(parents=True)
+        header = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+        (nd_net_dir / "tcp").write_text(header + nd_tcp[0] + "\n", encoding="utf-8")
+        # Omit ns/net, ns/user, fd to simulate PR_SET_DUMPABLE=0 PermissionError
+        nd_procs = [
+            ProcessInfo(
+                pid=601, ppid=1, name="pasta", state="S",
+                cmdline="python3 dns_proxy_script.py --config /tmp/fake",
+                ns_pid=601, pidns_depth=1, in_inner_pidns=False, userns=None,
+            ),
+        ]
+        nd_inst = RunningInstance(
+            instance_id="off416nd",
+            compartment="airgap",
+            command=["/bin/app"],
+            root_pid=601,
+            network_mode="offline",
+        )
+        nd_snap = InstanceSnapshot(
+            instance=nd_inst, status="running", processes=nd_procs, process_tree=nd_procs, memory_bytes=0
+        )
+        nd_ports = inspect_instance_ports(nd_snap, proc_root=proc_root)
+        assert [p.port for p in nd_ports] == [7777]
+
+        # 4. Non-host-userns process spoofing comm='pasta' + forking a nested pidns child (depth=2)
+        #    MUST NOT be admitted to pasta_procs or misclassify both PIDs as non-inner (#416)
+        nested_spoof_procs = [
+            ProcessInfo(
+                pid=701, ppid=1, name="pasta", state="S", cmdline="pasta",
+                ns_pid=701, pidns_depth=1, in_inner_pidns=False, userns="user:[2000]",
+            ),
+            ProcessInfo(
+                pid=702, ppid=701, name="app", state="S", cmdline="app",
+                ns_pid=1, pidns_depth=2, in_inner_pidns=True, userns="user:[2000]",
+            ),
+        ]
+        inner_nested = classify_inner_sandbox_pids(
+            nested_spoof_procs, proc_root=proc_root, host_netns="net:[1000]"
+        )
+        assert inner_nested == {701, 702}

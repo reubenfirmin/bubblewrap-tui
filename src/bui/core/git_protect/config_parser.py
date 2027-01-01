@@ -476,11 +476,39 @@ def _read_bounded_file_fd(dir_fd: int, name: str, max_bytes: int = _BARE_GIT_CON
                 pass
 
 
+_GIT_HEAD_OID_PREFIX_RE = re.compile(rb"^[0-9a-fA-F]{40}")
+_GIT_REFLOG_LINE_RE = re.compile(rb"^[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})? [0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})? ")
+
+
+def _looks_like_git_head_bytes(raw: bytes) -> bool:
+    """Return True if ``raw`` matches Git's ``setup.c:validate_headref()`` (#347).
+
+    Matches ``ref:`` followed by any ASCII whitespace (including ``\\n``/``\\r``) and
+    a non-empty target, or a 40/64-hex OID prefix (matching ``get_oid_hex_any()``
+    regardless of trailing whitespace or extra lines).
+    """
+    if not raw:
+        return False
+    if raw.startswith(b"ref:"):
+        return bool(raw[4:].strip())
+    return bool(_GIT_HEAD_OID_PREFIX_RE.match(raw))
+
+
+def _looks_like_git_reflog_bytes(raw: bytes) -> bool:
+    """Return True if ``raw`` begins with a Git reflog entry (``<old-oid> <new-oid> ...``, #347)."""
+    return bool(_GIT_REFLOG_LINE_RE.match(raw))
+
+
 def is_bare_git_dir_fd(dir_fd: int, *, dir_name: str = "") -> bool:
     """Return True if pinned ``dir_fd`` has a bare Git repository layout (#347).
 
-    Matches directories (other than ``.git`` itself) containing ``HEAD`` alongside
-    at least one of ``objects/``, ``refs/``, ``commondir``, or Git-structured ``config``.
+    Matches directories (other than ``.git`` itself) containing a ``validate_headref()``-
+    compatible (or symlinked/unreadable) ``HEAD`` alongside:
+    - unconditionally any strong Git marker (``objects/``, ``hooks/``, ``commondir``, or
+      Git-structured/symlinked/unreadable ``config``), catching weaponized ``<bare>/logs/``
+      as well as planted bare repos with non-canonical ``HEAD`` formatting; or
+    - ``refs/`` alone when ``HEAD`` is not a reflog entry (avoiding false positives on
+      legitimate ``<bare>/logs/`` reflog directories containing ``logs/HEAD`` + ``logs/refs/``).
     """
     if dir_name == ".git":
         return False
@@ -490,8 +518,18 @@ def is_bare_git_dir_fd(dir_fd: int, *, dir_name: str = "") -> bool:
         return False
     if not (stat.S_ISREG(hst.st_mode) or stat.S_ISLNK(hst.st_mode)):
         return False
+    head_is_reflog = False
+    if stat.S_ISREG(hst.st_mode):
+        head_raw = _read_bounded_file_fd(dir_fd, "HEAD")
+        # Fail closed if HEAD is unreadable (e.g. chmod 000 planted repo); reject non-HEAD text/empty.
+        if head_raw is not None:
+            if not _looks_like_git_head_bytes(head_raw):
+                return False
+            head_is_reflog = _looks_like_git_reflog_bytes(head_raw)
 
-    for sub in ("objects", "refs"):
+    # Strong structural markers: treat as bare repo even if HEAD is reflog-formatted
+    # (catches attacker weaponizing writable <bare>/logs/ by planting objects/ or config).
+    for sub in ("objects", "hooks"):
         try:
             sst = os.lstat(sub, dir_fd=dir_fd)
             if stat.S_ISDIR(sst.st_mode) or stat.S_ISLNK(sst.st_mode):
@@ -508,14 +546,24 @@ def is_bare_git_dir_fd(dir_fd: int, *, dir_name: str = "") -> bool:
 
     try:
         cfg_st = os.lstat("config", dir_fd=dir_fd)
-    except OSError:
-        return False
-    if stat.S_ISLNK(cfg_st.st_mode):
-        return True
-    if stat.S_ISREG(cfg_st.st_mode):
-        raw = _read_bounded_file_fd(dir_fd, "config")
-        if raw is not None and _looks_like_git_config_bytes(raw):
+        if stat.S_ISLNK(cfg_st.st_mode):
             return True
+        if stat.S_ISREG(cfg_st.st_mode):
+            raw = _read_bounded_file_fd(dir_fd, "config")
+            if raw is None or _looks_like_git_config_bytes(raw):
+                return True
+    except OSError:
+        pass
+
+    # Weak refs/-only heuristic: skip legitimate reflog dirs (logs/HEAD + logs/refs/).
+    if not head_is_reflog:
+        try:
+            rst = os.lstat("refs", dir_fd=dir_fd)
+            if stat.S_ISDIR(rst.st_mode) or stat.S_ISLNK(rst.st_mode):
+                return True
+        except OSError:
+            pass
+
     return False
 
 

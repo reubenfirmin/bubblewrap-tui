@@ -160,17 +160,19 @@ def classify_inner_sandbox_pids(
     if not processes:
         return set()
 
+    host_userns: str | None = None
+    if proc_root is not None:
+        host_userns = read_userns_link(proc_root / "self")
+
     pasta_procs = [
         p for p in processes
         if p.pidns_depth <= 1
         and not p.in_inner_pidns
+        and (host_userns is None or p.userns is None or p.userns == host_userns)
         and is_pasta_proc(p, proc_root=proc_root, host_netns=host_netns)
     ]
     pasta_pids = {p.pid for p in pasta_procs}
 
-    host_userns: str | None = None
-    if proc_root is not None:
-        host_userns = read_userns_link(proc_root / "self")
     if host_userns is None:
         for p in pasta_procs:
             if p.userns is not None:
@@ -222,7 +224,12 @@ def classify_inner_sandbox_pids(
                 inner.add(p.pid)
     else:
         for p in processes:
-            if p.in_inner_pidns or p.pidns_depth >= 2 or (p.ns_pid is not None and p.ns_pid != p.pid):
+            if (
+                p.in_inner_pidns
+                or p.pidns_depth >= 2
+                or (p.ns_pid is not None and p.ns_pid != p.pid)
+                or (host_userns is not None and p.userns is not None and p.userns != host_userns)
+            ):
                 inner.add(p.pid)
     return inner
 
@@ -721,10 +728,11 @@ def inspect_instance(
 
     # Report "paused" only when frozen via cgroup OR ALL live payload/inner-sandbox
     # PIDs are in T/t state so a child forked mid-SIGSTOP never falsely shows as paused (#375).
-    inner_procs = [p for p in processes if p.in_inner_pidns]
-    if inner_procs:
-        payload_procs = inner_procs
-    elif instance.net_control_socket:
+    # Check net_control_socket BEFORE generic in_inner_pidns: on pasta instances, depth-2
+    # infra helpers (control_server.py, dns_proxy_script.py, bwrap) live inside pasta's PID
+    # namespace (in_inner_pidns=True) and intentionally remain in state S while depth-3+
+    # payload processes are SIGSTOP-paused.
+    if instance.net_control_socket:
         host_netns = read_netns_link(proc_root / "self")
         inner_pid_set = classify_inner_sandbox_pids(
             processes, proc_root=proc_root, host_netns=host_netns
@@ -739,7 +747,8 @@ def inspect_instance(
             ]
             payload_procs = non_infra if non_infra else processes
     else:
-        payload_procs = processes
+        inner_procs = [p for p in processes if p.in_inner_pidns]
+        payload_procs = inner_procs if inner_procs else processes
 
     if frozen is True:
         status = "paused"

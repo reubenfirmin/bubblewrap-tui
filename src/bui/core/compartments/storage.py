@@ -97,6 +97,10 @@ def compartments_inventory_lock(
     if prev is True or (shared and prev is False):
         yield
         return
+    if prev is False and not shared:
+        raise CompartmentError(
+            f"Cannot upgrade held shared inventory lock to exclusive on the same thread ({expected_lock_path.name})"
+        )
 
     while True:
         fd, lock_path = _open_inventory_lock_fd(base_dir=base_dir)
@@ -214,6 +218,10 @@ def compartment_lock(
     if prev is True or (shared and prev is False):
         yield
         return
+    if prev is False and not shared:
+        raise CompartmentError(
+            f"Cannot upgrade held shared compartment lock to exclusive on the same thread ({expected_lock_path.name})"
+        )
 
     fd, lock_path = _acquire_verified_compartment_lock_fd(
         name, base_dir=base_dir, shared=shared

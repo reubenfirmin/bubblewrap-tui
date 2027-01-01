@@ -271,3 +271,25 @@ class TestMinimalPolicyFailSafeDefaults:
         assert cfg.process.bind_cwd is False
         assert cfg.process.tasks_max == "512"
         assert cfg.environment.secrets_delivery == "explicit"
+
+    def test_user_apply_dict_uid_none_keeps_type_validation_and_safe_serialization(self):
+        from bui.core.model.errors import ProfileValidationError
+        from bui.core.model.sections import UserConfig
+
+        user = UserConfig(unshare_user=True, username="alice", uid=1000, gid=1000)
+        user.apply_dict({"uid": None, "gid": None})
+        assert user.uid is None
+        assert user.gid is None
+
+        # Subsequent invalid string must STILL be rejected using the declared default type (#381)
+        with pytest.raises(ProfileValidationError, match="user.uid"):
+            user.apply_dict({"uid": "not-an-int"})
+        with pytest.raises(ProfileValidationError, match="user.gid"):
+            user.apply_dict({"gid": "bad"})
+
+        # user_to_args must NOT emit "--uid None" / "--gid None", and user_to_summary must not crash
+        args = user.to_args()
+        assert args == ["--unshare-user"]
+        assert "None" not in args
+        summary = user.to_summary()
+        assert summary is not None and "None" not in summary

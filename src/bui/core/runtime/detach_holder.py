@@ -117,6 +117,7 @@ def _relay_log_and_wait(
     pid_starttime: int | None = None,
     post_exit_drain_seconds: float = POST_EXIT_LOG_DRAIN_SECONDS,
     should_stop: Callable[[], bool] | None = None,
+    stop_fd: int | None = None,
 ) -> None:
     """Zero-CPU select loop relaying detached child output with bounded post-exit drain and signal stop (#376)."""
     relay = _BoundedLogRelay(Path(log_path), max_log_bytes) if log_path else None
@@ -145,6 +146,8 @@ def _relay_log_and_wait(
                 read_fds.append(watch_pidfd)
             if not read_fds:
                 break
+            if stop_fd is not None:
+                read_fds.append(stop_fd)
 
             if rem is not None:
                 timeout: float | None = min(rem, 0.25)
@@ -160,6 +163,9 @@ def _relay_log_and_wait(
                     break
                 continue
             except OSError:
+                break
+
+            if stop_fd is not None and stop_fd in ready:
                 break
 
             if pipe_open and log_pipe_fd in ready:
@@ -201,14 +207,16 @@ def _wait_for_pidfd(
     pidfd: int,
     *,
     should_stop: Callable[[], bool] | None = None,
+    stop_fd: int | None = None,
 ) -> None:
     """Block with zero CPU until ``pidfd`` becomes readable (process exited) or stop signal fires (#376)."""
+    read_fds = [pidfd] if stop_fd is None else [pidfd, stop_fd]
     try:
         while True:
             if should_stop is not None and should_stop():
                 return
             try:
-                ready, _, _ = select.select([pidfd], [], [])
+                ready, _, _ = select.select(read_fds, [], [])
                 if ready:
                     return
             except InterruptedError:
@@ -229,6 +237,7 @@ def _wait_for_pid_poll(
     *,
     pid_starttime: int | None = None,
     should_stop: Callable[[], bool] | None = None,
+    stop_fd: int | None = None,
 ) -> None:
     """Fallback wait loop when ``pidfd_open`` is unavailable, verifying ``pid_starttime`` (#376)."""
     while True:
@@ -236,7 +245,12 @@ def _wait_for_pid_poll(
             return
         if not _is_watched_pid_alive(pid, pid_starttime):
             return
-        time.sleep(0.5)
+        if stop_fd is not None:
+            ready, _, _ = select.select([stop_fd], [], [], 0.5)
+            if ready:
+                return
+        else:
+            time.sleep(0.5)
 
 
 def _cleanup_path(raw: str) -> None:
@@ -521,9 +535,14 @@ def main(argv: list[str] | None = None) -> int:
 
     stop_signals: list[int] = []
     prev_handlers: dict[int, Any] = {}
+    wake_r, wake_w = os.pipe()
+    os.set_blocking(wake_r, False)
+    os.set_blocking(wake_w, False)
 
     def _on_stop_signal(signum: int, _frame: Any) -> None:
         stop_signals.append(signum)
+        with contextlib.suppress(OSError):
+            os.write(wake_w, b"\x01")
 
     for sig in (signal.SIGTERM, signal.SIGHUP):
         try:
@@ -548,14 +567,16 @@ def main(argv: list[str] | None = None) -> int:
                 pid_starttime=args.pid_starttime,
                 post_exit_drain_seconds=args.post_exit_drain_seconds,
                 should_stop=_should_stop,
+                stop_fd=wake_r,
             )
         elif args.watch_pidfd is not None:
-            _wait_for_pidfd(args.watch_pidfd, should_stop=_should_stop)
+            _wait_for_pidfd(args.watch_pidfd, should_stop=_should_stop, stop_fd=wake_r)
         else:
             _wait_for_pid_poll(
                 args.pid,
                 pid_starttime=args.pid_starttime,
                 should_stop=_should_stop,
+                stop_fd=wake_r,
             )
     finally:
         for sig, prev in prev_handlers.items():
@@ -563,6 +584,9 @@ def main(argv: list[str] | None = None) -> int:
                 signal.signal(sig, prev)
             except (OSError, ValueError):
                 pass
+        for fd in (wake_r, wake_w):
+            with contextlib.suppress(OSError):
+                os.close(fd)
 
     if stop_signals and args.log_path:
         sig_num = stop_signals[0]
