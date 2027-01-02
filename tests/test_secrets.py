@@ -86,9 +86,10 @@ class TestCompartmentSecretsCore:
             validate_secret_key(bad_key)
 
     def test_one_shot_secrets_fd_and_wrapper_unsets_env_and_unlinks(self, tmp_path):
-        """Regression (#169): secrets use --perms 0600 --file FD, unset ENV/BASH_ENV, and rm -f."""
+        """Regression (#169, #344): secrets use --perms 0600 --file FD, unset ENV/BASH_ENV, and rm -f."""
+        import json
         from bui.core.model.network_filter import NetworkFilter
-        from bui.core.net.filtering import create_wrapper_script
+        from bui.core.net.filtering import create_launch_plan
         from bui.core.process_runner import prepare_secrets_fd
 
         create_compartment("one-shot", base_dir=tmp_path)
@@ -111,12 +112,10 @@ class TestCompartmentSecretsCore:
         finally:
             os.close(sfd)
 
-        # Pasta mode: wrapper.sh opens FD 9 (single-digit for dash) and uses --perms 0600 --file 9
-        import re
-
+        # Pasta mode: launch.json records secrets_file_path for FD 9 and uses --perms 0600 --file 9
         pasta_dir = tmp_path / "pasta-sec"
-        pasta_dir.mkdir()
-        wrapper = create_wrapper_script(
+        pasta_dir.mkdir(mode=0o700)
+        plan_path = create_launch_plan(
             NetworkFilter(),
             list(cmd),
             "/sbin/iptables",
@@ -124,10 +123,14 @@ class TestCompartmentSecretsCore:
             False,
             tmp_path=pasta_dir,
         )
-        wtext = wrapper.read_text()
-        assert "exec 9<" in wtext
-        assert "--perms 0600 --file 9 /run/bui-secrets.env" in wtext
-        assert not re.search(r"\bexec\s+[1-9][0-9]+[<>]", wtext)
+        assert list(pasta_dir.glob("*.sh")) == []
+        raw_plan = plan_path.read_text(encoding="utf-8")
+        assert "tok_secret_xyz" not in raw_plan
+        plan = json.loads(raw_plan)
+        assert plan["secrets_file_path"] == str(spath)
+        exec_argv = plan["exec_argv"]
+        idx9 = exec_argv.index("--file")
+        assert exec_argv[idx9 - 2 : idx9 + 3] == ["--perms", "0600", "--file", "9", SANDBOX_SECRETS_PATH]
 
     def test_clone_does_not_copy_secrets_and_destroy_removes_them(self, tmp_path):
         create_compartment("src", policy="ai-cli", base_dir=tmp_path)
@@ -200,9 +203,9 @@ class TestSecretCliAndCompletion:
         create_compartment("tuneconsole", policy="ai-cli", base_dir=tmp_path)
         monkeypatch.setenv("HOST_GH_PAT", "ghp_from_host_env")
 
-        # --from-env
+        # --from-env (first plaintext secret requires --allow-plaintext non-interactively, #384)
         cli.handle_secret_command(
-            ["set", "tuneconsole", "GH_TOKEN", "--from-env", "HOST_GH_PAT"],
+            ["set", "tuneconsole", "GH_TOKEN", "--from-env", "HOST_GH_PAT", "--allow-plaintext"],
             base_dir=tmp_path,
         )
         out = capsys.readouterr().out
@@ -284,6 +287,9 @@ class TestSecretsInspectorTabUI:
             assert val_input.password is True
             val_input.value = "ghp_ui_secret_123"
             await pilot.click("#secret-ok-btn")
+            await pilot.pause()
+            # First plaintext secret requires explicit confirmation modal (#384)
+            await pilot.click("#confirm-ok-btn")
             await pilot.pause()
 
             assert load_compartment_secrets("tuneconsole", base_dir=comp_root) == {
@@ -570,3 +576,261 @@ class TestLockedSecretEditsAndIdentity:
         err_prep = capsys.readouterr().err
         assert "simulated prepare write failure" in err_prep
         assert store == {}
+
+
+class TestPlaintextConsentSecretsEnvAndHomeCloneWarning:
+    """Plaintext consent gate, secrets.env open hardening, secret_keys validation, and clone warning (#384)."""
+
+    def test_first_plaintext_secret_requires_consent_and_fails_closed_non_interactively(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        from bui.cli.secrets import handle_secret_command
+        from bui.core.compartments import create_compartment, load_compartment_secrets
+
+        create_compartment("plainbox", policy="ai-cli", base_dir=tmp_path)
+        monkeypatch.setenv("MY_TOK", "tok-val-1")
+
+        with (
+            patch("bui.cli.secrets.sys.stdin.isatty", return_value=False),
+            pytest.raises(SystemExit) as exc,
+        ):
+            handle_secret_command(
+                ["set", "plainbox", "API_KEY", "--from-env", "MY_TOK"],
+                base_dir=tmp_path,
+            )
+        assert exc.value.code == 1
+        assert "allow-plaintext" in capsys.readouterr().err
+        assert load_compartment_secrets("plainbox", base_dir=tmp_path) == {}
+
+        handle_secret_command(
+            ["set", "plainbox", "API_KEY", "--from-env", "MY_TOK", "--allow-plaintext"],
+            base_dir=tmp_path,
+        )
+        assert load_compartment_secrets("plainbox", base_dir=tmp_path) == {"API_KEY": "tok-val-1"}
+
+    def test_empty_0600_secrets_env_still_requires_plaintext_consent_and_symlinked_home_refused_384(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        """#384: Pre-existing empty 0600 secrets.env still triggers first-plaintext consent; symlinked <comp>/home is refused."""
+        from bui.cli.secrets import handle_secret_command
+        from bui.core import launch
+        from bui.core.compartments import (
+            CompartmentError,
+            create_compartment,
+            load_compartment_secrets,
+            save_compartment,
+        )
+        from bui.core.compartments.secrets import get_secrets_path
+
+        # 1. Pre-existing empty 0600 secrets.env MUST still require consent non-interactively
+        create_compartment("emptyplain", policy="ai-cli", base_dir=tmp_path)
+        sec_path = get_secrets_path("emptyplain", base_dir=tmp_path)
+        sec_path.write_text("", encoding="utf-8")
+        os.chmod(sec_path, 0o600)
+        monkeypatch.setenv("SYNTH_KEY", "synth-empty-store-val")
+
+        with (
+            patch("bui.cli.secrets.sys.stdin.isatty", return_value=False),
+            pytest.raises(SystemExit) as exc,
+        ):
+            handle_secret_command(
+                ["set", "emptyplain", "API_KEY", "--from-env", "SYNTH_KEY"],
+                base_dir=tmp_path,
+            )
+        assert exc.value.code == 1
+        assert "allow-plaintext" in capsys.readouterr().err
+        assert load_compartment_secrets("emptyplain", base_dir=tmp_path) == {}
+
+        # Explicit --allow-plaintext opts in cleanly
+        handle_secret_command(
+            ["set", "emptyplain", "API_KEY", "--from-env", "SYNTH_KEY", "--allow-plaintext"],
+            base_dir=tmp_path,
+        )
+        assert load_compartment_secrets("emptyplain", base_dir=tmp_path) == {
+            "API_KEY": "synth-empty-store-val"
+        }
+
+        # 2. Replacing <compartment>/home with a dir-symlink, dangling symlink, or
+        #    file-target symlink MUST be refused as CompartmentError (never unhandled FileExistsError)
+        from bui.core.default_profiles import ensure_profiles_initialized
+
+        policies_dir = tmp_path / "policies"
+        ensure_profiles_initialized(policies_dir)
+        policy_file = policies_dir / "untrusted.json"
+        comp = create_compartment("symhome", policy=str(policy_file), base_dir=tmp_path)
+        outside = tmp_path / "outside-home"
+        outside.mkdir(mode=0o700)
+        outside_file = tmp_path / "outside-file.txt"
+        outside_file.write_text("x", encoding="utf-8")
+        dangling_target = tmp_path / "does-not-exist-target"
+        home_dir = comp.get_home_dir(tmp_path)
+        home_dir.rmdir()
+
+        for target in (outside, dangling_target, outside_file):
+            if home_dir.is_symlink() or home_dir.exists():
+                home_dir.unlink()
+            home_dir.symlink_to(target)
+            comp.description = "should-not-save"
+            with pytest.raises(CompartmentError, match="symlink"):
+                save_compartment(comp, base_dir=tmp_path)
+
+            with pytest.raises(CompartmentError, match="symlink"):
+                launch.run_compartment_command(
+                    "symhome",
+                    ["/bin/true"],
+                    base_dir=tmp_path,
+                    no_secrets=True,
+                    bind_cwd=False,
+                    quiet=True,
+                )
+
+    @pytest.mark.asyncio
+    async def test_manager_secrets_tab_empty_store_and_stale_backend_consent_384(
+        self, tmp_path, monkeypatch
+    ):
+        """#384: Manager SecretsTab requires plaintext consent on empty 0600 secrets.env AND
+        checks live on-disk backend (preventing bypass after keyring->plaintext migration and
+        bogus prompt after plaintext->keyring migration)."""
+        from textual.widgets import Input, TabbedContent
+
+        from bui.core.compartments import secrets as secrets_mod
+        from bui.core.compartments.secrets import get_secrets_path
+        from bui.manager.app import CompartmentManagerApp
+        from bui.manager.modals import ConfirmActionModal
+        from helpers.secrets import install_fake_keyring
+
+        comp_root = tmp_path / "compartments"
+        profiles_dir = tmp_path / "profiles"
+        profiles_dir.mkdir(mode=0o700)
+
+        # Fake keyring backend for migration tests (reuses shared helper)
+        install_fake_keyring(monkeypatch)
+
+        # 1. Pre-existing empty 0600 secrets.env -> Cancel refuses, Confirm writes
+        create_compartment("emptybox", policy="ai-cli", secrets_backend="plaintext", base_dir=comp_root)
+        sec_path = get_secrets_path("emptybox", base_dir=comp_root)
+        sec_path.write_text("", encoding="utf-8")
+        os.chmod(sec_path, 0o600)
+
+        app = CompartmentManagerApp(
+            base_dir=comp_root,
+            running_dir=tmp_path / "running",
+            proc_root=tmp_path / "proc",
+            profiles_dir=profiles_dir,
+            refresh_interval=0,
+        )
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            await pilot.press("i")
+            await pilot.pause()
+            app.screen.query_one("#inspector-tabs", TabbedContent).active = "tab-secrets"
+            await pilot.pause()
+
+            # 1a. Refusal (Cancel) leaves store empty
+            await pilot.click("#btn-add-secret")
+            await pilot.pause()
+            app.screen.query_one("#secret-key-input", Input).value = "FIRST_KEY"
+            app.screen.query_one("#secret-value-input", Input).value = "val-1"
+            await pilot.click("#secret-ok-btn")
+            await pilot.pause()
+            assert isinstance(app.screen, ConfirmActionModal)
+            await pilot.click("#confirm-cancel-btn")
+            await pilot.pause()
+            assert load_compartment_secrets("emptybox", base_dir=comp_root) == {}
+
+            # 1b. Explicit opt-in (Confirm) writes secret
+            await pilot.click("#btn-add-secret")
+            await pilot.pause()
+            app.screen.query_one("#secret-key-input", Input).value = "FIRST_KEY"
+            app.screen.query_one("#secret-value-input", Input).value = "val-1"
+            await pilot.click("#secret-ok-btn")
+            await pilot.pause()
+            assert isinstance(app.screen, ConfirmActionModal)
+            await pilot.click("#confirm-ok-btn")
+            await pilot.pause()
+            assert load_compartment_secrets("emptybox", base_dir=comp_root) == {"FIRST_KEY": "val-1"}
+
+            # Remove key so store is empty again, then test BOTH live-backend drift directions:
+            remove_compartment_secret("emptybox", "FIRST_KEY", base_dir=comp_root)
+
+            # 2. Cached tab shows keyring, disk migrated keyring -> plaintext with 0 keys:
+            #    MUST STILL show ConfirmActionModal (no consent bypass!).
+            secrets_mod.migrate_compartment_secrets("emptybox", "keyring", base_dir=comp_root)
+            from bui.manager.tabs.secrets import SecretsTab
+
+            tab = app.screen.query_one(SecretsTab)
+            tab.render_secrets()
+            await pilot.pause()
+            assert tab._backend == "keyring"
+            # Behind Inspector's back, migrate back to plaintext
+            secrets_mod.migrate_compartment_secrets("emptybox", "plaintext", base_dir=comp_root)
+
+            await pilot.click("#btn-add-secret")
+            await pilot.pause()
+            app.screen.query_one("#secret-key-input", Input).value = "DRIFT_KEY"
+            app.screen.query_one("#secret-value-input", Input).value = "val-2"
+            await pilot.click("#secret-ok-btn")
+            await pilot.pause()
+            assert isinstance(app.screen, ConfirmActionModal)
+            await pilot.click("#confirm-cancel-btn")
+            await pilot.pause()
+            assert load_compartment_secrets("emptybox", base_dir=comp_root) == {}
+
+            # 3. Cached tab shows plaintext, disk migrated plaintext -> keyring:
+            #    MUST NOT show a bogus plaintext consent modal; writes directly to keyring.
+            tab.render_secrets()
+            await pilot.pause()
+            assert tab._backend == "plaintext"
+            secrets_mod.migrate_compartment_secrets("emptybox", "keyring", base_dir=comp_root)
+
+            await pilot.click("#btn-add-secret")
+            await pilot.pause()
+            app.screen.query_one("#secret-key-input", Input).value = "KR_KEY"
+            app.screen.query_one("#secret-value-input", Input).value = "val-3"
+            await pilot.click("#secret-ok-btn")
+            await pilot.pause()
+            assert not isinstance(app.screen, ConfirmActionModal)
+            assert load_compartment_secrets("emptybox", base_dir=comp_root) == {"KR_KEY": "val-3"}
+
+    def test_secrets_env_rejects_symlink_permissive_mode_and_nul(self, tmp_path):
+        from bui.core.compartments import CompartmentError, create_compartment
+        from bui.core.compartments.secrets import get_secrets_path, load_compartment_secrets
+
+        create_compartment("secbox", policy="ai-cli", base_dir=tmp_path)
+        sec_path = get_secrets_path("secbox", base_dir=tmp_path)
+
+        sec_path.write_text("API_KEY='abc'\n", encoding="utf-8")
+        os.chmod(sec_path, 0o644)
+        with pytest.raises(CompartmentError, match="insecure permissions"):
+            load_compartment_secrets("secbox", base_dir=tmp_path)
+
+        sec_path.write_bytes(b"API_KEY='ab\x00c'\n")
+        os.chmod(sec_path, 0o600)
+        with pytest.raises(CompartmentError, match="NUL"):
+            load_compartment_secrets("secbox", base_dir=tmp_path)
+
+        sec_path.unlink()
+        target = tmp_path / "real-secret"
+        target.write_text("API_KEY='abc'\n", encoding="utf-8")
+        os.chmod(target, 0o600)
+        sec_path.symlink_to(target)
+        with pytest.raises(CompartmentError, match="symlink"):
+            load_compartment_secrets("secbox", base_dir=tmp_path)
+
+    def test_compartment_rejects_invalid_secret_keys_and_clone_warns_on_nonempty_home(
+        self, tmp_path, capsys
+    ):
+        from bui.cli.compartments import handle_compartment_command
+        from bui.core.compartments import create_compartment
+        from bui.core.compartments.model import Compartment, CompartmentValidationError
+
+        for bad_key in ("PATH", "LD_PRELOAD", "BAD-KEY", "123BAD", "KEY\nINJECT"):
+            with pytest.raises(CompartmentValidationError):
+                Compartment(name="demo", policy="untrusted", secret_keys=[bad_key])
+
+        comp = create_compartment("srcbox", policy="ai-cli", base_dir=tmp_path)
+        (comp.get_home_dir(tmp_path) / "cookies.sqlite").write_text("session", encoding="utf-8")
+
+        handle_compartment_command(["clone", "srcbox", "dstbox"], base_dir=tmp_path)
+        err = capsys.readouterr().err
+        assert "cookies" in err.lower() or "token" in err.lower()

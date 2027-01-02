@@ -33,6 +33,7 @@ import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -43,19 +44,29 @@ _PEER_AUTH_TIMEOUT_SECONDS = 2.0
 
 
 def _ensure_private_socket_dir(directory: Path) -> Path:
-    """Create or verify a user-owned, non-symlink ``0700`` socket directory (stdlib-only)."""
+    """Create or verify a user-owned, non-symlink ``0700`` socket directory (stdlib-only, #372)."""
+    my_uid = os.getuid()
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     st = os.lstat(directory)
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
         raise PermissionError(f"Refusing non-directory/symlink handoff dir: {directory}")
-    if st.st_uid != os.getuid():
+    if st.st_uid != my_uid:
         raise PermissionError(f"Refusing handoff dir owned by another UID: {directory}")
-    if stat.S_IMODE(st.st_mode) & 0o077:
-        fd = os.open(str(directory), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = os.open(str(directory), flags)
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISDIR(fst.st_mode) or fst.st_uid != my_uid:
+            raise PermissionError(f"Refusing handoff dir with unexpected type/UID: {directory}")
+        if stat.S_IMODE(fst.st_mode) & 0o077:
             os.fchmod(fd, 0o700)
-        finally:
-            os.close(fd)
+    finally:
+        os.close(fd)
     return directory
 
 
@@ -89,6 +100,29 @@ def get_secrets_handoff_dir(override_dir: Path | None = None) -> Path:
 
     bui_state = ensure_private_dir(get_state_dir())
     return ensure_private_dir(bui_state / "runtime")
+
+
+def get_private_helpers_dir(override_dir: Path | None = None) -> Path:
+    """Return a private ``0700`` directory outside ``/tmp`` for pasta Filter/Audit helpers (#308, #344).
+
+    Lives at ``$XDG_RUNTIME_DIR/bui/helpers`` (falling back to
+    ``$XDG_STATE_HOME/bui/runtime/helpers``), keeping private per-launch data
+    (``launch.json``, DNS/control state, and default Audit captures) out of world-shared ``/tmp``.
+    """
+    base = get_secrets_handoff_dir(override_dir)
+    return _ensure_private_socket_dir(base / "helpers")
+
+
+def create_private_helper_dir(
+    prefix: str,
+    *,
+    base_dir: Path | None = None,
+) -> Path:
+    """Create a fresh ``0700`` helper directory under the private runtime helpers root (#308)."""
+    helpers_root = get_private_helpers_dir(base_dir)
+    path = Path(tempfile.mkdtemp(prefix=prefix, dir=str(helpers_root)))
+    os.chmod(path, 0o700)
+    return path
 
 
 def _read_root_mount_identity(pid: int | str) -> tuple[str, str, str, str] | None:
@@ -135,13 +169,15 @@ def _read_proc_comm_and_ppid(pid: int) -> tuple[str, int] | None:
         return None
 
 
-def _has_bwrap_ancestor(pid: int, *, max_depth: int = 8) -> bool:
-    """Return True if ``pid`` or any of its nearby parent processes is ``bwrap`` (#320)."""
+def _has_bwrap_ancestor(pid: int, *, max_depth: int = 64) -> bool:
+    """Return True if ``pid`` or any ancestor is ``bwrap``, failing closed at depth cap (#320, #385)."""
     cur = pid
     seen: set[int] = set()
     for _ in range(max_depth):
-        if cur <= 1 or cur in seen:
+        if cur <= 1:
             return False
+        if cur in seen:
+            return True
         seen.add(cur)
         info = _read_proc_comm_and_ppid(cur)
         if info is None:
@@ -150,7 +186,7 @@ def _has_bwrap_ancestor(pid: int, *, max_depth: int = 8) -> bool:
         if comm == "bwrap":
             return True
         cur = ppid
-    return False
+    return True
 
 
 def _read_peer_cgroup_segments(pid: int) -> list[str] | None:
@@ -199,10 +235,11 @@ def _verify_peer(
         return False
 
     self_root = _read_root_mount_identity("self")
-    if self_root is not None:
-        peer_root = _read_root_mount_identity(pid)
-        if peer_root is None or peer_root != self_root:
-            return False
+    if self_root is None:
+        return False
+    peer_root = _read_root_mount_identity(pid)
+    if peer_root is None or peer_root != self_root:
+        return False
 
     if _has_bwrap_ancestor(pid):
         return False
@@ -813,6 +850,11 @@ def _main(argv: list[str]) -> int:
                 os.dup2(fd, target_fd)
                 os.close(fd)
             os.set_inheritable(target_fd, True)
+            # Restore SIGINT to default for the sandboxed command if pasta ignored it (#307)
+            try:
+                signal.signal(signal.SIGINT, signal.SIG_DFL)
+            except (OSError, ValueError):
+                pass
             os.execvp(bwrap_cmd[0], bwrap_cmd)
         except (OSError, PermissionError, ValueError) as exc:
             print(f"[bui-secrets] Error: {exc}", file=sys.stderr)

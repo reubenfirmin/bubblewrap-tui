@@ -7,9 +7,11 @@ from typing import TYPE_CHECKING
 
 from textual import on
 from textual.app import ComposeResult
+from textual.binding import Binding
 from textual.containers import Container, Horizontal, Vertical, VerticalScroll
 from textual.css.query import NoMatches
-from textual.widgets import Checkbox, Label, RadioButton, RadioSet, Static
+from textual.screen import ModalScreen
+from textual.widgets import Button, Checkbox, Label, RadioButton, RadioSet, Static
 
 from bui.core.model import NetworkMode, groups
 from bui.core.net import has_host_dns, validate_cidr
@@ -25,6 +27,80 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 
+class ConfirmDirectNetworkModal(ModalScreen[bool]):
+    """Explicit confirmation dialog before enabling Direct host networking (#355)."""
+
+    CSS = """
+    ConfirmDirectNetworkModal {
+        align: center middle;
+    }
+
+    #direct-net-confirm-dialog {
+        width: 72;
+        max-width: 94%;
+        height: auto;
+        background: $surface;
+        border: solid $warning;
+        padding: 1 2;
+    }
+
+    #direct-net-confirm-title {
+        text-style: bold;
+        color: $warning;
+        margin-bottom: 1;
+    }
+
+    #direct-net-confirm-body {
+        margin-bottom: 1;
+    }
+
+    #direct-net-confirm-buttons {
+        height: auto;
+        align: right middle;
+    }
+
+    #direct-net-confirm-buttons Button {
+        margin-left: 1;
+    }
+    """
+
+    BINDINGS = [
+        Binding("escape", "cancel", "Cancel"),
+    ]
+
+    def __init__(self, *, has_inactive_rules: bool = False) -> None:
+        super().__init__()
+        self._has_inactive_rules = has_inactive_rules
+
+    def compose(self) -> ComposeResult:
+        lines = [
+            "Direct mode shares the host network namespace (--share-net) without pasta.",
+            "The sandbox will be able to reach host localhost services, LAN/VPN hosts, "
+            "abstract Unix sockets, and cloud metadata endpoints.",
+        ]
+        if self._has_inactive_rules:
+            lines.append(
+                "\nConfigured IP/CIDR or hostname filtering rules will be INACTIVE in Direct mode."
+            )
+        with Vertical(id="direct-net-confirm-dialog"):
+            yield Label("Enable Direct Host Networking?", id="direct-net-confirm-title", markup=False)
+            yield Static("\n".join(lines), id="direct-net-confirm-body", markup=False)
+            with Horizontal(id="direct-net-confirm-buttons"):
+                yield Button("Cancel", id="direct-net-cancel-btn", variant="default")
+                yield Button("Enable Direct", id="direct-net-confirm-btn", variant="warning")
+
+    def action_cancel(self) -> None:
+        self.dismiss(False)
+
+    @on(Button.Pressed, "#direct-net-cancel-btn")
+    def _on_cancel(self) -> None:
+        self.dismiss(False)
+
+    @on(Button.Pressed, "#direct-net-confirm-btn")
+    def _on_confirm(self) -> None:
+        self.dismiss(True)
+
+
 class NetworkConfigTab(Vertical):
     """Self-contained tab for network isolation, pasta filtering, and port forwarding."""
 
@@ -32,9 +108,21 @@ class NetworkConfigTab(Vertical):
         super().__init__(**kwargs)
         self._config = config
         self._synced: bool = False
+        self._last_isolated_mode: NetworkMode | None = None
+        self._record_isolated_mode_from_config()
+
+    def _record_isolated_mode_from_config(self) -> None:
+        try:
+            mode = NetworkMode(self._config.network.network_mode)
+        except ValueError:
+            mode = NetworkMode.OFF
+        if mode in (NetworkMode.FILTER, NetworkMode.AUDIT):
+            self._last_isolated_mode = mode
 
     def set_config(self, config: SandboxConfig) -> None:
         self._config = config
+        self._last_isolated_mode = None
+        self._record_isolated_mode_from_config()
 
     def compose(self) -> ComposeResult:
         net = self._config.network
@@ -87,6 +175,12 @@ class NetworkConfigTab(Vertical):
                                 "Audit: capture traffic, show summary after exit",
                                 classes="network-hint",
                                 id="audit-hint",
+                            )
+                            yield Static(
+                                "",
+                                classes="network-hint warning hidden",
+                                id="direct-mode-rules-warning",
+                                markup=False,
                             )
 
                     with Container(
@@ -212,16 +306,52 @@ class NetworkConfigTab(Vertical):
                                 add_btn_id=ids.ADD_HOST_PORT_BTN,
                             )
 
+    def _has_configured_filter_rules(self) -> bool:
+        net = self._config.network
+        return bool(
+            net.hostname_mode != "off"
+            or net.ip_mode != "off"
+            or net.hostname_hosts
+            or net.ip_cidrs
+            or net.expose_ports
+            or net.host_ports
+        )
+
+    def _update_direct_mode_warning(self, *, share_net: bool, mode: NetworkMode) -> None:
+        try:
+            banner = self.query_one("#direct-mode-rules-warning", Static)
+        except NoMatches:
+            return
+        if share_net and mode == NetworkMode.OFF:
+            if self._has_configured_filter_rules():
+                banner.update(
+                    "Warning: Direct mode shares the host network (--share-net); "
+                    "configured IP/DNS rules and port forwards are INACTIVE."
+                )
+            else:
+                banner.update(
+                    "Warning: Direct mode shares the host network namespace (--share-net, no pasta filtering)."
+                )
+            banner.remove_class("hidden")
+        else:
+            banner.update("")
+            banner.add_class("hidden")
+
     def _select_mode_radio(self, mode: NetworkMode) -> None:
-        target_id = {
+        id_map = {
             NetworkMode.OFF: "network-mode-off",
             NetworkMode.FILTER: "network-mode-filter",
             NetworkMode.AUDIT: "network-mode-audit",
-        }[mode]
+        }
         try:
-            btn = self.query_one(f"#{target_id}", RadioButton)
-            if not btn.value:
-                btn.value = True
+            radio_set = self.query_one(css(ids.NETWORK_MODE_RADIO), RadioSet)
+            target_btn = self.query_one(f"#{id_map[mode]}", RadioButton)
+            with radio_set.prevent(RadioButton.Changed, RadioSet.Changed):
+                for m, bid in id_map.items():
+                    btn = self.query_one(f"#{bid}", RadioButton)
+                    with btn.prevent(RadioButton.Changed):
+                        btn.value = (m == mode)
+                radio_set._pressed_button = target_btn
         except NoMatches:
             pass
 
@@ -239,6 +369,7 @@ class NetworkConfigTab(Vertical):
                 filter_opts.add_class("hidden")
                 filter_opts_right.add_class("hidden")
                 audit_opts_right.add_class("hidden")
+                self._update_direct_mode_warning(share_net=False, mode=mode)
                 return
 
             full_net_opts.remove_class("hidden")
@@ -256,6 +387,7 @@ class NetworkConfigTab(Vertical):
                 filter_opts.add_class("hidden")
                 filter_opts_right.add_class("hidden")
                 audit_opts_right.add_class("hidden")
+            self._update_direct_mode_warning(share_net=True, mode=mode)
         except NoMatches:
             log.debug("Network panel containers not found during visibility sync")
 
@@ -266,6 +398,8 @@ class NetworkConfigTab(Vertical):
             mode = NetworkMode(self._config.network.network_mode)
         except ValueError:
             mode = NetworkMode.OFF
+        if mode in (NetworkMode.FILTER, NetworkMode.AUDIT):
+            self._last_isolated_mode = mode
         self._select_mode_radio(mode)
         self._sync_mode_panels(share_net=self._config.network.share_net, mode=mode)
         self._synced = True
@@ -321,16 +455,35 @@ class NetworkConfigTab(Vertical):
                     ssl.value = enabled
             except NoMatches:
                 pass
-            if not enabled:
-                self._config.network.network_mode = NetworkMode.OFF.value
-                self._select_mode_radio(NetworkMode.OFF)
             try:
-                mode = NetworkMode(self._config.network.network_mode)
+                cur_mode = NetworkMode(self._config.network.network_mode)
             except ValueError:
-                mode = NetworkMode.OFF
+                cur_mode = NetworkMode.OFF
+            if not enabled:
+                # Preserve prior isolated mode (filter/audit) without clobbering it to Direct (#355).
+                if cur_mode in (NetworkMode.FILTER, NetworkMode.AUDIT):
+                    self._last_isolated_mode = cur_mode
+                mode = cur_mode
+            else:
+                # Restoring network access defaults to the saved isolated mode (or filter),
+                # never silently entering Direct host networking (#355).
+                if cur_mode in (NetworkMode.FILTER, NetworkMode.AUDIT):
+                    mode = cur_mode
+                else:
+                    mode = self._last_isolated_mode or NetworkMode.FILTER
+                    self._config.network.network_mode = mode.value
+                self._select_mode_radio(mode)
             self._sync_mode_panels(share_net=enabled, mode=mode)
 
         self.sync_to_config()
+        self.post_message(ConfigChanged())
+
+    def _apply_network_mode(self, mode: NetworkMode) -> None:
+        if mode in (NetworkMode.FILTER, NetworkMode.AUDIT):
+            self._last_isolated_mode = mode
+        self._config.network.network_mode = mode.value
+        self._select_mode_radio(mode)
+        self._sync_mode_panels(share_net=self._config.network.share_net, mode=mode)
         self.post_message(ConfigChanged())
 
     @on(RadioSet.Changed, css(ids.NETWORK_MODE_RADIO))
@@ -348,6 +501,25 @@ class NetworkConfigTab(Vertical):
         mode = mapping.get(event.pressed.id or "")
         if mode is None:
             return
-        self._config.network.network_mode = mode.value
-        self._sync_mode_panels(share_net=self._config.network.share_net, mode=mode)
-        self.post_message(ConfigChanged())
+        try:
+            prev_mode = NetworkMode(self._config.network.network_mode)
+        except ValueError:
+            prev_mode = NetworkMode.FILTER
+
+        if mode == NetworkMode.OFF and prev_mode != NetworkMode.OFF and self._config.network.share_net:
+            # Revert radio until user explicitly confirms Direct host networking (#355).
+            self._select_mode_radio(prev_mode)
+
+            def _on_confirm(confirmed: bool | None) -> None:
+                if confirmed:
+                    self._apply_network_mode(NetworkMode.OFF)
+                else:
+                    self._select_mode_radio(prev_mode)
+
+            self.app.push_screen(
+                ConfirmDirectNetworkModal(has_inactive_rules=self._has_configured_filter_rules()),
+                _on_confirm,
+            )
+            return
+
+        self._apply_network_mode(mode)

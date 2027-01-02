@@ -132,6 +132,7 @@ class ParsedArgs:
     bind_rw_paths: list[Path] = field(default_factory=list)
     detach: bool = False
     use_pty: bool = True
+    sanitize_output: bool = False
     quiet: bool = False
     no_secrets: bool = False
     secret_names: list[str] = field(default_factory=list)
@@ -166,6 +167,7 @@ class BuiHelpFormatter(argparse.RawDescriptionHelpFormatter):
             "  bui --secret <KEY>                    Inject only the named compartment secret (repeatable)",
             "  bui --detach, -d                      Launch detached without PTY (for GUI apps)",
             "  bui --no-pty                          Run foreground without allocating a PTY",
+            "  bui --sanitize-output                 Strip ANSI/OSC/CSI escapes from untrusted output",
             "  bui --list-policies                   List available policies (alias for `bui policy list`)",
             "  bui --clean [--dry-run]               Remove (or preview) temporary runtime files in /tmp",
             "  bui --uninstall [--keep-data] [--dry-run] Preview and cleanly remove all bui host files",
@@ -282,6 +284,7 @@ def _has_launch_options(args: argparse.Namespace) -> bool:
         or args.bind_env
         or args.detach
         or args.no_pty
+        or args.sanitize_output
         or args.no_secrets
         or args.secret
         or getattr(args, "compact_header", None) is not None
@@ -357,6 +360,12 @@ def parse_args() -> ParsedArgs:
             open_manager=True,
         )
 
+    # Dispatch shell completion BEFORE split_bui_argv() so raw `--` boundaries
+    # in the user's command line are never altered (#315 / L-04).
+    if argv and argv[0] == "__complete":
+        _resolve("handle_complete_internal")(argv[1:])
+        sys.exit(0)
+
     own_args, command_args, has_sep = split_bui_argv(argv)
     subcmd, sub_args, _leading_yes = extract_leading_subcommand(own_args)
     if subcmd is not None:
@@ -419,6 +428,8 @@ def parse_args() -> ParsedArgs:
     bind_paths = [Path(p).expanduser().resolve() for p in args.bind]
     bind_rw_paths = [Path(p).expanduser().resolve() for p in args.bind_rw]
 
+    sanitize_output = bool(args.sanitize_output)
+
     return ParsedArgs(
         command=command,
         profile_path=args.profile,
@@ -429,7 +440,8 @@ def parse_args() -> ParsedArgs:
         bind_cwd_explicit=args.bind_cwd,
         bind_rw_paths=bind_rw_paths,
         detach=args.detach,
-        use_pty=not args.no_pty,
+        use_pty=not (args.no_pty or sanitize_output),
+        sanitize_output=sanitize_output,
         quiet=args.quiet,
         no_secrets=args.no_secrets,
         secret_names=args.secret,
@@ -490,22 +502,68 @@ def execute_bwrap(config: SandboxConfig) -> None:
 _CLI_SUBCOMMANDS = CLI_SUBCOMMANDS
 
 
+def _has_own_flag(
+    own_args: list[str],
+    *,
+    long_flags: tuple[str, ...] = (),
+    short_chars: tuple[str, ...] = (),
+) -> bool:
+    """Inspect leading ``own_args`` flags while respecting value-taking flags (#352)."""
+    from bui.cli.registry import BUI_BOOL_FLAGS, BUI_VALUE_FLAGS
+
+    i = 0
+    n = len(own_args)
+    while i < n:
+        tok = own_args[i]
+        if tok in long_flags:
+            return True
+        if "=" in tok and tok.split("=", 1)[0] in long_flags:
+            return True
+        if tok in BUI_VALUE_FLAGS:
+            if tok.startswith("-") and not tok.startswith("--") and tok[1:] in short_chars:
+                return True
+            i += 2
+            continue
+        if "=" in tok and tok.split("=", 1)[0] in BUI_VALUE_FLAGS:
+            i += 1
+            continue
+        if tok.startswith("-") and not tok.startswith("--") and "=" not in tok and len(tok) >= 2:
+            consumes_next = False
+            for j, ch in enumerate(tok[1:], start=1):
+                if ch in short_chars:
+                    return True
+                short = f"-{ch}"
+                if short in BUI_BOOL_FLAGS:
+                    continue
+                if short in BUI_VALUE_FLAGS:
+                    if j == len(tok) - 1:
+                        consumes_next = True
+                    break
+                break
+            i += 2 if consumes_next else 1
+            continue
+        i += 1
+    return False
+
+
 def _is_tui_invocation(argv: list[str]) -> bool:
     """Return True if ``argv`` will open a full-screen Textual TUI."""
+    if argv and argv[0] == "__complete":
+        return False
+
     own_args, command_args, has_sep = split_bui_argv(argv)
-    if any(
-        flag in own_args
-        for flag in (
-            "-h",
+    if _has_own_flag(
+        own_args,
+        long_flags=(
             "--help",
             "--version",
-            "-V",
             "--list-policies",
             "--list-profiles",
             "--clean",
             "--uninstall",
             "--dry-run",
-        )
+        ),
+        short_chars=("h", "V"),
     ):
         return False
     if not own_args:
@@ -517,13 +575,13 @@ def _is_tui_invocation(argv: list[str]) -> bool:
             # `bui policy` / `bui policy <name>` opens Policy Editor TUI; list/show/delete are CLI.
             return not (sub_args and sub_args[0] in ("list", "show", "delete"))
         return False
-    if any(
-        a in ("--policy", "--profile", "--compartment", "-c")
-        or a.startswith(("--policy=", "--profile=", "--compartment="))
-        for a in own_args
+    if _has_own_flag(
+        own_args,
+        long_flags=("--policy", "--profile", "--compartment"),
+        short_chars=("c",),
     ):
         return False
-    if "--refresh" in own_args or any(a.startswith("--refresh=") for a in own_args):
+    if _has_own_flag(own_args, long_flags=("--refresh",)):
         return True
     if not has_sep and all(a in ("-y", "--yes") for a in own_args):
         return True
@@ -544,6 +602,9 @@ def _preflight_invocation(argv: list[str]) -> tuple[bool, bool, bool]:
     via ``argparse`` or ``sys.exit`` on invalid flag combinations, ``--help``,
     ``--version``, or help-only invocations without touching the host.
     """
+    if argv and argv[0] == "__complete":
+        return True, False, True
+
     own_args, command_args, has_sep = split_bui_argv(argv)
     subcmd, sub_args, leading_yes = extract_leading_subcommand(own_args)
 
@@ -601,13 +662,6 @@ def main() -> None:
             setup_kwargs["machine_readable"] = True
         if not _resolve("maybe_run_first_run_setup")(**setup_kwargs):
             sys.exit(0)
-        from bui.core.desktop import ensure_manager_desktop_entry
-        from bui.core.install_lifecycle import HostPaths, is_first_run_setup_needed
-
-        # Defer desktop-entry installation until first-run setup has completed with
-        # explicit consent so non-interactive reads never suppress the next prompt (#261).
-        if not is_first_run_setup_needed(HostPaths.resolve()):
-            ensure_manager_desktop_entry()
 
     is_tui = _is_tui_invocation(argv)
     update_available = (
@@ -646,6 +700,7 @@ def main() -> None:
             bind_env=tuple(args.bind_env),
             detach=args.detach,
             use_pty=args.use_pty,
+            sanitize_output=args.sanitize_output,
             quiet=args.quiet,
             no_secrets=args.no_secrets,
             secret_names=tuple(args.secret_names),
@@ -687,6 +742,7 @@ def main() -> None:
             bind_env=launch_request.bind_env,
             detach=launch_request.detach,
             use_pty=launch_request.use_pty,
+            sanitize_output=launch_request.sanitize_output,
             quiet=launch_request.quiet,
             compact_header=launch_request.compact_header,
         )
@@ -705,6 +761,7 @@ def main() -> None:
                 app.config,
                 detach=editor_overrides.detach,
                 use_pty=editor_overrides.use_pty,
+                sanitize_output=editor_overrides.sanitize_output,
                 quiet=editor_overrides.quiet,
                 compact_header=editor_overrides.compact_header,
                 bind_host_command=False,

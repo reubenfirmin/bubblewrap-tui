@@ -14,6 +14,7 @@ from textual.widgets.option_list import Option
 
 from bui.core.compartments import Compartment, list_compartments
 from bui.core.desktop import COLOR_HEX
+from bui.core.fileutils import sanitize_terminal_text
 from bui.core.runtime import inspect_all_running
 
 
@@ -142,7 +143,7 @@ class CompartmentPickerApp(App[str | None]):
         self._all = list(compartments)
         self._running_names = set(running_names or ())
         self._filtered: list[Compartment] = list(compartments)
-        self._title_text = title
+        self._title_text = sanitize_terminal_text(title)
         self._name_width = min(28, max((len(c.name) for c in self._all), default=12))
         self._policy_width = min(18, max((len(f"[{c.policy}]") for c in self._all), default=8))
         self._compact_status = False
@@ -217,14 +218,16 @@ class CompartmentPickerApp(App[str | None]):
 
     def _format_option(self, comp: Compartment) -> Text:
         hex_col = COLOR_HEX.get(comp.color, "#3B82F6")
-        name = _truncate_middle(comp.name, self._name_width)
+        safe_name = sanitize_terminal_text(comp.name)
+        safe_policy = sanitize_terminal_text(comp.policy)
+        name = _truncate_middle(safe_name, self._name_width)
         t = Text(no_wrap=True, overflow="ellipsis")
         t.append("● ", style=f"bold {hex_col}")
         t.append(f"{name:<{self._name_width}}", style="bold")
         if self._show_policy_col and self._policy_width > 0:
-            policy_label = f"[{comp.policy}]"
+            policy_label = f"[{safe_policy}]"
             if len(policy_label) > self._policy_width:
-                policy_label = f"[{_truncate_middle(comp.policy, max(3, self._policy_width - 2))}]"
+                policy_label = f"[{_truncate_middle(safe_policy, max(3, self._policy_width - 2))}]"
             t.append("  ")
             t.append(f"{policy_label:<{self._policy_width}}", style="cyan")
         if self._compact_status:
@@ -249,17 +252,17 @@ class CompartmentPickerApp(App[str | None]):
         if index is None or not 0 <= index < len(self._filtered):
             index = 0
         comp = self._filtered[index]
-        # Always show full untruncated identity & policy even without a description (#235).
+        # Always show full untruncated identity & policy even without a description (#235, #381).
         txt = Text()
-        txt.append(comp.name, style="bold")
-        txt.append(f" [{comp.policy}]", style="cyan")
+        txt.append(sanitize_terminal_text(comp.name), style="bold")
+        txt.append(f" [{sanitize_terminal_text(comp.policy)}]", style="cyan")
         if comp.name in self._running_names:
             txt.append(" • running", style="bold #22C55E")
         else:
             txt.append(" • stopped", style="dim")
         if comp.description:
             txt.append("\n")
-            txt.append(comp.description)
+            txt.append(sanitize_terminal_text(comp.description, preserve_newlines=True))
         else:
             txt.append(" • No description", style="dim")
         desc_widget.update(txt)

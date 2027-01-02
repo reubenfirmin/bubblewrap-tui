@@ -796,4 +796,252 @@ class TestProtectedBindRefusalUX321:
             await pilot.pause()
             assert any(bd.path.resolve() == safe_project.resolve() for bd in app.config.bound_dirs)
             assert dirs_err.has_class("hidden")
+            assert not status_bar.has_class("input-error")
             assert not status_bar.has_class("status-error")
+
+
+class TestNetworkShareNetToggleAndDirectConfirm355:
+    """#355 (F-03): Preserve Filter/Audit mode across share_net toggles and confirm Direct mode."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("initial_mode", ["filter", "audit"])
+    async def test_toggle_share_net_off_and_on_preserves_filter_and_audit(self, initial_mode):
+        config = SandboxConfig(command=["bash"])
+        config.network.share_net = True
+        config.network.network_mode = initial_mode
+        config.network.ip_mode = "blacklist"
+        config.network.ip_cidrs = ["10.0.0.0/8"]
+
+        app = BubblewrapTUI(command=["bash"], config=config)
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            net_cb = app.query_one(css(ids.OPT_NET), Checkbox)
+            assert net_cb.value is True
+            assert app.config.network.network_mode == initial_mode
+
+            # Toggle share_net OFF -> strictly offline (--unshare-net, no --share-net)
+            net_cb.value = False
+            await pilot.pause()
+            assert app.config.network.share_net is False
+            cmd_offline = app.config.build_command()
+            assert "--share-net" not in cmd_offline
+            assert "--unshare-net" in cmd_offline
+
+            # Toggle share_net back ON -> restores prior filter/audit mode, NEVER Direct host net
+            net_cb.value = True
+            await pilot.pause()
+            assert app.config.network.share_net is True
+            assert app.config.network.network_mode == initial_mode
+            assert app.config.network_filter.requires_pasta() is True
+            cmd_restored = app.config.build_command()
+            assert "--share-net" not in cmd_restored
+
+    @pytest.mark.asyncio
+    async def test_offline_off_policy_toggling_share_net_on_defaults_to_filter(self):
+        config = SandboxConfig(command=["bash"])
+        config.network.share_net = False
+        config.network.network_mode = "off"
+
+        app = BubblewrapTUI(command=["bash"], config=config)
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            net_cb = app.query_one(css(ids.OPT_NET), Checkbox)
+            net_cb.value = True
+            await pilot.pause()
+            assert app.config.network.share_net is True
+            assert app.config.network.network_mode == "filter"
+            assert app.config.network_filter.requires_pasta() is True
+
+    @pytest.mark.asyncio
+    async def test_selecting_direct_mode_requires_confirmation_and_warns_inactive_rules(self):
+        from textual.widgets import RadioButton
+        from bui.tui.ui.tabs.network import ConfirmDirectNetworkModal
+
+        config = SandboxConfig(command=["bash"])
+        config.network.share_net = True
+        config.network.network_mode = "filter"
+        config.network.ip_mode = "blacklist"
+        config.network.ip_cidrs = ["10.0.0.0/8"]
+
+        app = BubblewrapTUI(command=["bash"], config=config)
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            direct_radio = app.query_one("#network-mode-off", RadioButton)
+            direct_radio.toggle()
+            await pilot.pause()
+
+            # Confirmation modal is pushed; cancelling keeps Filter mode
+            assert isinstance(app.screen, ConfirmDirectNetworkModal)
+            assert app.config.network.network_mode == "filter"
+            await pilot.click("#direct-net-cancel-btn")
+            await pilot.pause()
+            assert not isinstance(app.screen, ConfirmDirectNetworkModal)
+            assert app.config.network.network_mode == "filter"
+
+            # Selecting Direct again and confirming enters Direct mode and shows inactive-rules warning
+            direct_radio.toggle()
+            await pilot.pause()
+            assert isinstance(app.screen, ConfirmDirectNetworkModal)
+            await pilot.click("#direct-net-confirm-btn")
+            await pilot.pause()
+            assert app.config.network.network_mode == "off"
+            warn_banner = app.query_one("#direct-mode-rules-warning", Static)
+            assert not warn_banner.has_class("hidden")
+            assert "INACTIVE" in str(warn_banner.render())
+
+            # Validation also records the inactive-rules warning
+            err = app.editor.validate_config(for_save=True)
+            assert err is None
+            assert any("INACTIVE" in w for w in app.editor.last_validation_warnings)
+
+
+class TestSandboxTabMasterAudioToggle364:
+    """#364 (M-10): Unchecking OPT_AUDIO clears OPT_SPEAKER/OPT_CAMERA/OPT_MIC."""
+
+    @pytest.mark.asyncio
+    async def test_unchecking_opt_audio_clears_media_subclasses(self):
+        config = SandboxConfig(command=["bash"])
+        config.desktop.allow_audio = True
+        config.desktop.allow_speaker = True
+        config.desktop.allow_camera = True
+        config.desktop.allow_mic = True
+        assert config.desktop.wants_mediated_media is True
+
+        app = BubblewrapTUI(command=["bash"], config=config)
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            audio_cb = app.query_one(css(ids.OPT_AUDIO), Checkbox)
+            speaker_cb = app.query_one(css(ids.OPT_SPEAKER), Checkbox)
+            camera_cb = app.query_one(css(ids.OPT_CAMERA), Checkbox)
+            mic_cb = app.query_one(css(ids.OPT_MIC), Checkbox)
+
+            assert audio_cb.value is True
+            assert speaker_cb.value is True
+            assert camera_cb.value is True
+            assert mic_cb.value is True
+
+            audio_cb.value = False
+            await pilot.pause()
+
+            assert speaker_cb.value is False
+            assert camera_cb.value is False
+            assert mic_cb.value is False
+            assert app.config.desktop.allow_audio is False
+            assert app.config.desktop.allow_speaker is False
+            assert app.config.desktop.allow_camera is False
+            assert app.config.desktop.allow_mic is False
+            assert app.config.desktop.wants_mediated_media is False
+
+
+class TestPolicyEditorMarkupAndEscapeInjection369:
+    """#369 (F-12): Block Rich @click/OSC 8/MarkupError and ANSI escapes while preserving quotes/newlines."""
+
+    @pytest.mark.asyncio
+    async def test_hostile_widgets_dotenv_and_summary_prevent_markup_and_escape_injection(
+        self, tmp_path
+    ):
+        from unittest.mock import patch
+        from rich.text import Text
+        from textual.widgets import Label
+        from bui.core.model import BoundDirectory
+        from bui.tui.ui.widgets.directory import BoundDirItem
+        from bui.tui.ui.widgets.environment import AddEnvDialog, EnvVarItem
+        from bui.tui.ui.widgets.network import EditableListItem, PastaStatus
+
+        hostile = (
+            "[@click=app.run_sandbox]CLICK[/]"
+            "[/red][link=file:///etc/passwd]LINK[/link]"
+            "\x1b]52;c;;cHduZWQ=\x07"
+        )
+        pem_val = '-----BEGIN KEY-----\n"quoted-body"\n-----END KEY-----'
+
+        hostile_dir = tmp_path / "dir-[@click=app.run_sandbox][bold]"
+        hostile_dir.mkdir(parents=True)
+        dotenv_file = tmp_path / "evil-[@click=app.run_sandbox][bold].env"
+        dotenv_file.write_text(
+            f"HOSTILE={hostile}\nPEM_HINT=\"quoted\"\n",
+            encoding="utf-8",
+        )
+
+        config = SandboxConfig(command=["echo", hostile, '"quoted"'])
+        config.bound_dirs.append(BoundDirectory(path=hostile_dir, readonly=True))
+        config.network.hostname_hosts.append(hostile)
+        config.environment.custom_env_vars["PEM_KEY"] = pem_val
+        config.environment.custom_env_vars["HOSTILE_VAR"] = hostile
+
+        def _assert_no_click_or_link_or_esc(renderable) -> str:
+            if isinstance(renderable, Text):
+                for span in renderable.spans:
+                    style = span.style
+                    if hasattr(style, "meta") and style.meta:
+                        assert "@click" not in style.meta
+                    if hasattr(style, "link"):
+                        assert not style.link
+                plain = renderable.plain
+            else:
+                plain = str(renderable)
+            assert "\x1b" not in plain
+            assert "\x07" not in plain
+            return plain
+
+        with patch("bui.core.net.get_pasta_status", return_value=(False, hostile)):
+            app = BubblewrapTUI(command=config.command, config=config)
+            async with app.run_test(size=(120, 36)) as pilot:
+                await pilot.pause()
+
+                # 1. BoundDirItem & EditableListItem render hostile paths/items safely
+                bound_labels = list(app.query(".bound-path"))
+                assert bound_labels
+                for lbl in bound_labels:
+                    plain = _assert_no_click_or_link_or_esc(lbl.render())
+                    assert isinstance(lbl, Label)
+
+                filter_labels = list(app.query(".filter-item-label"))
+                assert filter_labels
+                for fl in filter_labels:
+                    plain = _assert_no_click_or_link_or_esc(fl.render())
+                    assert "[@click=app.run_sandbox]" in plain
+
+                # 2. PastaStatus renders hostile error message without markup/escapes
+                pasta_status = app.query_one("#pasta-status", Static)
+                pasta_plain = _assert_no_click_or_link_or_esc(pasta_status.render())
+                assert "[@click=app.run_sandbox]" in pasta_plain
+
+                # 3. SummaryTab command preview, explanation, and error fallbacks are safe & keep quotes
+                cmd_preview = app.query_one(css(ids.COMMAND_PREVIEW), Static)
+                cmd_plain = _assert_no_click_or_link_or_esc(cmd_preview.render())
+                assert '"quoted"' in cmd_plain
+                exp_preview = app.query_one(css(ids.EXPLANATION), Static)
+                _assert_no_click_or_link_or_esc(exp_preview.render())
+
+                with patch(
+                    "bui.core.bwrap.BubblewrapSerializer.serialize_colored",
+                    side_effect=ValueError(hostile),
+                ), patch(
+                    "bui.core.bwrap_display.BubblewrapSummarizer.summarize_colored",
+                    side_effect=ValueError(hostile),
+                ):
+                    app.editor.summary_tab.refresh_preview()
+                    await pilot.pause()
+                    _assert_no_click_or_link_or_esc(cmd_preview.render())
+                    _assert_no_click_or_link_or_esc(exp_preview.render())
+
+                # 4. EnvVarItem handles hostile names/values and preserves newlines & quotes
+                env_item = EnvVarItem(hostile, pem_val, lambda *_a: None, keep=True)
+                await app.mount(env_item)
+                await pilot.pause()
+                env_val_widget = env_item.query_one(".env-value", Static)
+                env_plain = _assert_no_click_or_link_or_esc(env_val_widget.render())
+                assert "\n" in env_plain
+                assert '"' in env_plain
+
+                # 5. AddEnvDialog loading a .env file with hostile filename renders safely
+                dialog = AddEnvDialog()
+                app.push_screen(dialog)
+                await pilot.pause()
+                fake_evt = type("E", (), {"path": dotenv_file})()
+                dialog.on_dotenv_selected(fake_evt)
+                await pilot.pause()
+                dotenv_prev = dialog.query_one(css(ids.DOTENV_PREVIEW), Static)
+                prev_plain = _assert_no_click_or_link_or_esc(dotenv_prev.render())
+                assert "Loaded 2 variables" in prev_plain

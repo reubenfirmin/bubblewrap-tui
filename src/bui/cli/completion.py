@@ -7,8 +7,16 @@ completion responds in milliseconds.
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 from pathlib import Path
+
+# Strict allowlist for emitted shell completion tokens (#381).
+_SAFE_COMPLETION_TOKEN_RE = re.compile(r"^[A-Za-z0-9._:/@-]+$")
+
+
+def _is_safe_completion_token(candidate: str) -> bool:
+    return isinstance(candidate, str) and bool(_SAFE_COMPLETION_TOKEN_RE.match(candidate))
 
 from bui.cli.registry import (
     BUI_TOP_LEVEL_FLAGS,
@@ -58,7 +66,7 @@ def complete_words(
 ) -> list[str]:
     """Return matching completion candidates for shell ``words`` at index ``cword``."""
     if not words:
-        return list(TOP_LEVEL_SUBCOMMANDS)
+        return [c for c in TOP_LEVEL_SUBCOMMANDS if _is_safe_completion_token(c)]
 
     prog = Path(words[0]).name
     cur = words[cword] if 0 <= cword < len(words) else ""
@@ -70,7 +78,7 @@ def complete_words(
         return []
 
     def _filter(candidates: list[str] | tuple[str, ...]) -> list[str]:
-        return [c for c in candidates if c.startswith(cur)]
+        return [c for c in candidates if _is_safe_completion_token(c) and c.startswith(cur)]
 
     if prev in ("--compartment", "-c"):
         return _filter(_compartment_names(base_dir))
@@ -229,8 +237,7 @@ def generate_completion_script(shell: str) -> str:
         return """# Bash completion for bui and bui-launch
 # Enable with: eval "$(bui completion bash)"
 _bui_completions() {
-    local IFS=$'\\n'
-    COMPREPLY=( $(bui __complete "$COMP_CWORD" "${COMP_WORDS[@]}" 2>/dev/null) )
+    mapfile -t COMPREPLY < <(bui __complete "$COMP_CWORD" "${COMP_WORDS[@]}" 2>/dev/null)
 }
 complete -o default -F _bui_completions bui bui-launch
 """
@@ -290,4 +297,5 @@ def handle_complete_internal(
         return
     words = argv[1:]
     for candidate in complete_words(words, cword, base_dir=base_dir, running_dir=running_dir):
-        print(candidate)
+        if _is_safe_completion_token(candidate):
+            print(candidate)

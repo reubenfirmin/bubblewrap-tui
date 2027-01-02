@@ -37,6 +37,45 @@ _VALID_NETWORK_MODES = {"off", "filter", "audit"}
 _VALID_FILTER_MODES = {"off", "whitelist", "blacklist"}
 VALID_SECRETS_BACKENDS = frozenset({"plaintext", "keyring"})
 
+_SECRET_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_RESERVED_SECRET_KEYS = frozenset({
+    "PATH",
+    "HOME",
+    "SHELL",
+    "IFS",
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "LD_AUDIT",
+    "LD_ORIGIN_PATH",
+    "LD_DYNAMIC_WEAK",
+    "ENV",
+    "BASH_ENV",
+    "PYTHONSTARTUP",
+    "PYTHONPATH",
+    "NODE_OPTIONS",
+    "PERL5OPT",
+    "RUBYOPT",
+    "BUI_COMPARTMENT",
+    "BUI_COLOR",
+})
+
+
+def validate_secret_key(key: str) -> str:
+    """Validate an environment variable name for a compartment secret (#236, #384)."""
+    if not isinstance(key, str):
+        raise CompartmentValidationError("Secret key must be a string")
+    cleaned = key.strip()
+    if not cleaned or cleaned != key or not _SECRET_KEY_RE.match(cleaned):
+        raise CompartmentValidationError(
+            f"Invalid secret key {key!r}: must be a valid POSIX env var name "
+            "(letters, digits, underscore; cannot start with a digit)."
+        )
+    if cleaned in _RESERVED_SECRET_KEYS:
+        raise CompartmentValidationError(
+            f"Secret key {cleaned!r} is reserved and cannot be overridden via secrets."
+        )
+    return cleaned
+
 
 from bui.core.model.errors import BuiError
 
@@ -243,11 +282,46 @@ class NetworkOverrides:
             raise CompartmentValidationError("network.host_ports must be a list")
         host_ports: list[int] = []
         for raw_hp in raw_host_ports:
-            if isinstance(raw_hp, bool) or not isinstance(raw_hp, int):
+            if isinstance(raw_hp, bool) or not isinstance(raw_hp, int) or not (1 <= raw_hp <= 65535):
                 raise CompartmentValidationError(
-                    f"network.host_ports entries must be integers, got {type(raw_hp).__name__} ({raw_hp!r})"
+                    f"network.host_ports entries must be integers in 1..65535, got {raw_hp!r}"
                 )
             host_ports.append(raw_hp)
+
+        extra_hosts = _require_str_list(data.get("extra_hosts", []), "network.extra_hosts")
+        deny_hosts = _require_str_list(data.get("deny_hosts", []), "network.deny_hosts")
+        extra_cidrs = _require_str_list(data.get("extra_cidrs", []), "network.extra_cidrs")
+
+        from bui.core.net.control_server import _validate_host as _validate_dns_host_pattern
+        import ipaddress as _ipaddress
+
+        for h in extra_hosts:
+            if h != h.strip() or any(ord(ch) < 32 or ord(ch) == 127 for ch in h):
+                raise CompartmentValidationError(
+                    f"Invalid network.extra_hosts entry {h!r}: must not contain surrounding whitespace or control characters"
+                )
+            try:
+                _validate_dns_host_pattern(h)
+            except ValueError as e:
+                raise CompartmentValidationError(f"Invalid network.extra_hosts entry {h!r}: {e}") from e
+        for h in deny_hosts:
+            if h != h.strip() or any(ord(ch) < 32 or ord(ch) == 127 for ch in h):
+                raise CompartmentValidationError(
+                    f"Invalid network.deny_hosts entry {h!r}: must not contain surrounding whitespace or control characters"
+                )
+            try:
+                _validate_dns_host_pattern(h)
+            except ValueError as e:
+                raise CompartmentValidationError(f"Invalid network.deny_hosts entry {h!r}: {e}") from e
+        for c in extra_cidrs:
+            if c != c.strip() or any(ord(ch) < 32 or ord(ch) == 127 for ch in c):
+                raise CompartmentValidationError(
+                    f"Invalid network.extra_cidrs entry {c!r}: must not contain surrounding whitespace or control characters"
+                )
+            try:
+                _ipaddress.ip_network(c, strict=False)
+            except ValueError as e:
+                raise CompartmentValidationError(f"Invalid network.extra_cidrs entry {c!r}: {e}") from e
 
         replace_hosts = data.get("replace_hosts", False)
         if not isinstance(replace_hosts, bool):
@@ -273,12 +347,12 @@ class NetworkOverrides:
             share_net=share_net,
             network_mode=network_mode,
             hostname_mode=hostname_mode,
-            extra_hosts=_require_str_list(data.get("extra_hosts", []), "network.extra_hosts"),
+            extra_hosts=extra_hosts,
             extra_hosts_mode=extra_hosts_mode,
-            deny_hosts=_require_str_list(data.get("deny_hosts", []), "network.deny_hosts"),
+            deny_hosts=deny_hosts,
             replace_hosts=replace_hosts,
             ip_mode=ip_mode,
-            extra_cidrs=_require_str_list(data.get("extra_cidrs", []), "network.extra_cidrs"),
+            extra_cidrs=extra_cidrs,
             extra_cidrs_mode=extra_cidrs_mode,
             replace_cidrs=replace_cidrs,
             allow_loopback=allow_loopback,
@@ -355,18 +429,25 @@ class Compartment:
             )
         if not isinstance(self.secret_keys, list) or not all(isinstance(k, str) for k in self.secret_keys):
             raise CompartmentValidationError("Compartment secret_keys must be a list of strings")
+        self.secret_keys = [validate_secret_key(k) for k in self.secret_keys]
         if not isinstance(self.pending_keyring_purge, bool):
             raise CompartmentValidationError("Compartment pending_keyring_purge must be a boolean")
         if not isinstance(self.pending_keyring_purge_keys, list) or not all(
             isinstance(k, str) for k in self.pending_keyring_purge_keys
         ):
             raise CompartmentValidationError("Compartment pending_keyring_purge_keys must be a list of strings")
+        self.pending_keyring_purge_keys = [
+            validate_secret_key(k) for k in self.pending_keyring_purge_keys
+        ]
         if not isinstance(self.pending_keyring_unresolved_keys, list) or not all(
             isinstance(k, str) for k in self.pending_keyring_unresolved_keys
         ):
             raise CompartmentValidationError(
                 "Compartment pending_keyring_unresolved_keys must be a list of strings"
             )
+        self.pending_keyring_unresolved_keys = [
+            validate_secret_key(k) for k in self.pending_keyring_unresolved_keys
+        ]
 
     def get_dir(self, base_dir: Path | None = None) -> Path:
         """Return this compartment's root state directory."""

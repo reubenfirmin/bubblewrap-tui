@@ -193,16 +193,19 @@ def print_notice_box(
     *lines: str,
     stream: TextIO | None = None,
 ) -> None:
-    """Print a yellow rounded notice/warning banner."""
+    """Print a yellow rounded notice/warning banner (sanitized against terminal escapes, #306)."""
+    from bui.core.fileutils import sanitize_terminal_text
+
     out = stream if stream is not None else sys.stderr
     color = use_color(out)
+    safe_title = sanitize_terminal_text(title)
     styled_lines = [
-        line.replace("--bind-cwd", _style("--bind-cwd", _BOLD_CYAN, color))
+        sanitize_terminal_text(line).replace("--bind-cwd", _style("--bind-cwd", _BOLD_CYAN, color))
         for line in lines
     ]
     print(
         _render_box(
-            f"⚠ {title}",
+            f"⚠ {safe_title}",
             styled_lines,
             border_code=_YELLOW,
             title_code=_BOLD_YELLOW,
@@ -217,13 +220,17 @@ def print_error_box(
     *lines: str,
     stream: TextIO | None = None,
 ) -> None:
-    """Print a red rounded error banner to stderr."""
+    """Print a red rounded error banner to stderr (sanitized against terminal escapes, #306)."""
+    from bui.core.fileutils import sanitize_terminal_text
+
     out = stream if stream is not None else sys.stderr
     color = use_color(out)
+    safe_title = sanitize_terminal_text(title)
+    safe_lines = [sanitize_terminal_text(line) for line in lines]
     print(
         _render_box(
-            f"✖ Error: {title}",
-            list(lines),
+            f"✖ Error: {safe_title}",
+            safe_lines,
             border_code=_RED,
             title_code=_BOLD_RED,
             color=color,
@@ -357,17 +364,28 @@ def _rule(title: str, *, color: bool) -> str:
 def print_compact_header(
     sandbox_name: str | None = None,
     *,
+    network_mode: str | None = None,
     pcap_path: Path | None = None,
     max_pcap_bytes: int | None = None,
 ) -> None:
-    """Print an ergonomic one-line compartment reminder instead of full commands (#228)."""
+    """Print an ergonomic one-line compartment reminder reporting effective network mode (#228, #355)."""
     color = use_color(sys.stdout)
     name = sandbox_name or "sandbox"
     tag = _style(f"[{name}]", _BOLD_CYAN, color)
-    print(
-        f"Running in a bui compartment: {tag}. "
-        "This compartment has limited filesystem and network access."
-    )
+    mode = (network_mode or ("audit" if pcap_path is not None else "offline")).lower()
+    if mode in ("full", "direct", "off"):
+        net_desc = _style(
+            "network is DIRECT (shared host network — no firewall/DNS filtering)",
+            _BOLD_YELLOW,
+            color,
+        )
+    elif mode == "audit":
+        net_desc = "network is audited (isolated namespace, traffic recorded)"
+    elif mode == "filter":
+        net_desc = "network is filtered (isolated namespace)"
+    else:
+        net_desc = "network is offline (no network access)"
+    print(f"Running in a bui compartment: {tag}. Filesystem is sandboxed; {net_desc}.")
     if pcap_path is not None:
         cap_note = ""
         if max_pcap_bytes is not None:
@@ -385,6 +403,25 @@ def print_compact_header(
     print()
 
 
+def _infer_compact_network_mode(
+    cmd: list[str],
+    network_filter: "NetworkFilter | None",
+    network_mode: str | None,
+) -> str:
+    if network_mode:
+        return network_mode
+    if network_filter is not None:
+        if network_filter.is_audit_mode():
+            return "audit"
+        if network_filter.requires_pasta():
+            return "filter"
+    # Direct host networking passes --share-net to bwrap without pasta.
+    bwrap_flags = cmd[: cmd.index("--")] if "--" in cmd else cmd
+    if "--share-net" in bwrap_flags:
+        return "full"
+    return "offline"
+
+
 def print_execution_header(
     cmd: list[str],
     network_filter: "NetworkFilter | None" = None,
@@ -395,10 +432,15 @@ def print_execution_header(
     secret_keys: list[str] | None = None,
     *,
     compact: bool = False,
+    network_mode: str | None = None,
+    effective_permissions: object | None = None,
 ) -> None:
     """Print the execution header with syntax-highlighted command and details."""
     if compact:
-        print_compact_header(sandbox_name)
+        print_compact_header(
+            sandbox_name,
+            network_mode=_infer_compact_network_mode(cmd, network_filter, network_mode),
+        )
         return
     color = use_color(sys.stdout)
     has_pasta = bool(network_filter and network_filter.requires_pasta())
@@ -426,6 +468,11 @@ def print_execution_header(
     if legend:
         print(legend)
 
+    if effective_permissions is not None and hasattr(effective_permissions, "format_lines"):
+        print(f"\n{_style('Effective permissions:', _BOLD, color)}")
+        for line in effective_permissions.format_lines(compact=False):
+            print(f"  {line}")
+
     if sandbox_name and overlay_dirs:
         print(f"\n{_style('Compartment:', _BOLD, color)} {_style(sandbox_name, _BOLD_CYAN, color)}")
         print(_style("Persistent storage:", _DIM, color))
@@ -446,6 +493,8 @@ def print_execution_header(
     if secret_keys:
         keys_str = ", ".join(secret_keys)
         print(f"\n{_style('Secrets (keys only):', _BOLD, color)} {_style(keys_str, _GREEN, color)}")
+    elif effective_permissions is None and sandbox_name:
+        print(f"\n{_style('Secrets (keys only):', _BOLD, color)} {_style('none', _DIM, color)}")
 
     print(_rule("", color=color) + "\n")
 
@@ -463,6 +512,7 @@ def print_audit_header(
     if compact:
         print_compact_header(
             sandbox_name,
+            network_mode="audit",
             pcap_path=pcap_path,
             max_pcap_bytes=max_pcap_bytes,
         )

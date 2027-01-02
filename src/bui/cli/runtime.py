@@ -416,14 +416,35 @@ def handle_logs_command(
 
 
 def _unseen_suffix_after_overlap(recent_emitted: str, content: str) -> str:
-    """Return the portion of ``content`` not already overlapping the tail of ``recent_emitted``."""
+    """Return the portion of ``content`` not already overlapping the tail of ``recent_emitted`` in O(N) time (#317 / M-20).
+
+    Uses a KMP prefix function over ``content[:max_overlap]`` streamed against
+    ``recent_emitted[-max_overlap:]``, eliminating quadratic slice allocations
+    on repeated log rotations.
+    """
     if not recent_emitted or not content:
         return content
-    max_overlap = min(len(recent_emitted), len(content))
-    for overlap in range(max_overlap, 0, -1):
-        if recent_emitted.endswith(content[:overlap]):
-            return content[overlap:]
-    return content
+    m = min(len(recent_emitted), len(content))
+    pat = content[:m]
+    txt = recent_emitted[-m:]
+
+    lps = [0] * m
+    k = 0
+    for i in range(1, m):
+        while k > 0 and pat[i] != pat[k]:
+            k = lps[k - 1]
+        if pat[i] == pat[k]:
+            k += 1
+            lps[i] = k
+
+    matched = 0
+    for ch in txt:
+        while matched > 0 and (matched == m or ch != pat[matched]):
+            matched = lps[matched - 1]
+        if ch == pat[matched]:
+            matched += 1
+
+    return content[matched:]
 
 
 def follow_log_stream(

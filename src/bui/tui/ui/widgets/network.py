@@ -3,11 +3,14 @@
 import logging
 from typing import Any, Callable
 
+from rich.text import Text
 from textual import on
 from textual.app import ComposeResult
 from textual.containers import Container, Horizontal, VerticalScroll
 from textual.css.query import NoMatches
 from textual.widgets import Button, Input, Label, Static
+
+from bui.core.fileutils import sanitize_terminal_text
 
 log = logging.getLogger(__name__)
 
@@ -25,12 +28,14 @@ class PastaStatus(Container):
 
         self._installed, self._message = get_pasta_status()
         if self._installed:
-            yield Static("pasta: [green]installed[/green]", id="pasta-status")
+            status = Text("pasta: ")
+            status.append("installed", style="green")
+            yield Static(status, id="pasta-status")
         else:
-            yield Static(
-                f"pasta: [red]not found[/red] - {self._message}",
-                id="pasta-status",
-            )
+            status = Text("pasta: ")
+            status.append("not found", style="red")
+            status.append(f" - {sanitize_terminal_text(self._message, preserve_newlines=True)}")
+            yield Static(status, id="pasta-status")
 
     @property
     def is_installed(self) -> bool:
@@ -106,7 +111,11 @@ class EditableListItem(Container):
         self._on_remove = on_remove
 
     def compose(self) -> ComposeResult:
-        yield Label(self._label, classes="filter-item-label")
+        yield Label(
+            sanitize_terminal_text(self._label),
+            classes="filter-item-label",
+            markup=False,
+        )
         yield Button("x", classes="filter-remove-btn", variant="error")
 
     @on(Button.Pressed, ".filter-remove-btn")

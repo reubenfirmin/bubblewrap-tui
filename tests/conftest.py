@@ -19,12 +19,20 @@ from bui.core.model import (
 
 
 @pytest.fixture(autouse=True)
-def _disable_update_check_by_default(monkeypatch, tmp_path):
-    """Keep tests offline, deterministic, and isolated from host compartment locks."""
+def _disable_update_check_by_default(monkeypatch, tmp_path_factory):
+    """Keep tests offline, deterministic, and isolated from host compartment locks, keyring, and runtime state."""
+    iso_state = tmp_path_factory.mktemp("bui-xdg-state")
+    iso_comps = tmp_path_factory.mktemp("bui-compartments-default")
     monkeypatch.setenv("BUI_NO_UPDATE_CHECK", "1")
+    monkeypatch.setenv("XDG_STATE_HOME", str(iso_state))
+    monkeypatch.delenv("DBUS_SESSION_BUS_ADDRESS", raising=False)
+    monkeypatch.setattr(
+        "bui.core.compartments.secrets.dbus_probe._has_session_bus",
+        lambda: bool(os.environ.get("DBUS_SESSION_BUS_ADDRESS")),
+    )
     monkeypatch.setattr(
         "bui.core.compartments.model.BUI_COMPARTMENTS_DIR",
-        tmp_path / "bui-compartments-default",
+        iso_comps,
     )
 
 

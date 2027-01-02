@@ -164,7 +164,10 @@ def _cmd_status(matches: list[RunningInstance], *, as_json: bool) -> None:
             }
             results.append(entry)
             if not as_json:
-                print(f"{label} ({inst.instance_id}): unmanaged (no live network controller)", file=sys.stderr)
+                print(
+                    f"{sanitize_terminal_text(label)} ({inst.instance_id}): unmanaged (no live network controller)",
+                    file=sys.stderr,
+                )
             continue
         try:
             st = connect_instance_net_control(inst).status()
@@ -178,7 +181,10 @@ def _cmd_status(matches: list[RunningInstance], *, as_json: bool) -> None:
             }
             results.append(entry)
             if not as_json:
-                print(f"{label} ({inst.instance_id}): error ({e})", file=sys.stderr)
+                print(
+                    f"{sanitize_terminal_text(label)} ({inst.instance_id}): error ({sanitize_terminal_text(str(e))})",
+                    file=sys.stderr,
+                )
             continue
         st["instance_id"] = inst.instance_id
         st["compartment"] = inst.compartment
@@ -195,7 +201,9 @@ def _cmd_status(matches: list[RunningInstance], *, as_json: bool) -> None:
                 state = "CUT (blocked)"
             elif is_status_partially_cut(st):
                 fams = st.get("cut_families") or {}
-                fam_desc = ", ".join(f"{k}={v}" for k, v in sorted(fams.items()))
+                fam_desc = sanitize_terminal_text(
+                    ", ".join(f"{k}={v}" for k, v in sorted(fams.items()))
+                )
                 state = f"PARTIAL CUT ({fam_desc})" if fam_desc else "PARTIAL CUT"
             else:
                 state = "active"
@@ -203,10 +211,13 @@ def _cmd_status(matches: list[RunningInstance], *, as_json: bool) -> None:
                 state += " [POLICY UNRESOLVED]"
             dns = st["dns"]
             fw = st["firewall"]
+            safe_comp = sanitize_terminal_text(str(st["compartment"] or st["instance_id"]))
+            safe_ip_mode = sanitize_terminal_text(str(fw["ip_mode"]))
+            safe_dns_mode = sanitize_terminal_text(str(dns["mode"]))
             print(
-                f"{st['compartment'] or st['instance_id']} ({st['instance_id']}): "
-                f"network={state}, ip={fw['ip_mode']}({len(fw['ip_cidrs'])}), "
-                f"dns={dns['mode']}({len(dns['hosts'])}), queries={st['log_count']}"
+                f"{safe_comp} ({st['instance_id']}): "
+                f"network={state}, ip={safe_ip_mode}({len(fw['ip_cidrs'])}), "
+                f"dns={safe_dns_mode}({len(dns['hosts'])}), queries={st['log_count']}"
             )
     if failed:
         sys.exit(1)
@@ -216,7 +227,7 @@ def _cmd_cut_or_restore(matches: list[RunningInstance], *, cut: bool) -> None:
     failed = 0
     verb = "Cut" if cut else "Restored"
     for inst in matches:
-        label = inst.compartment or inst.instance_id
+        label = sanitize_terminal_text(inst.compartment or inst.instance_id)
         if not inst.net_control_socket:
             failed += 1
             print(f"Error: {label} ({inst.instance_id}) has no live network controller", file=sys.stderr)
@@ -230,7 +241,7 @@ def _cmd_cut_or_restore(matches: list[RunningInstance], *, cut: bool) -> None:
             print(f"{verb} network for {label} ({inst.instance_id})")
         except NetControlError as e:
             failed += 1
-            print(f"Error: {label} ({inst.instance_id}): {e}", file=sys.stderr)
+            print(f"Error: {label} ({inst.instance_id}): {sanitize_terminal_text(str(e))}", file=sys.stderr)
     if failed:
         sys.exit(1)
 
@@ -238,8 +249,9 @@ def _cmd_cut_or_restore(matches: list[RunningInstance], *, cut: bool) -> None:
 def _cmd_dns_host_rule(matches: list[RunningInstance], hostname: str, *, allow: bool) -> None:
     failed = 0
     verb = "Allowed" if allow else "Blocked"
+    safe_hostname = sanitize_terminal_text(hostname)
     for inst in matches:
-        label = inst.compartment or inst.instance_id
+        label = sanitize_terminal_text(inst.compartment or inst.instance_id)
         if not inst.net_control_socket:
             failed += 1
             print(f"Error: {label} ({inst.instance_id}) has no live network controller", file=sys.stderr)
@@ -247,36 +259,73 @@ def _cmd_dns_host_rule(matches: list[RunningInstance], hostname: str, *, allow: 
         try:
             client = connect_instance_net_control(inst)
             st = client.allow_host(hostname) if allow else client.block_host(hostname)
-            print(f"{verb} '{hostname}' in {label} (dns mode={st['dns']['mode']})")
+            dns_mode = sanitize_terminal_text(str(st["dns"]["mode"]))
+            print(f"{verb} '{safe_hostname}' in {label} (dns mode={dns_mode})")
+            if not allow and dns_mode == "blacklist":
+                print(
+                    "Note: Hostname blacklist blocks DNS and severs active flows to known IPs "
+                    "via BUI_DNS_DENY, but cannot block DNS-over-HTTPS (:443) or hardcoded IPs. "
+                    "Use hostname whitelist mode for untrusted code.",
+                    file=sys.stderr,
+                )
         except NetControlError as e:
             failed += 1
-            print(f"Error: {label} ({inst.instance_id}): {e}", file=sys.stderr)
+            print(f"Error: {label} ({inst.instance_id}): {sanitize_terminal_text(str(e))}", file=sys.stderr)
     if failed:
         sys.exit(1)
 
 
 def _cmd_log(matches: list[RunningInstance], *, limit: int, as_json: bool) -> None:
-    all_entries = []
+    all_entries: list[dict[str, Any]] = []
+    failed = 0
+    managed_ok = 0
     for inst in matches:
-        for entry in connect_instance_net_control(inst).get_dns_log(limit=limit):
+        label = sanitize_terminal_text(inst.compartment or inst.instance_id)
+        if not inst.net_control_socket:
+            failed += 1
+            if not as_json:
+                print(
+                    f"{label} ({inst.instance_id}): unmanaged (no live network controller)",
+                    file=sys.stderr,
+                )
+            continue
+        try:
+            entries = (
+                connect_instance_net_control(inst).get_dns_log(limit=limit)
+                if limit > 0
+                else []
+            )
+        except NetControlError as e:
+            failed += 1
+            if not as_json:
+                print(
+                    f"{label} ({inst.instance_id}): error ({sanitize_terminal_text(str(e))})",
+                    file=sys.stderr,
+                )
+            continue
+        managed_ok += 1
+        for entry in entries:
             entry["instance_id"] = inst.instance_id
             all_entries.append(entry)
+
     all_entries.sort(key=lambda e: float(e.get("ts", 0.0)))
-    all_entries = all_entries[-limit:]
+    all_entries = all_entries[-limit:] if limit > 0 else []
     if as_json:
         print(json.dumps(all_entries, indent=2))
-        return
-    if not all_entries:
-        print("No DNS queries recorded")
-        return
-    for entry in all_entries:
-        safe_action = sanitize_terminal_text(str(entry.get("action", "?")))
-        safe_host = sanitize_terminal_text(str(entry.get("hostname", "")))
-        safe_mode = sanitize_terminal_text(str(entry.get("mode", "?")))
-        print(
-            f"[{safe_action:<5}] {safe_host}  "
-            f"(mode={safe_mode}, id={entry.get('instance_id', '')})"
-        )
+    elif not all_entries:
+        if managed_ok > 0 or not failed:
+            print("No DNS queries recorded")
+    else:
+        for entry in all_entries:
+            safe_action = sanitize_terminal_text(str(entry.get("action", "?")))
+            safe_host = sanitize_terminal_text(str(entry.get("hostname", "")))
+            safe_mode = sanitize_terminal_text(str(entry.get("mode", "?")))
+            print(
+                f"[{safe_action:<5}] {safe_host}  "
+                f"(mode={safe_mode}, id={entry.get('instance_id', '')})"
+            )
+    if failed and managed_ok == 0:
+        sys.exit(1)
 
 
 def _cmd_ports(
@@ -391,7 +440,8 @@ def _cmd_ports(
                 f"[{safe_addr}]:{sp}" if str(lp["proto"]).endswith("6") else f"{safe_addr}:{sp}"
             )
             print(
-                f"{lp['proto']:<5} {addr_disp:<22} {proc_label:<24} {exp}  (id={item['instance_id']})"
+                f"{sanitize_terminal_text(str(lp['proto'])):<5} {addr_disp:<22} {proc_label:<24} "
+                f"{sanitize_terminal_text(exp)}  (id={sanitize_terminal_text(str(item['instance_id']))})"
             )
         for fwd in item["live_forwards"]:
             sp = int(fwd["sandbox_port"])
@@ -399,7 +449,7 @@ def _cmd_ports(
                 any_rows = True
                 print(
                     f"tcp   sandbox:{sp:<14} {'(not listening)':<24} "
-                    f"exposed -> {fwd['host_label']} (live)  (id={item['instance_id']})"
+                    f"exposed -> {sanitize_terminal_text(str(fwd['host_label']))} (live)  (id={sanitize_terminal_text(str(item['instance_id']))})"
                 )
         for fwd in item["static_forwards"]:
             sp = int(fwd["sandbox_port"])
@@ -407,20 +457,20 @@ def _cmd_ports(
                 any_rows = True
                 print(
                     f"tcp   sandbox:{sp:<14} {'(not listening)':<24} "
-                    f"exposed -> {fwd['host_label']} (static, restart to remove)  (id={item['instance_id']})"
+                    f"exposed -> {sanitize_terminal_text(str(fwd['host_label']))} (static, restart to remove)  (id={sanitize_terminal_text(str(item['instance_id']))})"
                 )
         if item["static_state"] == "unavailable":
             any_unavailable = True
             print(
-                f"Warning: static pasta forward state unavailable for {item['instance_id']}: "
-                f"{item['static_error']}",
+                f"Warning: static pasta forward state unavailable for {sanitize_terminal_text(str(item['instance_id']))}: "
+                f"{sanitize_terminal_text(str(item['static_error']))}",
                 file=sys.stderr,
             )
         if item["live_state"] == "unavailable":
             any_unavailable = True
             print(
-                f"Warning: live port forwarder state unavailable for {item['instance_id']}: "
-                f"{item['live_error']}",
+                f"Warning: live port forwarder state unavailable for {sanitize_terminal_text(str(item['instance_id']))}: "
+                f"{sanitize_terminal_text(str(item['live_error']))}",
                 file=sys.stderr,
             )
     if not any_rows and not any_unavailable:
@@ -454,8 +504,8 @@ def _cmd_expose(
     persisted = _persist_expose_port(inst.compartment, spec, base_dir=base_dir) if args.persist else False
     suffix = " (persisted)" if persisted else " (live)"
     print(
-        f"Exposed {inst.compartment or inst.instance_id}:{spec.sandbox_port} -> "
-        f"{fwd['host_label']}{suffix}"
+        f"Exposed {sanitize_terminal_text(inst.compartment or inst.instance_id)}:{spec.sandbox_port} -> "
+        f"{sanitize_terminal_text(str(fwd['host_label']))}{suffix}"
     )
 
 
@@ -697,7 +747,10 @@ def handle_net_command(
     args = _create_net_parser().parse_args(argv)
     matches = get_running_instances_for(args.target, running_dir=running_dir)
     if not matches:
-        print(f"Error: No running compartment found matching '{args.target}'", file=sys.stderr)
+        print(
+            f"Error: No running compartment found matching '{sanitize_terminal_text(args.target)}'",
+            file=sys.stderr,
+        )
         sys.exit(1)
 
     try:
@@ -720,5 +773,5 @@ def handle_net_command(
         elif args.action == "unexpose":
             _cmd_unexpose(matches, args, running_dir=running_dir, base_dir=base_dir)
     except (NetControlError, PortForwardError, CompartmentError, ValueError) as e:
-        print(f"Error: {e}", file=sys.stderr)
+        print(f"Error: {sanitize_terminal_text(str(e))}", file=sys.stderr)
         sys.exit(1)

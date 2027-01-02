@@ -176,6 +176,28 @@ def _candidate_running_dirs(
     from bui.core.paths import get_state_dir
 
     state_dir = get_state_dir()
+    if strict:
+        # Validate fallback state registry dirs without falsely failing on 0o755 legacy state_dir (#314 / M-09).
+        try:
+            st_state = os.lstat(state_dir)
+        except FileNotFoundError:
+            st_state = None
+        except OSError as e:
+            raise RegistryStateError(
+                f"Cannot inspect state directory {state_dir}: {e}"
+            ) from e
+        if st_state is not None:
+            if stat.S_ISLNK(st_state.st_mode):
+                raise RegistryStateError(f"Runtime state directory {state_dir} is a symlink")
+            if not stat.S_ISDIR(st_state.st_mode):
+                raise RegistryStateError(f"Runtime state directory {state_dir} is not a directory")
+            if st_state.st_uid != os.getuid():
+                raise RegistryStateError(
+                    f"Runtime state directory {state_dir} is not owned by uid {os.getuid()} (found {st_state.st_uid})"
+                )
+        _validate_private_registry_subdir(state_dir / "runtime")
+        _validate_private_registry_subdir(state_dir / "runtime" / "running")
+        _validate_private_registry_subdir(state_dir / "running")
     _add(state_dir / "runtime" / "running")
     _add(state_dir / "running")
     return candidates
@@ -214,18 +236,35 @@ class RunningInstance:
     media_mode: str = "none"
     dbus_proxy_socket: str | None = None
     net_control_socket: str | None = None
+    vfiles_dir: str | None = None
     namespaces: dict[str, int] = field(default_factory=dict)
     paused_mode: str | None = None
     paused_pids: list[dict[str, int | None]] = field(default_factory=list)
+    # Non-sensitive launch options for safe Inspector Restart Now (#310, #324)
+    no_secrets: bool = False
+    secret_names: list[str] = field(default_factory=list)
+    has_custom_overrides: bool = False
+    custom_override_reasons: list[str] = field(default_factory=list)
+    policy: str = ""
+    resource_limits: dict[str, str] = field(default_factory=dict)
+    limits_enforced: bool = True
 
     def __post_init__(self) -> None:
         if not is_valid_instance_id(self.instance_id):
             raise ValueError(f"Invalid runtime instance_id: {self.instance_id!r}")
+        if self.compartment is not None:
+            from bui.core.compartments.model import validate_compartment_name
+
+            try:
+                self.compartment = validate_compartment_name(self.compartment)
+            except Exception as e:
+                raise ValueError(f"Invalid runtime compartment name: {self.compartment!r}") from e
         if self.systemd_unit is not None and not is_valid_scope_unit(self.systemd_unit):
             raise ValueError(f"Invalid systemd scope unit name: {self.systemd_unit!r}")
         self.cgroup_path = _validate_optional_path(self.cgroup_path, "cgroup_path", require_absolute=True)
         self.dbus_proxy_socket = _validate_optional_path(self.dbus_proxy_socket, "dbus_proxy_socket")
         self.net_control_socket = _validate_optional_path(self.net_control_socket, "net_control_socket")
+        self.vfiles_dir = _validate_optional_path(self.vfiles_dir, "vfiles_dir")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -247,9 +286,17 @@ class RunningInstance:
             "media_mode": self.media_mode,
             "dbus_proxy_socket": self.dbus_proxy_socket,
             "net_control_socket": self.net_control_socket,
+            "vfiles_dir": self.vfiles_dir,
             "namespaces": dict(self.namespaces),
             "paused_mode": self.paused_mode,
             "paused_pids": list(self.paused_pids),
+            "no_secrets": bool(self.no_secrets),
+            "secret_names": list(self.secret_names),
+            "has_custom_overrides": bool(self.has_custom_overrides),
+            "custom_override_reasons": list(self.custom_override_reasons),
+            "policy": self.policy,
+            "resource_limits": dict(self.resource_limits),
+            "limits_enforced": bool(self.limits_enforced),
         }
 
     @classmethod
@@ -273,6 +320,38 @@ class RunningInstance:
                         continue
         raw_paused_mode = data.get("paused_mode")
         paused_mode = str(raw_paused_mode) if raw_paused_mode in ("cgroup.freeze", "sigstop") else None
+        raw_secret_names = data.get("secret_names") or []
+        secret_names: list[str] = []
+        if isinstance(raw_secret_names, list):
+            for item in raw_secret_names:
+                key = str(item).strip()
+                if key and "=" not in key and not any(ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F for ch in key):
+                    secret_names.append(key)
+        raw_override_reasons = data.get("custom_override_reasons") or []
+        override_reasons: list[str] = []
+        if isinstance(raw_override_reasons, list):
+            for r in raw_override_reasons:
+                reason = str(r).strip()
+                if reason and not any(ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F for ch in reason):
+                    override_reasons.append(reason)
+
+        raw_policy = str(data.get("policy") or "").strip()
+        if any(ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F for ch in raw_policy):
+            raw_policy = ""
+
+        raw_limits = data.get("resource_limits") or {}
+        resource_limits: dict[str, str] = {}
+        if isinstance(raw_limits, dict):
+            for k, v in raw_limits.items():
+                ks = str(k).strip()
+                vs = str(v).strip()
+                if (
+                    ks in ("TasksMax", "MemoryMax", "CPUQuota")
+                    and vs
+                    and not any(ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F for ch in vs)
+                ):
+                    resource_limits[ks] = vs
+        limits_enforced = bool(data.get("limits_enforced", True))
 
         return cls(
             instance_id=str(data["instance_id"]),
@@ -296,9 +375,17 @@ class RunningInstance:
             media_mode=str(data.get("media_mode") or "none"),
             dbus_proxy_socket=data.get("dbus_proxy_socket"),
             net_control_socket=data.get("net_control_socket"),
+            vfiles_dir=data.get("vfiles_dir"),
             namespaces={str(k): int(v) for k, v in (data.get("namespaces") or {}).items()},
             paused_mode=paused_mode,
             paused_pids=paused_pids,
+            no_secrets=bool(data.get("no_secrets", False)),
+            secret_names=secret_names,
+            has_custom_overrides=bool(data.get("has_custom_overrides", False)),
+            custom_override_reasons=override_reasons,
+            policy=raw_policy,
+            resource_limits=resource_limits,
+            limits_enforced=limits_enforced,
         )
 
 
@@ -355,6 +442,12 @@ def unregister_running_instance(
                 fwd_sock.unlink(missing_ok=True)
         (rdir / f"{instance_id}.json").unlink(missing_ok=True)
         (rdir / f"{instance_id}.net.sock").unlink(missing_ok=True)
+        try:
+            from bui.core.net.port_forwarder import get_net_control_token_path
+
+            get_net_control_token_path(rdir / f"{instance_id}.net.sock").unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _is_pid_alive(
@@ -437,14 +530,24 @@ def is_instance_alive(
             return True
         return False
 
-    # Fallback: check recorded host PIDs with starttime anti-reuse guard
-    if instance.child_pid is not None and _is_pid_alive(
-        instance.child_pid,
-        proc_root=proc_root,
-        expected_starttime=instance.child_pid_starttime,
-        strict=strict,
+    # Fallback: check recorded host PIDs with starttime anti-reuse guard.
+    # On real /proc, fail closed when neither cgroup_path nor any PID starttime
+    # is available so recycled host PIDs can never masquerade as live (#314 / M-11).
+    require_starttime = proc_root == Path("/proc")
+    if require_starttime and instance.root_pid_starttime is None and instance.child_pid_starttime is None:
+        return False
+    if instance.child_pid is not None and (
+        not require_starttime or instance.child_pid_starttime is not None
     ):
-        return True
+        if _is_pid_alive(
+            instance.child_pid,
+            proc_root=proc_root,
+            expected_starttime=instance.child_pid_starttime,
+            strict=strict,
+        ):
+            return True
+    if require_starttime and instance.root_pid_starttime is None:
+        return False
     return _is_pid_alive(
         instance.root_pid,
         proc_root=proc_root,
@@ -514,6 +617,17 @@ def list_running_instances(
                     live.append(inst)
             elif prune_stale:
                 entry.unlink(missing_ok=True)
+                # Also prune orphaned per-instance control/forwarder sockets & auth tokens (#318, #343).
+                (rdir / f"{inst.instance_id}.net.sock").unlink(missing_ok=True)
+                (rdir / f"{inst.instance_id}.fwd.sock").unlink(missing_ok=True)
+                try:
+                    from bui.core.net.port_forwarder import get_net_control_token_path
+
+                    get_net_control_token_path(rdir / f"{inst.instance_id}.net.sock").unlink(
+                        missing_ok=True
+                    )
+                except OSError:
+                    pass
 
     live.sort(key=lambda i: (i.started_at, i.instance_id))
     return live

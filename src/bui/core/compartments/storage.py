@@ -25,9 +25,13 @@ from bui.core.compartments.model import (
     resolve_base_dir,
     validate_compartment_name,
 )
-from bui.core.fileutils import atomic_write_json
+from bui.core.fileutils import atomic_write_json, ensure_private_dir
 from bui.core.model.bound_directory import BoundDirectory
-from bui.core.primitives.fs_tree import safe_rmtree, select_eviction_index
+from bui.core.primitives.fs_tree import (
+    open_dir_fd_relaxing_mode,
+    safe_rmtree,
+    select_eviction_index,
+)
 
 
 _lock_state = threading.local()
@@ -42,12 +46,27 @@ def _thread_held_locks() -> dict[Path, bool]:
     return held
 
 
-def _open_inventory_lock_fd(*, base_dir: Path | None = None) -> tuple[int, Path]:
+def _ensure_private_compartment_dir(path: Path, label: str = "directory") -> Path:
+    """Create or verify a user-owned, non-symlink ``0o700`` compartment dir (#384)."""
+    try:
+        return ensure_private_dir(path)
+    except PermissionError as e:
+        raise CompartmentError(f"Refusing untrusted/symlinked {label} {path}: {e}") from e
+
+
+def _ensure_compartment_tree_dirs(base_dir: Path | None = None) -> Path:
+    """Verify/create private ``0o700`` state_dir (when default) and compartments_dir (#384)."""
     root = resolve_base_dir(base_dir)
-    locks_dir = root / ".locks"
-    locks_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    if locks_dir.is_symlink():
-        raise CompartmentError(f"Refusing to use symlinked lock directory: {locks_dir}")
+    if base_dir is None:
+        from bui.core.paths import get_state_dir
+
+        _ensure_private_compartment_dir(get_state_dir(), "state directory")
+    return _ensure_private_compartment_dir(root, "compartments directory")
+
+
+def _open_inventory_lock_fd(*, base_dir: Path | None = None) -> tuple[int, Path]:
+    root = _ensure_compartment_tree_dirs(base_dir)
+    locks_dir = _ensure_private_compartment_dir(root / ".locks", "lock directory")
     lock_path = (locks_dir / ".inventory.lock").resolve(strict=False)
     flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     fd = os.open(str(lock_path), flags, 0o600)
@@ -78,6 +97,10 @@ def compartments_inventory_lock(
     if prev is True or (shared and prev is False):
         yield
         return
+    if prev is False and not shared:
+        raise CompartmentError(
+            f"Cannot upgrade held shared inventory lock to exclusive on the same thread ({expected_lock_path.name})"
+        )
 
     while True:
         fd, lock_path = _open_inventory_lock_fd(base_dir=base_dir)
@@ -125,11 +148,8 @@ def compartments_inventory_lock(
 
 def _open_compartment_lock_fd(name: str, *, base_dir: Path | None = None) -> tuple[int, Path]:
     validate_compartment_name(name)
-    root = resolve_base_dir(base_dir)
-    locks_dir = root / ".locks"
-    locks_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    if locks_dir.is_symlink():
-        raise CompartmentError(f"Refusing to use symlinked lock directory: {locks_dir}")
+    root = _ensure_compartment_tree_dirs(base_dir)
+    locks_dir = _ensure_private_compartment_dir(root / ".locks", "lock directory")
     lock_path = (locks_dir / f"{name}.lock").resolve(strict=False)
     flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     fd = os.open(str(lock_path), flags, 0o600)
@@ -140,6 +160,41 @@ def _open_compartment_lock_fd(name: str, *, base_dir: Path | None = None) -> tup
     return fd, lock_path
 
 
+def _acquire_verified_compartment_lock_fd(
+    name: str,
+    *,
+    base_dir: Path | None = None,
+    shared: bool = False,
+) -> tuple[int, Path]:
+    """Acquire ``flock`` on ``<base_dir>/.locks/<name>.lock`` with post-lock ``(st_dev, st_ino)`` retry (#374)."""
+    while True:
+        fd, lock_path = _open_compartment_lock_fd(name, base_dir=base_dir)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
+            fd_st = os.fstat(fd)
+            try:
+                path_st = os.lstat(lock_path)
+            except FileNotFoundError:
+                path_st = None
+            if (
+                path_st is not None
+                and stat.S_ISREG(path_st.st_mode)
+                and (fd_st.st_dev, fd_st.st_ino) == (path_st.st_dev, path_st.st_ino)
+            ):
+                return fd, lock_path
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(fd)
+
+
 @contextlib.contextmanager
 def compartment_lock(
     name: str,
@@ -147,17 +202,31 @@ def compartment_lock(
     base_dir: Path | None = None,
     shared: bool = False,
 ) -> Iterator[None]:
-    """Acquire an advisory ``flock`` for ``name`` under ``<base_dir>/.locks/<name>.lock`` (#191).
+    """Acquire an advisory ``flock`` for ``name`` under ``<base_dir>/.locks/<name>.lock`` (#191, #374).
 
     Stored outside ``<base_dir>/<name>/`` so ``destroy_compartment`` and
-    ``clone_compartment`` renames never unlink the locked inode, and opened with
-    ``O_CLOEXEC`` so sandboxed child processes never inherit the lock FD.
+    ``clone_compartment`` renames never unlink the locked inode, opened with
+    ``O_CLOEXEC`` so sandboxed child processes never inherit the lock FD, and
+    re-verifies ``(st_dev, st_ino)`` after ``flock`` so waiters retry cleanly if
+    a concurrent cleanup/uninstall unlinked the previous lock file mid-wait.
     """
-    fd, lock_path = _open_compartment_lock_fd(name, base_dir=base_dir)
+    validate_compartment_name(name)
+    root = resolve_base_dir(base_dir)
+    expected_lock_path = (root / ".locks" / f"{name}.lock").resolve(strict=False)
     held = _thread_held_locks()
-    prev = held.get(lock_path)
+    prev = held.get(expected_lock_path)
+    if prev is True or (shared and prev is False):
+        yield
+        return
+    if prev is False and not shared:
+        raise CompartmentError(
+            f"Cannot upgrade held shared compartment lock to exclusive on the same thread ({expected_lock_path.name})"
+        )
+
+    fd, lock_path = _acquire_verified_compartment_lock_fd(
+        name, base_dir=base_dir, shared=shared
+    )
     try:
-        fcntl.flock(fd, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
         held[lock_path] = not shared
         try:
             yield
@@ -202,34 +271,47 @@ def load_and_lock_compartment_for_launch(
     *,
     base_dir: Path | None = None,
 ) -> tuple[Compartment, Callable[[], None]]:
-    """Load a compartment and hold a shared launch ``flock`` through registration (#191, #209).
+    """Load a compartment and hold shared inventory + compartment ``flock`` through registration (#191, #209, #314).
 
-    Migrates legacy metadata lacking ``media_id`` under an exclusive lock on the
-    **same** open file description before atomically downgrading to ``LOCK_SH``,
-    eliminating the shared->exclusive self-deadlock on direct first launch and
-    ensuring concurrent first launches observe the same migrated ``media_id``.
+    Acquires ``compartments_inventory_lock(shared=True)`` BEFORE the per-compartment
+    lock so lock ordering matches ``run_uninstall()`` (inventory -> compartment)
+    and serializes every compartment launch against both full and ``--keep-data``
+    uninstalls. Migrates legacy metadata lacking ``media_id`` under an exclusive
+    per-compartment lock on the **same** open file description before atomically
+    downgrading to ``LOCK_SH``.
     """
-    fd, lock_path = _open_compartment_lock_fd(name, base_dir=base_dir)
+    inv_cm = compartments_inventory_lock(base_dir=base_dir, shared=True)
+    inv_cm.__enter__()
+    inv_released = False
+    fd: int | None = None
+    lock_path: Path | None = None
     held = _thread_held_locks()
     released = False
 
     def _release() -> None:
-        nonlocal released
+        nonlocal released, inv_released
         if released:
             return
         released = True
-        held.pop(lock_path, None)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        except OSError:
-            pass
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+        if lock_path is not None:
+            held.pop(lock_path, None)
+        if fd is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if not inv_released:
+            inv_released = True
+            inv_cm.__exit__(None, None, None)
 
     try:
-        fcntl.flock(fd, fcntl.LOCK_SH)
+        fd, lock_path = _acquire_verified_compartment_lock_fd(
+            name, base_dir=base_dir, shared=True
+        )
         held[lock_path] = False
         comp, needs_migration = _load_compartment_unlocked(name, base_dir=base_dir)
         if needs_migration:
@@ -414,7 +496,7 @@ def create_compartment(
     secrets_backend: str = "plaintext",
     base_dir: Path | None = None,
 ) -> Compartment:
-    """Create and persist a new compartment."""
+    """Create and persist a new compartment (low-level storage helper; see ``lifecycle.create_compartment``)."""
     compartment = Compartment(
         name=name,
         policy=policy,
@@ -433,14 +515,17 @@ def create_compartment(
 
     with compartments_inventory_lock(base_dir=base_dir, shared=True):
         with compartment_lock(name, base_dir=base_dir, shared=False):
+            _ensure_compartment_tree_dirs(base_dir)
             comp_dir = compartment.get_dir(base_dir)
             meta_path = compartment.get_metadata_path(base_dir)
-            if meta_path.exists() or comp_dir.exists():
+            if os.path.lexists(meta_path) or os.path.lexists(comp_dir):
                 raise CompartmentExistsError(f"Compartment '{name}' already exists")
 
-            comp_dir.mkdir(parents=True, mode=0o700)
+            _ensure_private_compartment_dir(comp_dir, "compartment directory")
             if not compartment.disposable:
-                compartment.get_home_dir(base_dir).mkdir(mode=0o700)
+                _ensure_private_compartment_dir(
+                    compartment.get_home_dir(base_dir), "compartment home directory"
+                )
 
             _stamp_saved_addition_modes(compartment, existing=None, is_existing_file=False)
             atomic_write_json(meta_path, compartment.to_dict())
@@ -501,12 +586,13 @@ def load_compartment(name: str, base_dir: Path | None = None) -> Compartment:
             # LOCK_SH -> LOCK_EX self-deadlock on a second FD (#230, #236).
             return comp
         else:
-            with compartment_lock(name, base_dir=base_dir, shared=False):
-                comp, _ = _load_compartment_unlocked(
-                    name,
-                    base_dir=base_dir,
-                    migrate_media_id=True,
-                )
+            with compartments_inventory_lock(base_dir=base_dir, shared=True):
+                with compartment_lock(name, base_dir=base_dir, shared=False):
+                    comp, _ = _load_compartment_unlocked(
+                        name,
+                        base_dir=base_dir,
+                        migrate_media_id=True,
+                    )
     return comp
 
 
@@ -517,49 +603,65 @@ def update_compartment(
     base_dir: Path | None = None,
     expected_media_id: str | None = None,
 ) -> Compartment:
-    """Atomically apply field-scoped mutations to the latest compartment record under lock (#225)."""
-    with compartment_lock(name, base_dir=base_dir, shared=False):
-        compartment, _ = _load_compartment_unlocked(name, base_dir=base_dir)
-        if expected_media_id is not None and compartment.media_id != expected_media_id:
-            raise CompartmentError(
-                f"Compartment '{name}' was replaced on disk — refresh before saving"
-            )
-        mutate(compartment)
-        save_compartment(compartment, base_dir=base_dir)
-        return compartment
+    """Atomically apply field-scoped mutations to the latest compartment record under lock (#225, #374)."""
+    with compartments_inventory_lock(base_dir=base_dir, shared=True):
+        with compartment_lock(name, base_dir=base_dir, shared=False):
+            compartment, _ = _load_compartment_unlocked(name, base_dir=base_dir)
+            if expected_media_id is not None and compartment.media_id != expected_media_id:
+                raise CompartmentError(
+                    f"Compartment '{name}' was replaced on disk — refresh before saving"
+                )
+            mutate(compartment)
+            save_compartment(compartment, base_dir=base_dir)
+            return compartment
 
 
 def save_compartment(compartment: Compartment, base_dir: Path | None = None) -> None:
-    """Persist changes to an existing compartment."""
-    meta_path = compartment.get_metadata_path(base_dir)
-    if not compartment.get_dir(base_dir).exists():
-        raise CompartmentNotFoundError(f"Compartment '{compartment.name}' not found")
-    if not compartment.disposable:
-        compartment.get_home_dir(base_dir).mkdir(parents=True, exist_ok=True, mode=0o700)
-    is_existing_file = meta_path.exists()
-    existing: Compartment | None = None
-    if is_existing_file:
-        try:
-            existing_raw = json.loads(meta_path.read_text(encoding="utf-8"))
-            if isinstance(existing_raw, dict):
-                existing = Compartment.from_dict(existing_raw)
-        except (OSError, ValueError, CompartmentError):
-            existing = None
-    if (
-        existing is not None
-        and existing.media_id
-        and compartment.media_id
-        and existing.media_id != compartment.media_id
-    ):
-        raise CompartmentError(
-            f"Refusing to overwrite compartment '{compartment.name}': compartment identity changed on disk"
+    """Persist changes to an existing compartment under inventory + compartment locks (#374)."""
+    validate_compartment_name(compartment.name)
+    root = resolve_base_dir(base_dir)
+    lock_path = (root / ".locks" / f"{compartment.name}.lock").resolve(strict=False)
+    already_holds_comp_lock = _thread_held_locks().get(lock_path) is True
+
+    with contextlib.ExitStack() as stack:
+        if not already_holds_comp_lock:
+            stack.enter_context(compartments_inventory_lock(base_dir=base_dir, shared=True))
+            stack.enter_context(
+                compartment_lock(compartment.name, base_dir=base_dir, shared=False)
+            )
+        meta_path = compartment.get_metadata_path(base_dir)
+        comp_dir = compartment.get_dir(base_dir)
+        if not os.path.lexists(comp_dir):
+            raise CompartmentNotFoundError(f"Compartment '{compartment.name}' not found")
+        _ensure_private_compartment_dir(comp_dir, "compartment directory")
+        if not compartment.disposable:
+            _ensure_private_compartment_dir(
+                compartment.get_home_dir(base_dir), "compartment home directory"
+            )
+        is_existing_file = meta_path.exists()
+        existing: Compartment | None = None
+        if is_existing_file:
+            try:
+                existing_raw = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(existing_raw, dict):
+                    existing = Compartment.from_dict(existing_raw)
+            except (OSError, ValueError, CompartmentError):
+                existing = None
+        if (
+            existing is not None
+            and existing.media_id
+            and compartment.media_id
+            and existing.media_id != compartment.media_id
+        ):
+            raise CompartmentError(
+                f"Refusing to overwrite compartment '{compartment.name}': compartment identity changed on disk"
+            )
+        _stamp_saved_addition_modes(
+            compartment,
+            existing=existing,
+            is_existing_file=is_existing_file,
         )
-    _stamp_saved_addition_modes(
-        compartment,
-        existing=existing,
-        is_existing_file=is_existing_file,
-    )
-    atomic_write_json(meta_path, compartment.to_dict())
+        atomic_write_json(meta_path, compartment.to_dict())
 
 
 def list_compartments(base_dir: Path | None = None, *, migrate: bool = True) -> list[Compartment]:
@@ -594,28 +696,54 @@ def list_compartments(base_dir: Path | None = None, *, migrate: bool = True) -> 
 
 
 def _safe_copy_tree_fd(src_dir: Path, dst_dir: Path) -> None:
-    """Iteratively copy a directory tree using ``dir_fd`` + ``O_NOFOLLOW`` (#191, #251).
+    """Iteratively copy a directory tree using ``dir_fd`` + ``O_NOFOLLOW`` (#191, #251, #317 / M-20).
 
     Preserves symlinks verbatim, skips special files (FIFOs, sockets, devices),
-    guards against TOCTOU symlink-swap races, and bounds open ``dir_fd`` count
-    so deeply nested directories cannot trigger ``RecursionError`` or ``EMFILE``.
+    temporarily relaxes and restores owner-owned ``0o000`` directories/files via
+    pinned ``O_PATH`` FDs, opens regular files with ``O_NONBLOCK`` + ``S_ISREG``
+    post-open verification, guards against TOCTOU symlink-swap races, and bounds
+    open ``dir_fd`` count so deeply nested directories cannot trigger
+    ``RecursionError`` or ``EMFILE``.
     """
     o_dir = getattr(os, "O_DIRECTORY", 0)
     o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_nonblock = getattr(os, "O_NONBLOCK", 0)
+    o_path = getattr(os, "O_PATH", 0)
+    my_uid = os.getuid()
     max_open_pairs = 16
     window_pairs = 8
 
     dst_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    root_src_fd = os.open(str(src_dir), os.O_RDONLY | o_dir | o_nofollow)
+    root_opened = open_dir_fd_relaxing_mode(None, str(src_dir), my_uid)
+    if root_opened is None:
+        raise PermissionError(f"Cannot safely open source directory: {src_dir}")
+    root_src_fd, root_orig_src_mode = root_opened
     try:
         root_dst_fd = os.open(str(dst_dir), os.O_RDONLY | o_dir | o_nofollow)
     except BaseException:
+        if root_orig_src_mode is not None:
+            try:
+                os.fchmod(root_src_fd, root_orig_src_mode)
+            except OSError:
+                pass
         os.close(root_src_fd)
         raise
 
-    # Frame: [name, src_fd_or_None, dst_fd_or_None, entry_names, next_idx, dir_mode_or_None]
+    try:
+        root_names = sorted(os.listdir(root_src_fd))
+    except BaseException:
+        if root_orig_src_mode is not None:
+            try:
+                os.fchmod(root_src_fd, root_orig_src_mode)
+            except OSError:
+                pass
+        os.close(root_dst_fd)
+        os.close(root_src_fd)
+        raise
+
+    # Frame: [name, src_fd_or_None, dst_fd_or_None, entry_names, next_idx, orig_src_mode_or_None, orig_dst_mode_or_None]
     stack: list[list] = [
-        ["", root_src_fd, root_dst_fd, sorted(os.listdir(root_src_fd)), 0, None]
+        ["", root_src_fd, root_dst_fd, root_names, 0, root_orig_src_mode, None]
     ]
     open_pairs = 1
 
@@ -721,6 +849,25 @@ def _safe_copy_tree_fd(src_dir: Path, dst_dir: Path) -> None:
             next_idx: int = frame[4]
 
             if next_idx >= len(names):
+                orig_src_mode: int | None = frame[5]
+                orig_dst_mode: int | None = frame[6]
+                if orig_src_mode is not None or orig_dst_mode is not None:
+                    try:
+                        s_fd, d_fd = _ensure_pair(top_idx)
+                        if orig_src_mode is not None:
+                            try:
+                                os.fchmod(s_fd, orig_src_mode)
+                            except OSError:
+                                pass
+                            frame[5] = None
+                        if orig_dst_mode is not None:
+                            try:
+                                os.fchmod(d_fd, orig_dst_mode)
+                            except OSError:
+                                pass
+                            frame[6] = None
+                    except OSError:
+                        pass
                 _close_pair(top_idx)
                 stack.pop()
                 continue
@@ -738,33 +885,80 @@ def _safe_copy_tree_fd(src_dir: Path, dst_dir: Path) -> None:
                 target = os.readlink(name, dir_fd=src_fd)
                 os.symlink(target, name, dir_fd=dst_fd)
             elif stat.S_ISDIR(mode):
-                child_src_fd = os.open(name, os.O_RDONLY | o_dir | o_nofollow, dir_fd=src_fd)
+                orig_dir_mode = stat.S_IMODE(mode)
+                opened_child = open_dir_fd_relaxing_mode(src_fd, name, my_uid)
+                if opened_child is None:
+                    raise PermissionError(f"Cannot safely open source subdirectory: {name!r}")
+                child_src_fd, child_orig_src_mode = opened_child
                 try:
                     os.mkdir(name, 0o700, dir_fd=dst_fd)
                     child_dst_fd = os.open(name, os.O_RDONLY | o_dir | o_nofollow, dir_fd=dst_fd)
                 except BaseException:
+                    if child_orig_src_mode is not None:
+                        try:
+                            os.fchmod(child_src_fd, child_orig_src_mode)
+                        except OSError:
+                            pass
                     os.close(child_src_fd)
                     raise
                 try:
                     try:
-                        os.fchmod(child_dst_fd, stat.S_IMODE(mode) | 0o700)
+                        os.fchmod(child_dst_fd, orig_dir_mode | 0o700)
                     except OSError:
                         pass
                     child_names = sorted(os.listdir(child_src_fd))
                 except BaseException:
+                    if child_orig_src_mode is not None:
+                        try:
+                            os.fchmod(child_src_fd, child_orig_src_mode)
+                        except OSError:
+                            pass
                     os.close(child_dst_fd)
                     os.close(child_src_fd)
                     raise
                 open_pairs += 1
-                stack.append([name, child_src_fd, child_dst_fd, child_names, 0, None])
+                restore_dst = orig_dir_mode if (orig_dir_mode | 0o700) != orig_dir_mode else None
+                stack.append(
+                    [name, child_src_fd, child_dst_fd, child_names, 0, child_orig_src_mode, restore_dst]
+                )
                 _evict_pairs_for_budget(max_open_pairs, protect_from=max(1, len(stack) - window_pairs))
             elif stat.S_ISREG(mode):
-                in_fd = os.open(name, os.O_RDONLY | o_nofollow, dir_fd=src_fd)
+                orig_file_mode = stat.S_IMODE(mode)
+                restored_src_file_mode: int | None = None
                 try:
+                    in_fd = os.open(name, os.O_RDONLY | o_nofollow | o_nonblock, dir_fd=src_fd)
+                except PermissionError:
+                    if not o_path or st.st_uid != my_uid:
+                        raise
+                    pfd = os.open(name, o_path | o_nofollow, dir_fd=src_fd)
+                    try:
+                        pst = os.fstat(pfd)
+                        if not stat.S_ISREG(pst.st_mode):
+                            continue
+                        if pst.st_uid != my_uid:
+                            raise PermissionError(f"Cannot read file owned by uid {pst.st_uid}: {name!r}")
+                        orig_file_mode = stat.S_IMODE(pst.st_mode)
+                        os.chmod(f"/proc/self/fd/{pfd}", orig_file_mode | 0o400)
+                        try:
+                            in_fd = os.open(f"/proc/self/fd/{pfd}", os.O_RDONLY | o_nonblock)
+                        except BaseException:
+                            try:
+                                os.chmod(f"/proc/self/fd/{pfd}", orig_file_mode)
+                            except OSError:
+                                pass
+                            raise
+                        restored_src_file_mode = orig_file_mode
+                    finally:
+                        os.close(pfd)
+
+                try:
+                    in_st = os.fstat(in_fd)
+                    if not stat.S_ISREG(in_st.st_mode):
+                        continue
                     out_fd = os.open(
                         name,
                         os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow,
-                        stat.S_IMODE(mode) | 0o600,
+                        orig_file_mode | 0o600,
                         dir_fd=dst_fd,
                     )
                     try:
@@ -777,16 +971,52 @@ def _safe_copy_tree_fd(src_dir: Path, dst_dir: Path) -> None:
                             while written < len(view):
                                 written += os.write(out_fd, view[written:])
                         try:
-                            os.fchmod(out_fd, stat.S_IMODE(mode))
+                            os.fchmod(out_fd, orig_file_mode)
                         except OSError:
                             pass
                     finally:
                         os.close(out_fd)
                 finally:
+                    if restored_src_file_mode is not None:
+                        try:
+                            os.fchmod(in_fd, restored_src_file_mode)
+                        except OSError:
+                            pass
                     os.close(in_fd)
             # FIFOs, sockets, and device nodes are skipped safely.
     finally:
+        # Restore any temporarily relaxed source directory modes deepest-first before closing FDs.
         for i in range(len(stack) - 1, -1, -1):
+            orig_src_mode = stack[i][5]
+            if orig_src_mode is not None:
+                s_fd = stack[i][1]
+                if s_fd is not None:
+                    try:
+                        os.fchmod(s_fd, orig_src_mode)
+                    except OSError:
+                        pass
+                elif i > 0 and stack[0][1] is not None:
+                    # Re-walk from still-open root_src_fd via O_PATH to restore evicted dir
+                    cur = stack[0][1]
+                    cur_owned = False
+                    try:
+                        for j in range(1, i + 1):
+                            nxt = os.open(stack[j][0], (o_path or os.O_RDONLY) | o_dir | o_nofollow, dir_fd=cur)
+                            if cur_owned:
+                                os.close(cur)
+                            cur = nxt
+                            cur_owned = True
+                        if cur_owned:
+                            os.chmod(f"/proc/self/fd/{cur}", orig_src_mode)
+                    except OSError:
+                        pass
+                    finally:
+                        if cur_owned:
+                            try:
+                                os.close(cur)
+                            except OSError:
+                                pass
+                stack[i][5] = None
             for slot in (1, 2):
                 if stack[i][slot] is not None:
                     try:
@@ -902,21 +1132,31 @@ def clone_compartment(
             secret_keys=[],
         )
 
-        root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        _ensure_compartment_tree_dirs(base_dir)
         stage_dir = Path(tempfile.mkdtemp(prefix=f".clone-{dst_name}-", dir=str(root)))
         try:
-            os.chmod(stage_dir, 0o700)
+            _ensure_private_compartment_dir(stage_dir, "clone staging directory")
             if not dst.disposable:
-                stage_home = stage_dir / "home"
-                stage_home.mkdir(mode=0o700)
+                stage_home = _ensure_private_compartment_dir(
+                    stage_dir / "home", "clone staging home directory"
+                )
                 if copy_home:
                     src_home = src.get_home_dir(base_dir)
+                    if src_home.is_symlink():
+                        raise CompartmentError(
+                            f"Refusing to clone symlinked compartment home directory: {src_home}"
+                        )
                     if src_home.exists():
-                        _safe_copy_tree_fd(src_home, stage_home)
+                        try:
+                            _safe_copy_tree_fd(src_home, stage_home)
+                        except OSError as e:
+                            raise CompartmentError(
+                                f"Failed to copy home directory while cloning '{src.name}': {e}"
+                            ) from e
 
             atomic_write_json(stage_dir / "compartment.json", dst.to_dict(), mode=0o600)
             os.rename(stage_dir, dst_dir)
-        except Exception:
+        except BaseException:
             safe_rmtree(stage_dir)
             raise
 
@@ -929,15 +1169,24 @@ def reset_compartment(
     *,
     running_dir: Path | None = None,
 ) -> None:
-    """Wipe a compartment's persistent home directory while keeping its config.
+    """Wipe a compartment's persistent home and overlay directories while keeping its config (#374).
 
     Stops any live running instances first to avoid deleting files under active sandboxes.
     """
-    with compartment_lock(name, base_dir=base_dir, shared=False):
-        compartment, _ = _load_compartment_unlocked(name, base_dir=base_dir)
-        _stop_running_compartment_instances(compartment.name, running_dir=running_dir)
-        home_dir = compartment.get_home_dir(base_dir)
-        if home_dir.exists() or home_dir.is_symlink():
-            safe_rmtree(home_dir)
-        if not compartment.disposable:
-            home_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with compartments_inventory_lock(base_dir=base_dir, shared=True):
+        with compartment_lock(name, base_dir=base_dir, shared=False):
+            compartment, _ = _load_compartment_unlocked(name, base_dir=base_dir)
+            _stop_running_compartment_instances(compartment.name, running_dir=running_dir)
+            comp_dir = compartment.get_dir(base_dir)
+            my_uid = os.getuid()
+            for wipe_target in (
+                compartment.get_home_dir(base_dir),
+                comp_dir / "overlays",
+                comp_dir / ".overlay-work",
+            ):
+                if wipe_target.exists() or wipe_target.is_symlink():
+                    safe_rmtree(wipe_target, expected_uid=my_uid)
+            if not compartment.disposable:
+                _ensure_private_compartment_dir(
+                    compartment.get_home_dir(base_dir), "compartment home directory"
+                )

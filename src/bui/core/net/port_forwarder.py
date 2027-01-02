@@ -19,11 +19,15 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from enum import Enum
 import errno
+import hashlib
 import ipaddress
 import json
 import os
+import re
 import signal
 import socket
+import stat
+import struct
 import subprocess
 import sys
 import time
@@ -61,6 +65,129 @@ def _read_pid_starttime(pid: int) -> int | None:
     return None
 
 
+def _read_root_mount_identity(pid: int | str) -> tuple[str, str, str, str] | None:
+    """Return ``(maj:min, root, fstype, source)`` for the active ``/`` mount of ``pid``."""
+    try:
+        text = Path(f"/proc/{pid}/mountinfo").read_text(encoding="utf-8")
+    except OSError:
+        return None
+    identity: tuple[str, str, str, str] | None = None
+    for line in text.splitlines():
+        if " - " not in line:
+            continue
+        left, right = line.split(" - ", 1)
+        lfields = left.split()
+        rfields = right.split()
+        if len(lfields) >= 5 and len(rfields) >= 2 and lfields[4] == "/":
+            identity = (lfields[2], lfields[3], rfields[0], rfields[1])
+    return identity
+
+
+def _read_proc_comm_and_ppid(pid: int) -> tuple[str, int] | None:
+    """Read ``(comm, ppid)`` from ``/proc/<pid>/stat``."""
+    try:
+        text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except OSError:
+        return None
+    lparen = text.find("(")
+    rparen = text.rfind(")")
+    if lparen == -1 or rparen == -1 or rparen <= lparen:
+        return None
+    comm = text[lparen + 1 : rparen]
+    fields = text[rparen + 2 :].split()
+    if len(fields) < 2:
+        return None
+    try:
+        return comm, int(fields[1])
+    except ValueError:
+        return None
+
+
+def _has_bwrap_ancestor(pid: int, *, max_depth: int = 64) -> bool:
+    """Return True if ``pid`` or any parent process is ``bwrap``, failing closed at depth cap (#385)."""
+    cur = pid
+    seen: set[int] = set()
+    for _ in range(max_depth):
+        if cur <= 1:
+            return False
+        if cur in seen:
+            return True
+        seen.add(cur)
+        info = _read_proc_comm_and_ppid(cur)
+        if info is None:
+            return False
+        comm, ppid = info
+        if comm == "bwrap":
+            return True
+        cur = ppid
+    return True
+
+
+def _read_bui_cgroup_scopes(pid: int | str) -> set[str] | None:
+    """Return ``bui-*.scope`` cgroup path segments for ``pid``, or None if unreadable."""
+    try:
+        lines = Path(f"/proc/{pid}/cgroup").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    scopes: set[str] = set()
+    for line in lines:
+        parts = line.split(":", 2)
+        if len(parts) != 3:
+            continue
+        for seg in parts[2].split("/"):
+            if seg.startswith("bui-") and seg.endswith(".scope"):
+                scopes.add(seg)
+    return scopes
+
+
+def _verify_control_peer(sock: Any) -> bool:
+    """Fail-closed ``SO_PEERCRED`` + host namespace/bwrap verification (#308).
+
+    ``port_forwarder.py`` runs in the host user, PID, and mount namespaces so
+    every legitimate host client shares ``os.getuid()``, ``/proc/self/ns/user``,
+    and the host root mount with ``pid > 0``, whereas every sandboxed ``bwrap``
+    process runs in a child userns with a ``tmpfs /newroot`` and ``bwrap`` ancestor.
+    """
+    so_peercred = getattr(socket, "SO_PEERCRED", None)
+    if so_peercred is None or sock is None:
+        return False
+    try:
+        creds = sock.getsockopt(socket.SOL_SOCKET, so_peercred, struct.calcsize("3i"))
+        pid, uid, _gid = struct.unpack("3i", creds)
+    except OSError:
+        return False
+    if uid != os.getuid() or pid <= 0:
+        return False
+
+    try:
+        self_userns = os.readlink("/proc/self/ns/user")
+    except OSError:
+        return False
+    try:
+        peer_userns = os.readlink(f"/proc/{pid}/ns/user")
+    except OSError:
+        return False
+    if peer_userns != self_userns:
+        return False
+
+    self_root = _read_root_mount_identity("self")
+    if self_root is None:
+        return False
+    peer_root = _read_root_mount_identity(pid)
+    if peer_root is None or peer_root != self_root:
+        return False
+
+    if _has_bwrap_ancestor(pid):
+        return False
+
+    peer_scopes = _read_bui_cgroup_scopes(pid)
+    self_scopes = _read_bui_cgroup_scopes("self") or set()
+    if peer_scopes is not None and (peer_scopes - self_scopes):
+        return False
+
+    return True
+
+
 def _pid_alive(pid: int, *, expected_starttime: int | None = None) -> bool:
     if pid <= 0:
         return True
@@ -77,15 +204,66 @@ def _pid_alive(pid: int, *, expected_starttime: int | None = None) -> bool:
     return True
 
 
+_SAFE_TOKEN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def get_net_control_token_path(net_socket_path: Path) -> Path:
+    """Return the host-only ``0600`` auth token path for a ``control_server`` socket (#343).
+
+    Stored under ``$XDG_STATE_HOME/bui/runtime/tokens/`` (separate from
+    ``$XDG_RUNTIME_DIR/bui/running/``) so a sibling sandbox outside ``pasta``'s
+    PID namespace cannot authenticate over ``.net.sock`` even if it could reach
+    the runtime socket directory.
+    """
+    raw_xdg = os.environ.get("XDG_STATE_HOME", "").strip()
+    state_home = Path(raw_xdg) if (raw_xdg and os.path.isabs(raw_xdg)) else (Path.home() / ".local" / "state")
+    tokens_dir = state_home / "bui" / "runtime" / "tokens"
+    name = net_socket_path.name
+    if name.endswith(".net.sock"):
+        inst_id = name[: -len(".net.sock")]
+        if _SAFE_TOKEN_ID_RE.match(inst_id):
+            return tokens_dir / f"{inst_id}.net.token"
+    digest = hashlib.sha256(str(net_socket_path.resolve()).encode("utf-8", errors="replace")).hexdigest()[:16]
+    return tokens_dir / f"sock-{digest}.net.token"
+
+
+def read_net_control_token(net_socket_path: Path) -> str | None:
+    """Read the owner-only ``0600`` control auth token for ``net_socket_path``, or None (#343)."""
+    token_path = get_net_control_token_path(net_socket_path)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(str(token_path), flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or (stat.S_IMODE(st.st_mode) & 0o077):
+            return None
+        raw = os.read(fd, 256)
+    except OSError:
+        return None
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    token = raw.decode("utf-8", errors="ignore").strip()
+    return token or None
+
+
 def _query_net_cut_active(net_socket_path: Path, timeout: float = 0.3) -> bool | None:
     """Query ``control_server.py`` for cut/partial_cut state (returns None if unreachable)."""
     if not net_socket_path.exists():
         return None
+    req_payload: dict[str, Any] = {"cmd": "status"}
+    token = read_net_control_token(net_socket_path)
+    if token is not None:
+        req_payload["auth_token"] = token
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     sock.settimeout(timeout)
     try:
         sock.connect(str(net_socket_path))
-        sock.sendall(b'{"cmd": "status"}\n')
+        sock.sendall((json.dumps(req_payload) + "\n").encode("utf-8"))
         data = b""
         while b"\n" not in data and len(data) < 65536:
             chunk = sock.recv(4096)
@@ -121,13 +299,19 @@ def recv_scm_rights_socket(
     if not net_socket_path.exists():
         raise OSError(f"Network control socket not found: {net_socket_path}")
 
+    send_payload = dict(payload)
+    if "auth_token" not in send_payload:
+        token = read_net_control_token(net_socket_path)
+        if token is not None:
+            send_payload["auth_token"] = token
+
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     sock.settimeout(timeout)
     fds = array.array("i")
     cmsg_flags = getattr(socket, "MSG_CMSG_CLOEXEC", 0)
     try:
         sock.connect(str(net_socket_path))
-        sock.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+        sock.sendall((json.dumps(send_payload) + "\n").encode("utf-8"))
         msg, ancdata, recv_flags, _addr = sock.recvmsg(
             65536,
             socket.CMSG_SPACE(fds.itemsize * 8),
@@ -299,6 +483,7 @@ class _ForwardEntry:
 
 MAX_FORWARDER_CONNECTIONS = 128
 DEFAULT_SHUTDOWN_TIMEOUT = 2.0
+MAX_CONSECUTIVE_CUT_QUERY_FAILURES = 4
 
 
 class HostPortForwarderServer:
@@ -314,6 +499,7 @@ class HostPortForwarderServer:
         exit_when_empty: bool = True,
         max_connections: int = MAX_FORWARDER_CONNECTIONS,
         shutdown_timeout: float = DEFAULT_SHUTDOWN_TIMEOUT,
+        max_cut_query_failures: int = MAX_CONSECUTIVE_CUT_QUERY_FAILURES,
     ) -> None:
         self.control_socket = control_socket
         self.net_socket = net_socket
@@ -322,6 +508,8 @@ class HostPortForwarderServer:
         self.exit_when_empty = exit_when_empty
         self.max_connections = max(1, int(max_connections))
         self.shutdown_timeout = max(0.01, float(shutdown_timeout))
+        self._max_cut_query_failures = max(1, int(max_cut_query_failures))
+        self._consecutive_cut_failures: int = 0
         self._forwards: dict[tuple[str, int], _ForwardEntry] = {}
         self._stop_event = asyncio.Event()
         self._state_lock = asyncio.Lock()
@@ -683,13 +871,31 @@ class HostPortForwarderServer:
             except ValueError:
                 return {"ok": False, "error": f"Invalid bind address: {host_addr!r}"}
 
+        host_port_int: int | None = None
+        if host_port is not None:
+            if isinstance(host_port, bool):
+                return {"ok": False, "error": f"Invalid host_port: {host_port!r}"}
+            try:
+                host_port_int = int(host_port)
+            except (TypeError, ValueError):
+                return {"ok": False, "error": f"Invalid host_port: {host_port!r}"}
+
+        sandbox_port_int: int | None = None
+        if sandbox_port is not None:
+            if isinstance(sandbox_port, bool):
+                return {"ok": False, "error": f"Invalid sandbox_port: {sandbox_port!r}"}
+            try:
+                sandbox_port_int = int(sandbox_port)
+            except (TypeError, ValueError):
+                return {"ok": False, "error": f"Invalid sandbox_port: {sandbox_port!r}"}
+
         to_remove: list[tuple[str, int]] = []
         for key, entry in self._forwards.items():
-            if host_port is None and sandbox_port is None:
+            if host_port_int is None and sandbox_port_int is None:
                 continue
-            if host_port is not None and entry.host_port != int(host_port):
+            if host_port_int is not None and entry.host_port != host_port_int:
                 continue
-            if sandbox_port is not None and entry.sandbox_port != int(sandbox_port):
+            if sandbox_port_int is not None and entry.sandbox_port != sandbox_port_int:
                 continue
             if norm_host_addr is not None and entry.host_addr != norm_host_addr:
                 continue
@@ -772,6 +978,8 @@ class HostPortForwarderServer:
         writer: asyncio.StreamWriter,
     ) -> None:
         try:
+            if not _verify_control_peer(writer.get_extra_info("socket")):
+                return
             raw = await asyncio.wait_for(reader.readline(), timeout=2.0)
             line = raw.decode("utf-8", errors="replace").strip()
             if not line:
@@ -806,6 +1014,11 @@ class HostPortForwarderServer:
                         async with self._snapshot_lock:
                             resp = self._build_status_response()
                 elif cmd == "shutdown":
+                    async with self._state_lock:
+                        async with self._snapshot_lock:
+                            for entry in self._forwards.values():
+                                if entry.server is not None:
+                                    entry.server.close()
                     resp = {"ok": True, "forwards": []}
                     self._stop_event.set()
                 else:
@@ -813,7 +1026,7 @@ class HostPortForwarderServer:
 
             writer.write((json.dumps(resp) + "\n").encode("utf-8"))
             await writer.drain()
-        except (OSError, asyncio.TimeoutError):
+        except (OSError, asyncio.TimeoutError, asyncio.LimitOverrunError, ValueError):
             pass
         finally:
             try:
@@ -836,17 +1049,45 @@ class HostPortForwarderServer:
             cut_state = await loop.run_in_executor(
                 self._watch_executor, _query_net_cut_active, self.net_socket
             )
-            if cut_state is not None and cut_state != self._net_cut:
-                async with self._state_lock:
-                    if cut_state != self._net_cut:
-                        async with self._snapshot_lock:
-                            self._net_cut = cut_state
-                        await self._sync_suspension()
+            if cut_state is None:
+                self._consecutive_cut_failures += 1
+                if (
+                    self._consecutive_cut_failures >= self._max_cut_query_failures
+                    and not self._net_cut
+                ):
+                    async with self._state_lock:
+                        if not self._net_cut:
+                            async with self._snapshot_lock:
+                                self._net_cut = True
+                            await self._sync_suspension()
+            else:
+                self._consecutive_cut_failures = 0
+                if cut_state != self._net_cut:
+                    async with self._state_lock:
+                        if cut_state != self._net_cut:
+                            async with self._snapshot_lock:
+                                self._net_cut = cut_state
+                            await self._sync_suspension()
             await asyncio.sleep(0.25)
 
     async def serve(self) -> None:
         self.control_socket.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.control_socket.unlink(missing_ok=True)
+
+        loop = asyncio.get_running_loop()
+        # Synchronize initial network-cut state BEFORE opening the control socket so
+        # an early 'expose' request cannot briefly serve while the network is cut.
+        # Fail closed when the first status check is unavailable (None): remain
+        # suspended until a subsequent status check confirms cut=False (#316).
+        initial_cut = await loop.run_in_executor(
+            self._watch_executor, _query_net_cut_active, self.net_socket
+        )
+        if initial_cut is None:
+            self._net_cut = True
+            self._consecutive_cut_failures = self._max_cut_query_failures
+        else:
+            self._net_cut = initial_cut
+            self._consecutive_cut_failures = 0
 
         old_umask = os.umask(0o177)
         try:
@@ -858,7 +1099,6 @@ class HostPortForwarderServer:
         finally:
             os.umask(old_umask)
 
-        loop = asyncio.get_running_loop()
         for sig in (signal.SIGTERM, signal.SIGINT):
             try:
                 loop.add_signal_handler(sig, self._stop_event.set)

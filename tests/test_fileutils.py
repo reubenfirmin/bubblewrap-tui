@@ -114,12 +114,17 @@ class TestRuntimeDirAndSafeCleanup:
         rdir = tmp_path / "running"
         rdir.mkdir(mode=0o700)
 
+        from bui.core.runtime.registry import read_pid_starttime
+
         stale_dir = fake_tmp / "bui-net-stale123"
-        stale_dir.mkdir()
+        stale_dir.mkdir(mode=0o700)
+        os.chmod(stale_dir, 0o700)
         (stale_dir / "wrapper.sh").write_text("#!/bin/sh\n")
+        os.utime(stale_dir, (1_000_000, 1_000_000))
 
         active_dir = fake_tmp / "bui-dbus-active456"
-        active_dir.mkdir()
+        active_dir.mkdir(mode=0o700)
+        os.chmod(active_dir, 0o700)
         (active_dir / "bus").write_text("")
 
         victim_dir = tmp_path / "victim-dir"
@@ -134,6 +139,7 @@ class TestRuntimeDirAndSafeCleanup:
                 compartment="work",
                 command=["bash"],
                 root_pid=os.getpid(),
+                root_pid_starttime=read_pid_starttime(os.getpid()),
                 dbus_proxy_socket=str(active_dir / "bus"),
             ),
             running_dir=rdir,

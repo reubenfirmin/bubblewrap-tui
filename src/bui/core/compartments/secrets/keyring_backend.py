@@ -10,6 +10,9 @@ from bui.core.compartments.model import (
     Compartment,
     CompartmentError,
     CompartmentValidationError,
+    validate_compartment_name,
+    validate_media_id,
+    validate_secret_key,
 )
 from bui.core.compartments.secrets import dbus_probe
 from bui.core.compartments.secrets.dbus_probe import (
@@ -51,6 +54,11 @@ def _keyring_store(
     *,
     timeout: float = 10.0,
 ) -> None:
+    media_id = validate_media_id(media_id)
+    comp_name = validate_compartment_name(comp_name)
+    key = validate_secret_key(key)
+    if not isinstance(value, str) or "\x00" in value:
+        raise CompartmentValidationError(f"Secret '{key}' must be a string without NUL bytes.")
     tool = _require_secret_tool()
     raw_value = value.encode("utf-8")
     if len(raw_value) > MAX_KEYRING_SECRET_BYTES:
@@ -88,6 +96,8 @@ def _keyring_store(
 
 
 def _keyring_lookup(media_id: str, key: str, *, timeout: float = 10.0) -> str | None:
+    media_id = validate_media_id(media_id)
+    key = validate_secret_key(key)
     tool = _require_secret_tool()
     try:
         res = subprocess.run(
@@ -127,6 +137,8 @@ def _keyring_lookup(media_id: str, key: str, *, timeout: float = 10.0) -> str | 
 
 
 def _keyring_clear(media_id: str, key: str, *, timeout: float = 10.0) -> None:
+    media_id = validate_media_id(media_id)
+    key = validate_secret_key(key)
     tool = _require_secret_tool()
     _ensure_keyring_unlocked(f"remove secret '{key}'")
 
@@ -183,7 +195,9 @@ def purge_compartment_keyring_secrets(
     *,
     timeout: float = 10.0,
 ) -> None:
-    """Remove all keyring secrets belonging to immutable compartment ``media_id`` (#236)."""
+    """Remove all keyring secrets belonging to immutable compartment ``media_id`` (#236, #384)."""
+    media_id = validate_media_id(media_id)
+    keys = [validate_secret_key(k) for k in keys]
     tool = _require_secret_tool()
     _ensure_keyring_unlocked(f"purge secrets for '{media_id}'")
 

@@ -28,7 +28,7 @@ from bui.core.desktop.shims import SHIM_MARKER_PREFIX
 from bui.core.host_path import apply_host_path_binds
 from bui.core.model import BoundDirectory, SandboxConfig
 from bui.core.model.network_filter import NetworkFilter
-from bui.core.net.filtering import create_wrapper_script, uses_dns_proxy
+from bui.core.net.filtering import create_launch_plan, uses_dns_proxy
 from bui.core.net.pasta_exec import execute_with_pasta
 from bui.core.process_runner import _run_detached, prepare_secrets_fd
 from bui.core.profiles import ProfileValidationError, validate_config
@@ -168,7 +168,7 @@ class TestOptInDnsServer:
         assert uses_dns_proxy(nf) is True
         assert any("1.1.1.1" in line for line in nf.get_filtering_summary())
 
-        wrapper = create_wrapper_script(
+        plan_path = create_launch_plan(
             nf,
             ["bwrap", "--ro-bind", "/", "/", "--", "/bin/true"],
             "/sbin/iptables",
@@ -176,7 +176,8 @@ class TestOptInDnsServer:
             False,
             tmp_path=tmp_path,
         )
-        assert wrapper.exists()
+        assert plan_path.exists()
+        assert list(tmp_path.glob("*.sh")) == []
         resolv_text = (tmp_path / "resolv.conf").read_text(encoding="utf-8")
         assert resolv_text.strip() == "nameserver 127.0.0.1"
         dns_cfg = json.loads((tmp_path / "dns_config.json").read_text(encoding="utf-8"))
@@ -532,7 +533,7 @@ class TestFailClosedSecretsAndCliScoping:
                 cleanup_paths=(str(scoped_direct),),
                 on_cleanup_handoff=lambda: handed_off.append(True),
             )
-        assert rc == 0
+        assert rc == 1
         assert handed_off == []
         assert not scoped_direct.exists()
         assert primary.read_text(encoding="utf-8") == primary_before
@@ -558,7 +559,7 @@ class TestFailClosedSecretsAndCliScoping:
                 secrets_file=str(scoped_det),
                 secret_keys=scoped_keys,
             )
-        assert rc_det == 0
+        assert rc_det == 1
         assert not scoped_det.exists()
         assert primary.read_text(encoding="utf-8") == primary_before
 
@@ -601,9 +602,10 @@ class TestReleaseHardeningAndPinnedDocs:
     def test_release_workflow_splits_build_and_release_with_attestation_and_no_force_push(self):
         rel_text = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
         assert "\n  live-sandbox:\n" in rel_text
+        assert "\n  live-wireplumber:\n" in rel_text
         assert "\n  build:\n" in rel_text
         assert "\n  release:\n" in rel_text
-        assert "needs: [test, live-sandbox]" in rel_text
+        assert "needs: [test, live-sandbox, live-wireplumber]" in rel_text
         assert "actions/upload-artifact@" in rel_text
         assert "actions/download-artifact@" in rel_text
         assert "actions/attest-build-provenance@" in rel_text
@@ -788,7 +790,7 @@ class TestReleaseHardeningAndPinnedDocs:
                 cleanup_paths=(str(scoped_crash2),),
                 on_cleanup_handoff=lambda: handed_off.append(True),
             )
-        assert rc == 0
+        assert rc == 1
         assert handed_off == []
         assert not scoped_crash2.exists()
         assert primary.read_text(encoding="utf-8") == primary_before

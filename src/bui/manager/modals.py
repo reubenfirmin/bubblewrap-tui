@@ -19,6 +19,7 @@ from bui.core.compartments import (
     slugify_compartment_name,
     validate_compartment_name,
 )
+from bui.core.fileutils import sanitize_terminal_text
 from bui.manager.base_modal import BaseFormModal
 from bui.manager.launch_suggest import (
     LaunchSuggestion,
@@ -57,8 +58,18 @@ class ConfirmActionModal(BaseFormModal[bool]):
 
     def compose(self) -> ComposeResult:
         with Vertical(classes="manager-modal", id="confirm-modal"):
-            yield Label(self._title, classes="modal-title", id="confirm-title", markup=False)
-            yield Static(self._message, id="confirm-message", markup=False)
+            yield Label(
+                sanitize_terminal_text(self._title),
+                classes="modal-title",
+                id="confirm-title",
+                markup=False,
+            )
+            with VerticalScroll(id="confirm-message-scroll"):
+                yield Static(
+                    sanitize_terminal_text(self._message, preserve_newlines=True),
+                    id="confirm-message",
+                    markup=False,
+                )
             with Horizontal(classes="modal-buttons"):
                 yield Button("Cancel", id="confirm-cancel-btn", variant="default")
                 yield Button(
@@ -84,6 +95,7 @@ class NewCompartmentModal(BaseFormModal[dict[str, Any] | None]):
         available_policies: list[str] | None = None,
         *,
         home_dir: Path | None = None,
+        profiles_dir: Path | None = None,
         debounce_seconds: float = DEFAULT_PATH_SUGGEST_DEBOUNCE,
     ) -> None:
         super().__init__()
@@ -91,7 +103,10 @@ class NewCompartmentModal(BaseFormModal[dict[str, Any] | None]):
         if not policies:
             policies = ["untrusted"]
         self._policies = policies
+        self._default_policy = "untrusted" if "untrusted" in policies else policies[0]
         self._home_dir = home_dir
+        self._profiles_dir = profiles_dir
+        self._keyring_ready: bool = False
         self._mount_suggestions: list[PathSuggestion] = []
         self._path_suggester = PathSuggestController(
             self,
@@ -117,12 +132,13 @@ class NewCompartmentModal(BaseFormModal[dict[str, Any] | None]):
                 with Horizontal(classes="modal-two-col"):
                     with Vertical(classes="modal-col"):
                         yield Label("Base Policy:", classes="modal-label")
-                        yield Select(policy_options, value=self._policies[0], allow_blank=False, id="new-comp-policy")
+                        yield Select(policy_options, value=self._default_policy, allow_blank=False, id="new-comp-policy")
                     with Vertical(classes="modal-col"):
                         yield Label("Color Tag:", classes="modal-label")
                         yield Select(color_options, value="blue", allow_blank=False, id="new-comp-color")
 
                 yield Checkbox("Disposable (tmpfs home, wiped on exit)", value=False, id="new-comp-disposable")
+                yield Static("", classes="modal-hint", id="new-comp-secrets-hint")
                 yield Checkbox(
                     "Compact shell heading (hide bwrap/pasta commands)",
                     value=False,
@@ -153,9 +169,42 @@ class NewCompartmentModal(BaseFormModal[dict[str, Any] | None]):
         else:
             self.remove_class("narrow")
 
+    def _update_secrets_default_hint(self) -> None:
+        from bui.core.default_profiles import describe_secret_delivery_default
+
+        policy_val = self.query_one("#new-comp-policy", Select).value
+        policy_name = str(policy_val) if policy_val is not Select.NULL else self._default_policy
+        disposable = bool(self.query_one("#new-comp-disposable", Checkbox).value)
+        _mode, desc = describe_secret_delivery_default(
+            policy_name,
+            disposable=disposable,
+            profiles_dir=self._profiles_dir,
+        )
+        storage = (
+            "encrypted keyring"
+            if self._keyring_ready
+            else "plaintext (0600, keyring unavailable)"
+        )
+        self.query_one("#new-comp-secrets-hint", Static).update(
+            Text(f"Managed secrets: {desc} · Storage: {storage}")
+        )
+
     def on_mount(self) -> None:
+        from bui.core.compartments import detect_keyring_status
+
+        try:
+            self._keyring_ready = detect_keyring_status().ready
+        except Exception:
+            self._keyring_ready = False
         self._fit_scroll_height()
+        self._update_secrets_default_hint()
         super().on_mount()
+
+    @on(Select.Changed, "#new-comp-policy")
+    @on(Checkbox.Changed, "#new-comp-disposable")
+    def _on_policy_or_disposable_changed(self) -> None:
+        if self.is_mounted:
+            self._update_secrets_default_hint()
 
     def on_unmount(self) -> None:
         self._path_suggester.cancel()
@@ -250,7 +299,7 @@ class NewCompartmentModal(BaseFormModal[dict[str, Any] | None]):
         slug = slugify_compartment_name(event.value)
         hint_label = self.query_one("#new-comp-name-hint", Static)
         if raw and slug and slug != raw:
-            hint_label.update(Text(f"Will be saved as: {slug}"))
+            hint_label.update(Text(f"Will be saved as: {sanitize_terminal_text(slug)}"))
             hint_label.remove_class("hidden")
         else:
             hint_label.update("")
@@ -327,6 +376,7 @@ class LaunchCommandModal(BaseFormModal[dict[str, Any] | None]):
         *,
         compartment: Compartment | None = None,
         base_dir: Path | None = None,
+        profiles_dir: Path | None = None,
         applications_dir: Path | None = None,
         bin_dir: Path | None = None,
         host_desktop_dirs: list[Path] | tuple[Path, ...] | None = None,
@@ -336,6 +386,7 @@ class LaunchCommandModal(BaseFormModal[dict[str, Any] | None]):
         self._compartment_name = compartment_name
         self._compartment = compartment
         self._base_dir = base_dir
+        self._profiles_dir = profiles_dir
         self._applications_dir = applications_dir
         self._bin_dir = bin_dir
         self._host_desktop_dirs = host_desktop_dirs
@@ -348,10 +399,23 @@ class LaunchCommandModal(BaseFormModal[dict[str, Any] | None]):
         self._navigated_suggestion: bool = False
         self._user_toggled_detach: bool = False
         self._suppress_detach_tracking: bool = False
+        self._selected_managed_item: LaunchSuggestion | None = None
+        self._synced_managed_item: LaunchSuggestion | None = None
+        self._extra_binds: list[str] = []
+        self._extra_env: list[str] = []
+        self._scope_unverified: bool = False
+        self._suppress_scope_tracking: bool = False
+        self._edited_bind_cwd: bool = False
+        self._edited_no_secrets: bool = False
+        self._edited_secrets: bool = False
 
     def compose(self) -> ComposeResult:
         with Vertical(classes="manager-modal launch-modal", id="launch-command-modal"):
-            yield Label(f"Launch in '{self._compartment_name}'", classes="modal-title")
+            yield Label(
+                f"Launch in '{sanitize_terminal_text(self._compartment_name)}'",
+                classes="modal-title",
+                markup=False,
+            )
             yield Label("Command or application name:", classes="modal-label")
             yield Input(
                 placeholder="Type command or app name (↑/↓ select, Tab fill, Enter launch)...",
@@ -367,29 +431,219 @@ class LaunchCommandModal(BaseFormModal[dict[str, Any] | None]):
                 placeholder="Optional secrets (--secret KEY, comma/space-separated)...",
                 id="launch-secrets-input",
             )
-            yield Static("", classes="modal-error", id="launch-error")
+            with VerticalScroll(id="launch-permissions-scroll"):
+                yield Static("", id="launch-permissions-preview", markup=False)
+            yield Static("", classes="modal-error hidden", id="launch-error")
             with Horizontal(classes="modal-buttons"):
                 yield Button("Cancel", id="launch-cancel-btn", variant="default")
                 yield Button("Launch", id="launch-ok-btn", variant="primary")
 
     def on_mount(self) -> None:
-        self._local_suggestions = collect_compartment_suggestions(
+        self._rebuild_suggestions("")
+        self._refresh_permissions_preview()
+        super().on_mount()
+        self._load_host_suggestions_bg()
+
+    def _resolve_chosen_item(self, cmd_text: str) -> LaunchSuggestion | None:
+        """Resolve the suggestion that Enter/Launch currently targets (shared by preview & submit, #348)."""
+        highlighted = self._highlighted_suggestion()
+        chosen_item: LaunchSuggestion | None = None
+        if highlighted is not None:
+            if self._navigated_suggestion or not cmd_text:
+                chosen_item = highlighted
+            elif highlighted.label.lower() == cmd_text.lower() and highlighted.command != cmd_text:
+                chosen_item = highlighted
+        if (
+            chosen_item is None
+            and self._selected_managed_item is not None
+            and cmd_text == self._selected_managed_item.command
+        ):
+            chosen_item = self._selected_managed_item
+        return chosen_item
+
+    def _resolve_effective_scope(
+        self,
+        chosen_item: LaunchSuggestion | None,
+    ) -> tuple[bool, bool, list[str], list[str], list[str], bool]:
+        """Resolve effective ``(bind_cwd, no_secrets, secret_names, extra_binds, extra_env, unverified)``.
+
+        Per-field user edits override only the specific field edited so toggling
+        Bind CWD on a highlighted managed launcher never drops its ``--no-secrets``
+        or ``--secret`` restriction, and preview always matches submit (#348).
+        """
+        w_bind_cwd = bool(self.query_one("#launch-bind-cwd", Checkbox).value)
+        w_no_secrets = bool(self.query_one("#launch-no-secrets", Checkbox).value)
+        raw_secrets = self.query_one("#launch-secrets-input", Input).value.strip()
+        w_secret_names = [
+            tok.strip()
+            for tok in raw_secrets.replace(",", " ").split()
+            if tok.strip()
+        ]
+
+        if chosen_item is not None and chosen_item.managed and chosen_item.scope is not None:
+            sc = chosen_item.scope
+            return (
+                w_bind_cwd if self._edited_bind_cwd else bool(sc.bind_cwd),
+                w_no_secrets if self._edited_no_secrets else bool(sc.no_secrets),
+                w_secret_names if self._edited_secrets else list(sc.secret_names),
+                list(sc.extra_binds),
+                list(sc.extra_env),
+                not sc.verified,
+            )
+
+        return (
+            w_bind_cwd,
+            w_no_secrets,
+            w_secret_names,
+            list(self._extra_binds),
+            list(self._extra_env),
+            bool(self._scope_unverified),
+        )
+
+    def _effective_scope_for_preview(
+        self,
+    ) -> tuple[bool, bool, list[str], list[str], list[str], bool]:
+        """Resolve effective ``(bind_cwd, no_secrets, secret_names, extra_binds, extra_env, unverified)``."""
+        cmd_text = self.query_one("#launch-cmd-input", Input).value.strip()
+        chosen_item = self._resolve_chosen_item(cmd_text)
+        return self._resolve_effective_scope(chosen_item)
+
+    def _sync_widgets_to_active_managed(self) -> None:
+        """Keep unedited scope widgets synced when the highlighted/chosen managed launcher changes (#348)."""
+        cmd_text = self.query_one("#launch-cmd-input", Input).value.strip()
+        chosen = self._resolve_chosen_item(cmd_text)
+        active_managed = (
+            chosen
+            if (chosen is not None and chosen.managed and chosen.scope is not None)
+            else None
+        )
+        if active_managed is self._synced_managed_item:
+            return
+        self._synced_managed_item = active_managed
+        sc = active_managed.scope if active_managed is not None else None
+        target_bind = bool(sc.bind_cwd) if sc is not None else False
+        target_nosec = bool(sc.no_secrets) if sc is not None else False
+        target_secs = ", ".join(sc.secret_names) if sc is not None else ""
+
+        self._suppress_scope_tracking = True
+        try:
+            if not self._edited_bind_cwd:
+                bind_cb = self.query_one("#launch-bind-cwd", Checkbox)
+                with bind_cb.prevent(Checkbox.Changed):
+                    bind_cb.value = target_bind
+            if not self._edited_no_secrets:
+                nosec_cb = self.query_one("#launch-no-secrets", Checkbox)
+                with nosec_cb.prevent(Checkbox.Changed):
+                    nosec_cb.value = target_nosec
+            if not self._edited_secrets:
+                sec_in = self.query_one("#launch-secrets-input", Input)
+                with sec_in.prevent(Input.Changed):
+                    sec_in.value = target_secs
+        finally:
+            self._suppress_scope_tracking = False
+
+    def _refresh_permissions_preview(self) -> None:
+        """Render resolved pre-launch effective permissions without exposing secret values (#324, #348)."""
+        try:
+            preview_widget = self.query_one("#launch-permissions-preview", Static)
+        except Exception:
+            return
+        if self._compartment is None:
+            preview_widget.update(Text("Effective permissions: compartment metadata unavailable"))
+            return
+
+        from bui.core.launch import preview_compartment_permissions
+
+        (
+            bind_cwd,
+            no_secrets,
+            secret_names,
+            extra_binds,
+            extra_env,
+            scope_unverified,
+        ) = self._effective_scope_for_preview()
+        if no_secrets and secret_names:
+            preview_widget.update(
+                Text("Effective permissions: clear either --no-secrets or specific secret keys")
+            )
+            return
+        try:
+            preview = preview_compartment_permissions(
+                self._compartment_name,
+                base_dir=self._base_dir,
+                profiles_dir=self._profiles_dir,
+                bind_paths=[Path(p) for p in extra_binds] or None,
+                bind_env=extra_env or None,
+                bind_cwd=bind_cwd,
+                no_secrets=no_secrets,
+                secret_names=secret_names or None,
+            )
+            lines = preview.format_lines(compact=True)
+            if extra_env:
+                env_keys = ", ".join(spec.split("=", 1)[0] for spec in extra_env)
+                lines.append(f"Launcher extra env keys: {sanitize_terminal_text(env_keys)}")
+            if scope_unverified:
+                lines.append(
+                    "Warning: Managed launcher has unverifiable scope metadata — "
+                    "failing closed (secrets withheld unless explicitly granted)."
+                )
+            preview_widget.update(
+                Text(
+                    sanitize_terminal_text(
+                        "\n".join(lines),
+                        preserve_newlines=True,
+                    )
+                )
+            )
+        except Exception as e:
+            preview_widget.update(
+                Text(f"Effective permissions unavailable: {sanitize_terminal_text(str(e))}")
+            )
+
+    @on(Checkbox.Changed, "#launch-bind-cwd")
+    def _on_bind_cwd_changed(self) -> None:
+        if not self._suppress_scope_tracking:
+            self._edited_bind_cwd = True
+        self.clear_error(hide=True)
+        self._refresh_permissions_preview()
+
+    @on(Checkbox.Changed, "#launch-no-secrets")
+    def _on_no_secrets_changed(self) -> None:
+        if not self._suppress_scope_tracking:
+            self._edited_no_secrets = True
+        self.clear_error(hide=True)
+        self._refresh_permissions_preview()
+
+    @on(Input.Changed, "#launch-secrets-input")
+    def _on_secrets_input_changed(self) -> None:
+        if not self._suppress_scope_tracking:
+            self._edited_secrets = True
+        self.clear_error(hide=True)
+        self._refresh_permissions_preview()
+
+    @work(thread=True, exclusive=True, group="launch-suggest-load")
+    def _load_host_suggestions_bg(self) -> None:
+        # Run compartment home scan off the Textual UI thread as well (#317 / M-13).
+        local_items = collect_compartment_suggestions(
             self._compartment,
             base_dir=self._base_dir,
             applications_dir=self._applications_dir,
             bin_dir=self._bin_dir,
         )
-        self._rebuild_suggestions("")
-        super().on_mount()
-        self._load_host_suggestions_bg()
-
-    @work(thread=True, exclusive=True, group="launch-suggest-load")
-    def _load_host_suggestions_bg(self) -> None:
+        self.app.call_from_thread(self._apply_local_suggestions, local_items)
         host_items = collect_host_suggestions(
             host_desktop_dirs=self._host_desktop_dirs,
             path_env=self._path_env,
         )
         self.app.call_from_thread(self._apply_host_suggestions, host_items)
+
+    def _apply_local_suggestions(self, local_items: list[LaunchSuggestion]) -> None:
+        if not self.is_mounted:
+            return
+        self._local_suggestions = local_items
+        cur_query = self.query_one("#launch-cmd-input", Input).value
+        self._rebuild_suggestions(cur_query)
+        self._refresh_permissions_preview()
 
     def _apply_host_suggestions(self, host_items: list[LaunchSuggestion]) -> None:
         if not self.is_mounted:
@@ -404,14 +658,17 @@ class LaunchCommandModal(BaseFormModal[dict[str, Any] | None]):
 
     def _format_suggestion(self, item: LaunchSuggestion) -> Text:
         tag, style = _SOURCE_BADGES.get(item.source, (item.source, "dim"))
+        safe_label = sanitize_terminal_text(item.label)
+        safe_cmd = sanitize_terminal_text(item.command)
+        safe_detail = sanitize_terminal_text(item.detail)
         t = Text()
         t.append(f"[{tag:<7}] ", style=style)
-        t.append(item.label, style="bold")
-        if item.command != item.label:
-            cmd_preview = item.command if len(item.command) <= 36 else item.command[:33] + "..."
+        t.append(safe_label, style="bold")
+        if safe_cmd != safe_label:
+            cmd_preview = safe_cmd if len(safe_cmd) <= 36 else safe_cmd[:33] + "..."
             t.append(f"  ({cmd_preview})", style="cyan")
-        if item.detail and item.detail != item.command:
-            detail_preview = item.detail if len(item.detail) <= 34 else item.detail[:31] + "..."
+        if safe_detail and safe_detail != safe_cmd:
+            detail_preview = safe_detail if len(safe_detail) <= 34 else safe_detail[:31] + "..."
             t.append(f"  — {detail_preview}", style="dim")
         return t
 
@@ -423,6 +680,7 @@ class LaunchCommandModal(BaseFormModal[dict[str, Any] | None]):
             opt_list.add_option(Option(self._format_suggestion(item), id=str(idx)))
         if self._filtered:
             opt_list.highlighted = 0
+        self._sync_widgets_to_active_managed()
 
         hint = self.query_one("#launch-suggest-hint", Static)
         if not self._host_loaded:
@@ -443,17 +701,59 @@ class LaunchCommandModal(BaseFormModal[dict[str, Any] | None]):
             return self._filtered[0]
         return self._filtered[idx]
 
+    def _apply_scope_controls(self, item: LaunchSuggestion | None) -> None:
+        """Populate scope widgets from a selected managed launcher (or clear on unmanaged, #348)."""
+        self._suppress_scope_tracking = True
+        try:
+            if item is not None and item.managed and item.scope is not None:
+                sc = item.scope
+                self._selected_managed_item = item
+                self._synced_managed_item = item
+                self._extra_binds = list(sc.extra_binds)
+                self._extra_env = list(sc.extra_env)
+                self._scope_unverified = not sc.verified
+                self._edited_bind_cwd = False
+                self._edited_no_secrets = False
+                self._edited_secrets = False
+                bind_cb = self.query_one("#launch-bind-cwd", Checkbox)
+                nosec_cb = self.query_one("#launch-no-secrets", Checkbox)
+                sec_in = self.query_one("#launch-secrets-input", Input)
+                with bind_cb.prevent(Checkbox.Changed):
+                    bind_cb.value = bool(sc.bind_cwd)
+                with nosec_cb.prevent(Checkbox.Changed):
+                    nosec_cb.value = bool(sc.no_secrets)
+                with sec_in.prevent(Input.Changed):
+                    sec_in.value = ", ".join(sc.secret_names)
+            else:
+                self._selected_managed_item = None
+                self._synced_managed_item = None
+                self._extra_binds = []
+                self._extra_env = []
+                self._scope_unverified = False
+        finally:
+            self._suppress_scope_tracking = False
+
     def _apply_suggestion_to_input(self, item: LaunchSuggestion) -> None:
         cmd_input = self.query_one("#launch-cmd-input", Input)
         cmd_input.value = item.command
         cmd_input.cursor_position = len(item.command)
         self._navigated_suggestion = False
+        self._apply_scope_controls(item)
         if not self._user_toggled_detach:
             self._suppress_detach_tracking = True
             try:
-                self.query_one("#launch-detach", Checkbox).value = not item.terminal
+                detach_cb = self.query_one("#launch-detach", Checkbox)
+                target_detach = (
+                    bool(item.scope.detach)
+                    if (item.managed and item.scope is not None)
+                    else (not item.terminal)
+                )
+                with detach_cb.prevent(Checkbox.Changed):
+                    detach_cb.value = target_detach
             finally:
                 self._suppress_detach_tracking = False
+        self.clear_error(hide=True)
+        self._refresh_permissions_preview()
         cmd_input.focus()
 
     @on(Checkbox.Changed, "#launch-detach")
@@ -464,7 +764,16 @@ class LaunchCommandModal(BaseFormModal[dict[str, Any] | None]):
     @on(Input.Changed, "#launch-cmd-input")
     def _on_input_changed(self, event: Input.Changed) -> None:
         self._navigated_suggestion = False
+        if (
+            self._selected_managed_item is not None
+            and event.value.strip() != self._selected_managed_item.command
+        ):
+            self._selected_managed_item = None
+            self._extra_binds = []
+            self._extra_env = []
+            self._scope_unverified = False
         self._rebuild_suggestions(event.value)
+        self._refresh_permissions_preview()
 
     @on(OptionList.OptionSelected, "#launch-suggestions")
     def _on_suggestion_selected(self, event: OptionList.OptionSelected) -> None:
@@ -489,12 +798,16 @@ class LaunchCommandModal(BaseFormModal[dict[str, Any] | None]):
             cur = opt_list.highlighted if opt_list.highlighted is not None else -1
             opt_list.highlighted = min(cur + 1, len(self._filtered) - 1)
             self._navigated_suggestion = True
+            self._sync_widgets_to_active_managed()
+            self._refresh_permissions_preview()
         elif event.key == "up":
             event.stop()
             event.prevent_default()
             cur = opt_list.highlighted if opt_list.highlighted is not None else 0
             opt_list.highlighted = max(cur - 1, 0)
             self._navigated_suggestion = True
+            self._sync_widgets_to_active_managed()
+            self._refresh_permissions_preview()
         elif event.key == "tab":
             item = self._highlighted_suggestion()
             if item is not None:
@@ -504,44 +817,54 @@ class LaunchCommandModal(BaseFormModal[dict[str, Any] | None]):
 
     def _submit(self) -> None:
         cmd_text = self.query_one("#launch-cmd-input", Input).value.strip()
-        highlighted = self._highlighted_suggestion()
         detach_box = self.query_one("#launch-detach", Checkbox)
         detach = bool(detach_box.value)
 
-        chosen_item: LaunchSuggestion | None = None
-        if highlighted is not None:
-            if self._navigated_suggestion or not cmd_text:
-                chosen_item = highlighted
-            elif highlighted.label.lower() == cmd_text.lower() and highlighted.command != cmd_text:
-                chosen_item = highlighted
+        chosen_item = self._resolve_chosen_item(cmd_text)
 
         if chosen_item is not None:
             cmd_text = chosen_item.command
             if not self._user_toggled_detach:
-                detach = not chosen_item.terminal
+                if chosen_item.managed and chosen_item.scope is not None:
+                    detach = bool(chosen_item.scope.detach)
+                else:
+                    detach = not chosen_item.terminal
 
         if not cmd_text:
             self.show_error("Enter a command to launch.")
             return
 
-        bind_cwd = bool(self.query_one("#launch-bind-cwd", Checkbox).value)
-        no_secrets = bool(self.query_one("#launch-no-secrets", Checkbox).value)
-        raw_secrets = self.query_one("#launch-secrets-input", Input).value.strip()
-        secret_names = [
-            tok.strip()
-            for tok in raw_secrets.replace(",", " ").split()
-            if tok.strip()
-        ]
+        (
+            bind_cwd,
+            no_secrets,
+            secret_names,
+            extra_binds,
+            extra_env,
+            scope_unverified,
+        ) = self._resolve_effective_scope(chosen_item)
+
         if no_secrets and secret_names:
             self.show_error("Cannot combine --no-secrets with specific secret keys.")
             return
-        self.dismiss({
+        if scope_unverified and not no_secrets and not secret_names:
+            self.show_error(
+                "Managed launcher has unverifiable scope metadata: keep 'No secrets' "
+                "checked or enter explicit --secret keys."
+            )
+            return
+
+        payload: dict[str, Any] = {
             "command": cmd_text,
             "detach": detach,
             "bind_cwd": bind_cwd,
             "no_secrets": no_secrets,
             "secret_names": secret_names,
-        })
+        }
+        if extra_binds:
+            payload["extra_binds"] = extra_binds
+        if extra_env:
+            payload["extra_env"] = extra_env
+        self.dismiss(payload)
 
     @on(Input.Submitted, "#launch-cmd-input")
     def on_cmd_submitted(self, _event: Input.Submitted) -> None:

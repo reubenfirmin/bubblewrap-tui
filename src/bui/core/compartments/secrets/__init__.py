@@ -20,6 +20,7 @@ from bui.core.compartments.secrets.dbus_probe import (
     _parse_dbus_send_search_items,
     _parse_gdbus_search_items,
     _probe_secret_service_locked,
+    default_secrets_backend,
     detect_keyring_status,
 )
 from bui.core.compartments.secrets.delivery import (
@@ -75,6 +76,7 @@ __all__ = [
     "SecretsRecoveryState",
     "cleanup_scoped_secrets_file",
     "create_secrets_memfd",
+    "default_secrets_backend",
     "detect_keyring_status",
     "get_secrets_path",
     "has_leftover_plaintext_secrets",

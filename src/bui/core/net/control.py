@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from bui.core.model.errors import BuiError
-from bui.core.net.port_forwarder import recv_scm_rights_socket
+from bui.core.net.port_forwarder import read_net_control_token, recv_scm_rights_socket
 from bui.core.runtime.registry import RunningInstance, get_running_dir
 
 
@@ -47,11 +47,17 @@ class NetControlClient:
         if not self.socket_path.exists():
             raise NetControlError(f"Network control socket not found: {self.socket_path}")
 
+        send_payload = dict(payload)
+        if "auth_token" not in send_payload:
+            token = read_net_control_token(self.socket_path)
+            if token is not None:
+                send_payload["auth_token"] = token
+
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         sock.settimeout(self.timeout)
         try:
             sock.connect(str(self.socket_path))
-            sock.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+            sock.sendall((json.dumps(send_payload) + "\n").encode("utf-8"))
             data = b""
             while b"\n" not in data and len(data) < 262144:
                 chunk = sock.recv(4096)

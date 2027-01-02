@@ -17,6 +17,7 @@ from bui.core.model.fields import (
     allow_camera,
     allow_dbus,
     allow_display,
+    allow_file_chooser,
     allow_gpu,
     allow_mic,
     allow_pipewire_raw,
@@ -123,10 +124,17 @@ class SectionBase:
         """
         valid_fields = {f.name: f for f in dc_fields(self)}
         for key, value in values.items():
-            if key not in valid_fields:
+            f = valid_fields.get(key)
+            if f is None:
                 continue
             current = getattr(self, key)
-            validated = self._coerce_and_validate_field(key, current, value)
+            if f.default_factory is not MISSING:
+                template = f.default_factory()
+            elif f.default is not MISSING:
+                template = f.default
+            else:
+                template = current
+            validated = self._coerce_and_validate_field(key, template, value)
             if isinstance(current, list) and isinstance(validated, list):
                 current.clear()
                 current.extend(validated)
@@ -448,11 +456,11 @@ class ProcessConfig(SectionBase):
     new_session: bool = True
     as_pid_1: bool = False
     chdir: str = ""
-    bind_cwd: bool = True
+    bind_cwd: bool = False
     bind_host_path: bool = False
     bind_opt_apps: bool = False
     protect_git: bool = True
-    tasks_max: str = ""
+    tasks_max: str = "512"
     memory_max: str = ""
     cpu_quota: str = ""
 
@@ -511,6 +519,7 @@ class DesktopConfig(SectionBase):
     ui_fields: ClassVar[tuple[UIField, ...]] = (
         allow_dbus,
         dbus_raw,
+        allow_file_chooser,
         allow_display,
         prefer_wayland,
         require_wayland_security_context,
@@ -527,9 +536,10 @@ class DesktopConfig(SectionBase):
 
     allow_dbus: bool = False
     dbus_raw: bool = False
+    allow_file_chooser: bool = False
     allow_display: bool = False
     prefer_wayland: bool = True
-    require_wayland_security_context: bool = False
+    require_wayland_security_context: bool = True
     allow_x11: bool = False
     allow_gpu: bool = False
     allow_audio: bool = False
@@ -573,7 +583,7 @@ class EnvironmentConfig(SectionBase):
     keep_env_vars: set[str] = field(default_factory=set)
     unset_env_vars: set[str] = field(default_factory=set)
     custom_env_vars: dict[str, str] = field(default_factory=dict)
-    secrets_delivery: str = "all"  # "all" or "explicit" (--secret KEY required) (#236)
+    secrets_delivery: str = "explicit"  # "all" or "explicit" (--secret KEY required) (#236, #381)
 
     def to_args(self) -> list[str]:
         from bui.core.model.serializers import environment_to_args

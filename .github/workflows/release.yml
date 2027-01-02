@@ -107,8 +107,44 @@ jobs:
           BUI_FAIL_ON_UNEXPECTED_SKIP: "1"
         run: uv run python scripts/run_live_tests.py
 
+  live-wireplumber:
+    runs-on: ubuntu-latest
+    container:
+      image: fedora:44@sha256:15da97ed9aa94dd3d92c3925eb89520f6c80e07ea7ee24cba848d1f8b6912b3e
+    permissions:
+      contents: read
+
+    steps:
+      - name: Install PipeWire, WirePlumber >= 0.5.15, and Python tooling
+        run: |
+          dnf install -y --setopt=install_weak_deps=False \
+            pipewire pipewire-utils wireplumber shadow-utils util-linux \
+            python3 python3-devel gcc git curl tar gzip
+
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+
+      - name: Prepare unprivileged CI user and sync dependencies
+        run: |
+          install -m 0755 "$(command -v uv)" /usr/local/bin/uv
+          id -u ci >/dev/null 2>&1 || useradd -m ci
+          install -d -m 0700 -o ci -g ci /tmp/ci-uv-cache
+          chown -R ci:ci "$GITHUB_WORKSPACE"
+          runuser -u ci -- env UV_CACHE_DIR=/tmp/ci-uv-cache uv sync --dev --locked
+
+      - name: Verify live WirePlumber prerequisites
+        run: |
+          runuser -u ci -- wireplumber --version
+          runuser -u ci -- env UV_CACHE_DIR=/tmp/ci-uv-cache uv run python -c "from tests.test_pipewire_media import _live_pipewire_tools_available; assert _live_pipewire_tools_available(), 'Live PipeWire/WirePlumber >= 0.5.15 prerequisites missing'"
+
+      - name: Run live PipeWire + WirePlumber enforcement tests
+        run: |
+          runuser -u ci -- env UV_CACHE_DIR=/tmp/ci-uv-cache BUI_FAIL_ON_UNEXPECTED_SKIP=1 uv run pytest tests/test_pipewire_media.py::TestLivePipeWireWirePlumberEnforcement -v
+
   build:
-    needs: [test, live-sandbox]
+    needs: [test, live-sandbox, live-wireplumber]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -133,11 +169,18 @@ jobs:
       - name: Stage legacy v0.6.x migration notice asset
         run: |
           python3 - <<'PY'
-          import os, pathlib
+          import ast, json, os, pathlib, re
           tag = os.environ["GITHUB_REF_NAME"]
+          if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:(?:a|b|rc)[0-9]+)?", tag):
+              raise SystemExit(f"Refusing unexpected release tag format: {tag!r}")
           src = pathlib.Path("scripts/legacy_update_notice.py").read_text(encoding="utf-8")
+          needle = '"__BUI_RELEASE_TAG__"'
+          if needle not in src:
+              raise SystemExit("Placeholder __BUI_RELEASE_TAG__ not found in scripts/legacy_update_notice.py")
+          rendered = src.replace(needle, json.dumps(tag), 1)
+          ast.parse(rendered)
           out = pathlib.Path("dist/bui")
-          out.write_text(src.replace("__BUI_RELEASE_TAG__", tag), encoding="utf-8")
+          out.write_text(rendered, encoding="utf-8")
           out.chmod(0o755)
           PY
 

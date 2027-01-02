@@ -156,7 +156,22 @@ def open_dir_fd_relaxing_mode(
         return os.open(path_name, flags)
 
     try:
-        return _open_rel(name, os.O_RDONLY | o_dir | o_nofollow), None
+        rfd = _open_rel(name, os.O_RDONLY | o_dir | o_nofollow)
+        try:
+            st = os.fstat(rfd)
+            if not stat.S_ISDIR(st.st_mode):
+                os.close(rfd)
+                return None
+            orig_mode = stat.S_IMODE(st.st_mode)
+            # On Linux, O_RDONLY open succeeds on 0o400/0o600 directories lacking MAY_EXEC (0o100);
+            # relax owner mode via pinned fchmod whenever read+exec (0o500) isn't already set (#312).
+            if st.st_uid == my_uid and (orig_mode & 0o500) != 0o500:
+                os.fchmod(rfd, orig_mode | 0o700)
+                return rfd, orig_mode
+            return rfd, None
+        except OSError:
+            os.close(rfd)
+            return None
     except PermissionError:
         if not o_path:
             return None
@@ -187,19 +202,43 @@ def open_dir_fd_relaxing_mode(
         return None
 
 
-def safe_rmtree_fd(parent_fd: int, name: str) -> None:
+def safe_rmtree_fd(
+    parent_fd: int,
+    name: str,
+    *,
+    expected_uid: int | None = None,
+    expected_dev_ino: tuple[int, int] | None = None,
+) -> None:
     """Iteratively unlink ``name`` under ``parent_fd`` without following symlinks (#251).
 
     Uses an explicit stack with bounded open ``dir_fd`` depth so deeply nested
     directories (>1000 levels) cannot trigger ``RecursionError`` or ``EMFILE``.
+    When ``expected_uid`` or ``expected_dev_ino`` are provided, verifies both
+    against ``os.fstat(root_fd)`` immediately after opening with
+    ``O_DIRECTORY | O_NOFOLLOW`` (and before modifying permissions or unlinking)
+    so multi-user ``/tmp`` directory swaps fail closed (#314 / M-12).
     """
     o_nofollow = getattr(os, "O_NOFOLLOW", 0)
     o_directory = getattr(os, "O_DIRECTORY", 0)
+    o_path = getattr(os, "O_PATH", 0)
+
+    def _verify_identity(st_obj: os.stat_result) -> None:
+        if expected_uid is not None and st_obj.st_uid != expected_uid:
+            raise PermissionError(
+                f"Refusing to remove {name!r}: owned by uid {st_obj.st_uid}, expected {expected_uid}"
+            )
+        if expected_dev_ino is not None and (st_obj.st_dev, st_obj.st_ino) != expected_dev_ino:
+            raise PermissionError(
+                f"Refusing to remove {name!r}: inode changed "
+                f"({(st_obj.st_dev, st_obj.st_ino)} != {expected_dev_ino})"
+            )
 
     try:
         st = os.lstat(name, dir_fd=parent_fd)
     except FileNotFoundError:
         return
+
+    _verify_identity(st)
 
     if not stat.S_ISDIR(st.st_mode):
         if stat.S_ISREG(st.st_mode):
@@ -207,12 +246,39 @@ def safe_rmtree_fd(parent_fd: int, name: str) -> None:
         os.unlink(name, dir_fd=parent_fd)
         return
 
-    # Ensure root directory is readable/searchable/writable before descending (without following symlinks)
-    chmod_nofollow(name, lambda m: m | 0o700, dir_fd=parent_fd)
-    root_fd = os.open(name, os.O_RDONLY | o_directory | o_nofollow, dir_fd=parent_fd)
+    # Open the root directory FD with O_NOFOLLOW FIRST, verify uid/inode on the
+    # pinned FD, and only then relax permissions (handling 0o000 via O_PATH).
+    try:
+        root_fd = os.open(name, os.O_RDONLY | o_directory | o_nofollow, dir_fd=parent_fd)
+    except PermissionError:
+        if not o_path:
+            raise
+        pfd = os.open(name, o_path | o_directory | o_nofollow, dir_fd=parent_fd)
+        try:
+            pst = os.fstat(pfd)
+            if not stat.S_ISDIR(pst.st_mode):
+                raise PermissionError(f"Refusing to remove non-directory {name!r}")
+            _verify_identity(pst)
+            os.chmod(f"/proc/self/fd/{pfd}", stat.S_IMODE(pst.st_mode) | 0o700)
+            root_fd = os.open(f"/proc/self/fd/{pfd}", os.O_RDONLY | o_directory)
+        finally:
+            os.close(pfd)
+
+    try:
+        root_st = os.fstat(root_fd)
+        if not stat.S_ISDIR(root_st.st_mode):
+            raise PermissionError(f"Refusing to remove non-directory {name!r}")
+        _verify_identity(root_st)
+        cur_mode = stat.S_IMODE(root_st.st_mode)
+        if (cur_mode & 0o700) != 0o700:
+            os.fchmod(root_fd, cur_mode | 0o700)
+        root_entries = os.listdir(root_fd)
+    except BaseException:
+        os.close(root_fd)
+        raise
 
     # Frame: [entry_name, fd_or_None, entries_list, next_idx]
-    stack: list[list[Any]] = [[name, root_fd, os.listdir(root_fd), 0]]
+    stack: list[list[Any]] = [[name, root_fd, root_entries, 0]]
     open_fds = 1
     max_open = min(MAX_OPEN_TREE_FDS, 24)
     window_size = max(4, max_open // 2)
@@ -295,6 +361,12 @@ def safe_rmtree_fd(parent_fd: int, name: str) -> None:
                     p_fd = _ensure_frame_fd(len(stack) - 1)
                     os.rmdir(finished_name, dir_fd=p_fd)
                 else:
+                    if expected_uid is not None or expected_dev_ino is not None:
+                        try:
+                            fin_st = os.lstat(finished_name, dir_fd=parent_fd)
+                        except FileNotFoundError:
+                            continue
+                        _verify_identity(fin_st)
                     os.rmdir(finished_name, dir_fd=parent_fd)
                 continue
 
@@ -336,17 +408,34 @@ def safe_rmtree_fd(parent_fd: int, name: str) -> None:
                 stack[i][1] = None
 
 
-def safe_rmtree(path: Path) -> None:
+def safe_rmtree(
+    path: Path,
+    *,
+    expected_uid: int | None = None,
+    expected_dev_ino: tuple[int, int] | None = None,
+) -> None:
     """Remove a file, symlink, or directory tree without TOCTOU symlink races.
 
     Uses ``dir_fd`` + ``O_NOFOLLOW`` traversal and ``fchmod`` so a concurrent
     process inside a live compartment cannot swap a file/dir for a symlink to
-    redirect ``chmod`` or deletion outside ``path``.
+    redirect ``chmod`` or deletion outside ``path``. When ``expected_uid`` or
+    ``expected_dev_ino`` are provided, fails closed if the target's owner or
+    inode does not match (#314 / M-12).
     """
     try:
         st = os.lstat(path)
     except FileNotFoundError:
         return
+
+    if expected_uid is not None and st.st_uid != expected_uid:
+        raise PermissionError(
+            f"Refusing to remove {path}: owned by uid {st.st_uid}, expected {expected_uid}"
+        )
+    if expected_dev_ino is not None and (st.st_dev, st.st_ino) != expected_dev_ino:
+        raise PermissionError(
+            f"Refusing to remove {path}: inode changed "
+            f"({(st.st_dev, st.st_ino)} != {expected_dev_ino})"
+        )
 
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
         if stat.S_ISREG(st.st_mode):
@@ -356,6 +445,11 @@ def safe_rmtree(path: Path) -> None:
 
     parent_fd = os.open(str(path.parent), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     try:
-        safe_rmtree_fd(parent_fd, path.name)
+        safe_rmtree_fd(
+            parent_fd,
+            path.name,
+            expected_uid=expected_uid,
+            expected_dev_ino=expected_dev_ino,
+        )
     finally:
         os.close(parent_fd)

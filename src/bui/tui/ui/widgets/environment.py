@@ -3,6 +3,7 @@
 from pathlib import Path
 from typing import Callable
 
+from rich.text import Text
 from textual import on
 from textual.app import ComposeResult
 from textual.binding import Binding
@@ -20,6 +21,7 @@ from textual.widgets import (
     TabPane,
 )
 
+from bui.core.fileutils import sanitize_terminal_text
 from bui.tui.ui.ids import css
 import bui.tui.ui.ids as ids
 
@@ -38,9 +40,12 @@ class EnvVarItem(Container):
         # Set the checked state at compose time. Setting it after mount() is
         # unreliable because mount() is async - the child Checkbox isn't
         # composed yet, so a post-mount query_one would miss it (#95).
-        yield Checkbox(self.var_name, value=self._keep, classes="env-keep-toggle")
-        display_val = self.var_value[:30] + "..." if len(self.var_value) > 30 else self.var_value
-        yield Static(display_val, classes="env-value")
+        # Render untrusted env names/values with markup disabled & ANSI stripped (#369).
+        safe_name = sanitize_terminal_text(self.var_name)
+        yield Checkbox(Text(safe_name), value=self._keep, classes="env-keep-toggle")
+        safe_val = sanitize_terminal_text(self.var_value, preserve_newlines=True)
+        display_val = safe_val[:30] + "..." if len(safe_val) > 30 else safe_val
+        yield Static(display_val, classes="env-value", markup=False)
 
     @on(Checkbox.Changed)
     def on_keep_toggle(self, event: Checkbox.Changed) -> None:
@@ -50,9 +55,14 @@ class EnvVarItem(Container):
 class EnvVarRow(Container):
     """A row for entering a name/value pair."""
 
+    def __init__(self, initial_name: str = "", initial_value: str = "") -> None:
+        super().__init__()
+        self._initial_name = initial_name
+        self._initial_value = initial_value
+
     def compose(self) -> ComposeResult:
-        yield Input(placeholder="NAME", classes="env-name-input")
-        yield Input(placeholder="value", classes="env-value-input")
+        yield Input(value=self._initial_name, placeholder="NAME", classes="env-name-input")
+        yield Input(value=self._initial_value, placeholder="value", classes="env-value-input")
         yield Button("x", classes="remove-row-btn", variant="error")
 
 
@@ -197,7 +207,7 @@ class AddEnvDialog(ModalScreen[list[tuple[str, str]]]):
                     with Vertical(id="dotenv-container"):
                         yield Button("..", id="dotenv-parent-btn")
                         yield DirectoryTree(Path.cwd(), id="dotenv-tree")
-                        yield Static("Select a .env file above", id="dotenv-preview")
+                        yield Static("Select a .env file above", id="dotenv-preview", markup=False)
             with Horizontal(id="dialog-buttons"):
                 yield Button("Cancel", id="cancel-btn", variant="default")
                 yield Button("Add", id="add-btn", variant="success")
@@ -268,17 +278,21 @@ class AddEnvDialog(ModalScreen[list[tuple[str, str]]]):
                     name, _, value = line.partition("=")
                     name = name.strip()
                     value = value.strip().strip('"').strip("'")
-                    row = EnvVarRow()
+                    row = EnvVarRow(initial_name=name, initial_value=value)
                     container.mount(row)
-                    # Set values after mount
-                    row.query_one(".env-name-input", Input).value = name
-                    row.query_one(".env-value-input", Input).value = value
 
-                preview.update(f"Loaded {len(lines)} variables from {path.name}. Switch to 'Add Variables' tab to review.")
+                safe_fname = sanitize_terminal_text(path.name)
+                preview.update(
+                    Text(
+                        f"Loaded {len(lines)} variables from {safe_fname}. "
+                        "Switch to 'Add Variables' tab to review."
+                    )
+                )
             else:
-                preview.update(f"No valid environment variables found in {path.name}.")
+                safe_fname = sanitize_terminal_text(path.name)
+                preview.update(Text(f"No valid environment variables found in {safe_fname}."))
         except (OSError, UnicodeDecodeError, NoMatches) as e:
-            preview.update(f"Error reading file: {e}")
+            preview.update(Text(f"Error reading file: {sanitize_terminal_text(str(e))}"))
 
     @on(Button.Pressed, css(ids.ADD_BTN))
     def on_add(self, event: Button.Pressed) -> None:

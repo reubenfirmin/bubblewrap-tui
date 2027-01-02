@@ -158,6 +158,7 @@ class TestUninstall:
         stale_tmp = paths.tmp_dir / "bui-net-stale1"
         stale_tmp.mkdir(mode=0o700)
         (stale_tmp / "dns_config.json").write_text("{}")
+        os.utime(stale_tmp, (1_000_000, 1_000_000))
         unrelated_tmp = paths.tmp_dir / "bui-net-notes"
         unrelated_tmp.mkdir(mode=0o700)
         (unrelated_tmp / "notes.txt").write_text("personal notes")
@@ -282,8 +283,16 @@ class TestUninstall:
 
         ensure_private_dir(paths.runtime_bui_dir)
         rdir = ensure_private_dir(paths.runtime_bui_dir / "running")
+        from bui.core.runtime.registry import read_pid_starttime
+
         register_running_instance(
-            RunningInstance(instance_id="live1", compartment="work", command=["bash"], root_pid=os.getpid()),
+            RunningInstance(
+                instance_id="live1",
+                compartment="work",
+                command=["bash"],
+                root_pid=os.getpid(),
+                root_pid_starttime=read_pid_starttime(os.getpid()),
+            ),
             running_dir=rdir,
         )
         with pytest.raises(UninstallError, match="still running"):
@@ -391,8 +400,16 @@ class TestUninstall:
         ensure_private_dir(paths.state_dir)
         ensure_private_dir(paths.state_dir / "runtime")
         fallback_rdir = ensure_private_dir(paths.state_dir / "runtime" / "running")
+        from bui.core.runtime.registry import read_pid_starttime
+
         register_running_instance(
-            RunningInstance(instance_id="fb1", compartment="work", command=["bash"], root_pid=os.getpid()),
+            RunningInstance(
+                instance_id="fb1",
+                compartment="work",
+                command=["bash"],
+                root_pid=os.getpid(),
+                root_pid_starttime=read_pid_starttime(os.getpid()),
+            ),
             running_dir=fallback_rdir,
         )
         with pytest.raises(UninstallError, match="still running"):
@@ -547,7 +564,7 @@ class TestUninstall:
             )
             assert rc_dry == 0
             dry_text = "\n".join(dry_lines)
-            assert "will run `uv tool uninstall bubblewrap-tui` after cleanup" in dry_text
+            assert "will run `/usr/bin/uv tool uninstall bubblewrap-tui` after cleanup" in dry_text
             assert ran_present == []
             assert paths_present.config_dir.exists()
 
@@ -826,7 +843,9 @@ class TestUninstall:
         meta_path = legacy_dir / "compartment.json"
         legacy_raw = json.dumps({"name": "legacy-box", "policy": "untrusted"}, indent=2)
         meta_path.write_text(legacy_raw, encoding="utf-8")
-        (legacy_dir / "secrets.env").write_text("API_KEY='synthetic_val'\n", encoding="utf-8")
+        secrets_file = legacy_dir / "secrets.env"
+        secrets_file.write_text("API_KEY='synthetic_val'\n", encoding="utf-8")
+        os.chmod(secrets_file, 0o600)
 
         # 1. Direct completion helper for --compartment and secret remove
         comp_cands = complete_words(
@@ -1040,3 +1059,185 @@ class TestUninstall:
         assert not (p_distinct.state_dir / ".setup-done").exists()
         assert not (p_distinct.state_dir / ".desktop-installed").exists()
         assert m_distinct.read_text(encoding="utf-8") == marker_text
+
+
+class TestBatch6UninstallHardening371:
+    """#371: Positive bui markers on XDG_* dirs and pinned (st_dev, st_ino) / dir_fd unlinks."""
+
+    def test_unrelated_xdg_bui_directories_are_refused_and_preserved(self, tmp_path):
+        home = tmp_path / "home"
+        home.mkdir()
+        xdg_cfg = tmp_path / "custom-cfg"
+        xdg_cache = tmp_path / "custom-cache"
+        xdg_data = tmp_path / "custom-data"
+        xdg_state = tmp_path / "custom-state"
+        rt = tmp_path / "rt"
+        rt.mkdir(mode=0o700)
+        tmp = tmp_path / "tmp"
+        tmp.mkdir()
+
+        # Populate unrelated directories named 'bui' lacking positive bui markers
+        (xdg_cfg / "bui").mkdir(parents=True)
+        (xdg_cfg / "bui" / "unrelated.txt").write_text("keep-cfg")
+        (xdg_cache / "bui").mkdir(parents=True)
+        (xdg_cache / "bui" / "other-cache.bin").write_text("keep-cache")
+        (xdg_data / "icons" / "bui").mkdir(parents=True)
+        (xdg_data / "icons" / "bui" / "custom-icon.png").write_text("keep-icon")
+        (xdg_state / "bui").mkdir(parents=True)
+        (xdg_state / "bui" / "notes.md").write_text("keep-state")
+
+        paths = HostPaths.resolve(
+            home_dir=home,
+            config_home=xdg_cfg,
+            cache_home=xdg_cache,
+            data_home=xdg_data,
+            state_home=xdg_state,
+            runtime_dir=rt,
+            tmp_dir=tmp,
+        )
+        plan = plan_uninstall(paths=paths)
+        assert plan.config_dir is None
+        assert plan.cache_dir is None
+        assert plan.icons_dir is None
+        assert plan.state_dir is None
+        assert paths.config_dir in plan.skipped_untrusted
+        assert paths.cache_dir in plan.skipped_untrusted
+        assert paths.icons_dir in plan.skipped_untrusted
+        assert paths.state_dir in plan.skipped_untrusted
+
+        rc = run_uninstall(paths=paths, assume_yes=True, uninstall_package=False, output_fn=lambda _m: None)
+        assert rc == 0
+        assert (xdg_cfg / "bui" / "unrelated.txt").read_text() == "keep-cfg"
+        assert (xdg_cache / "bui" / "other-cache.bin").read_text() == "keep-cache"
+        assert (xdg_data / "icons" / "bui" / "custom-icon.png").read_text() == "keep-icon"
+        assert (xdg_state / "bui" / "notes.md").read_text() == "keep-state"
+
+    def test_swapped_config_dir_inode_and_symlinked_parent_prevent_deletion(self, tmp_path):
+        import shutil
+        from bui.core.install_lifecycle import (
+            _read_owned_regular_file_verified,
+            _safe_unlink_owned_file,
+        )
+
+        # 1. Deterministic distinct-inode swap (even when replacement contains bui markers):
+        #    original directory is moved aside so its inode remains allocated and cannot be reused.
+        paths = _make_paths(tmp_path / "distinct_inode")
+        maybe_run_first_run_setup(paths=paths, assume_yes=True, output_fn=lambda _m: None)
+        plan = plan_uninstall(paths=paths)
+        assert plan.config_dir == paths.config_dir
+        assert paths.config_dir in plan.dir_identities
+        orig_ident = plan.dir_identities[paths.config_dir]
+        moved_aside = paths.config_dir.parent / "bui-moved-aside"
+
+        def _swap_distinct_inode(_prompt: str) -> str:
+            paths.config_dir.rename(moved_aside)
+            paths.config_dir.mkdir(mode=0o700)
+            (paths.config_dir / "policies").mkdir(mode=0o700)
+            (paths.config_dir / "precious.txt").write_text("distinct-inode-swapped")
+            new_st = os.lstat(paths.config_dir)
+            assert (new_st.st_dev, new_st.st_ino) != orig_ident
+            return "y"
+
+        rc = run_uninstall(
+            paths=paths,
+            input_fn=_swap_distinct_inode,
+            output_fn=lambda _m: None,
+            uninstall_package=False,
+        )
+        assert rc == 0
+        assert (paths.config_dir / "precious.txt").read_text() == "distinct-inode-swapped"
+        assert moved_aside.is_dir()
+
+        # 2. Replacement without markers (both rmtree+mkdir and in-place marker removal on same inode):
+        paths_rm = _make_paths(tmp_path / "rmtree_recreate")
+        maybe_run_first_run_setup(paths=paths_rm, assume_yes=True, output_fn=lambda _m: None)
+
+        def _rmtree_and_recreate(_prompt: str) -> str:
+            shutil.rmtree(paths_rm.config_dir)
+            paths_rm.config_dir.mkdir(mode=0o700)
+            (paths_rm.config_dir / "precious.txt").write_text("recreated-no-markers")
+            return "y"
+
+        rc_rm = run_uninstall(
+            paths=paths_rm,
+            input_fn=_rmtree_and_recreate,
+            output_fn=lambda _m: None,
+            uninstall_package=False,
+        )
+        assert rc_rm == 0
+        assert (paths_rm.config_dir / "precious.txt").read_text() == "recreated-no-markers"
+
+        paths_inplace = _make_paths(tmp_path / "inplace_no_markers")
+        maybe_run_first_run_setup(paths=paths_inplace, assume_yes=True, output_fn=lambda _m: None)
+
+        def _strip_markers_inplace(_prompt: str) -> str:
+            for child in list(paths_inplace.config_dir.iterdir()):
+                if child.is_dir():
+                    shutil.rmtree(child)
+                else:
+                    child.unlink()
+            (paths_inplace.config_dir / "precious.txt").write_text("same-inode-no-markers")
+            return "y"
+
+        rc_ip = run_uninstall(
+            paths=paths_inplace,
+            input_fn=_strip_markers_inplace,
+            output_fn=lambda _m: None,
+            uninstall_package=False,
+        )
+        assert rc_ip == 0
+        assert (paths_inplace.config_dir / "precious.txt").read_text() == "same-inode-no-markers"
+
+        # 3. _safe_unlink_owned_file refuses when parent dir is a symlink (O_DIRECTORY | O_NOFOLLOW)
+        real_dir = tmp_path / "real_parent"
+        real_dir.mkdir()
+        target = real_dir / "shim"
+        target.write_text("#!/bin/sh\n")
+        sym_parent = tmp_path / "sym_parent"
+        sym_parent.symlink_to(real_dir)
+
+        verified = _read_owned_regular_file_verified(target, os.getuid())
+        assert verified is not None
+        removed, mismatched = _safe_unlink_owned_file(
+            sym_parent / "shim",
+            os.getuid(),
+            expected_identity=verified[0],
+        )
+        assert removed is False and mismatched is True
+        assert target.exists()
+
+    def test_tmp_plan_identities_recorded_and_swapped_tmp_helper_skipped(self, tmp_path):
+        import time
+
+        paths = _make_paths(tmp_path / "tmp_ident")
+        stale_helper = paths.tmp_dir / "bui-net-stale01"
+        stale_helper.mkdir(mode=0o700)
+        (stale_helper / "dns.ready").write_text("ok", encoding="utf-8")
+        old_time = time.time() - 3600
+        os.utime(stale_helper, (old_time, old_time))
+
+        plan = plan_uninstall(paths=paths)
+        assert stale_helper in plan.tmp_dirs
+        assert stale_helper in plan.dir_identities
+        orig_st = os.lstat(stale_helper)
+        assert plan.dir_identities[stale_helper] == (orig_st.st_dev, orig_st.st_ino)
+
+        moved_aside = paths.tmp_dir / "keep-old-inode"
+
+        def _swap_helper_during_confirm(_prompt: str) -> str:
+            stale_helper.rename(moved_aside)
+            stale_helper.mkdir(mode=0o700)
+            (stale_helper / "dns.ready").write_text("fresh-sandbox", encoding="utf-8")
+            (stale_helper / "resolv.conf").write_text("nameserver 127.0.0.1\n", encoding="utf-8")
+            return "y"
+
+        out: list[str] = []
+        rc = run_uninstall(
+            paths=paths,
+            input_fn=_swap_helper_during_confirm,
+            output_fn=out.append,
+            uninstall_package=False,
+        )
+        assert rc == 0
+        assert (stale_helper / "dns.ready").read_text(encoding="utf-8") == "fresh-sandbox"
+        assert str(stale_helper) in "\n".join(out)

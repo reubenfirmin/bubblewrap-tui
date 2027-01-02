@@ -96,6 +96,9 @@ def build_interactive_shell_command(
     not crowd narrow terminals) styled with the compartment's color tag, plus
     ``SHELL``, ``BUI_COMPARTMENT``, and ``BUI_COLOR`` env vars.
     """
+    from bui.core.compartments.model import validate_compartment_name
+
+    compartment_name = validate_compartment_name(compartment_name)
     shell = resolve_user_shell(shell_path)
     shell_name = Path(shell).name
     extra_env: dict[str, str] = {

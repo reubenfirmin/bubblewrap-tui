@@ -26,7 +26,6 @@ import importlib
 import importlib.util
 import os
 import select
-import shutil
 import signal
 import stat
 import subprocess
@@ -34,7 +33,7 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 
 def _load_sibling_launch_log():
@@ -69,6 +68,45 @@ _BoundedLogRelay = _launch_log._BoundedLogRelay
 append_bounded_log = _launch_log.append_bounded_log
 
 
+def _load_sibling_fs_tree():
+    """Load the canonical ``primitives/fs_tree.py`` without importing ``bui.*`` under ``python3 -I`` (#376)."""
+    existing = sys.modules.get("bui.core.primitives.fs_tree")
+    if existing is not None:
+        return existing
+    cached = sys.modules.get("_bui_detach_fs_tree")
+    if cached is not None:
+        return cached
+    target = Path(__file__).resolve().parents[1] / "primitives" / "fs_tree.py"
+    spec = importlib.util.spec_from_file_location("_bui_detach_fs_tree", target)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Could not locate primitives/fs_tree.py at {target}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["_bui_detach_fs_tree"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_fs_tree = _load_sibling_fs_tree()
+safe_rmtree = _fs_tree.safe_rmtree
+POST_EXIT_LOG_DRAIN_SECONDS = 1.5
+
+
+def _is_watched_pid_alive(pid: int, expected_starttime: int | None) -> bool:
+    """Return True only if ``pid`` is alive AND matches ``expected_starttime`` (if provided, #376)."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        if expected_starttime is None:
+            return True
+    if expected_starttime is not None:
+        actual = _read_pid_starttime_stdlib(pid)
+        if actual is None or actual != expected_starttime:
+            return False
+    return True
+
+
 def _relay_log_and_wait(
     *,
     pid: int,
@@ -76,28 +114,58 @@ def _relay_log_and_wait(
     log_pipe_fd: int,
     log_path: str | None,
     max_log_bytes: int,
+    pid_starttime: int | None = None,
+    post_exit_drain_seconds: float = POST_EXIT_LOG_DRAIN_SECONDS,
+    should_stop: Callable[[], bool] | None = None,
+    stop_fd: int | None = None,
 ) -> None:
-    """Zero-CPU select loop relaying detached child output with a live size cap until exit."""
+    """Zero-CPU select loop relaying detached child output with bounded post-exit drain and signal stop (#376)."""
     relay = _BoundedLogRelay(Path(log_path), max_log_bytes) if log_path else None
     pid_exited = False
     pipe_open = True
+    drain_deadline: float | None = None
     try:
         try:
             os.set_blocking(log_pipe_fd, False)
         except OSError:
             pass
         while pipe_open or not pid_exited:
+            if should_stop is not None and should_stop():
+                break
+            if pid_exited and drain_deadline is not None:
+                rem = drain_deadline - time.monotonic()
+                if rem <= 0:
+                    break
+            else:
+                rem = None
+
             read_fds: list[int] = []
             if pipe_open:
                 read_fds.append(log_pipe_fd)
             if not pid_exited and watch_pidfd is not None:
                 read_fds.append(watch_pidfd)
-            timeout = None if (watch_pidfd is not None or pid_exited) else 0.5
+            if not read_fds:
+                break
+            if stop_fd is not None:
+                read_fds.append(stop_fd)
+
+            if rem is not None:
+                timeout: float | None = min(rem, 0.25)
+            elif watch_pidfd is not None:
+                timeout = None
+            else:
+                timeout = 0.5
+
             try:
                 ready, _, _ = select.select(read_fds, [], [], timeout)
             except InterruptedError:
+                if should_stop is not None and should_stop():
+                    break
                 continue
             except OSError:
+                break
+
+            if stop_fd is not None and stop_fd in ready:
                 break
 
             if pipe_open and log_pipe_fd in ready:
@@ -117,13 +185,10 @@ def _relay_log_and_wait(
             if not pid_exited:
                 if watch_pidfd is not None and watch_pidfd in ready:
                     pid_exited = True
-                elif watch_pidfd is None:
-                    try:
-                        os.kill(pid, 0)
-                    except ProcessLookupError:
-                        pid_exited = True
-                    except PermissionError:
-                        pass
+                elif watch_pidfd is None and not _is_watched_pid_alive(pid, pid_starttime):
+                    pid_exited = True
+                if pid_exited and drain_deadline is None:
+                    drain_deadline = time.monotonic() + max(0.0, float(post_exit_drain_seconds))
     finally:
         if relay is not None:
             relay.close()
@@ -138,15 +203,25 @@ def _relay_log_and_wait(
                 pass
 
 
-def _wait_for_pidfd(pidfd: int) -> None:
-    """Block with zero CPU until ``pidfd`` becomes readable (process exited)."""
+def _wait_for_pidfd(
+    pidfd: int,
+    *,
+    should_stop: Callable[[], bool] | None = None,
+    stop_fd: int | None = None,
+) -> None:
+    """Block with zero CPU until ``pidfd`` becomes readable (process exited) or stop signal fires (#376)."""
+    read_fds = [pidfd] if stop_fd is None else [pidfd, stop_fd]
     try:
         while True:
+            if should_stop is not None and should_stop():
+                return
             try:
-                ready, _, _ = select.select([pidfd], [], [])
+                ready, _, _ = select.select(read_fds, [], [])
                 if ready:
                     return
             except InterruptedError:
+                if should_stop is not None and should_stop():
+                    return
                 continue
     except OSError:
         return
@@ -157,45 +232,98 @@ def _wait_for_pidfd(pidfd: int) -> None:
             pass
 
 
-def _wait_for_pid_poll(pid: int) -> None:
-    """Fallback wait loop when ``pidfd_open`` is unavailable."""
+def _wait_for_pid_poll(
+    pid: int,
+    *,
+    pid_starttime: int | None = None,
+    should_stop: Callable[[], bool] | None = None,
+    stop_fd: int | None = None,
+) -> None:
+    """Fallback wait loop when ``pidfd_open`` is unavailable, verifying ``pid_starttime`` (#376)."""
     while True:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
+        if should_stop is not None and should_stop():
             return
-        except PermissionError:
-            # Process still exists (unlikely for our own child)
-            pass
-        time.sleep(0.5)
+        if not _is_watched_pid_alive(pid, pid_starttime):
+            return
+        if stop_fd is not None:
+            ready, _, _ = select.select([stop_fd], [], [], 0.5)
+            if ready:
+                return
+        else:
+            time.sleep(0.5)
 
 
 def _cleanup_path(raw: str) -> None:
+    """Remove a detached helper file or directory safely via pinned ``dir_fd`` and ``safe_rmtree`` (#376)."""
     p = Path(raw)
+    name = p.name
+    if not name or name in (".", ".."):
+        return
+    my_uid = os.getuid()
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_cloexec = getattr(os, "O_CLOEXEC", 0)
+
     try:
-        if p.is_symlink() or p.is_file() or p.is_socket():
-            p.unlink(missing_ok=True)
-            if p.parent.name.startswith("bui-audit-"):
+        parent_fd = os.open(str(p.parent), os.O_RDONLY | o_dir | o_nofollow | o_cloexec)
+    except OSError:
+        return
+    try:
+        try:
+            st = os.lstat(name, dir_fd=parent_fd)
+        except OSError:
+            return
+        if st.st_uid != my_uid:
+            return
+        if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+            if name.startswith("bui-audit-"):
+                # Unlink known transient helpers via pinned dir_fd then rmdir only when empty so
+                # retained audit.pcap and unrelated files survive (#232, #376).
                 try:
-                    p.parent.rmdir()
+                    audit_fd = os.open(name, os.O_RDONLY | o_dir | o_nofollow | o_cloexec, dir_fd=parent_fd)
+                except OSError:
+                    return
+                try:
+                    ast = os.fstat(audit_fd)
+                    if ast.st_uid != my_uid or (ast.st_dev, ast.st_ino) != (st.st_dev, st.st_ino):
+                        return
+                    for hname in _AUDIT_HELPER_FILENAMES:
+                        try:
+                            hst = os.lstat(hname, dir_fd=audit_fd)
+                        except OSError:
+                            continue
+                        if hst.st_uid == my_uid and not stat.S_ISDIR(hst.st_mode):
+                            try:
+                                os.unlink(hname, dir_fd=audit_fd)
+                            except OSError:
+                                pass
+                finally:
+                    os.close(audit_fd)
+                try:
+                    os.rmdir(name, dir_fd=parent_fd)
                 except OSError:
                     pass
-        elif p.is_dir():
-            if p.name.startswith("bui-audit-"):
-                # Unlink known transient helpers then rmdir only when empty so
-                # retained audit.pcap and unrelated files survive (#232).
-                for hname in _AUDIT_HELPER_FILENAMES:
-                    try:
-                        (p / hname).unlink(missing_ok=True)
-                    except OSError:
-                        pass
-                p.rmdir()
             else:
-                shutil.rmtree(p, ignore_errors=True)
+                try:
+                    safe_rmtree(
+                        p,
+                        expected_uid=my_uid,
+                        expected_dev_ino=(st.st_dev, st.st_ino),
+                    )
+                except OSError:
+                    pass
         else:
-            p.unlink(missing_ok=True)
-    except OSError:
-        pass
+            try:
+                os.unlink(name, dir_fd=parent_fd)
+            except OSError:
+                return
+            if p.parent.name.startswith("bui-audit-"):
+                try:
+                    os.rmdir(p.parent)
+                except OSError:
+                    pass
+    finally:
+        os.close(parent_fd)
 
 
 def _run_git_quarantine(
@@ -390,6 +518,7 @@ def __getattr__(name: str) -> Any:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="bui detached sandbox lifecycle holder")
     parser.add_argument("--pid", type=int, required=True)
+    parser.add_argument("--pid-starttime", type=int, default=None)
     parser.add_argument("--watch-pidfd", type=int, default=None)
     parser.add_argument("--hold-fd", type=int, action="append", default=[])
     parser.add_argument("--cleanup", action="append", default=[])
@@ -400,24 +529,77 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-log-bytes", type=int, default=DEFAULT_MAX_LOG_BYTES)
     parser.add_argument("--log-path", default=None)
     parser.add_argument("--min-exit-log-seconds", type=float, default=0.0)
+    parser.add_argument("--post-exit-drain-seconds", type=float, default=POST_EXIT_LOG_DRAIN_SECONDS)
     parser.add_argument("--ready-fd", type=int, default=None)
     args = parser.parse_args(argv)
+
+    stop_signals: list[int] = []
+    prev_handlers: dict[int, Any] = {}
+    wake_r, wake_w = os.pipe()
+    os.set_blocking(wake_r, False)
+    os.set_blocking(wake_w, False)
+
+    def _on_stop_signal(signum: int, _frame: Any) -> None:
+        stop_signals.append(signum)
+        with contextlib.suppress(OSError):
+            os.write(wake_w, b"\x01")
+
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        try:
+            prev_handlers[sig] = signal.signal(sig, _on_stop_signal)
+        except (OSError, ValueError):
+            pass
+
+    def _should_stop() -> bool:
+        return bool(stop_signals)
 
     started = time.monotonic()
     _signal_ready(args.ready_fd)
 
-    if args.log_pipe_fd is not None:
-        _relay_log_and_wait(
-            pid=args.pid,
-            watch_pidfd=args.watch_pidfd,
-            log_pipe_fd=args.log_pipe_fd,
-            log_path=args.log_path,
-            max_log_bytes=args.max_log_bytes,
+    try:
+        if args.log_pipe_fd is not None:
+            _relay_log_and_wait(
+                pid=args.pid,
+                watch_pidfd=args.watch_pidfd,
+                log_pipe_fd=args.log_pipe_fd,
+                log_path=args.log_path,
+                max_log_bytes=args.max_log_bytes,
+                pid_starttime=args.pid_starttime,
+                post_exit_drain_seconds=args.post_exit_drain_seconds,
+                should_stop=_should_stop,
+                stop_fd=wake_r,
+            )
+        elif args.watch_pidfd is not None:
+            _wait_for_pidfd(args.watch_pidfd, should_stop=_should_stop, stop_fd=wake_r)
+        else:
+            _wait_for_pid_poll(
+                args.pid,
+                pid_starttime=args.pid_starttime,
+                should_stop=_should_stop,
+                stop_fd=wake_r,
+            )
+    finally:
+        for sig, prev in prev_handlers.items():
+            try:
+                signal.signal(sig, prev)
+            except (OSError, ValueError):
+                pass
+        for fd in (wake_r, wake_w):
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+    if stop_signals and args.log_path:
+        sig_num = stop_signals[0]
+        try:
+            sig_name = signal.Signals(sig_num).name
+        except ValueError:
+            sig_name = f"signal {sig_num}"
+        ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        append_bounded_log(
+            Path(args.log_path),
+            f"[bui] [{ts}] Warning: detach_holder received {sig_name}; running early teardown and .git quarantine\n",
+            max_bytes=args.max_log_bytes,
         )
-    elif args.watch_pidfd is not None:
-        _wait_for_pidfd(args.watch_pidfd)
-    else:
-        _wait_for_pid_poll(args.pid)
 
     # Close held lifecycle FDs first so xdg-dbus-proxy & Wayland security context tear down cleanly
     for fd in args.hold_fd:

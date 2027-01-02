@@ -11,10 +11,30 @@ import sys
 from pathlib import Path
 
 from bui.cli.registry import (
+    LAUNCH_BOOL_FLAGS,
+    LAUNCH_VALUE_FLAGS,
     add_common_launch_args,
     build_launch_request,
+    split_leading_flags_before_command,
     validate_launch_options,
 )
+
+_LAUNCH_BOOL_FLAGS = LAUNCH_BOOL_FLAGS
+
+
+def _split_launch_flags_before_command(raw_argv: list[str]) -> tuple[list[str], list[str]]:
+    """Split ``bui-launch`` leading flags from the inner command without ``--`` (#317, #352).
+
+    Delegates to the shared pre-splitter in ``bui.cli.registry`` so option
+    scanning stops at the very first positional command token.
+    """
+    flag_tokens, command_tokens, _has_sep = split_leading_flags_before_command(
+        raw_argv,
+        value_flags=LAUNCH_VALUE_FLAGS,
+        bool_flags=LAUNCH_BOOL_FLAGS,
+        stop_at_sep=False,
+    )
+    return flag_tokens, command_tokens
 
 
 def create_parser() -> argparse.ArgumentParser:
@@ -35,32 +55,48 @@ def create_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _has_compartment_flag(flag_tokens: list[str]) -> bool:
+    for tok in flag_tokens:
+        if tok in ("-c", "--compartment") or tok.startswith("--compartment="):
+            return True
+        if tok.startswith("-") and not tok.startswith("--") and "=" not in tok and "c" in tok[1:]:
+            return True
+    return False
+
+
 def parse_launch_args(raw_argv: list[str]) -> tuple[argparse.Namespace, list[str], str | None]:
     """Parse ``bui-launch`` arguments, supporting ``bui-launch <compartment> ... -- <cmd>``."""
-    has_sep = "--" in raw_argv
-    if has_sep:
+    parser = create_parser()
+    flag_tokens, command_tokens, hit_sep = split_leading_flags_before_command(
+        raw_argv,
+        value_flags=LAUNCH_VALUE_FLAGS,
+        bool_flags=LAUNCH_BOOL_FLAGS,
+        stop_at_sep=True,
+    )
+    if hit_sep:
+        args = parser.parse_args(flag_tokens)
+        if args.target and args.compartment:
+            parser.error("Cannot specify both positional compartment and --compartment.")
+        compartment = args.compartment or args.target
+        command = command_tokens
+    elif "--" in command_tokens and not _has_compartment_flag(flag_tokens):
+        # Support documented `bui-launch <compartment> [options] -- <cmd>` shorthand.
         sep_idx = raw_argv.index("--")
         launch_args = raw_argv[:sep_idx]
         command_args = raw_argv[sep_idx + 1 :]
-    else:
-        launch_args = raw_argv
-        command_args = []
-
-    parser = create_parser()
-    if has_sep:
         args = parser.parse_args(launch_args)
-        if args.target and args.compartment and args.target != args.compartment:
+        if args.target and args.compartment:
             parser.error("Cannot specify both positional compartment and --compartment.")
         compartment = args.compartment or args.target
         command = command_args
     else:
-        # Without `--`: parse known flags; any remaining positionals form the command
-        args, extra = parser.parse_known_args(launch_args)
+        # Without `--` before command (or after `-c`): stop parsing sandbox flags at
+        # the first positional command token so trailing flags cannot be smuggled (#317, #352).
+        args = parser.parse_args(flag_tokens)
+        if args.target and args.compartment:
+            parser.error("Cannot specify both positional compartment and --compartment.")
         compartment = args.compartment
-        if args.target is not None:
-            command = [args.target, *extra]
-        else:
-            command = extra
+        command = command_tokens
 
     validate_launch_options(parser, args, has_compartment=bool(compartment))
     return args, command, compartment

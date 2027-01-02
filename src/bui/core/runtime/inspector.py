@@ -152,7 +152,7 @@ def classify_inner_sandbox_pids(
 
     Under ``pasta`` (which creates its own PID+user namespace), host-side ``pasta``
     runs at ``pidns_depth == 1``, ``pasta``-layer infrastructure helpers
-    (``wrapper.sh``, ``control_server.py``, ``dns_proxy_script.py``, outer ``bwrap``)
+    (``pasta_bootstrap.py``, ``control_server.py``, ``dns_proxy_script.py``, outer ``bwrap``)
     run at ``pidns_depth == 2`` in ``pasta``'s userns, and inner ``bwrap`` payload
     processes run at ``pidns_depth >= 3`` (or in a nested ``userns`` distinct from
     ``pasta``'s userns when ``--unshare-pid`` is off).
@@ -160,17 +160,19 @@ def classify_inner_sandbox_pids(
     if not processes:
         return set()
 
+    host_userns: str | None = None
+    if proc_root is not None:
+        host_userns = read_userns_link(proc_root / "self")
+
     pasta_procs = [
         p for p in processes
         if p.pidns_depth <= 1
         and not p.in_inner_pidns
+        and (host_userns is None or p.userns is None or p.userns == host_userns)
         and is_pasta_proc(p, proc_root=proc_root, host_netns=host_netns)
     ]
     pasta_pids = {p.pid for p in pasta_procs}
 
-    host_userns: str | None = None
-    if proc_root is not None:
-        host_userns = read_userns_link(proc_root / "self")
     if host_userns is None:
         for p in pasta_procs:
             if p.userns is not None:
@@ -196,6 +198,7 @@ def classify_inner_sandbox_pids(
                 and (host_userns is None or p.userns != host_userns)
                 and (
                     p.name == "bwrap"
+                    or "pasta_bootstrap.py" in p.cmdline
                     or "control_server.py" in p.cmdline
                     or "dns_proxy_script.py" in p.cmdline
                     or "dns_proxy.py" in p.cmdline
@@ -221,7 +224,12 @@ def classify_inner_sandbox_pids(
                 inner.add(p.pid)
     else:
         for p in processes:
-            if p.in_inner_pidns or p.pidns_depth >= 2 or (p.ns_pid is not None and p.ns_pid != p.pid):
+            if (
+                p.in_inner_pidns
+                or p.pidns_depth >= 2
+                or (p.ns_pid is not None and p.ns_pid != p.pid)
+                or (host_userns is not None and p.userns is not None and p.userns != host_userns)
+            ):
                 inner.add(p.pid)
     return inner
 
@@ -275,7 +283,7 @@ def is_infra_proc(
         or proc.name == "bwrap"
     ):
         return True
-    return "control_server.py" in proc.cmdline
+    return "control_server.py" in proc.cmdline or "pasta_bootstrap.py" in proc.cmdline
 
 
 def read_netns_link(proc_dir: Path) -> str | None:
@@ -404,7 +412,9 @@ def read_process_info(pid: int, *, proc_root: Path = Path("/proc")) -> ProcessIn
 
     cmdline = ""
     try:
-        raw_cmd = (proc_dir / "cmdline").read_bytes()
+        # Cap /proc/<pid>/cmdline reads at 16 KiB so sandboxed argv floods cannot DoS host inspection (#317 / M-20).
+        with open(proc_dir / "cmdline", "rb") as f:
+            raw_cmd = f.read(16384)
         if raw_cmd:
             cmdline = " ".join(
                 part.decode(errors="replace") for part in raw_cmd.split(b"\x00") if part
@@ -591,18 +601,20 @@ def get_instance_pids(
         if found_procs_file:
             return sorted(set(pids))
 
+    # On real /proc, refuse unverified PIDs lacking starttime when no cgroup exists (#314 / M-11).
+    require_starttime = proc_root == Path("/proc")
     seeds: list[int] = []
     if instance.root_pid > 0:
-        if (
-            instance.root_pid_starttime is None
-            or read_pid_starttime(instance.root_pid, proc_root=proc_root) == instance.root_pid_starttime
-        ):
+        if instance.root_pid_starttime is not None:
+            if read_pid_starttime(instance.root_pid, proc_root=proc_root) == instance.root_pid_starttime:
+                seeds.append(instance.root_pid)
+        elif not require_starttime:
             seeds.append(instance.root_pid)
     if instance.child_pid is not None and instance.child_pid not in seeds:
-        if (
-            instance.child_pid_starttime is None
-            or read_pid_starttime(instance.child_pid, proc_root=proc_root) == instance.child_pid_starttime
-        ):
+        if instance.child_pid_starttime is not None:
+            if read_pid_starttime(instance.child_pid, proc_root=proc_root) == instance.child_pid_starttime:
+                seeds.append(instance.child_pid)
+        elif not require_starttime:
             seeds.append(instance.child_pid)
     return sorted(_collect_descendant_pids(seeds, proc_root=proc_root))
 
@@ -714,19 +726,33 @@ def inspect_instance(
             total_ticks = sum(p.cpu_ticks for p in processes)
             cpu_usage_usec = int(total_ticks * 1_000_000 / clk_tck)
 
-    inner_procs = [p for p in processes if p.in_inner_pidns]
-    tracked_paused = False
-    if instance.paused_mode == "sigstop" and instance.paused_pids:
-        tracked_set = {int(e["pid"]) for e in instance.paused_pids if e.get("pid") is not None}
-        tracked_live = [p for p in processes if p.pid in tracked_set]
-        if tracked_live and all(p.state in ("T", "t") for p in tracked_live):
-            tracked_paused = True
+    # Report "paused" only when frozen via cgroup OR ALL live payload/inner-sandbox
+    # PIDs are in T/t state so a child forked mid-SIGSTOP never falsely shows as paused (#375).
+    # Check net_control_socket BEFORE generic in_inner_pidns: on pasta instances, depth-2
+    # infra helpers (control_server.py, dns_proxy_script.py, bwrap) live inside pasta's PID
+    # namespace (in_inner_pidns=True) and intentionally remain in state S while depth-3+
+    # payload processes are SIGSTOP-paused.
+    if instance.net_control_socket:
+        host_netns = read_netns_link(proc_root / "self")
+        inner_pid_set = classify_inner_sandbox_pids(
+            processes, proc_root=proc_root, host_netns=host_netns
+        )
+        if inner_pid_set:
+            payload_procs = [p for p in processes if p.pid in inner_pid_set]
+        else:
+            non_infra = [
+                p
+                for p in processes
+                if not is_infra_proc(p, proc_root=proc_root, host_netns=host_netns, inner_pids=inner_pid_set)
+            ]
+            payload_procs = non_infra if non_infra else processes
+    else:
+        inner_procs = [p for p in processes if p.in_inner_pidns]
+        payload_procs = inner_procs if inner_procs else processes
 
-    if frozen is True or tracked_paused:
+    if frozen is True:
         status = "paused"
-    elif inner_procs and all(p.state in ("T", "t") for p in inner_procs):
-        status = "paused"
-    elif processes and all(p.state in ("T", "t") for p in processes):
+    elif payload_procs and all(p.state in ("T", "t") for p in payload_procs):
         status = "paused"
     elif frozen is False:
         status = "running"

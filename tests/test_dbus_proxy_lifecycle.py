@@ -42,10 +42,15 @@ class TestDBusProxyBranchesAndLive:
             validate_dbus_call_rule(123)  # type: ignore[arg-type]
 
         calls = get_effective_call_rules([
-            "org.freedesktop.portal.Desktop=org.freedesktop.portal.Settings.*",
+            "org.freedesktop.portal.Desktop=org.freedesktop.portal.Settings.*@/org/freedesktop/portal/desktop",
             "org.example.Svc=org.example.Svc.Ping",
         ])
-        assert calls.count("org.freedesktop.portal.Desktop=org.freedesktop.portal.Settings.*") == 1
+        assert (
+            calls.count(
+                "org.freedesktop.portal.Desktop=org.freedesktop.portal.Settings.*@/org/freedesktop/portal/desktop"
+            )
+            == 1
+        )
         assert "org.example.Svc=org.example.Svc.Ping" in calls
 
         args_nodef = build_dbus_proxy_args(
@@ -69,7 +74,7 @@ class TestDBusProxyBranchesAndLive:
         with patch("bui.core.desktop.dbus_proxy.detect_dbus_session", return_value=["/fallback/bus"]):
             assert get_upstream_dbus_address() == ("unix:path=/fallback/bus", "/fallback/bus")
 
-        # _create_proxy_dir normal + fallback
+        # _create_proxy_dir normal + fallback + symlink refusal (#305)
         rt = tmp_path / "rt"
         rt.mkdir(mode=0o700)
         with patch("bui.core.desktop.dbus_proxy.get_runtime_dir", return_value=rt):
@@ -80,6 +85,16 @@ class TestDBusProxyBranchesAndLive:
             pdir2 = dbus_proxy._create_proxy_dir()
             assert pdir2.is_dir()
             shutil.rmtree(pdir2)
+
+        rt_sym = tmp_path / "rt_sym"
+        rt_sym.mkdir(mode=0o700)
+        evil_target = tmp_path / "evil_target"
+        evil_target.mkdir(mode=0o700)
+        (rt_sym / "bui").symlink_to(evil_target)
+        with patch("bui.core.desktop.dbus_proxy.get_runtime_dir", return_value=rt_sym):
+            with pytest.raises(DBusProxyError, match="untrusted path"):
+                dbus_proxy._create_proxy_dir()
+        assert list(evil_target.iterdir()) == []
 
     def test_session_popen_failure_timeout_detach_and_force_kill(self, tmp_path: Path) -> None:
         host_bus = tmp_path / "host-bus"
@@ -326,6 +341,267 @@ class TestDBusProxyBranchesAndLive:
                     sess_det.process.kill()
                     sess_det.process.wait(timeout=2.0)
         finally:
+            if service is not None:
+                service.stop()
+            if daemon.poll() is None:
+                daemon.terminate()
+                try:
+                    daemon.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    daemon.kill()
+                    daemon.wait(timeout=2.0)
+            if daemon.stderr:
+                daemon.stderr.close()
+
+    def test_live_default_dbus_policy_blocks_coowned_privileged_interface_and_unique_name_305(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """Live regression (#305 / C-01): a single host bus connection owning BOTH
+        org.freedesktop.Notifications and org.kde.PlasmaShell cannot be invoked on
+        org.kde.PlasmaShell (via well-known name OR unique :1.x ID) or wrong object path."""
+        dbus_daemon = shutil.which("dbus-daemon")
+        xdg_proxy = shutil.which("xdg-dbus-proxy")
+        if not dbus_daemon or not xdg_proxy:
+            pytest.skip("dbus-daemon or xdg-dbus-proxy unavailable")
+
+        bus_sock = tmp_path / "c01-host.bus"
+        bus_cfg = tmp_path / "c01-session.conf"
+        bus_cfg.write_text(
+            "<busconfig>\n"
+            "  <type>session</type>\n"
+            f"  <listen>unix:path={bus_sock}</listen>\n"
+            "  <auth>EXTERNAL</auth>\n"
+            '  <policy context="default">\n'
+            '    <allow send_destination="*" eavesdrop="true"/>\n'
+            '    <allow eavesdrop="true"/>\n'
+            '    <allow own="*"/>\n'
+            "  </policy>\n"
+            "</busconfig>\n",
+            encoding="utf-8",
+        )
+        daemon = subprocess.Popen(
+            [dbus_daemon, f"--config-file={bus_cfg}", "--nofork", "--nopidfile"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        service: LocalDBusService | None = None
+        sess: DBusProxySession | None = None
+        try:
+            assert _wait_for(bus_sock.exists, timeout=3.0)
+            service = LocalDBusService(
+                bus_sock,
+                bus_name="org.freedesktop.Notifications",
+                extra_names=("org.kde.PlasmaShell",),
+            )
+            owner_unique = service.unique_name
+            assert owner_unique.startswith(":")
+
+            monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", f"unix:path={bus_sock}")
+            monkeypatch.setattr("bui.core.desktop.dbus_proxy.detect_dbus_session", lambda: [str(bus_sock)])
+            rt = tmp_path / "rt"
+            rt.mkdir(mode=0o700)
+            monkeypatch.setattr("bui.core.desktop.dbus_proxy.get_runtime_dir", lambda: rt)
+
+            # Start with default bui filtered policy (ZERO --talk= rules!)
+            sess = DBusProxySession.start()
+            conn = DBusConnection(sess.socket_path, timeout=3.0)
+            try:
+                # 1. Scoped Notification method on exact object path succeeds
+                res = conn.call_method(
+                    "org.freedesktop.Notifications",
+                    "/org/freedesktop/Notifications",
+                    "org.freedesktop.Notifications",
+                    "GetServerInformation",
+                )
+                assert res == "test-notifyd"
+
+                # 2. Privileged co-owned interface rejected via well-known name
+                with pytest.raises(DBusRemoteError):
+                    conn.call_method(
+                        "org.kde.PlasmaShell",
+                        "/PlasmaShell",
+                        "org.kde.PlasmaShell",
+                        "evaluateScript",
+                    )
+
+                # 3. Privileged co-owned interface ALSO rejected via owner's unique :1.x ID
+                with pytest.raises(DBusRemoteError):
+                    conn.call_method(
+                        owner_unique,
+                        "/PlasmaShell",
+                        "org.kde.PlasmaShell",
+                        "evaluateScript",
+                    )
+
+                # 4. Notifications interface at a different object path is ALSO rejected
+                with pytest.raises(DBusRemoteError):
+                    conn.call_method(
+                        "org.freedesktop.Notifications",
+                        "/WrongPath",
+                        "org.freedesktop.Notifications",
+                        "GetServerInformation",
+                    )
+            finally:
+                conn.close()
+
+            assert ("org.freedesktop.Notifications", "GetServerInformation", "/org/freedesktop/Notifications") in service.received_calls
+            assert not any(iface == "org.kde.PlasmaShell" for iface, _m, _p in service.received_calls)
+            assert not any(path == "/WrongPath" for _i, _m, path in service.received_calls)
+        finally:
+            if sess is not None:
+                sess.stop()
+            if service is not None:
+                service.stop()
+            if daemon.poll() is None:
+                daemon.terminate()
+                try:
+                    daemon.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    daemon.kill()
+                    daemon.wait(timeout=2.0)
+            if daemon.stderr:
+                daemon.stderr.close()
+
+    @pytest.mark.skipif(
+        os.environ.get("BUI_TEST_NETWORK") != "1",
+        reason="Set BUI_TEST_NETWORK=1 to exercise real dbus-daemon and xdg-dbus-proxy",
+    )
+    def test_live_notifications_policy_blocks_activation_token_and_close_notification_351(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """Live (#351 / F-07): Default D-Bus proxy policy denies CloseNotification and
+        never delivers org.freedesktop.Notifications.ActivationToken broadcast signals."""
+        from helpers.dbus_wire import FIELD_INTERFACE, FIELD_MEMBER, MSG_SIGNAL
+
+        dbus_daemon = shutil.which("dbus-daemon")
+        xdg_proxy = shutil.which("xdg-dbus-proxy")
+        if not dbus_daemon or not xdg_proxy:
+            pytest.skip("dbus-daemon or xdg-dbus-proxy unavailable")
+
+        bus_sock = tmp_path / "f07-host.bus"
+        bus_cfg = tmp_path / "f07-session.conf"
+        bus_cfg.write_text(
+            "<busconfig>\n"
+            "  <type>session</type>\n"
+            f"  <listen>unix:path={bus_sock}</listen>\n"
+            "  <auth>EXTERNAL</auth>\n"
+            '  <policy context="default">\n'
+            '    <allow send_destination="*" eavesdrop="true"/>\n'
+            '    <allow eavesdrop="true"/>\n'
+            '    <allow own="*"/>\n'
+            "  </policy>\n"
+            "</busconfig>\n",
+            encoding="utf-8",
+        )
+        daemon = subprocess.Popen(
+            [dbus_daemon, f"--config-file={bus_cfg}", "--nofork", "--nopidfile"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        service: LocalDBusService | None = None
+        sess: DBusProxySession | None = None
+        try:
+            assert _wait_for(bus_sock.exists, timeout=3.0)
+            service = LocalDBusService(bus_sock, bus_name="org.freedesktop.Notifications")
+
+            monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", f"unix:path={bus_sock}")
+            monkeypatch.setattr("bui.core.desktop.dbus_proxy.detect_dbus_session", lambda: [str(bus_sock)])
+            rt = tmp_path / "rt351"
+            rt.mkdir(mode=0o700)
+            monkeypatch.setattr("bui.core.desktop.dbus_proxy.get_runtime_dir", lambda: rt)
+
+            sess = DBusProxySession.start()
+            proxied = DBusConnection(sess.socket_path, timeout=3.0)
+            host_listener = DBusConnection(bus_sock, timeout=3.0)
+            try:
+                # 1. Allowed methods (GetServerInformation, GetCapabilities, Notify) succeed
+                assert proxied.call_method(
+                    "org.freedesktop.Notifications",
+                    "/org/freedesktop/Notifications",
+                    "org.freedesktop.Notifications",
+                    "GetServerInformation",
+                ) == "test-notifyd"
+                assert proxied.call_method(
+                    "org.freedesktop.Notifications",
+                    "/org/freedesktop/Notifications",
+                    "org.freedesktop.Notifications",
+                    "GetCapabilities",
+                ) == "ok:GetCapabilities"
+                assert proxied.call_method(
+                    "org.freedesktop.Notifications",
+                    "/org/freedesktop/Notifications",
+                    "org.freedesktop.Notifications",
+                    "Notify",
+                ) == "ok:Notify"
+
+                # 2. CloseNotification is DENIED by xdg-dbus-proxy and never reaches the service
+                with pytest.raises(DBusRemoteError):
+                    proxied.call_method(
+                        "org.freedesktop.Notifications",
+                        "/org/freedesktop/Notifications",
+                        "org.freedesktop.Notifications",
+                        "CloseNotification",
+                        signature="u",
+                        body_args=(42,),
+                    )
+                assert not any(member == "CloseNotification" for _i, member, _p in service.received_calls)
+
+                # 3. Register signal match on both host listener and proxied sandbox client
+                match_rule = "type='signal',interface='org.freedesktop.Notifications',member='ActivationToken'"
+                host_listener.call_method(
+                    "org.freedesktop.DBus",
+                    "/org/freedesktop/DBus",
+                    "org.freedesktop.DBus",
+                    "AddMatch",
+                    signature="s",
+                    body_args=(match_rule,),
+                )
+                proxied.call_method(
+                    "org.freedesktop.DBus",
+                    "/org/freedesktop/DBus",
+                    "org.freedesktop.DBus",
+                    "AddMatch",
+                    signature="s",
+                    body_args=(match_rule,),
+                )
+
+                # Host notification daemon broadcasts ActivationToken for another host app
+                service.emit_signal(
+                    "/org/freedesktop/Notifications",
+                    "org.freedesktop.Notifications",
+                    "ActivationToken",
+                    signature="us",
+                    body_args=(7, "secret-wayland-activation-token"),
+                )
+
+                # Host listener DOES receive the ActivationToken broadcast (proving signal was emitted)
+                host_got_signal = False
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    msg = host_listener.recv_message(timeout=0.2)
+                    if (
+                        msg is not None
+                        and msg["type"] == MSG_SIGNAL
+                        and msg["headers"].get(FIELD_INTERFACE) == "org.freedesktop.Notifications"
+                        and msg["headers"].get(FIELD_MEMBER) == "ActivationToken"
+                    ):
+                        host_got_signal = True
+                        break
+                assert host_got_signal, "Host listener did not receive emitted ActivationToken signal"
+
+                # Sandboxed proxied client MUST NOT receive ActivationToken
+                proxied_msg = proxied.recv_message(timeout=0.4)
+                assert not (
+                    proxied_msg is not None
+                    and proxied_msg["type"] == MSG_SIGNAL
+                    and proxied_msg["headers"].get(FIELD_MEMBER) == "ActivationToken"
+                ), f"Sandboxed client harvested ActivationToken broadcast: {proxied_msg}"
+            finally:
+                proxied.close()
+                host_listener.close()
+        finally:
+            if sess is not None:
+                sess.stop()
             if service is not None:
                 service.stop()
             if daemon.poll() is None:

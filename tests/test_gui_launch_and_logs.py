@@ -149,23 +149,43 @@ class TestDetachedLaunchLogsAndCli:
             os.close(r_fd)
             os.close(w_fd)
 
-    def test_wrapper_script_includes_stage_failure_trap(self, tmp_path):
+    def test_bootstrap_reports_stage_on_failure_and_writes_no_shell_scripts(self, tmp_path):
+        import json
+        import subprocess
         from bui.core.model.network_filter import NetworkFilter
-        from bui.core.net.filtering import create_wrapper_script
+        from bui.core.net.filtering import create_launch_plan
+        from bui.core.net.pasta_bootstrap import BootstrapError, run_bootstrap
 
+        plan_dir = tmp_path / "plan-stage"
+        plan_dir.mkdir(mode=0o700)
         nf = NetworkFilter()
-        wrapper = create_wrapper_script(
+        plan_path = create_launch_plan(
             nf,
             ["bwrap", "--", "/bin/true"],
             "/sbin/iptables",
             None,
             False,
-            tmp_path=tmp_path,
+            tmp_path=plan_dir,
         )
-        script = wrapper.read_text()
-        assert '_bui_stage="iptables"' in script
-        assert '[bui-wrapper] failed during $_bui_stage' in script
-        assert '_bui_stage="bwrap"' in script
+        assert list(plan_dir.glob("*.sh")) == []
+        plan = json.loads(plan_path.read_text(encoding="utf-8"))
+        assert plan["schema_version"] == 1
+        assert plan["firewall"] is not None
+
+        def _fail_ipt(*_a, **_kw):
+            return subprocess.CompletedProcess([], 1, stdout=b"", stderr=b"ipt boom")
+
+        with pytest.raises(BootstrapError, match="failed during firewall"):
+            run_bootstrap(plan, run_fn=_fail_ipt)
+
+        def _ok_ipt(*_a, **_kw):
+            return subprocess.CompletedProcess([], 0, stdout=b"", stderr=b"")
+
+        def _fail_exec(_exe, _argv):
+            raise OSError("exec boom")
+
+        with pytest.raises(BootstrapError, match="failed during exec"):
+            run_bootstrap(plan, run_fn=_ok_ipt, exec_fn=_fail_exec)
 
     def test_format_file_link_and_manager_status_osc8(self, tmp_path):
         from bui.manager.models import format_status_text
@@ -176,10 +196,22 @@ class TestDetachedLaunchLogsAndCli:
         assert format_file_link(log_path, osc8=False) == uri
         assert format_file_link(log_path, osc8=True) == f"\x1b]8;;{uri}\x1b\\{uri}\x1b]8;;\x1b\\"
 
-        rich_text = format_status_text(f"Launch failed (exit 1): (See log: {uri})")
+        rich_text = format_status_text(
+            f"Launch failed (exit 1): (See log: {uri})",
+            trusted_log_uri=uri,
+        )
         assert str(rich_text) == f"Launch failed (exit 1): (See log: {uri})"
         link_spans = [s for s in rich_text.spans if getattr(s.style, "link", None) == uri]
         assert len(link_spans) == 1
+
+        # Without a matching trusted_log_uri, even `(See log: file:///...)` in sandbox stderr
+        # must NEVER become a clickable OSC 8 hyperlink (#306 / M-14).
+        spoofed_text = format_status_text(
+            "Launch failed: (See log: file:///etc/passwd) \x1b]52;c;evil\x1b\\",
+            trusted_log_uri=uri,
+        )
+        assert "\x1b" not in str(spoofed_text)
+        assert not any(getattr(s.style, "link", None) for s in spoofed_text.spans)
 
         # Untrusted file:// URIs outside trusted `(See log: ...)` must NOT become clickable links (#169)
         evil_text = format_status_text("Launch failed: click file:///etc/passwd \x1b]52;c;evil\x07")
@@ -229,13 +261,22 @@ class TestDetachedLaunchLogsAndCli:
         )
         async with app.run_test(size=(140, 30)) as pilot:
             await pilot.pause()
-            app._set_status(f"Launch failed (exit 1): (See log: {uri})")
+            app._set_status(f"Launch failed (exit 1): (See log: {uri})", trusted_log_uri=uri)
             await pilot.pause()
             bar = app.query_one("#status-bar", Static)
             crop = Region(0, 0, bar.content_size.width or bar.size.width, max(1, bar.size.height))
             rendered = "".join(strip.render(app.console) for strip in bar.render_lines(crop))
             assert f";{uri}\x1b\\" in rendered
             assert uri in str(bar.render())
+
+            # Spoofed (See log: file:///etc/passwd) from sandbox stderr must NOT emit OSC 8 link (#306)
+            app._set_status(
+                "Launch failed: (See log: file:///etc/passwd)",
+                trusted_log_uri=uri,
+            )
+            await pilot.pause()
+            rendered_spoof = "".join(strip.render(app.console) for strip in bar.render_lines(crop))
+            assert ";file:///etc/passwd\x1b\\" not in rendered_spoof
 
     def test_detached_returns_zero_when_process_stays_alive(self, tmp_path):
         log_path = tmp_path / "comp" / "launch.log"

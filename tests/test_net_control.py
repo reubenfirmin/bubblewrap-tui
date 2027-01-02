@@ -22,14 +22,15 @@ from bui.core.net.control_server import LiveNetController, serve_control_socket
 from bui.core.net.dns_forward import DNSForwarding
 from bui.core.net.dns_proxy import build_dns_proxy_config
 from bui.core.net.dns_proxy_script import DnsProxy
-from bui.core.net.filtering import create_wrapper_script
-from bui.core.runtime import RunningInstance, register_running_instance
 import shutil
-from bui.core.model.network_filter import AuditConfig, HostnameFilter, NetworkFilter, NetworkMode
-from bui.core.net.control import NetControlClient
-from bui.core.net.control_server import LiveNetController
+from bui.core.model.network_filter import AuditConfig
 from bui.core.net.dns_forward import read_dns_forwarding
-from bui.core.net.filtering import create_wrapper_script, validate_filtering_requirements
+from bui.core.net.filtering import (
+    build_pasta_bootstrap_cmd,
+    create_launch_plan,
+    validate_filtering_requirements,
+)
+from bui.core.runtime import RunningInstance, register_running_instance
 from bui.core.net.pasta_args import generate_pasta_args
 
 
@@ -46,8 +47,8 @@ class TestLiveNetController:
         st1 = ctrl.handle_request({"cmd": "network.cut"})
         assert st1["ok"] is True
         assert st1["cut"] is True
-        assert ["/sbin/iptables", "-A", "BUI_KILLSWITCH", "-j", "DROP"] in ctrl.applied_commands
-        assert ["/sbin/ip6tables", "-A", "BUI_KILLSWITCH", "-j", "DROP"] in ctrl.applied_commands
+        assert ["/sbin/iptables", "-w", "5", "-A", "BUI_KILLSWITCH", "-j", "DROP"] in ctrl.applied_commands
+        assert ["/sbin/ip6tables", "-w", "5", "-A", "BUI_KILLSWITCH", "-j", "DROP"] in ctrl.applied_commands
 
         # Second cut is a no-op
         count_before = len(ctrl.applied_commands)
@@ -57,9 +58,9 @@ class TestLiveNetController:
         # Restore flushes ONLY BUI_KILLSWITCH — never deletes OUTPUT -j DROP (#170)
         st2 = ctrl.handle_request({"cmd": "network.restore"})
         assert st2["cut"] is False
-        assert ["/sbin/iptables", "-F", "BUI_KILLSWITCH"] in ctrl.applied_commands
-        assert ["/sbin/ip6tables", "-F", "BUI_KILLSWITCH"] in ctrl.applied_commands
-        assert ["/sbin/iptables", "-D", "OUTPUT", "-j", "DROP"] not in ctrl.applied_commands
+        assert ["/sbin/iptables", "-w", "5", "-F", "BUI_KILLSWITCH"] in ctrl.applied_commands
+        assert ["/sbin/ip6tables", "-w", "5", "-F", "BUI_KILLSWITCH"] in ctrl.applied_commands
+        assert ["/sbin/iptables", "-w", "5", "-D", "OUTPUT", "-j", "DROP"] not in ctrl.applied_commands
 
     def test_firewall_reload_validates_cidrs_and_preserves_cut_atomically(self):
         ctrl = LiveNetController(
@@ -285,12 +286,15 @@ class TestUnixControlSocketAndSecurity:
             assert entries[0]["hostname"] == "api.anthropic.com"
 
             # Exercise `bui net ...` CLI against the real socket
+            from bui.core.runtime.registry import read_pid_starttime
+
             register_running_instance(
                 RunningInstance(
                     instance_id="inst1",
                     compartment="agents",
                     command=["pi"],
                     root_pid=os.getpid(),
+                    root_pid_starttime=read_pid_starttime(os.getpid()),
                     network_mode="filter",
                     net_control_socket=str(sock_path),
                 ),
@@ -321,9 +325,9 @@ class TestUnixControlSocketAndSecurity:
         # Socket cleaned up automatically when watched PID exits
         assert not sock_path.exists()
 
-    def test_wrapper_script_keeps_control_socket_outside_bwrap_sandbox(self, tmp_path):
+    def test_launch_plan_keeps_control_socket_outside_bwrap_sandbox(self, tmp_path):
         work_tmp = tmp_path / "bui-net-test"
-        work_tmp.mkdir()
+        work_tmp.mkdir(mode=0o700)
         ctrl_sock = tmp_path / "running" / "abc123.net.sock"
 
         nf = NetworkFilter(
@@ -334,7 +338,7 @@ class TestUnixControlSocketAndSecurity:
         dns_fwd = DNSForwarding(servers=(("169.254.53.53", "192.168.1.1"),))
         bwrap_cmd = ["bwrap", "--unshare-user", "--disable-userns", "--ro-bind", "/usr", "/usr", "--", "bash"]
 
-        wrapper = create_wrapper_script(
+        plan_path = create_launch_plan(
             nf,
             bwrap_cmd,
             "/sbin/iptables",
@@ -344,32 +348,46 @@ class TestUnixControlSocketAndSecurity:
             dns_forwarding=dns_fwd,
             control_socket_path=ctrl_sock,
         )
-        content = wrapper.read_text()
+        assert list(work_tmp.glob("*.sh")) == []
+        raw_plan = plan_path.read_text(encoding="utf-8")
+        plan = json.loads(raw_plan)
 
-        # Wrapper starts control_server.py with --watch-pid $$ BEFORE exec bwrap
-        assert "control_server.py" in content
-        assert "--watch-pid $$" in content
-        assert str(ctrl_sock) in content
+        # Control server plan references control_server.py and socket, never auth_token
+        ctrl = plan["control_server"]
+        assert ctrl is not None
+        assert ctrl["script_path"].endswith("control_server.py")
+        assert str(ctrl_sock) in ctrl["args"]
+        net_state_raw = (work_tmp / "net_state.json").read_text(encoding="utf-8")
+        net_state = json.loads(net_state_raw)
+        assert "auth_token" not in net_state
+        token_path = Path(net_state["auth_token_file"])
+        token_val = token_path.read_text(encoding="utf-8").strip()
+        assert token_val
+        assert token_val not in raw_plan
+        assert token_val not in net_state_raw
 
         # Regression test: even when hostname_filter is OFF, live DNS proxy needs loopback port 53
         # accepted BEFORE 127.0.0.0/8 is dropped!
-        lo_dns_pos = content.index("-A OUTPUT -o lo -p udp --dport 53 -j ACCEPT")
-        lo_drop_pos = content.index("-A OUTPUT -d 127.0.0.0/8 -j DROP")
+        v4_lines = [" ".join(r) for r in plan["firewall"]["v4_rules"]]
+        lo_dns_pos = v4_lines.index("-A OUTPUT -o lo -p udp --dport 53 -j ACCEPT")
+        lo_drop_pos = v4_lines.index("-A OUTPUT -d 127.0.0.0/8 -j DROP")
         assert lo_dns_pos < lo_drop_pos
 
-        # Extract the final `exec bwrap ...` line — sandbox MUST NOT mount tmp_dir, control socket, or rules!
-        exec_line = [line for line in content.splitlines() if line.startswith("exec bwrap")][0]
-        assert f"--bind {work_tmp}" not in exec_line
-        assert str(ctrl_sock) not in exec_line
-        assert str(ctrl_sock.parent) not in exec_line
-        assert "dns_rules.json" not in exec_line
-        assert "dns_log.jsonl" not in exec_line
-        assert "dns_proxy.pid" not in exec_line
-        assert "net_state.json" not in exec_line
+        # Final exec_argv MUST NOT mount tmp_dir, control socket, or rules inside bwrap!
+        exec_argv = plan["exec_argv"]
+        assert exec_argv[0] == "bwrap"
+        exec_joined = " ".join(exec_argv)
+        assert f"--bind {work_tmp}" not in exec_joined
+        assert str(ctrl_sock) not in exec_joined
+        assert str(ctrl_sock.parent) not in exec_joined
+        assert "dns_rules.json" not in exec_joined
+        assert "dns_log.jsonl" not in exec_joined
+        assert "dns_proxy.pid" not in exec_joined
+        assert "net_state.json" not in exec_joined
         # Only read-only resolv.conf is mounted inside bwrap
-        assert f"--ro-bind {work_tmp / 'resolv.conf'} /etc/resolv.conf" in exec_line
+        assert f"--ro-bind {work_tmp / 'resolv.conf'} /etc/resolv.conf" in exec_joined
         # Direct DNS alias access restricted to SO_MARK 0x53 (unforgeable without CAP_NET_ADMIN)
-        assert "-d 169.254.53.53 -p udp --dport 53 -m mark --mark 0x53 -j ACCEPT" in content
+        assert "-A OUTPUT -d 169.254.53.53 -p udp --dport 53 -m mark --mark 0x53 -j ACCEPT" in v4_lines
 
     def test_double_dash_preserves_net_as_command(self):
         with patch.object(sys, "argv", ["bui", "--", "net"]):
@@ -749,7 +767,7 @@ class TestUnixControlSocketAndSecurity:
             assert r_res["ok"] is True
             assert r_res["cut"] is False
             assert r_res["partial_cut"] is False
-            assert ["/sbin/iptables", "-F", "BUI_KILLSWITCH"] in cmds_a
+            assert ["/sbin/iptables", "-w", "5", "-F", "BUI_KILLSWITCH"] in cmds_a
 
         # 2. Sequence B: IPv6 restore fails AND IPv4 guard reinstall fails -> retry cut repairs IPv4
         phase = {"mode": "init"}
@@ -1231,9 +1249,9 @@ class TestLiveControlServerBlockHostWhitelist:
         nf = untrusted_config.network_filter
         iptables, ip6tables, multicall = validate_filtering_requirements(nf)
         work_dir = tmp_path / "work257"
-        work_dir.mkdir()
+        work_dir.mkdir(mode=0o700)
         ctrl_sock = tmp_path / "ctrl257.sock"
-        wrapper = create_wrapper_script(
+        plan_path = create_launch_plan(
             nf,
             untrusted_config.build_command(),
             iptables,
@@ -1243,7 +1261,7 @@ class TestLiveControlServerBlockHostWhitelist:
             dns_forwarding=dns,
             control_socket_path=ctrl_sock,
         )
-        cmd = generate_pasta_args(nf, dns_forwarding=dns) + ["--", "/bin/sh", str(wrapper)]
+        cmd = generate_pasta_args(nf, dns_forwarding=dns) + ["--", *build_pasta_bootstrap_cmd(plan_path)]
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
             deadline = time.monotonic() + 15.0
@@ -1334,3 +1352,596 @@ class TestNoFirewallTransactionRollback:
         disk_rules = json.loads(rules_file.read_text(encoding="utf-8"))
         assert disk_rules["mode"] == "blacklist"
         assert disk_rules["hosts"] == ["old.test"]
+
+
+class TestControlServerPeerVerification308:
+    """Regression (#308 / H-04): control_server.py enforces fail-closed SO_PEERCRED verification."""
+
+    def test_verify_control_peer_unit_cases(self, monkeypatch):
+        import struct
+        from bui.core.net import control_server
+
+        class FakeConn:
+            def __init__(self, pid: int, uid: int, gid: int = 0):
+                self._creds = struct.pack("3i", pid, uid, gid)
+
+            def getsockopt(self, level, optname, buflen):
+                return self._creds
+
+        my_uid = os.getuid()
+        my_pid = os.getpid()
+
+        # Legitimate same-process host peer passes
+        assert control_server._verify_control_peer(FakeConn(my_pid, my_uid)) is True
+
+        # Wrong UID fails closed
+        assert control_server._verify_control_peer(FakeConn(my_pid, my_uid + 1)) is False
+
+        # Missing SO_PEERCRED fails closed
+        monkeypatch.setattr(control_server.socket, "SO_PEERCRED", None, raising=False)
+        assert control_server._verify_control_peer(FakeConn(my_pid, my_uid)) is False
+        monkeypatch.undo()
+
+        # pid == 0 is rejected in host PID ns, allowed only inside unprivileged userns (pasta)
+        with patch.object(control_server, "_in_unprivileged_userns", return_value=False):
+            assert control_server._verify_control_peer(FakeConn(0, my_uid)) is False
+        with patch.object(control_server, "_in_unprivileged_userns", return_value=True):
+            assert control_server._verify_control_peer(FakeConn(0, my_uid)) is True
+
+        # Mismatched user namespace (inner bwrap --unshare-user) fails closed
+        orig_readlink = os.readlink
+
+        def _fake_readlink(p):
+            if str(p).startswith(f"/proc/{my_pid}/ns/user"):
+                return "user:[9999999999]"
+            return orig_readlink(p)
+
+        with patch.object(control_server.os, "readlink", side_effect=_fake_readlink):
+            assert control_server._verify_control_peer(FakeConn(my_pid, my_uid)) is False
+
+        # Mismatched root mount identity fails closed
+        with patch.object(
+            control_server,
+            "_read_root_mount_identity",
+            side_effect=lambda who: ("0:1", "/", "ext4", "/dev/root") if who == "self" else ("0:99", "/newroot", "tmpfs", "tmpfs"),
+        ):
+            assert control_server._verify_control_peer(FakeConn(my_pid, my_uid)) is False
+
+        # bwrap ancestor fails closed
+        with patch.object(control_server, "_has_bwrap_ancestor", return_value=True):
+            assert control_server._verify_control_peer(FakeConn(my_pid, my_uid)) is False
+
+        # Foreign bui-*.scope cgroup fails closed
+        with patch.object(
+            control_server,
+            "_read_bui_cgroup_scopes",
+            side_effect=lambda who: set() if who == "self" else {"bui-other-1234.scope"},
+        ):
+            assert control_server._verify_control_peer(FakeConn(my_pid, my_uid)) is False
+
+    def test_serve_control_socket_drops_untrusted_peer(self, tmp_path):
+        import socket
+        import threading
+        from bui.core.net import control_server
+        from bui.core.net.control_server import LiveNetController, serve_control_socket
+
+        sock_path = tmp_path / "net.sock"
+        ctrl = LiveNetController(dry_run=True)
+
+        t = threading.Thread(
+            target=serve_control_socket,
+            kwargs={"socket_path": sock_path, "controller": ctrl},
+            daemon=True,
+        )
+        with patch.object(control_server, "_verify_control_peer", return_value=False):
+            t.start()
+            for _ in range(50):
+                if sock_path.exists():
+                    break
+                time.sleep(0.02)
+            assert sock_path.exists()
+
+            c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            c.settimeout(2.0)
+            reply = b""
+            try:
+                c.connect(str(sock_path))
+                c.sendall(b'{"cmd": "network.cut"}\n')
+                reply = c.recv(4096)
+            except (ConnectionResetError, BrokenPipeError):
+                reply = b""
+            finally:
+                c.close()
+            assert reply == b""
+            assert ctrl.cut is False
+
+
+class TestDaemonPtySigintIsolation307:
+    """Regression (#307 / H-07): foreground PTY Ctrl-C (SIGINT) must not kill control_server or dns_proxy."""
+
+    def test_foreground_pty_ctrl_c_keeps_control_server_and_dns_proxy_alive(self, tmp_path):
+        import fcntl
+        import pty
+        import select
+        import shlex
+        import termios
+        from bui.core.net.control import NetControlClient
+        from bui.core.net.dns_proxy import DNS_PROXY_SCRIPT_PATH
+
+        from bui.core.net.port_forwarder import get_net_control_token_path
+
+        ctrl_script = Path("src/bui/core/net/control_server.py").resolve()
+        sock_path = tmp_path / "live.net.sock"
+        ctrl_tok = "test-pty-sigint-token-343"
+        tok_path = get_net_control_token_path(sock_path)
+        tok_path.parent.mkdir(parents=True, exist_ok=True)
+        tok_path.write_text(ctrl_tok + "\n", encoding="utf-8")
+        os.chmod(tok_path, 0o600)
+        ctrl_init_path = tmp_path / "ctrl_init.json"
+        ctrl_init_path.write_text(json.dumps({"auth_token_file": str(tok_path)}), encoding="utf-8")
+        os.chmod(ctrl_init_path, 0o600)
+        dns_cfg_path = tmp_path / "dns_config.json"
+        dns_ready_path = tmp_path / "dns.ready"
+        dns_pid_path = tmp_path / "dns.pid"
+        ctrl_pid_path = tmp_path / "ctrl.pid"
+        stop_flag = tmp_path / "stop"
+
+        dns_cfg_path.write_text(
+            json.dumps({
+                "upstream_dns": "127.0.0.1",
+                "upstream_port": 53,
+                "mode": "off",
+                "hosts": [],
+                "deny_hosts": [],
+                "bind_host": "127.0.0.1",
+                "bind_port": 0,
+            }),
+            encoding="utf-8",
+        )
+
+        child_script = tmp_path / "sigint_child.py"
+        child_script.write_text(
+            "import pathlib, signal, sys, time\n"
+            "def _on_int(*_a):\n"
+            "    print('CAUGHT_SIGINT', flush=True)\n"
+            "signal.signal(signal.SIGINT, _on_int)\n"
+            "print('CHILD_READY', flush=True)\n"
+            f"stop = pathlib.Path({str(stop_flag)!r})\n"
+            "deadline = time.monotonic() + 10.0\n"
+            "while not stop.exists() and time.monotonic() < deadline:\n"
+            "    time.sleep(0.05)\n",
+            encoding="utf-8",
+        )
+
+        wrapper = tmp_path / "pty_wrap.sh"
+        wrapper.write_text(
+            "#!/bin/sh\n"
+            "set -e\n"
+            f"{shlex.quote(sys.executable)} -I {shlex.quote(str(DNS_PROXY_SCRIPT_PATH))} "
+            f"--config {shlex.quote(str(dns_cfg_path))} --ready-file {shlex.quote(str(dns_ready_path))} "
+            "--daemon </dev/null >/dev/null &\n"
+            "DNS_PID=$!\n"
+            "DNS_STAT=$(cat /proc/$DNS_PID/stat 2>/dev/null || true)\n"
+            "DNS_REST=${DNS_STAT##*) }\n"
+            "set -- $DNS_REST\n"
+            "shift 19\n"
+            f'printf "%s:%s\\n" "$DNS_PID" "$1" > {shlex.quote(str(dns_pid_path))}\n'
+            f"while [ ! -f {shlex.quote(str(dns_ready_path))} ]; do sleep 0.01; done\n"
+            f"{shlex.quote(sys.executable)} -I {shlex.quote(str(ctrl_script))} "
+            f"--socket {shlex.quote(str(sock_path))} --watch-pid $$ "
+            f"--init-state {shlex.quote(str(ctrl_init_path))} "
+            f"--dns-pid-file {shlex.quote(str(dns_pid_path))} --dry-run --daemon </dev/null >/dev/null 2>&1 &\n"
+            f'echo "$!" > {shlex.quote(str(ctrl_pid_path))}\n'
+            f"exec {shlex.quote(sys.executable)} {shlex.quote(str(child_script))}\n",
+            encoding="utf-8",
+        )
+        wrapper.chmod(0o700)
+
+        master_fd, slave_fd = pty.openpty()
+
+        def _attach_pty() -> None:
+            os.setsid()
+            fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
+
+        proc = subprocess.Popen(
+            ["/bin/sh", str(wrapper)],
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=slave_fd,
+            preexec_fn=_attach_pty,
+            close_fds=True,
+        )
+        os.close(slave_fd)
+
+        def _read_until(marker: bytes, timeout: float = 5.0) -> bytes:
+            buf = b""
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                r, _, _ = select.select([master_fd], [], [], 0.05)
+                if r:
+                    try:
+                        chunk = os.read(master_fd, 4096)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    buf += chunk
+                    if marker in buf:
+                        return buf
+            return buf
+
+        try:
+            out = _read_until(b"CHILD_READY", timeout=5.0)
+            assert b"CHILD_READY" in out, f"child did not start: {out!r}"
+
+            deadline = time.monotonic() + 5.0
+            while not sock_path.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert sock_path.exists(), "control_server socket never appeared"
+
+            dns_pid = int(dns_pid_path.read_text(encoding="utf-8").strip().split(":")[0])
+            ctrl_pid = int(ctrl_pid_path.read_text(encoding="utf-8").strip())
+
+            # Wait briefly for daemons to finish setsid()
+            deadline = time.monotonic() + 3.0
+            child_sid = os.getsid(proc.pid)
+            while time.monotonic() < deadline:
+                if os.getsid(ctrl_pid) != child_sid and os.getsid(dns_pid) != child_sid:
+                    break
+                time.sleep(0.02)
+            assert os.getsid(ctrl_pid) != child_sid
+            assert os.getsid(dns_pid) != child_sid
+
+            # Deliver real Ctrl-C (\x03) over the controlling PTY
+            os.write(master_fd, b"\x03")
+            out2 = _read_until(b"CAUGHT_SIGINT", timeout=5.0)
+            assert b"CAUGHT_SIGINT" in out2, f"child did not receive SIGINT: {out2!r}"
+
+            # Give any stray signal time to take effect, then verify both daemons survived!
+            time.sleep(0.2)
+            os.kill(ctrl_pid, 0)
+            os.kill(dns_pid, 0)
+
+            # Live kill switch still responds after Ctrl-C
+            client = NetControlClient(sock_path, timeout=2.0)
+            cut_resp = client.cut_network()
+            assert cut_resp["ok"] is True
+            assert cut_resp["cut"] is True
+
+            # Let child exit and verify control_server cleans up both itself and dns_proxy
+            stop_flag.write_text("done", encoding="utf-8")
+            assert proc.wait(timeout=5.0) == 0
+
+            deadline = time.monotonic() + 5.0
+            while sock_path.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert not sock_path.exists()
+        finally:
+            stop_flag.write_text("done", encoding="utf-8")
+            try:
+                os.close(master_fd)
+            except OSError:
+                pass
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=3.0)
+            for pid_file in (ctrl_pid_path, dns_pid_path):
+                if pid_file.exists():
+                    try:
+                        pid = int(pid_file.read_text(encoding="utf-8").strip().split(":")[0])
+                        os.kill(pid, signal.SIGTERM)
+                    except (OSError, ValueError):
+                        pass
+
+
+class TestBatch5ControlHardening357_365_367_370:
+    """#357, #365, #367, #370: DNS suppression, socket length, token isolation, Slowloris resilience, and CLI note."""
+
+    def test_controller_suppresses_upstream_dns_and_blocks_dns_reload_bypass_357(self):
+        # 1. ip_mode=whitelist + dns_mode=blacklist suppresses upstream DNS
+        ctrl = LiveNetController(
+            iptables_path="/sbin/iptables",
+            ip6tables_path="/sbin/ip6tables",
+            dns_rules_file=Path("/tmp/unused-rules-357.json"),
+            dns_aliases=["169.254.53.53"],
+            initial_state={
+                "ip_mode": "whitelist",
+                "ip_cidrs": ["198.51.100.1/32"],
+                "dns_mode": "blacklist",
+                "dns_hosts": ["bad.example"],
+            },
+            dry_run=True,
+        )
+        v4 = ctrl._build_family_rules(ipv6=False)
+        assert not any("169.254.53.53" in r and "ACCEPT" in r for r in v4)
+        assert not any("--mark" in r and "0x53" in r and "ACCEPT" in r for r in v4)
+        assert ["-A", "OUTPUT", "-j", "BUI_DNS_DENY"] in v4
+
+        # 2. ip_mode=blacklist + 0.0.0.0/0 suppresses upstream DNS
+        ctrl_bl = LiveNetController(
+            iptables_path="/sbin/iptables",
+            ip6tables_path="/sbin/ip6tables",
+            dns_rules_file=Path("/tmp/unused-rules-357b.json"),
+            dns_aliases=["169.254.53.53"],
+            initial_state={
+                "ip_mode": "blacklist",
+                "ip_cidrs": ["0.0.0.0/0", "::/0"],
+                "dns_mode": "off",
+            },
+            dry_run=True,
+        )
+        v4_bl = ctrl_bl._build_family_rules(ipv6=False)
+        assert not any("169.254.53.53" in r and "ACCEPT" in r for r in v4_bl)
+        assert not any("--mark" in r and "0x53" in r and "ACCEPT" in r for r in v4_bl)
+
+        # 3. _handle_dns_reload() cannot re-enable recursive DNS under ip_mode=whitelist
+        resp = ctrl.handle_request({"cmd": "dns.reload", "mode": "off", "hosts": []})
+        assert resp["ok"] is True
+        v4_after = ctrl._build_family_rules(ipv6=False)
+        assert not any("169.254.53.53" in r and "ACCEPT" in r for r in v4_after)
+        assert not any("--mark" in r and "0x53" in r and "ACCEPT" in r for r in v4_after)
+
+    def test_oversized_control_socket_path_rejected_and_ready_file_planned_365(self, tmp_path):
+        work_tmp = tmp_path / "work"
+        work_tmp.mkdir(mode=0o700)
+        long_sock = tmp_path / ("a" * 110 + ".sock")
+        assert len(os.fsencode(str(long_sock))) > 104
+
+        nf = NetworkFilter(mode=NetworkMode.FILTER)
+        with pytest.raises(ValueError, match="104-byte"):
+            create_launch_plan(
+                nf,
+                ["bwrap", "--", "/bin/true"],
+                "/sbin/iptables",
+                "/sbin/ip6tables",
+                False,
+                tmp_path=work_tmp,
+                control_socket_path=long_sock,
+            )
+
+        ctrl = LiveNetController(dry_run=True)
+        with pytest.raises(ValueError, match="104-byte"):
+            serve_control_socket(long_sock, ctrl)
+
+        short_sock = tmp_path / "ok.sock"
+        plan_path = create_launch_plan(
+            nf,
+            ["bwrap", "--", "/bin/true"],
+            "/sbin/iptables",
+            "/sbin/ip6tables",
+            False,
+            tmp_path=work_tmp,
+            control_socket_path=short_sock,
+        )
+        plan = json.loads(plan_path.read_text(encoding="utf-8"))
+        ctrl_plan = plan["control_server"]
+        assert ctrl_plan["ready_path"].endswith("control_server.ready")
+        assert "--ready-file" in ctrl_plan["args"]
+        net_state = json.loads((work_tmp / "net_state.json").read_text(encoding="utf-8"))
+        assert "auth_token" not in net_state
+        assert Path(net_state["auth_token_file"]).is_file()
+
+    def test_control_server_unlinks_net_state_and_rejects_bad_token_file_367(self, tmp_path, monkeypatch):
+        from bui.core.net import control_server as cs
+        from bui.core.net.port_forwarder import get_net_control_token_path
+
+        monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+        # 1. Symlinked auth_token_file -> rejected
+        sock = tmp_path / "c367.sock"
+        real_tok = get_net_control_token_path(sock)
+        real_tok.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        real_tok.write_text("secret123\n", encoding="utf-8")
+        real_tok.chmod(0o600)
+        sym_tok = tmp_path / "sym.token"
+        sym_tok.symlink_to(real_tok)
+        with pytest.raises(OSError):
+            cs._load_auth_token_file(sym_tok)
+
+        # 2. Permissive 0644 auth_token_file -> rejected
+        bad_mode_tok = tmp_path / "badmode.token"
+        bad_mode_tok.write_text("secret123\n", encoding="utf-8")
+        bad_mode_tok.chmod(0o644)
+        with pytest.raises(ValueError, match="permissive mode"):
+            cs._load_auth_token_file(bad_mode_tok)
+
+        # 3. Valid token file + net_state.json -> main() unlinks net_state.json and writes ready_file
+        ready = tmp_path / "c367.ready"
+        state_file = tmp_path / "net_state.json"
+        state_file.write_text(
+            json.dumps({"ip_mode": "off", "dns_mode": "off", "auth_token_file": str(real_tok)}),
+            encoding="utf-8",
+        )
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-I",
+                str(Path(cs.__file__).resolve()),
+                "--socket",
+                str(sock),
+                "--init-state",
+                str(state_file),
+                "--token-file",
+                str(real_tok),
+                "--ready-file",
+                str(ready),
+                "--dry-run",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            deadline = time.monotonic() + 5.0
+            while not ready.exists() and time.monotonic() < deadline:
+                assert proc.poll() is None, proc.stderr.read() if proc.stderr else ""
+                time.sleep(0.02)
+            assert ready.is_file()
+            assert not state_file.exists(), "net_state.json must be unlinked immediately on startup"
+            client = NetControlClient(sock, timeout=2.0)
+            assert client.status()["ok"] is True
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5.0)
+
+    def test_slowloris_peer_cannot_starve_network_cut_367(self, tmp_path, monkeypatch):
+        import socket as sock_mod
+        from bui.core.net.port_forwarder import get_net_control_token_path
+
+        monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+        sock_path = tmp_path / "slow367.sock"
+        tok_path = get_net_control_token_path(sock_path)
+        tok_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        tok_path.write_text("tok367\n", encoding="utf-8")
+        tok_path.chmod(0o600)
+        ready_path = tmp_path / "slow367.ready"
+        ctrl = LiveNetController(
+            iptables_path="/sbin/iptables",
+            ip6tables_path="/sbin/ip6tables",
+            dry_run=True,
+        )
+        stop_event = threading.Event()
+        srv_thread = threading.Thread(
+            target=serve_control_socket,
+            kwargs={
+                "socket_path": sock_path,
+                "controller": ctrl,
+                "auth_token": "tok367",
+                "ready_file": ready_path,
+                "max_request_workers": 2,
+                "max_pending_requests": 4,
+                "request_read_timeout": 0.45,
+                "stop_event": stop_event,
+            },
+            daemon=True,
+        )
+        srv_thread.start()
+        deadline = time.monotonic() + 3.0
+        while not ready_path.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert ready_path.exists()
+
+        # 1. Saturate max_pending_requests (4) > max_request_workers (2) with slow peers
+        #    that trickle continuously past 1.5s (so a buggy sliding per-recv timeout would
+        #    stay alive past 1.0s and FAIL this test, #367).
+        slow_sockets: list[sock_mod.socket] = []
+        burst_sockets: list[sock_mod.socket] = []
+        trickle_stop = threading.Event()
+        try:
+            accept_t0 = time.monotonic()
+            for _ in range(4):
+                s = sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM)
+                s.connect(str(sock_path))
+                s.sendall(b"{")
+                slow_sockets.append(s)
+
+            # Synchronize: kernel AF_UNIX listen backlog is FIFO, so a completed status probe
+            # proves all 4 slow peers ahead of it have already been accept()ed.
+            client = NetControlClient(sock_path, timeout=2.0)
+            probe = client.status()
+            assert probe["ok"] is True
+
+            # Trickle continuously every 60ms for up to 2.0s until server closes them
+            def _trickle() -> None:
+                end_at = time.monotonic() + 2.0
+                while time.monotonic() < end_at and not trickle_stop.wait(0.06):
+                    for s in slow_sockets:
+                        try:
+                            s.sendall(b" ")
+                        except OSError:
+                            pass
+
+            trickle_thread = threading.Thread(target=_trickle, daemon=True)
+            trickle_thread.start()
+
+            # Even with all 4 pending slots occupied (> 2 workers), an authenticated
+            # network.cut MUST complete immediately (<0.3s)!
+            t0 = time.monotonic()
+            res = client.cut_network()
+            elapsed = time.monotonic() - t0
+            assert res["ok"] is True and res["cut"] is True
+            assert elapsed < 0.3, f"network.cut starved by slowloris peers ({elapsed:.2f}s)"
+
+            # Every slowloris peer MUST be closed by its absolute accept-time deadline
+            # (~0.45s) despite continuous trickling past 1.5s!
+            for s in slow_sockets:
+                s.settimeout(1.2)
+                try:
+                    data = s.recv(1024)
+                    assert data == b""
+                except (ConnectionResetError, BrokenPipeError):
+                    pass
+            total_close = time.monotonic() - accept_t0
+            assert total_close < 1.0, (
+                f"Continuously trickling slow peers exceeded absolute accept-time deadline ({total_close:.2f}s)"
+            )
+            trickle_stop.set()
+            trickle_thread.join(timeout=1.0)
+
+            # 2. Accept-burst self-eviction test: queue an authenticated control command
+            #    immediately followed by >= max_pending (6) slow peers in the same burst;
+            #    the authenticated request MUST NOT be evicted (#367).
+            cut_sock = sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM)
+            try:
+                cut_sock.settimeout(2.0)
+                cut_sock.connect(str(sock_path))
+                cut_sock.sendall(
+                    (json.dumps({"cmd": "network.restore", "auth_token": "tok367"}) + "\n").encode("utf-8")
+                )
+                for _ in range(6):
+                    bs = sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM)
+                    bs.connect(str(sock_path))
+                    bs.sendall(b"{")
+                    burst_sockets.append(bs)
+                burst_reply = json.loads(cut_sock.recv(4096).decode("utf-8"))
+                assert burst_reply["ok"] is True and burst_reply["cut"] is False
+            finally:
+                cut_sock.close()
+
+            # 3. Incremental valid authenticated request arriving BEFORE deadline succeeds cleanly
+            inc = sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM)
+            try:
+                inc.settimeout(1.5)
+                inc.connect(str(sock_path))
+                payload = (json.dumps({"cmd": "status", "auth_token": "tok367"}) + "\n").encode("utf-8")
+                mid = len(payload) // 2
+                inc.sendall(payload[:mid])
+                time.sleep(0.05)
+                inc.sendall(payload[mid:])
+                reply = json.loads(inc.recv(4096).decode("utf-8"))
+                assert reply["ok"] is True and reply["cut"] is False
+            finally:
+                inc.close()
+        finally:
+            trickle_stop.set()
+            for s in (*slow_sockets, *burst_sockets):
+                try:
+                    s.close()
+                except OSError:
+                    pass
+            stop_event.set()
+            srv_thread.join(timeout=2.0)
+            assert not srv_thread.is_alive()
+
+    def test_cli_block_host_blacklist_emits_doh_and_hardcoded_ip_note_370(self, capsys):
+        from bui.cli.net import _cmd_dns_host_rule
+
+        inst = RunningInstance(
+            instance_id="bl1",
+            compartment="work",
+            command=["bash"],
+            root_pid=1234,
+            network_mode="filter",
+            net_control_socket="/tmp/fake.sock",
+        )
+        fake_client = type(
+            "_C",
+            (),
+            {"block_host": lambda self, h: {"ok": True, "dns": {"mode": "blacklist", "hosts": [h]}}},
+        )()
+        with patch("bui.cli.net.connect_instance_net_control", return_value=fake_client):
+            _cmd_dns_host_rule([inst], "evil.example", allow=False)
+        captured = capsys.readouterr()
+        assert "Blocked 'evil.example'" in captured.out
+        assert "BUI_DNS_DENY" in captured.err
+        assert "DNS-over-HTTPS (:443)" in captured.err
+        assert "hardcoded IPs" in captured.err

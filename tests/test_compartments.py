@@ -623,12 +623,15 @@ class TestCompartmentCLI:
         # Verify reset_compartment calls kill_instance for running instances
         rdir = tmp_path / "running"
         rdir.mkdir(mode=0o700)
+        from bui.core.runtime.registry import read_pid_starttime
+
         register_running_instance(
             RunningInstance(
                 instance_id="runbox1",
                 compartment="fifo-box",
                 command=["bash"],
                 root_pid=os.getpid(),
+                root_pid_starttime=read_pid_starttime(os.getpid()),
             ),
             running_dir=rdir,
         )
@@ -663,8 +666,16 @@ class TestCompartmentCLI:
         (src.get_home_dir(tmp_path) / "real.txt").write_text("ok")
 
         # Register live instance -> copy_home=True refused; copy_home=False allowed
+        from bui.core.runtime.registry import read_pid_starttime
+
         register_running_instance(
-            RunningInstance(instance_id="live1", compartment="live-box", command=["sh"], root_pid=os.getpid()),
+            RunningInstance(
+                instance_id="live1",
+                compartment="live-box",
+                command=["sh"],
+                root_pid=os.getpid(),
+                root_pid_starttime=read_pid_starttime(os.getpid()),
+            ),
             running_dir=rdir,
         )
         with pytest.raises(CompartmentError, match="running instance"):
@@ -751,3 +762,189 @@ class TestCompartmentHostnameDerivation:
         derived = cfg.hostname.custom_hostname
         assert derived == expected_prefix
         assert validate_hostname(derived) == derived
+
+
+class TestBatch6DisposableOverlaysResetAndLocks374:
+    """#374: Disposable overlays stay strictly ephemeral, reset wipes overlays/, and compartment_lock retries on unlink."""
+
+    def test_disposable_converts_all_persistent_overlays_and_creates_zero_disk_overlays(self, tmp_path):
+        from bui.core import launch
+        from bui.core.model import OverlayConfig, SandboxConfig
+
+        comp_root = tmp_path / "compartments"
+        comp = create_compartment("disp-ov", policy="untrusted", disposable=True, base_dir=comp_root)
+
+        cfg = SandboxConfig(
+            command=["/bin/true"],
+            overlays=[
+                OverlayConfig(source="", dest="/home/sandbox", mode="persistent"),
+                OverlayConfig(source="", dest="/var/cache/app", mode="persistent", write_dir="/tmp/should-clear"),
+                OverlayConfig(source="/usr", dest="/opt/merged", mode="persistent", write_dir="/tmp/should-clear2", work_dir="/tmp/w2"),
+            ],
+        )
+        home_dir = apply_compartment_to_config(cfg, comp, base_dir=comp_root)
+        assert home_dir is None
+        assert all(ov.mode != "persistent" for ov in cfg.overlays)
+        assert all(ov.write_dir == "" and ov.work_dir == "" for ov in cfg.overlays)
+        by_dest = {ov.dest: ov for ov in cfg.overlays}
+        assert by_dest["/home/sandbox"].mode == "tmpfs"
+        assert by_dest["/var/cache/app"].mode == "tmpfs"
+        assert by_dest["/opt/merged"].mode == "overlay" and by_dest["/opt/merged"].source == "/usr"
+
+        # End-to-end launch creates zero <comp>/overlays or .overlay-work directories
+        cfg_launch = SandboxConfig(
+            command=["/bin/true"],
+            overlays=[
+                OverlayConfig(source="", dest="/home/sandbox", mode="persistent"),
+                OverlayConfig(source="/usr", dest="/opt/merged", mode="persistent"),
+            ],
+        )
+        cfg_launch.network.share_net = False
+        with (
+            patch("bui.core.launch.load_profile", return_value=cfg_launch),
+            patch("bui.core.launch.validate_network_filter", return_value=True),
+            patch("bui.core.launch.execute_sandbox", return_value=0),
+        ):
+            rc = launch.run_compartment_command(
+                "disp-ov",
+                ["/bin/true"],
+                base_dir=comp_root,
+                no_secrets=True,
+                bind_cwd=False,
+                quiet=True,
+            )
+        assert rc == 0
+        comp_dir = comp.get_dir(comp_root)
+        assert not (comp_dir / "overlays").exists()
+        assert not (comp_dir / ".overlay-work").exists()
+
+    def test_reset_compartment_wipes_overlays_and_overlay_work(self, tmp_path):
+        comp_root = tmp_path / "compartments"
+        comp = create_compartment("wipe-ov", base_dir=comp_root)
+        comp_dir = comp.get_dir(comp_root)
+        (comp.get_home_dir(comp_root) / "file.txt").write_text("home-data")
+        (comp_dir / "overlays" / "opt-app-123").mkdir(parents=True)
+        (comp_dir / "overlays" / "opt-app-123" / "state.db").write_text("overlay-data")
+        (comp_dir / ".overlay-work" / "opt-app-123-0").mkdir(parents=True)
+        (comp_dir / ".overlay-work" / "opt-app-123-0" / "work").mkdir()
+
+        reset_compartment("wipe-ov", base_dir=comp_root, running_dir=tmp_path / "running")
+        assert comp.get_home_dir(comp_root).is_dir()
+        assert list(comp.get_home_dir(comp_root).iterdir()) == []
+        assert not (comp_dir / "overlays").exists()
+        assert not (comp_dir / ".overlay-work").exists()
+
+    def test_compartment_lock_retries_when_lock_file_unlinked_mid_wait(self, tmp_path):
+        import fcntl
+        import threading
+        import bui.core.compartments.storage as storage_mod
+        from bui.core.compartments.storage import (
+            compartment_lock,
+            compartments_inventory_lock,
+            save_compartment,
+        )
+
+        comp_root = tmp_path / "compartments"
+        comp = create_compartment("lock-race", base_dir=comp_root)
+        lock_file = comp_root / ".locks" / "lock-race.lock"
+        lock_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+        # Hold an exclusive flock on inode A, wait deterministically until waiter
+        # opens inode A, unlink lock_file while KEEPING fd_a open (preventing inode
+        # reuse), release flock on fd_a, and verify waiter retries and holds flock
+        # on the replacement live inode B.
+        fd_a = os.open(str(lock_file), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd_a, fcntl.LOCK_EX)
+            st_a = os.fstat(fd_a)
+            dev_ino_a = (st_a.st_dev, st_a.st_ino)
+
+            waiter_opened_a = threading.Event()
+            waiter_holding = threading.Event()
+            release_waiter = threading.Event()
+            open_inodes: list[tuple[int, int]] = []
+            waiter_errors: list[BaseException] = []
+
+            real_open = storage_mod._open_compartment_lock_fd
+
+            def _spy_open(name: str, *, base_dir=None):
+                fd, lp = real_open(name, base_dir=base_dir)
+                st = os.fstat(fd)
+                open_inodes.append((st.st_dev, st.st_ino))
+                if len(open_inodes) == 1:
+                    waiter_opened_a.set()
+                return fd, lp
+
+            def _waiter() -> None:
+                try:
+                    with compartment_lock("lock-race", base_dir=comp_root, shared=False):
+                        waiter_holding.set()
+                        assert release_waiter.wait(timeout=3.0)
+                except BaseException as exc:
+                    waiter_errors.append(exc)
+                    waiter_holding.set()
+
+            with patch.object(storage_mod, "_open_compartment_lock_fd", side_effect=_spy_open):
+                t = threading.Thread(target=_waiter, daemon=True)
+                t.start()
+                assert waiter_opened_a.wait(timeout=3.0)
+                assert open_inodes[0] == dev_ino_a
+
+                # Unlink lock_file while fd_a stays open so inode A cannot be recycled.
+                os.unlink(lock_file)
+                fcntl.flock(fd_a, fcntl.LOCK_UN)
+
+                assert waiter_holding.wait(timeout=3.0)
+                assert waiter_errors == []
+
+                # Verify the replacement path exists with a distinct inode AND is locked by waiter.
+                probe_fd = os.open(str(lock_file), os.O_RDWR)
+                try:
+                    st_b = os.fstat(probe_fd)
+                    assert (st_b.st_dev, st_b.st_ino) != dev_ino_a
+                    with pytest.raises(BlockingIOError):
+                        fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                finally:
+                    os.close(probe_fd)
+
+                release_waiter.set()
+                t.join(timeout=3.0)
+                assert not t.is_alive()
+                assert waiter_errors == []
+                assert len(open_inodes) >= 2
+                assert open_inodes[-1] != dev_ino_a
+        finally:
+            try:
+                fcntl.flock(fd_a, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(fd_a)
+
+        # save_compartment works cleanly both standalone and inside update_compartment
+        comp.description = "guarded-save"
+        save_compartment(comp, base_dir=comp_root)
+        assert load_compartment("lock-race", base_dir=comp_root).description == "guarded-save"
+
+        # Same-thread shared -> exclusive upgrade must fail fast instead of self-deadlocking (#374)
+        upgrade_err: list[BaseException] = []
+
+        def _attempt_upgrades() -> None:
+            try:
+                with compartment_lock("lock-race", base_dir=comp_root, shared=True):
+                    with pytest.raises(CompartmentError, match="upgrade"):
+                        save_compartment(comp, base_dir=comp_root)
+                    with pytest.raises(CompartmentError, match="upgrade"):
+                        with compartment_lock("lock-race", base_dir=comp_root, shared=False):
+                            pass
+                with compartments_inventory_lock(base_dir=comp_root, shared=True):
+                    with pytest.raises(CompartmentError, match="upgrade"):
+                        with compartments_inventory_lock(base_dir=comp_root, shared=False):
+                            pass
+            except BaseException as exc:
+                upgrade_err.append(exc)
+
+        ut = threading.Thread(target=_attempt_upgrades, daemon=True)
+        ut.start()
+        ut.join(timeout=2.0)
+        assert not ut.is_alive(), "same-thread lock upgrade deadlocked"
+        assert upgrade_err == []

@@ -307,17 +307,22 @@ class TestLegacySandboxRemoval:
         assert out_overlays == [tmp_path / "data"]
 
     def test_clean_temp_files_removes_runtime_dirs_and_leaves_legacy_state_untouched(self, tmp_path, capsys):
+        import os
+
         fake_tmp = tmp_path / "tmp"
         fake_tmp.mkdir()
         stale_net = fake_tmp / "bui-net-abc123"
-        stale_net.mkdir()
+        stale_net.mkdir(mode=0o700)
+        os.chmod(stale_net, 0o700)
+        (stale_net / "wrapper.sh").write_text("#!/bin/sh\n")
+        os.utime(stale_net, (1_000_000, 1_000_000))
 
         fake_home = tmp_path / "home"
         legacy_dir = fake_home / ".local" / "state" / "bui" / "sandboxes" / "old-claude"
         legacy_dir.mkdir(parents=True)
 
         with patch("bui.core.runtime.cleanup.tempfile.gettempdir", return_value=str(fake_tmp)), \
-             patch("bui.core.runtime.cleanup.Path.home", return_value=fake_home):
+             patch("bui.core.paths.get_state_dir", return_value=fake_home / ".local" / "state" / "bui"):
             clean_temp_files()
 
         out = capsys.readouterr().out
@@ -570,7 +575,7 @@ class TestManagerFlagsOnBui:
             with pytest.raises(SystemExit) as exc:
                 main()
             assert exc.value.code == 0
-        mock_ensure.assert_called_once_with()
+        mock_ensure.assert_not_called()
         mock_app_cls.assert_called_once_with(refresh_interval=1.5)
         mock_app_cls.return_value.run.assert_called_once_with()
 
@@ -590,7 +595,9 @@ class TestManagerFlagsOnBui:
         )
         assert created == apps_dir / "bui.desktop"
         assert created.is_file()
-        assert "Exec=bui\n" in created.read_text(encoding="utf-8")
+        desktop_text = created.read_text(encoding="utf-8")
+        exec_line = next(line for line in desktop_text.splitlines() if line.startswith("Exec="))
+        assert exec_line == "Exec=bui" or exec_line.endswith("/bui")
         assert (state_dir / ".desktop-installed").is_file()
 
         # If user deletes bui.desktop, sentinel prevents recreating it
@@ -772,16 +779,24 @@ class TestAlpha4CliValidationDryRunAndYesRouting:
         running_dir = ensure_private_dir(env_paths["runtime"] / "bui" / "running")
 
         stale_net = tmp_root / "bui-net-stale1"
+        from bui.core.runtime.registry import read_pid_starttime
+
         stale_net.mkdir(mode=0o700)
+        os.chmod(stale_net, 0o700)
         (stale_net / "dns_config.json").write_text("{}", encoding="utf-8")
+        os.utime(stale_net, (1_000_000, 1_000_000))
 
         active_net = tmp_root / "bui-net-active1"
         active_net.mkdir(mode=0o700)
+        os.chmod(active_net, 0o700)
         (active_net / "dns_config.json").write_text("{}", encoding="utf-8")
+        os.utime(active_net, (1_000_000, 1_000_000))
 
         audit_dir = tmp_root / "bui-audit-retained1"
         audit_dir.mkdir(mode=0o700)
+        os.chmod(audit_dir, 0o700)
         (audit_dir / "audit.pcap").write_bytes(b"pcap")
+        os.utime(audit_dir, (1_000_000, 1_000_000))
 
         register_running_instance(
             RunningInstance(
@@ -789,6 +804,7 @@ class TestAlpha4CliValidationDryRunAndYesRouting:
                 compartment="work",
                 command=["bash"],
                 root_pid=os.getpid(),
+                root_pid_starttime=read_pid_starttime(os.getpid()),
                 net_control_socket=str(active_net / "net_control.sock"),
             ),
             running_dir=running_dir,
@@ -1803,9 +1819,193 @@ class TestFirstRunJsonOutputCleanliness:
         )
         out = capsys.readouterr().out
         assert ok is True
-        assert prompted == ["Proceed? [Y/n] "]
+        assert prompted == [
+            "Proceed? [Y/n] ",
+            "Enable daily GitHub release update checks? [Y/n] ",
+        ]
         assert "bui first-run setup" in out
         assert desktop_file.is_file()
         assert desktop_sentinel.is_file()
         assert setup_sentinel.is_file()
         assert is_first_run_setup_needed(host_paths) is False
+
+
+class TestTopLevelCliFlagSmuggling352:
+    """#352 (F-05): Prevent trailing command flags from smuggling into top-level bui CLI."""
+
+    def test_split_bui_argv_halts_at_first_positional_command(self):
+        from bui.cli.registry import split_bui_argv
+
+        argv = [
+            "-c",
+            "work",
+            "mycmd",
+            "--bind-rw",
+            "/etc",
+            "--secret",
+            "KEY",
+            "--policy",
+            "browser",
+            "-d",
+        ]
+        own, cmd, has_sep = split_bui_argv(argv)
+        assert own == ["-c", "work"]
+        assert cmd == ["mycmd", "--bind-rw", "/etc", "--secret", "KEY", "--policy", "browser", "-d"]
+        assert has_sep is False
+
+        # Even if the inner command itself contains `--`, scanning already halted at `mycmd`
+        own2, cmd2, has_sep2 = split_bui_argv(
+            ["-c", "work", "mycmd", "--bind-rw", "/etc", "--", "--foo"]
+        )
+        assert own2 == ["-c", "work"]
+        assert cmd2 == ["mycmd", "--bind-rw", "/etc", "--", "--foo"]
+        assert has_sep2 is False
+
+        # Clustered short flags before command are still consumed as leading flags
+        own3, cmd3, has_sep3 = split_bui_argv(["-dc", "work", "mycmd", "--policy", "browser", "-q"])
+        assert own3 == ["-dc", "work"]
+        assert cmd3 == ["mycmd", "--policy", "browser", "-q"]
+        assert has_sep3 is False
+
+        # Recognized leading subcommands still keep all pre-`--` arguments in own_args
+        own_sub, cmd_sub, has_sep_sub = split_bui_argv(
+            ["compartment", "create", "work", "--policy", "ai-cli"]
+        )
+        assert own_sub == ["compartment", "create", "work", "--policy", "ai-cli"]
+        assert cmd_sub == []
+        assert has_sep_sub is False
+
+        own_yes_sub, cmd_yes_sub, _ = split_bui_argv(["-y", "policy", "list"])
+        assert own_yes_sub == ["-y", "policy", "list"]
+        assert cmd_yes_sub == []
+
+    def test_preflight_tui_and_parse_args_ignore_trailing_command_flags(self, monkeypatch):
+        from bui.cli import (
+            _is_machine_readable_invocation,
+            _is_tui_invocation,
+            _preflight_invocation,
+            parse_args,
+        )
+
+        argv = [
+            "-c",
+            "work",
+            "mycmd",
+            "--bind-rw",
+            "/etc",
+            "--secret",
+            "KEY",
+            "--policy",
+            "browser",
+            "-d",
+            "--help",
+            "--clean",
+            "--json",
+        ]
+        skip_setup, assume_yes, skip_update = _preflight_invocation(argv)
+        assert (skip_setup, assume_yes, skip_update) == (False, False, False)
+        assert _is_tui_invocation(argv) is False
+        assert _is_machine_readable_invocation(argv) is False
+
+        monkeypatch.setattr(sys, "argv", ["bui", *argv])
+        parsed = parse_args()
+        assert parsed.compartment_name == "work"
+        assert parsed.command == argv[2:]
+        assert parsed.bind_rw_paths == []
+        assert parsed.secret_names == []
+        assert parsed.profile_path is None
+        assert parsed.detach is False
+
+        # Bare `bui mycmd --help --clean --policy browser` keeps TUI gating True and passes all flags to mycmd
+        bare_argv = ["mycmd", "--help", "--clean", "--policy", "browser", "--json"]
+        assert _preflight_invocation(bare_argv) == (False, False, False)
+        assert _is_tui_invocation(bare_argv) is True
+        assert _is_machine_readable_invocation(bare_argv) is False
+        monkeypatch.setattr(sys, "argv", ["bui", *bare_argv])
+        parsed_bare = parse_args()
+        assert parsed_bare.command == bare_argv
+        assert parsed_bare.profile_path is None
+
+        # Clustered `-dc work` is classified as headless (non-TUI)
+        assert _is_tui_invocation(["-dc", "work", "mycmd"]) is False
+        assert _is_tui_invocation(["-cwork", "mycmd"]) is False
+
+
+class TestCompletionAllowlistSanitizeFlagAndUiSanitization:
+    """Shell completion allowlisting, --sanitize-output flag, and UI/CLI sanitization (#381)."""
+
+    def test_completion_filters_unsafe_tokens(self, tmp_path):
+        from bui.cli.completion import complete_words
+
+        with patch(
+            "bui.cli.completion._compartment_names",
+            return_value=["safe-box", "evil\x1b[31m;rm", "bad space", "good_1.2"],
+        ):
+            cands = complete_words(["bui", "--compartment", ""], 2, base_dir=tmp_path)
+        assert cands == ["safe-box", "good_1.2"]
+
+    def test_cli_parses_sanitize_output_flag_and_ui_sanitizes_osc52(self, monkeypatch):
+        from bui.cli import main, parse_args
+        from bui.manager.tabs.network_models import format_network_summary
+
+        # Top-level parse_args() preserves --sanitize-output and disables PTY (#381)
+        monkeypatch.setattr(sys, "argv", ["bui", "--policy", "untrusted", "--sanitize-output", "--", "/bin/true"])
+        parsed_pol = parse_args()
+        assert parsed_pol.sanitize_output is True
+        assert parsed_pol.use_pty is False
+
+        monkeypatch.setattr(sys, "argv", ["bui", "-c", "work", "--sanitize-output", "--", "/bin/true"])
+        parsed_comp = parse_args()
+        assert parsed_comp.sanitize_output is True
+        assert parsed_comp.use_pty is False
+
+        # Conflict refusal: --clean --sanitize-output and bare --sanitize-output must not open Manager
+        monkeypatch.setattr(sys, "argv", ["bui", "--clean", "--sanitize-output"])
+        with pytest.raises(SystemExit) as exc_clean:
+            parse_args()
+        assert exc_clean.value.code == 2
+
+        monkeypatch.setattr(sys, "argv", ["bui", "--sanitize-output"])
+        with pytest.raises(SystemExit) as exc_bare:
+            parse_args()
+        assert exc_bare.value.code == 0
+
+        # main() forwards sanitize_output=True + use_pty=False to both profile and compartment runners
+        called_profile: dict[str, object] = {}
+        called_comp: dict[str, object] = {}
+        monkeypatch.setattr("bui.cli.maybe_run_first_run_setup", lambda **_kw: True)
+        monkeypatch.setattr("bui.core.update_check.maybe_check_and_notify", lambda *_a, **_kw: None)
+        monkeypatch.setattr(
+            "bui.cli.run_profile_command",
+            lambda **kw: (called_profile.update(kw), 0)[1],
+        )
+        monkeypatch.setattr(
+            "bui.cli.run_compartment_command",
+            lambda **kw: (called_comp.update(kw), 0)[1],
+        )
+
+        monkeypatch.setattr(sys, "argv", ["bui", "--policy", "untrusted", "--sanitize-output", "--", "/bin/true"])
+        with pytest.raises(SystemExit) as exc_run_pol:
+            main()
+        assert exc_run_pol.value.code == 0
+        assert called_profile.get("sanitize_output") is True
+        assert called_profile.get("use_pty") is False
+
+        monkeypatch.setattr(sys, "argv", ["bui", "-c", "work", "--sanitize-output", "--", "/bin/true"])
+        with pytest.raises(SystemExit) as exc_run_comp:
+            main()
+        assert exc_run_comp.value.code == 0
+        assert called_comp.get("sanitize_output") is True
+        assert called_comp.get("use_pty") is False
+
+        rendered, _is_cut = format_network_summary(
+            compartment=None,
+            snapshots=[],
+            net_statuses=[],
+            listening_count=0,
+            exposed_count=0,
+            control_errors=[("inst1", "evil\x1b]52;c;YWJj\x07 error")],
+        )
+        rendered_text = rendered.plain if hasattr(rendered, "plain") else str(rendered)
+        assert "\x1b" not in rendered_text
+        assert "YWJj" not in rendered_text

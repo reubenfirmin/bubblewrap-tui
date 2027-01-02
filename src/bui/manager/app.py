@@ -20,7 +20,9 @@ from bui import BUI_VERSION
 from bui.core.compartments import (
     CompartmentError,
     create_compartment,
+    load_compartment,
 )
+from bui.core.fileutils import sanitize_terminal_text
 from bui.core.model.bound_directory import BoundDirectory
 from bui.core.net import connect_instance_net_control
 from bui.core.default_profiles import list_available_profile_names
@@ -356,7 +358,7 @@ class CompartmentManagerApp(CompactScreenMixin, App):
 
         want_compact = w < COMPACT_TABLE_WIDTH
         if want_compact != self._compact_table:
-            selected = self._get_selected_name()
+            selected = self._get_selected_row_key()
             self._configure_table_columns(compact=want_compact)
             self._render_table_rows(prev_selected=selected)
         if self._rows:
@@ -384,17 +386,22 @@ class CompartmentManagerApp(CompactScreenMixin, App):
     def _on_resize(self, event: events.Resize) -> None:
         self._apply_responsive_layout(event.size.width)
 
-    def _set_status(self, message: str) -> None:
+    def _set_status(
+        self,
+        message: str,
+        *,
+        trusted_log_uri: str | None = None,
+    ) -> None:
         self._poll_error_status_active = False
         bar = self.query_one("#status-bar", Static)
         if not message.strip():
             bar.update("")
             bar.add_class("hidden")
             return
-        bar.update(format_status_text(message))
+        bar.update(format_status_text(message, trusted_log_uri=trusted_log_uri))
         bar.remove_class("hidden")
 
-    def _get_selected_name(self) -> str | None:
+    def _get_selected_row_key(self) -> str | None:
         if not self._row_order:
             return None
         table = self.query_one("#compartments-table", DataTable)
@@ -404,8 +411,12 @@ class CompartmentManagerApp(CompactScreenMixin, App):
         return self._row_order[idx]
 
     def _get_selected_row(self) -> CompartmentRowData | None:
-        name = self._get_selected_name()
-        return self._rows.get(name) if name else None
+        key = self._get_selected_row_key()
+        return self._rows.get(key) if key else None
+
+    def _get_selected_name(self) -> str | None:
+        row = self._get_selected_row()
+        return row.compartment.name if row is not None else None
 
     def _collect_disk_usage(self) -> dict[str, int]:
         """Compute persistent home directory byte usage per compartment (thread-safe)."""
@@ -424,8 +435,12 @@ class CompartmentManagerApp(CompactScreenMixin, App):
         if not self.is_mounted:
             return
         self._sampler.set_disk_cache(usage)
-        for name, row in self._rows.items():
-            row.disk_bytes = None if row.compartment.disposable else usage.get(name)
+        for row in self._rows.values():
+            row.disk_bytes = (
+                None
+                if (row.compartment.disposable or row.is_secondary_variant)
+                else usage.get(row.compartment.name)
+            )
         self._render_table_rows()
         self._update_summary_bar()
 
@@ -464,7 +479,7 @@ class CompartmentManagerApp(CompactScreenMixin, App):
                     if self._update_available
                     else ""
                 )
-        prev_selected = self._get_selected_name()
+        prev_selected = self._get_selected_row_key()
         self._rows = rows
         self._row_order = row_order
         self._render_table_rows(prev_selected=prev_selected)
@@ -473,7 +488,7 @@ class CompartmentManagerApp(CompactScreenMixin, App):
 
     def _render_table_rows(self, *, prev_selected: str | None = None) -> None:
         if prev_selected is None:
-            prev_selected = self._get_selected_name()
+            prev_selected = self._get_selected_row_key()
 
         table = self.query_one("#compartments-table", DataTable)
         empty = self.query_one("#empty-state", Static)
@@ -486,9 +501,14 @@ class CompartmentManagerApp(CompactScreenMixin, App):
 
         empty.add_class("hidden")
         table.remove_class("hidden")
-        for name in self._row_order:
-            row = self._rows[name]
+        for row_key in self._row_order:
+            row = self._rows[row_key]
             comp = row.compartment
+            display_name = (
+                f"{comp.name} ({row.variant_label})"
+                if row.variant_label
+                else comp.name
+            )
             mode = "disposable" if comp.disposable else "persistent"
             if row.live_state == "pending":
                 mem: str | Text = Text("…", style="dim")
@@ -501,7 +521,12 @@ class CompartmentManagerApp(CompactScreenMixin, App):
             else:
                 mem = format_bytes(row.memory_bytes) if row.snapshots else "-"
                 cpu = format_cpu_percent(row.cpu_percent, pending="…") if row.snapshots else "-"
-                procs = str(row.process_count) if row.snapshots else "-"
+                if not row.snapshots:
+                    procs = "-"
+                elif row.has_unenforced_limits:
+                    procs = Text(f"{row.process_count} ⚠", style="bold #F59E0B")
+                else:
+                    procs = str(row.process_count)
             if row.net_cut:
                 net_cell: str | Text = Text("⛔ CUT", style="bold #EF4444")
             elif row.net_partial_cut:
@@ -512,6 +537,12 @@ class CompartmentManagerApp(CompactScreenMixin, App):
                 )
             elif row.net_policy_unresolved:
                 net_cell = Text("⚠ UNRESOLVED", style="bold #F59E0B")
+            elif row.net_control_degraded:
+                net_cell = Text(f"⚠ DEGRADED ({row.network_mode})", style="bold #F59E0B")
+            elif row.has_full_network:
+                net_cell = Text(f"⚠ {row.network_mode}", style="bold #EF4444")
+            elif row.network_mode.startswith("mixed "):
+                net_cell = Text(row.network_mode, style="bold #F59E0B")
             else:
                 net_cell = row.network_mode
             if row.live_state == "pending":
@@ -539,6 +570,8 @@ class CompartmentManagerApp(CompactScreenMixin, App):
 
             if comp.disposable:
                 disk_cell: str | Text = Text("tmpfs", style="dim")
+            elif row.is_secondary_variant:
+                disk_cell = Text("shared", style="dim")
             elif row.disk_bytes is not None:
                 disk_cell = format_bytes(row.disk_bytes)
             else:
@@ -562,24 +595,26 @@ class CompartmentManagerApp(CompactScreenMixin, App):
                     )
                 elif row.net_policy_unresolved:
                     status_cell = Text("⚠ UNRESOLVED", style="bold #F59E0B")
+                elif row.net_control_degraded:
+                    status_cell = Text("⚠ DEGRADED", style="bold #F59E0B")
                 else:
                     status_cell = _status_badge(row.status)
                 table.add_row(
                     _color_badge(comp.color),
-                    comp.name,
+                    Text(sanitize_terminal_text(display_name)),
                     status_cell,
                     media_cell,
                     mem,
                     disk_cell,
                     cpu,
                     _format_combined_net_cell(row),
-                    key=comp.name,
+                    key=row_key,
                 )
             else:
                 table.add_row(
                     _color_badge(comp.color),
-                    comp.name,
-                    comp.policy,
+                    Text(sanitize_terminal_text(display_name)),
+                    Text(sanitize_terminal_text(row.effective_policy)),
                     _status_badge(row.status),
                     media_cell,
                     procs,
@@ -590,7 +625,7 @@ class CompartmentManagerApp(CompactScreenMixin, App):
                     net_down,
                     net_up,
                     mode,
-                    key=comp.name,
+                    key=row_key,
                 )
 
         target_idx = 0
@@ -684,12 +719,23 @@ class CompartmentManagerApp(CompactScreenMixin, App):
         self._request_poll(include_disk=refresh_disk)
 
     def _update_summary_bar(self) -> None:
-        total = len(self._rows)
-        running = sum(1 for r in self._rows.values() if r.status == "running")
-        paused = sum(1 for r in self._rows.values() if r.status == "paused")
+        total = len({r.compartment.name for r in self._rows.values()})
+        running = len({r.compartment.name for r in self._rows.values() if r.status == "running"})
+        paused = len(
+            {
+                r.compartment.name
+                for r in self._rows.values()
+                if r.status == "paused"
+            }
+            - {r.compartment.name for r in self._rows.values() if r.status == "running"}
+        )
         procs = sum(r.process_count for r in self._rows.values())
         mem = sum(r.memory_bytes for r in self._rows.values())
-        persistent = [r for r in self._rows.values() if not r.compartment.disposable]
+        persistent = [
+            r
+            for r in self._rows.values()
+            if not r.compartment.disposable and not r.is_secondary_variant
+        ]
         if persistent and any(r.disk_bytes is None for r in persistent):
             disk_str = "…"
         else:
@@ -718,6 +764,8 @@ class CompartmentManagerApp(CompactScreenMixin, App):
             m_mode = summarize_media_mode([r.media_mode for r in self._rows.values()])
         media_badge = format_media_mode_badge(m_mode) if m_mode in ("raw", "mixed") else None
 
+        any_unenforced_limits = any(r.has_unenforced_limits for r in self._rows.values())
+
         def _build_summary(base_text: str) -> Text:
             txt = Text(base_text, no_wrap=True, overflow="ellipsis")
             if disp_badge is not None:
@@ -726,6 +774,9 @@ class CompartmentManagerApp(CompactScreenMixin, App):
             if media_badge is not None:
                 txt.append(f"{sep}Media: ")
                 txt.append_text(media_badge)
+            if any_unenforced_limits:
+                txt.append(f"{sep}")
+                txt.append("⚠ Limits unenforced (no systemd)", style="bold #F59E0B")
             return txt
 
         if not self._has_confirmed_sample:
@@ -890,7 +941,9 @@ class CompartmentManagerApp(CompactScreenMixin, App):
 
     @on(CompartmentTable.MediaSelected)
     def _on_media_selected(self, event: CompartmentTable.MediaSelected) -> None:
-        self.push_screen(CompartmentInspectorScreen(event.name, initial_tab="tab-media"))
+        row = self._rows.get(event.name)
+        comp_name = row.compartment.name if row is not None else event.name
+        self.push_screen(CompartmentInspectorScreen(comp_name, initial_tab="tab-media"))
 
     # ------------------------------------------------------------------
     # Actions
@@ -938,7 +991,10 @@ class CompartmentManagerApp(CompactScreenMixin, App):
             except CompartmentError as e:
                 self._set_status(f"Error: {e}")
 
-        self.push_screen(NewCompartmentModal(available), _handle_result)
+        self.push_screen(
+            NewCompartmentModal(available, profiles_dir=self.profiles_dir),
+            _handle_result,
+        )
 
     def _guard_live_state_ready(self, row: CompartmentRowData) -> bool:
         """Return False and show a status hint if live state is still pending or failed (#288)."""
@@ -998,6 +1054,7 @@ class CompartmentManagerApp(CompactScreenMixin, App):
             return
 
         name = row.compartment.name
+        display_label = f"{name} ({row.variant_label})" if row.variant_label else name
         snapshots = list(row.snapshots)
 
         def _on_confirm(confirmed: bool) -> None:
@@ -1014,7 +1071,7 @@ class CompartmentManagerApp(CompactScreenMixin, App):
 
         self.push_screen(
             ConfirmActionModal(
-                f"Stop '{name}'?",
+                f"Stop '{display_label}'?",
                 f"Stop all {row.process_count} process(es) across {len(snapshots)} running instance(s)?",
                 confirm_label="Stop",
                 confirm_variant="error",
@@ -1030,7 +1087,13 @@ class CompartmentManagerApp(CompactScreenMixin, App):
         if not self._guard_live_state_ready(row):
             return
         name = row.compartment.name
-        snapshots = list(row.snapshots)
+        # Destroy stops all active instances across every divergent row of this compartment (#364).
+        snapshots = [
+            s
+            for r in self._rows.values()
+            if r.compartment.name == name
+            for s in r.snapshots
+        ]
 
         def _on_confirm(confirmed: bool) -> None:
             if not confirmed:
@@ -1069,19 +1132,39 @@ class CompartmentManagerApp(CompactScreenMixin, App):
         bind_cwd: bool = False,
         no_secrets: bool = False,
         secret_names: list[str] | None = None,
-    ) -> None:
-        """Invoke ``bui-launch`` (detached in background or suspended in foreground)."""
-        _ok, msg = spawn_compartment_launcher(
+        extra_binds: list[str] | None = None,
+        extra_env: list[str] | None = None,
+    ) -> tuple[bool, str, str | None]:
+        """Invoke ``bui-launch`` (detached in background or suspended in foreground).
+
+        Returns ``(ok, status_message, trusted_log_uri)`` so callers such as
+        ``CompartmentInspectorScreen`` can surface relaunch failures accurately (#341).
+        """
+        spawn_kwargs: dict[str, Any] = {
+            "detach": detach,
+            "bind_cwd": bind_cwd,
+            "no_secrets": no_secrets,
+            "secret_names": secret_names,
+            "suspend_ctx": None if detach else self.suspend(),
+        }
+        if extra_binds:
+            spawn_kwargs["extra_binds"] = extra_binds
+        if extra_env:
+            spawn_kwargs["extra_env"] = extra_env
+        ok, msg = spawn_compartment_launcher(
             compartment,
             command,
-            detach=detach,
-            bind_cwd=bind_cwd,
-            no_secrets=no_secrets,
-            secret_names=secret_names,
-            suspend_ctx=None if detach else self.suspend(),
+            **spawn_kwargs,
         )
         self.refresh_compartments()
-        self._set_status(msg)
+        trusted_log_uri: str | None = None
+        try:
+            comp = load_compartment(compartment, base_dir=self.base_dir)
+            trusted_log_uri = comp.get_log_path(self.base_dir).resolve().as_uri()
+        except (CompartmentError, OSError, ValueError):
+            trusted_log_uri = None
+        self._set_status(msg, trusted_log_uri=trusted_log_uri)
+        return ok, msg, trusted_log_uri
 
     def action_launch_app(self) -> None:
         row = self._get_selected_row()
@@ -1105,6 +1188,10 @@ class CompartmentManagerApp(CompactScreenMixin, App):
                 extra_launch["no_secrets"] = True
             if result.get("secret_names"):
                 extra_launch["secret_names"] = result["secret_names"]
+            if result.get("extra_binds"):
+                extra_launch["extra_binds"] = result["extra_binds"]
+            if result.get("extra_env"):
+                extra_launch["extra_env"] = result["extra_env"]
             self._spawn_launcher(
                 name,
                 cmd,
@@ -1118,6 +1205,7 @@ class CompartmentManagerApp(CompactScreenMixin, App):
                 name,
                 compartment=row.compartment,
                 base_dir=self.base_dir,
+                profiles_dir=self.profiles_dir,
                 applications_dir=self.applications_dir,
                 bin_dir=self.bin_dir,
                 host_desktop_dirs=self.host_desktop_dirs,

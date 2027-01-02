@@ -6,8 +6,10 @@ import re
 import shutil
 import subprocess
 import sys
+from collections.abc import Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from rich.style import Style
 from rich.text import Text
@@ -82,6 +84,34 @@ def format_media_mode_badge(mode: str) -> Text | None:
     return None
 
 
+_NETWORK_MODE_RISK: dict[str, int] = {
+    "full": 4,
+    "audit": 3,
+    "filter": 2,
+    "offline": 1,
+    "off": 1,
+}
+
+
+def summarize_network_mode(modes: Sequence[str]) -> tuple[str, dict[str, int]]:
+    """Aggregate runtime network modes across snapshots, surfacing ``full`` first (#364)."""
+    counts: dict[str, int] = {}
+    for raw in modes:
+        m = (raw or "off").strip().lower()
+        counts[m] = counts.get(m, 0) + 1
+    if not counts:
+        return "policy", {}
+    if len(counts) == 1:
+        only_mode = next(iter(counts))
+        return only_mode, counts
+    ordered = sorted(
+        counts.items(),
+        key=lambda kv: (-_NETWORK_MODE_RISK.get(kv[0], 0), kv[0]),
+    )
+    parts = ", ".join(f"{mode}:{cnt}" for mode, cnt in ordered)
+    return f"mixed ({parts})", dict(ordered)
+
+
 @dataclass
 class CompartmentRowData:
     """Aggregated view-model combining a Compartment with its live snapshots."""
@@ -95,16 +125,46 @@ class CompartmentRowData:
     net_total_count: int = 0
     net_policy_unresolved: bool = False
     has_net_control: bool = False
+    net_control_error_count: int = 0
+    net_control_error: str = ""
     disk_bytes: int | None = None
     media_ready: bool = False
     media_unknown: bool = False
     media_perms: MediaPermissions = field(default_factory=MediaPermissions)
     media_effective: MediaPermissions = field(default_factory=MediaPermissions)
+    row_key: str = ""
+    variant_label: str = ""
+    is_secondary_variant: bool = False
 
     @property
     def net_partial_cut(self) -> bool:
         """True when some instances or address families have cut/unknown network state (#192)."""
         return (not self.net_cut) and (self.net_cut_count > 0 or self.net_partial_count > 0)
+
+    @property
+    def net_control_degraded(self) -> bool:
+        """True when one or more controllable instances had an unreachable/stale controller (#365)."""
+        return self.net_control_error_count > 0
+
+    @property
+    def has_unenforced_limits(self) -> bool:
+        """True when any running instance configured cgroup limits without systemd enforcement (#375)."""
+        return any(
+            bool(getattr(s.instance, "resource_limits", None))
+            and not bool(getattr(s.instance, "limits_enforced", True))
+            for s in self.snapshots
+        )
+
+    @property
+    def unenforced_limits_summary(self) -> str:
+        """Return compact summary of unenforced cgroup limits across snapshots (#375)."""
+        merged: dict[str, str] = {}
+        for snap in self.snapshots:
+            limits = getattr(snap.instance, "resource_limits", None)
+            if limits and not bool(getattr(snap.instance, "limits_enforced", True)):
+                for k, v in limits.items():
+                    merged.setdefault(k, v)
+        return ", ".join(f"{k}={v}" for k, v in merged.items())
 
     @property
     def status(self) -> str:
@@ -171,9 +231,45 @@ class CompartmentRowData:
         )
 
     @property
+    def effective_policy(self) -> str:
+        """Return effective policy name for this row's running instances (or compartment default)."""
+        if self.snapshots:
+            policies = list(
+                dict.fromkeys(
+                    (getattr(s.instance, "policy", "") or self.compartment.policy)
+                    for s in self.snapshots
+                )
+            )
+            if len(policies) == 1:
+                return policies[0]
+            return ", ".join(policies)
+        return self.compartment.policy
+
+    @property
+    def network_mode_counts(self) -> dict[str, int]:
+        """Return per-mode snapshot counts ordered highest-risk first (#364)."""
+        if not self.snapshots:
+            return {}
+        _label, counts = summarize_network_mode(
+            [s.instance.network_mode for s in self.snapshots]
+        )
+        return counts
+
+    @property
+    def has_full_network(self) -> bool:
+        """Return True if any live instance on this row uses Direct (``full``) networking (#364)."""
+        return any(
+            (getattr(s.instance, "network_mode", "") or "").lower() == "full"
+            for s in self.snapshots
+        )
+
+    @property
     def network_mode(self) -> str:
         if self.snapshots:
-            return self.snapshots[0].instance.network_mode
+            label, _counts = summarize_network_mode(
+                [s.instance.network_mode for s in self.snapshots]
+            )
+            return label
         net = self.compartment.network
         if net.share_net is False:
             return "offline"
@@ -201,22 +297,36 @@ def color_badge(color: str) -> Text:
     return Text("●", style=f"bold {hex_col}")
 
 
-_TRUSTED_LOG_URI_RE = re.compile(r"\(See log: (file://[^\s)\]>'\"]+)\)")
+def format_status_text(
+    message: str,
+    *,
+    trusted_log_uri: str | None = None,
+) -> Text:
+    """Build Rich ``Text`` for status bars, linkifying ONLY an exact trusted log URI (#306).
 
-
-def format_status_text(message: str) -> Text:
-    """Build Rich ``Text`` for status bars, linkifying only trusted ``(See log: file://...)`` URIs."""
+    When ``trusted_log_uri`` is ``None``, zero ``file://`` hyperlinks are created
+    so sandbox-printed stderr snippets like ``(See log: file:///etc/passwd)`` can
+    never spoof clickable host OSC 8 hyperlinks.
+    """
     from bui.core.fileutils import sanitize_terminal_text
 
     safe_msg = sanitize_terminal_text(message, preserve_newlines=True)
+    if not trusted_log_uri or not trusted_log_uri.startswith("file://"):
+        return Text(safe_msg)
+
+    safe_uri = sanitize_terminal_text(trusted_log_uri)
+    marker = f"(See log: {safe_uri})"
     text = Text()
     pos = 0
-    for match in _TRUSTED_LOG_URI_RE.finditer(safe_msg):
-        uri_start, uri_end = match.span(1)
+    while True:
+        idx = safe_msg.find(marker, pos)
+        if idx == -1:
+            break
+        uri_start = idx + len("(See log: ")
+        uri_end = uri_start + len(safe_uri)
         if uri_start > pos:
             text.append(safe_msg[pos:uri_start])
-        uri = match.group(1)
-        text.append(uri, style=Style(link=uri, underline=True))
+        text.append(safe_uri, style=Style(link=safe_uri, underline=True))
         pos = uri_end
     if pos < len(safe_msg):
         text.append(safe_msg[pos:])
@@ -231,14 +341,22 @@ def spawn_compartment_launcher(
     bind_cwd: bool = False,
     no_secrets: bool = False,
     secret_names: list[str] | None = None,
+    extra_binds: Sequence[str | Path] | None = None,
+    extra_env: Sequence[str] | None = None,
     suspend_ctx: AbstractContextManager | None = None,
 ) -> tuple[bool, str]:
     """Invoke ``bui-launch`` (detached in background or suspended in foreground).
 
     Returns ``(ok, status_message)``.
     """
-    launcher = shutil.which("bui-launch")
-    base_cmd = [launcher] if launcher else [sys.executable, "-I", "-m", "bui.cli.launch_cli"]
+    from bui.core.desktop.shims import resolve_trusted_bui_bin
+
+    trusted_launcher = resolve_trusted_bui_bin("bui-launch")
+    base_cmd = (
+        [str(trusted_launcher)]
+        if trusted_launcher is not None
+        else [sys.executable, "-I", "-m", "bui.cli.launch_cli"]
+    )
     full_cmd = [*base_cmd, compartment]
     if detach:
         full_cmd.append("--detach")
@@ -247,6 +365,10 @@ def spawn_compartment_launcher(
         full_cmd.append("--no-secrets")
     for key in secret_names or []:
         full_cmd.extend(["--secret", key])
+    for bind_path in extra_binds or []:
+        full_cmd.extend(["--bind", str(bind_path)])
+    for env_spec in extra_env or []:
+        full_cmd.extend(["--bind-env", str(env_spec)])
     full_cmd.extend(["--", *command])
 
     if detach:

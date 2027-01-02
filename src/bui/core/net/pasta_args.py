@@ -119,8 +119,10 @@ def generate_pasta_args(
 
     # Outbound TCP (host -> sandbox): explicit list or 'none' (override pasta's 'auto' default)
     if nf.port_forwarding.host_ports:
+        from bui.core.net.iptables import validate_host_port
+
         for port in nf.port_forwarding.host_ports:
-            args.extend(["-T", str(port)])
+            args.extend(["-T", str(validate_host_port(port))])
     else:
         args.extend(["-T", "none"])
 
@@ -131,56 +133,60 @@ def generate_pasta_args(
     return args
 
 
-def _has_cap_drop_all(bwrap_opts: list[str]) -> bool:
-    """Return True if ``--cap-drop ALL`` appears in ``bwrap_opts``."""
-    for i in range(len(bwrap_opts) - 1):
-        if bwrap_opts[i] == "--cap-drop" and bwrap_opts[i + 1] == "ALL":
-            return True
-    return False
-
-
 def prepare_bwrap_command(cmd: list[str], tmp_dir: str) -> list[str]:
-    """Prepare bwrap command for pasta execution.
+    """Prepare bwrap command for pasta execution using arity-aware option parsing (#307).
 
     Modifies the command to:
-    - Remove ``--unshare-net`` from bwrap options (pasta provides the network namespace)
-    - Enforce nested user-namespace isolation (``--unshare-user``) and ``--cap-drop ALL``
-      so the sandbox NEVER inherits ``pasta``'s UID 0 / ``CAP_NET_ADMIN`` / ``CAP_SYS_ADMIN``
+    - Remove real ``--unshare-net`` flags from bwrap options (pasta provides the network namespace)
+      without touching option values such as ``--setenv FOO --unshare-net``
+    - Enforce nested user-namespace isolation (``--unshare-user``), PID namespace isolation
+      (``--unshare-pid``, #359), and ``--cap-drop ALL`` as real flags (never satisfied by
+      option values) so the sandbox NEVER inherits ``pasta``'s UID 0 / ``CAP_NET_ADMIN`` /
+      ``CAP_SYS_ADMIN`` and cannot see or signal ``control_server.py`` or ``dns_proxy_script.py``
     - Add ``--ro-bind`` for ``resolv.conf`` if generated inside ``tmp_dir``
 
     Security: ``tmp_dir`` itself is NEVER bind-mounted into ``bwrap``. It holds
-    host-trusted wrapper/control files (``wrapper.sh``, ``dns_proxy.pid``,
+    host-trusted launch-plan/control files (``launch.json``, ``dns_proxy.pid``,
     ``dns_rules.json``, ``dns_log.jsonl``, ``net_state.json``) that must stay
     inaccessible to the sandboxed process.
     """
-    if "--" in cmd:
-        sep_idx = cmd.index("--")
-        bwrap_opts = [arg for arg in cmd[:sep_idx] if arg != "--unshare-net"]
-        tail = list(cmd[sep_idx:])
-    else:
-        bwrap_opts = [arg for arg in cmd if arg != "--unshare-net"]
-        tail = []
+    from bui.core.primitives.bwrap_argv import BwrapOption, ParsedBwrapArgv, parse_bwrap_argv
 
-    # Enforce --unshare-user and --cap-drop ALL inside pasta's userns so the
-    # sandbox cannot flush iptables, forge SO_MARK, or retain CAP_SYS_ADMIN.
-    injected: list[str] = []
-    if "--unshare-user" not in bwrap_opts:
-        injected.append("--unshare-user")
-        if "--uid" not in bwrap_opts:
-            injected.extend(["--uid", "1000"])
-        if "--gid" not in bwrap_opts:
-            injected.extend(["--gid", "1000"])
-    if not _has_cap_drop_all(bwrap_opts):
-        injected.extend(["--cap-drop", "ALL"])
+    parsed = parse_bwrap_argv(cmd)
+    kept_opts = [opt for opt in parsed.options if opt.flag != "--unshare-net"]
 
-    if injected and bwrap_opts:
-        bwrap_opts = [bwrap_opts[0], *injected, *bwrap_opts[1:]]
-    elif injected:
-        bwrap_opts = [*injected, *bwrap_opts]
+    has_unshare_user = any(opt.flag == "--unshare-user" for opt in kept_opts)
+    has_unshare_pid = any(opt.flag == "--unshare-pid" for opt in kept_opts)
+    has_uid = any(opt.flag == "--uid" for opt in kept_opts)
+    has_gid = any(opt.flag == "--gid" for opt in kept_opts)
+    has_cap_drop_all = any(
+        opt.flag == "--cap-drop" and opt.args == ("ALL",) for opt in kept_opts
+    )
+
+    # Enforce --unshare-user, --unshare-pid (#359), and --cap-drop ALL inside pasta's
+    # userns so the sandbox cannot flush iptables, forge SO_MARK, retain CAP_SYS_ADMIN,
+    # or see/signal pasta's control_server.py / dns_proxy_script.py daemons.
+    injected: list[BwrapOption] = []
+    if not has_unshare_user:
+        injected.append(BwrapOption("--unshare-user"))
+        if not has_uid:
+            injected.append(BwrapOption("--uid", ("1000",)))
+        if not has_gid:
+            injected.append(BwrapOption("--gid", ("1000",)))
+    if not has_unshare_pid:
+        injected.append(BwrapOption("--unshare-pid"))
+    if not has_cap_drop_all:
+        injected.append(BwrapOption("--cap-drop", ("ALL",)))
+
+    final_opts = [*injected, *kept_opts]
 
     # If a generated resolv.conf exists in tmp_dir, ro-bind ONLY that single file
     resolv_conf_path = Path(tmp_dir) / "resolv.conf"
     if resolv_conf_path.exists():
-        bwrap_opts.extend(["--ro-bind", str(resolv_conf_path), "/etc/resolv.conf"])
+        final_opts.append(BwrapOption("--ro-bind", (str(resolv_conf_path), "/etc/resolv.conf")))
 
-    return bwrap_opts + tail
+    return ParsedBwrapArgv(
+        binary=parsed.binary,
+        options=tuple(final_opts),
+        tail=parsed.tail,
+    ).to_argv()

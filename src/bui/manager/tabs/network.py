@@ -4,12 +4,14 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from rich.text import Text
 from textual import on
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical
 from textual.widgets import Button, Checkbox, Static
 
 from bui.core.compartments import Compartment
+from bui.core.fileutils import sanitize_terminal_text
 from bui.core.net import (
     ExposePortSpec,
     connect_instance_net_control,
@@ -17,6 +19,7 @@ from bui.core.net import (
 from bui.core.runtime import InstanceSnapshot, ListeningPort
 from bui.manager.inspector_modals import ExposePortModal
 from bui.manager.services import (
+    InstanceActionOutcome,
     ManagerContext,
     apply_dns_rule,
     expose_compartment_port,
@@ -70,6 +73,9 @@ class NetworkTab(Vertical):
         self._last_poll_data: NetworkPollData = NetworkPollData()
         self._last_poll_compartment: str | None = None
         self._port_tracker = PortOrderTracker()
+        self.last_dns_outcomes: tuple[InstanceActionOutcome, ...] = ()
+        self._last_dns_action_ok: bool = True
+        self._last_dns_status_note: str = ""
 
     @property
     def manager_app(self) -> CompartmentManagerApp:
@@ -116,6 +122,9 @@ class NetworkTab(Vertical):
         if comp_name != self._last_poll_compartment:
             self._last_poll_data = NetworkPollData()
             self._last_poll_compartment = comp_name
+            self.last_dns_outcomes = ()
+            self._last_dns_action_ok = True
+            self._last_dns_status_note = ""
 
         self._compartment = compartment
         self._snapshots = snapshots
@@ -126,6 +135,9 @@ class NetworkTab(Vertical):
         elif not snapshots:
             self._last_poll_data = NetworkPollData()
             poll = self._last_poll_data
+            self.last_dns_outcomes = ()
+            self._last_dns_action_ok = True
+            self._last_dns_status_note = ""
         else:
             poll = self._last_poll_data
 
@@ -152,7 +164,13 @@ class NetworkTab(Vertical):
             net_statuses=self.net_statuses,
             listening_count=listening_count,
             exposed_count=exposed_count,
+            control_errors=poll.control_errors,
         )
+        # Preserve per-instance mixed/failed DNS outcomes across delayed live refreshes (#311 / A13).
+        if not self._last_dns_action_ok and self._last_dns_status_note:
+            note_text = Text("\nLast DNS update: ", style="bold yellow")
+            note_text.append(sanitize_terminal_text(self._last_dns_status_note), style="yellow")
+            summary_renderable = Text.assemble(summary_renderable, note_text)
         summary_widget = self.query_one("#net-summary", Static)
         cut_btn = self.query_one("#btn-net-toggle-cut", Button)
         summary_widget.update(summary_renderable)
@@ -306,8 +324,13 @@ class NetworkTab(Vertical):
             ctx=self.ctx,
             connect_fn=connect_instance_net_control,
         )
+        self.last_dns_outcomes = res.instance_outcomes
+        self._last_dns_action_ok = bool(res.ok)
+        self._last_dns_status_note = "" if res.ok else res.status_message
         if res.updated_compartment is not None:
             self._compartment = res.updated_compartment
+        if not res.ok:
+            self.render_state(self._compartment, self._snapshots)
         if res.live_changed or res.persisted is True:
             self._notify_live_mutation(res.updated_compartment)
         self.post_message(InspectorStatus(res.status_message))

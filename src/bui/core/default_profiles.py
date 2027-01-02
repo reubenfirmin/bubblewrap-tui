@@ -15,6 +15,7 @@ Installation and upgrades are handled strictly by ``uv`` (``uv tool install`` /
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -208,6 +209,7 @@ def build_starter_profiles() -> dict[str, dict]:
         "bind_fonts": False,
     })
     ai_cli["_environment_group"]["_values"]["keep_env_vars"] = ["TERM", "COLORTERM", "LANG"]
+    ai_cli["_environment_group"]["_values"]["secrets_delivery"] = "all"
 
     # 3. ai-gui-electron: Electron/Chromium AI harnesses (ChatGPT Desktop, Antigravity, VS Code)
     # Note: disable_userns is False so Chromium's internal renderer sandbox works
@@ -234,6 +236,7 @@ def build_starter_profiles() -> dict[str, dict]:
         "bind_fonts": True,
     })
     ai_gui_electron["_environment_group"]["_values"]["keep_env_vars"] = ["TERM", "LANG"]
+    ai_gui_electron["_environment_group"]["_values"]["secrets_delivery"] = "all"
     ai_gui_electron["_environment_group"]["_values"]["custom_env_vars"].update({
         "ELECTRON_OZONE_PLATFORM_HINT": "auto",
     })
@@ -259,6 +262,7 @@ def build_starter_profiles() -> dict[str, dict]:
         "bind_fonts": True,
     })
     browser["_environment_group"]["_values"]["keep_env_vars"] = ["TERM", "LANG"]
+    browser["_environment_group"]["_values"]["secrets_delivery"] = "all"
     browser["_environment_group"]["_values"]["custom_env_vars"].update({
         "ELECTRON_OZONE_PLATFORM_HINT": "auto",
         "MOZ_ENABLE_WAYLAND": "1",
@@ -296,6 +300,22 @@ def _starter_digest(starters: dict[str, dict]) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
+def _get_section_values_dict(
+    data: dict[str, Any], wire_key: str, flat_key: str
+) -> dict[str, Any] | None:
+    """Return a profile section's values dict using ``_restore_group_values`` layout precedence (#385)."""
+    for key in (wire_key, flat_key):
+        if key in data:
+            raw = data[key]
+            if not isinstance(raw, dict):
+                return None
+            if "_values" in raw:
+                vals = raw["_values"]
+                return vals if isinstance(vals, dict) else None
+            return raw
+    return None
+
+
 def _sync_single_profile(profile_path: Path, baseline_path: Path, defaults: dict) -> bool:
     """Atomically 3-way merge ``defaults`` into an existing starter profile with history.
 
@@ -318,9 +338,50 @@ def _sync_single_profile(profile_path: Path, baseline_path: Path, defaults: dict
         return False
 
     if current == defaults:
-        merged = current
+        merged = copy.deepcopy(current)
     else:
-        merged = merge_profile_defaults(previous, current, defaults)
+        merged = copy.deepcopy(merge_profile_defaults(previous, current, defaults))
+
+    # Set-delta merge newly shipped security blacklist CIDRs into user-edited
+    # blacklist ip_cidrs while preserving user additions and prior removals,
+    # supporting both wire (`_network_group._values`) and flat (`network`) layouts (#385).
+    prev_net = _get_section_values_dict(previous, "_network_group", "network") or {}
+    cur_net = _get_section_values_dict(current, "_network_group", "network") or {}
+    def_net = _get_section_values_dict(defaults, "_network_group", "network") or {}
+    if (
+        prev_net.get("ip_mode") == "blacklist"
+        and cur_net.get("ip_mode") == "blacklist"
+        and def_net.get("ip_mode") == "blacklist"
+        and isinstance(prev_net.get("ip_cidrs"), list)
+        and isinstance(cur_net.get("ip_cidrs"), list)
+        and isinstance(def_net.get("ip_cidrs"), list)
+    ):
+        prev_set = set(prev_net["ip_cidrs"])
+        newly_added_security = [c for c in def_net["ip_cidrs"] if c not in prev_set]
+        if newly_added_security:
+            mrg_net = _get_section_values_dict(merged, "_network_group", "network")
+            if mrg_net is None:
+                mrg_net = merged.setdefault("_network_group", {}).setdefault("_values", {})
+            existing = list(mrg_net.get("ip_cidrs", cur_net["ip_cidrs"]))
+            existing_set = set(existing)
+            changed_cidrs = False
+            for cidr in newly_added_security:
+                if cidr not in existing_set:
+                    existing.append(cidr)
+                    existing_set.add(cidr)
+                    changed_cidrs = True
+            if changed_cidrs:
+                mrg_net["ip_cidrs"] = existing
+
+    # Never silently widen an existing policy's secret delivery from 'explicit' to 'all' on upgrade (#325).
+    cur_env = _get_section_values_dict(current, "_environment_group", "environment") or {}
+    mrg_env = _get_section_values_dict(merged, "_environment_group", "environment")
+    if cur_env.get("secrets_delivery") == "explicit" and (
+        mrg_env is None or mrg_env.get("secrets_delivery") != "explicit"
+    ):
+        if mrg_env is None:
+            mrg_env = merged.setdefault("_environment_group", {}).setdefault("_values", {})
+        mrg_env["secrets_delivery"] = "explicit"
 
     try:
         if merged != current:
@@ -329,6 +390,55 @@ def _sync_single_profile(profile_path: Path, baseline_path: Path, defaults: dict
     except OSError:
         return False
     return True
+
+
+def describe_secret_delivery_default(
+    policy_name: str,
+    *,
+    disposable: bool = False,
+    profiles_dir: Path | None = None,
+) -> tuple[str, str]:
+    """Return ``(effective_mode, summary)`` for managed secret delivery (#325).
+
+    ``effective_mode`` is ``"explicit"`` or ``"all"``:
+    - Disposable compartments always default to ``"explicit"`` (``--secret KEY`` required).
+    - Persistent compartments inherit the policy's ``environment.secrets_delivery``
+      (``"explicit"`` on ``untrusted``; ``"all"`` on ``ai-cli``, ``ai-gui-electron``, ``browser``).
+    """
+    if disposable:
+        return (
+            "explicit",
+            "Explicit only (--secret KEY required on disposable launches)",
+        )
+
+    delivery = "all"
+    try:
+        from bui.core.profiles import resolve_policy
+
+        resolved = resolve_policy(
+            policy_name,
+            command=["/bin/true"],
+            profiles_dir=profiles_dir,
+            initialize=False,
+            validate=False,
+        )
+        delivery = getattr(resolved.config.environment, "secrets_delivery", "all")
+    except Exception:
+        starters = build_starter_profiles()
+        starter = starters.get(policy_name)
+        if starter is not None:
+            delivery = (
+                starter.get("_environment_group", {})
+                .get("_values", {})
+                .get("secrets_delivery", "all")
+            )
+
+    if delivery == "explicit":
+        return ("explicit", "Explicit only (--secret KEY required)")
+    return (
+        "all",
+        "All stored compartment keys on persistent launches (explicit only if disposable)",
+    )
 
 
 def detect_legacy_starter_security_regressions(
@@ -350,6 +460,40 @@ def detect_legacy_starter_security_regressions(
         return []
 
     issues: list[str] = []
+    starter_vals = starters[stem]
+    starter_net = starter_vals.get("_network_group", {}).get("_values", {})
+    starter_cidrs = set(starter_net.get("ip_cidrs") or ())
+
+    # Common security regressions across all built-in starters (#218, #385)
+    if getattr(config.desktop, "allow_x11", False):
+        issues.append("allow_x11 is true (shipped default: false)")
+    if getattr(config.desktop, "allow_pipewire_raw", False):
+        issues.append("allow_pipewire_raw is true (shipped default: false)")
+    if not getattr(config.environment, "clear_env", True):
+        issues.append("clear_env is false (shipped default: true)")
+    if getattr(config.vfs, "dev_mode", "minimal") == "full":
+        issues.append("dev_mode is 'full' (shipped default: 'minimal')")
+    if config.network.share_net:
+        if config.network.ip_mode == "off":
+            issues.append("ip_mode is 'off' (shipped default: private/LAN blacklist)")
+        elif config.network.ip_mode == "blacklist":
+            cur_cidrs = set(getattr(config.network, "ip_cidrs", ()) or ())
+            critical_cidrs = (
+                "169.254.0.0/16",
+                "100.64.0.0/10",
+                "fe80::/10",
+                "fc00::/7",
+                "64:ff9b::/96",
+                "::ffff:0.0.0.0/96",
+            )
+            missing_cidrs = [
+                c for c in critical_cidrs if c in starter_cidrs and c not in cur_cidrs
+            ]
+            if missing_cidrs:
+                issues.append(
+                    f"ip_cidrs missing shipped security CIDR(s): {', '.join(missing_cidrs)}"
+                )
+
     if stem == "untrusted":
         if config.process.bind_cwd:
             issues.append("bind_cwd is true (shipped default: false)")
@@ -359,8 +503,8 @@ def detect_legacy_starter_security_regressions(
             issues.append("disable_userns is false (shipped default: true)")
         if not config.namespace.seccomp_strict:
             issues.append("seccomp_strict is false (shipped default: true)")
-        if config.network.share_net and config.network.ip_mode == "off":
-            issues.append("ip_mode is 'off' (shipped default: private/LAN blacklist)")
+        if getattr(config.environment, "secrets_delivery", "all") != "explicit":
+            issues.append("secrets_delivery is 'all' (shipped default: 'explicit')")
     elif stem == "browser":
         if config.process.bind_cwd:
             issues.append("bind_cwd is true (shipped default: false)")
@@ -577,16 +721,23 @@ def list_available_profile_names(
 
 
 def materialize_builtin_profile(name: str, profiles_dir: Path | None = None) -> Path | None:
-    """Ensure a built-in starter profile exists as a JSON file on disk (without clobbering)."""
+    """Ensure a built-in starter profile exists as a private 0o600 JSON file without clobbering or following symlinks (#317 / M-16)."""
+    import os
+
     stem = name[:-5] if name.endswith(".json") else name
     data = get_builtin_profile_data(stem)
     if data is None:
         return None
     target_dir = profiles_dir if profiles_dir is not None else BUI_PROFILES_DIR
     target_path = target_dir / f"{stem}.json"
-    if not target_path.exists():
-        target_dir.mkdir(parents=True, exist_ok=True)
-        target_path.write_text(json.dumps(data, indent=2))
+    if os.path.lexists(target_path):
+        if target_path.is_symlink():
+            raise PermissionError(
+                f"Refusing to materialize built-in profile through symlink: {target_path}"
+            )
+        return target_path
+    ensure_private_dir(target_dir)
+    write_text_atomic_replace(target_path, json.dumps(data, indent=2), 0o600)
     return target_path
 
 

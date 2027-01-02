@@ -2,7 +2,13 @@
 
 import pytest
 
-from bui.core.model.serializers import isolation_to_args, isolation_to_summary, network_to_summary, process_to_summary
+from bui.core.model.serializers import (
+    isolation_to_args,
+    isolation_to_summary,
+    network_to_args,
+    network_to_summary,
+    process_to_summary,
+)
 from bui.core.model.sections import EnvironmentConfig, IsolationConfig, NetworkConfig, ProcessConfig
 from bui.core.model.network_filter import NetworkFilter, NetworkMode, FilterMode
 
@@ -395,3 +401,83 @@ class TestIsolationToSummary:
         summary = isolation_to_summary(group)
 
         assert summary is None
+
+
+class TestOfflineDnsIsolation313:
+    """Regression tests for #313 / C-02: offline sandboxes must never bind host DNS paths."""
+
+    def test_offline_network_to_args_omits_resolv_conf_and_systemd_resolve(self):
+        """share_net=False must emit --unshare-net and zero DNS / nsswitch / systemd-resolve binds."""
+        section = NetworkConfig(
+            share_net=False,
+            bind_resolv_conf=True,
+            bind_ssl_certs=False,
+        )
+
+        args = network_to_args(section)
+
+        assert args == ["--unshare-net"]
+        assert not any("resolv" in a or "nsswitch" in a for a in args)
+
+    def test_online_network_to_args_never_binds_systemd_resolve_dir(self):
+        """share_net=True with bind_resolv_conf=True binds files only, never /run/systemd/resolve dir."""
+        section = NetworkConfig(
+            share_net=True,
+            bind_resolv_conf=True,
+            bind_ssl_certs=False,
+        )
+
+        args = network_to_args(section)
+
+        assert "--unshare-net" not in args
+        assert "/run/systemd/resolve" not in args
+        assert "/run/systemd/resolve/io.systemd.Resolve" not in args
+
+    def test_live_offline_bwrap_has_no_systemd_resolve_socket(self):
+        """Live check (#313): an offline bwrap sandbox cannot see /run/systemd/resolve or its Varlink socket."""
+        import shutil
+        import subprocess
+        from pathlib import Path
+        from bui.core.model import BoundDirectory, SandboxConfig
+
+        bwrap_bin = shutil.which("bwrap")
+        if not bwrap_bin or not Path("/usr/bin/python3").exists():
+            pytest.skip("bwrap or /usr/bin/python3 unavailable")
+
+        # Probe whether nested userns works in this test environment
+        probe = subprocess.run(
+            [bwrap_bin, "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib64", "/lib64",
+             "--symlink", "usr/lib", "/lib", "--symlink", "usr/bin", "/bin",
+             "--unshare-user", "--unshare-net", "--", "/usr/bin/true"],
+            capture_output=True,
+            timeout=10,
+        )
+        if probe.returncode != 0:
+            pytest.skip(f"bwrap userns unavailable in this environment: {probe.stderr.decode(errors='replace').strip()}")
+
+        sys_binds = [
+            BoundDirectory(path=Path(p), readonly=True)
+            for p in ("/usr", "/bin", "/lib", "/lib64")
+            if Path(p).exists()
+        ]
+        cfg = SandboxConfig(
+            command=["/usr/bin/python3", "-c", (
+                "import os, sys; "
+                "bad = [p for p in ("
+                "'/run/systemd/resolve', "
+                "'/run/systemd/resolve/io.systemd.Resolve', "
+                "'/etc/resolv.conf', "
+                "'/etc/nsswitch.conf'"
+                ") if os.path.lexists(p)]; "
+                "print(','.join(bad)); "
+                "sys.exit(1 if bad else 0)"
+            )],
+            bound_dirs=sys_binds,
+        )
+        cfg.network.share_net = False
+        cfg.network.bind_resolv_conf = True
+        cfg.namespace.enable_seccomp = False
+        cfg.namespace.disable_userns = False
+        cmd = cfg.build_command()
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+        assert res.returncode == 0, f"Offline sandbox exposed DNS paths: stdout={res.stdout!r} stderr={res.stderr!r}"

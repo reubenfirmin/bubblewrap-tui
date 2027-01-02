@@ -18,19 +18,21 @@ from bui.core.compartments import (
     load_compartment,
 )
 from bui.core.desktop.dbus_proxy import (
+    DEFAULT_DBUS_BROADCAST,
     DEFAULT_DBUS_CALL,
     DEFAULT_DBUS_TALK,
     DBusProxyError,
     DBusProxySession,
     build_dbus_proxy_args,
     get_dbus_proxy_install_instructions,
+    get_effective_broadcast_rules,
     get_effective_talk_names,
+    validate_dbus_broadcast_rule,
     validate_dbus_call_rule,
     validate_dbus_name,
 )
 from bui.core.model import SandboxConfig
 from bui.core.runtime_bindings import RuntimeBindings
-from bui.core.desktop.dbus_proxy import DEFAULT_DBUS_CALL, build_dbus_proxy_args
 
 
 class TestDBusNameValidationAndArgs:
@@ -81,10 +83,18 @@ class TestDBusNameValidationAndArgs:
             "/run/user/1000/bui/dbus-123/bus",
             "--filter",
         ]
-        for default_name in DEFAULT_DBUS_TALK:
-            assert f"--talk={default_name}" in args
+        assert DEFAULT_DBUS_TALK == ()
         for default_call in DEFAULT_DBUS_CALL:
             assert f"--call={default_call}" in args
+        for default_bcast in DEFAULT_DBUS_BROADCAST:
+            assert f"--broadcast={default_bcast}" in args
+        # Default args must NOT grant unrestricted --talk= to desktop shell owners (#305)
+        default_only = build_dbus_proxy_args(
+            "unix:path=/run/user/1000/bus",
+            "/run/user/1000/bui/dbus-123/bus",
+            proxy_bin="/usr/bin/xdg-dbus-proxy",
+        )
+        assert not any(a.startswith("--talk=") for a in default_only)
         assert "--talk=org.mpris.MediaPlayer2.*" in args
         assert "--own=com.example.MyApp" in args
         assert "--see=org.freedesktop.Secrets" in args
@@ -120,9 +130,17 @@ class TestDBusNameValidationAndArgs:
             assert "Install" in str(exc.value) or "install" in str(exc.value)
 
     def test_effective_talk_names_deduplicates(self):
-        names = get_effective_talk_names(["org.freedesktop.Notifications", "org.example.Foo"])
-        assert names.count("org.freedesktop.Notifications") == 1
-        assert "org.example.Foo" in names
+        names = get_effective_talk_names(["org.example.Foo", "org.example.Foo", "org.example.Bar"])
+        assert names == ["org.example.Foo", "org.example.Bar"]
+
+    def test_validate_dbus_broadcast_rule_and_effective_broadcasts(self):
+        rule = "org.freedesktop.Notifications=org.freedesktop.Notifications.*@/org/freedesktop/Notifications"
+        assert validate_dbus_broadcast_rule(rule) == rule
+        with pytest.raises(DBusProxyError, match="broadcast rule"):
+            validate_dbus_broadcast_rule("not-a-valid-rule")
+        eff = get_effective_broadcast_rules([rule, "org.example.Svc=org.example.Svc.Changed@/org/example"])
+        assert eff.count(rule) == 1
+        assert "org.example.Svc=org.example.Svc.Changed@/org/example" in eff
 
     def test_install_instructions_non_empty(self):
         assert "xdg-dbus-proxy" in get_dbus_proxy_install_instructions()
@@ -192,7 +210,8 @@ class TestDBusProxySessionLifecycle:
             "    if arg.startswith('--fd='):\n"
             "        fd = int(arg.split('=', 1)[1])\n"
             "if fd is not None:\n"
-            "    os.read(fd, 1)  # Blocks until parent closes write end\n"
+            "    os.write(fd, b'x')  # Signal readiness over socketpair (#379)\n"
+            "    os.read(fd, 1)  # Blocks until parent closes its socketpair end\n"
         )
         fake_proxy.chmod(0o755)
 
@@ -313,13 +332,250 @@ class TestDBusProxySessionLifecycle:
 
 
 class TestDBusPropertiesScoped:
-    def test_default_dbus_call_excludes_properties_set_and_wildcard(self):
-        assert "org.freedesktop.portal.Desktop=org.freedesktop.DBus.Properties.Get" in DEFAULT_DBUS_CALL
-        assert "org.freedesktop.portal.Desktop=org.freedesktop.DBus.Properties.GetAll" in DEFAULT_DBUS_CALL
+    def test_default_dbus_call_excludes_properties_set_and_wildcard_and_pins_paths(self):
+        assert (
+            "org.freedesktop.portal.Desktop=org.freedesktop.DBus.Properties.Get@/org/freedesktop/portal/desktop"
+            in DEFAULT_DBUS_CALL
+        )
+        assert (
+            "org.freedesktop.portal.Desktop=org.freedesktop.DBus.Properties.GetAll@/org/freedesktop/portal/desktop"
+            in DEFAULT_DBUS_CALL
+        )
         assert not any("DBus.Properties.*" in rule for rule in DEFAULT_DBUS_CALL)
         assert not any("DBus.Properties.Set" in rule for rule in DEFAULT_DBUS_CALL)
+        # Every default --call= and --broadcast= rule pins an explicit @/ object path (#305)
+        assert all("@/" in rule for rule in DEFAULT_DBUS_CALL)
+        assert all("@/" in rule for rule in DEFAULT_DBUS_BROADCAST)
 
         args = build_dbus_proxy_args("unix:path=/run/user/1000/bus", "/tmp/p/bus", proxy_bin="/bin/true")
-        assert "--call=org.freedesktop.portal.Desktop=org.freedesktop.DBus.Properties.Get" in args
-        assert "--call=org.freedesktop.portal.Desktop=org.freedesktop.DBus.Properties.GetAll" in args
+        assert (
+            "--call=org.freedesktop.portal.Desktop=org.freedesktop.DBus.Properties.Get@/org/freedesktop/portal/desktop"
+            in args
+        )
+        assert (
+            "--call=org.freedesktop.portal.Desktop=org.freedesktop.DBus.Properties.GetAll@/org/freedesktop/portal/desktop"
+            in args
+        )
+        # #351: Notifications allowlist only Notify, GetCapabilities, GetServerInformation (no CloseNotification, no wildcard, no broadcasts)
+        assert DEFAULT_DBUS_BROADCAST == ()
+        for allowed_method in ("Notify", "GetCapabilities", "GetServerInformation"):
+            assert (
+                f"--call=org.freedesktop.Notifications=org.freedesktop.Notifications.{allowed_method}@/org/freedesktop/Notifications"
+                in args
+            )
+        assert not any("Notifications.*" in a for a in args)
+        assert not any("CloseNotification" in a for a in args)
+        assert not any(a.startswith("--broadcast=") for a in args)
+        assert not any(a.startswith("--talk=") for a in args)
         assert not any("DBus.Properties.*" in a or "DBus.Properties.Set" in a for a in args)
+
+
+class TestDBusProxySocketpairFileChooserAndAddressHardening:
+    """D-Bus proxy FileChooser opt-in, socketpair/stderr hardening, narrowed StatusNotifierWatcher, and address parsing (#379, #385)."""
+
+    def test_file_chooser_is_opt_in_and_status_notifier_is_narrowed(self):
+        from bui.core.desktop.dbus_proxy import (
+            DEFAULT_DBUS_CALL,
+            FILE_CHOOSER_DBUS_CALL,
+            build_dbus_proxy_args,
+            get_effective_call_rules,
+        )
+
+        assert not any("FileChooser" in r or ".Request." in r for r in DEFAULT_DBUS_CALL)
+        default_rules = get_effective_call_rules()
+        assert not any("FileChooser" in r or ".Request." in r for r in default_rules)
+
+        optin_rules = get_effective_call_rules(allow_file_chooser=True)
+        for rule in FILE_CHOOSER_DBUS_CALL:
+            assert rule in optin_rules
+
+        args_off = build_dbus_proxy_args(
+            "unix:path=/run/user/1000/bus",
+            "/tmp/p/bus",
+            proxy_bin="/usr/bin/xdg-dbus-proxy",
+            sync_fd=9,
+        )
+        assert not any("FileChooser" in a for a in args_off)
+
+        args_on = build_dbus_proxy_args(
+            "unix:path=/run/user/1000/bus",
+            "/tmp/p/bus",
+            proxy_bin="/usr/bin/xdg-dbus-proxy",
+            sync_fd=9,
+            allow_file_chooser=True,
+        )
+        assert any("FileChooser" in a for a in args_on)
+
+        snw_rules = [r for r in DEFAULT_DBUS_CALL if "StatusNotifierWatcher" in r]
+        assert len(snw_rules) == 2
+        assert all(r.endswith(".RegisterStatusNotifierItem@/StatusNotifierWatcher") for r in snw_rules)
+
+    def test_dbus_proxy_socketpair_readiness_large_stderr_and_error_paths(self, tmp_path):
+        import os
+        import socket
+        import subprocess
+        from unittest.mock import MagicMock, patch
+        from bui.core.desktop.dbus_proxy import (
+            DBusProxyError,
+            DBusProxySession,
+            _verify_upstream_dbus_ready,
+        )
+
+        fake_proxy = tmp_path / "fake-xdg-dbus-proxy"
+        fake_proxy.write_text(
+            f"#!{sys.executable}\n"
+            "import os, pathlib, sys\n"
+            "sock_path = pathlib.Path(sys.argv[2])\n"
+            "sys.stderr.write('E' * (131072 + 1024))\n"
+            "sys.stderr.flush()\n"
+            "sock_path.write_text('ready')\n"
+            "fd = int([a.split('=', 1)[1] for a in sys.argv[3:] if a.startswith('--fd=')][0])\n"
+            "os.write(fd, b'x')\n"
+            "os.read(fd, 1)\n",
+            encoding="utf-8",
+        )
+        fake_proxy.chmod(0o755)
+        host_bus = tmp_path / "host-bus"
+        host_bus.write_text("bus", encoding="utf-8")
+        proxy_dir = tmp_path / "proxy-run"
+        proxy_dir.mkdir(mode=0o700)
+
+        with (
+            patch("bui.core.desktop.dbus_proxy.find_dbus_proxy", return_value=str(fake_proxy)),
+            patch("bui.core.desktop.dbus_proxy.detect_dbus_session", return_value=[str(host_bus)]),
+            patch("bui.core.desktop.dbus_proxy._create_proxy_dir", return_value=proxy_dir),
+        ):
+            session = DBusProxySession.start()
+            try:
+                assert session.socket_path.exists()
+                assert session.process.poll() is None
+            finally:
+                session.stop()
+            assert session.process.poll() == 0
+
+        # Startup timeout when proxy never writes readiness byte
+        hang_proxy = tmp_path / "hang-proxy"
+        hang_proxy.write_text(
+            f"#!{sys.executable}\n"
+            "import sys, time\n"
+            "sys.stderr.write('still starting\\n')\n"
+            "sys.stderr.flush()\n"
+            "time.sleep(10)\n",
+            encoding="utf-8",
+        )
+        hang_proxy.chmod(0o755)
+        d1 = tmp_path / "run-timeout"
+        d1.mkdir(mode=0o700)
+        with (
+            patch("bui.core.desktop.dbus_proxy.find_dbus_proxy", return_value=str(hang_proxy)),
+            patch("bui.core.desktop.dbus_proxy.detect_dbus_session", return_value=[str(host_bus)]),
+            patch("bui.core.desktop.dbus_proxy._create_proxy_dir", return_value=d1),
+            pytest.raises(DBusProxyError, match="Timed out waiting"),
+        ):
+            DBusProxySession.start(startup_timeout=0.05)
+        assert not d1.exists()
+
+        # Readiness byte written while socket file is missing
+        nosock_proxy = tmp_path / "nosock-proxy"
+        nosock_proxy.write_text(
+            f"#!{sys.executable}\n"
+            "import os, sys, time\n"
+            "fd = int([a.split('=', 1)[1] for a in sys.argv[3:] if a.startswith('--fd=')][0])\n"
+            "os.write(fd, b'x')\n"
+            "time.sleep(5)\n",
+            encoding="utf-8",
+        )
+        nosock_proxy.chmod(0o755)
+        d2 = tmp_path / "run-nosock"
+        d2.mkdir(mode=0o700)
+        with (
+            patch("bui.core.desktop.dbus_proxy.find_dbus_proxy", return_value=str(nosock_proxy)),
+            patch("bui.core.desktop.dbus_proxy.detect_dbus_session", return_value=[str(host_bus)]),
+            patch("bui.core.desktop.dbus_proxy._create_proxy_dir", return_value=d2),
+            pytest.raises(DBusProxyError, match="socket is missing"),
+        ):
+            DBusProxySession.start(startup_timeout=1.0)
+        assert not d2.exists()
+
+        # Handover + abort_detach_handover + stop() timeout escalation
+        r_fd, w_fd = os.pipe()
+        os.close(r_fd)
+        d3 = tmp_path / "run-abort"
+        d3.mkdir(mode=0o700)
+        fake_proc = MagicMock()
+        fake_proc.poll.return_value = None
+        fake_proc.wait.side_effect = [
+            subprocess.TimeoutExpired("p", 1.5),
+            subprocess.TimeoutExpired("p", 1.0),
+            0,
+        ]
+        fake_proc.stderr = MagicMock()
+        sess = DBusProxySession(
+            proxy_dir=d3,
+            socket_path=d3 / "bus",
+            sandbox_socket_path="/run/user/1000/bus",
+            process=fake_proc,
+            hold_fd=w_fd,
+        )
+        assert sess.detach_handover() == w_fd
+        assert sess.detach_handover() is None
+        sess.stop()
+        assert d3.exists()
+        sess.abort_detach_handover(fd_closed=False)
+        sess.abort_detach_handover(fd_closed=False)
+        assert sess.hold_fd == w_fd
+        sess.stop()
+        fake_proc.terminate.assert_called_once()
+        fake_proc.kill.assert_called_once()
+        assert not d3.exists()
+
+        # _verify_upstream_dbus_ready covers missing, live, and dead AF_UNIX sockets
+        with pytest.raises(DBusProxyError, match="not found"):
+            _verify_upstream_dbus_ready(f"unix:path={tmp_path / 'nope.sock'}")
+
+        dead_sock_path = tmp_path / "dead.sock"
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(dead_sock_path))
+        srv.listen(1)
+        _verify_upstream_dbus_ready(f"unix:path={dead_sock_path}")
+        srv.close()
+        with pytest.raises(DBusProxyError, match="not accepting connections"):
+            _verify_upstream_dbus_ready(f"unix:path={dead_sock_path}")
+
+        # Early exit with proc.wait TimeoutExpired escalates to terminate/kill
+        d4 = tmp_path / "run-early-timeout"
+        d4.mkdir(mode=0o700)
+        slow_exit_proc = MagicMock()
+        slow_exit_proc.wait.side_effect = [
+            subprocess.TimeoutExpired("p", 1.0),
+            subprocess.TimeoutExpired("p", 1.0),
+            -9,
+        ]
+        with (
+            patch("bui.core.desktop.dbus_proxy.find_dbus_proxy", return_value="/usr/bin/xdg-dbus-proxy"),
+            patch("bui.core.desktop.dbus_proxy.detect_dbus_session", return_value=[str(host_bus)]),
+            patch("bui.core.desktop.dbus_proxy._create_proxy_dir", return_value=d4),
+            patch("bui.core.desktop.dbus_proxy.subprocess.Popen", return_value=slow_exit_proc),
+            pytest.raises(DBusProxyError, match="exited early"),
+        ):
+            DBusProxySession.start()
+        slow_exit_proc.terminate.assert_called_once()
+        slow_exit_proc.kill.assert_called_once()
+
+    def test_parses_semicolon_and_percent_encoded_dbus_addresses(self, tmp_path, monkeypatch):
+        from bui.core.desktop.dbus_proxy import get_upstream_dbus_address
+        from bui.core.detection import parse_dbus_unix_paths
+
+        sock_file = tmp_path / "my bus"
+        sock_file.write_text("bus", encoding="utf-8")
+        encoded = str(sock_file).replace(" ", "%20")
+        addr = f"unix:abstract=/tmp/nope;unix:path={encoded},guid=1234"
+        assert parse_dbus_unix_paths(addr) == [(f"unix:path={encoded},guid=1234", str(sock_file))]
+
+        no_bus_rt = tmp_path / "no-bus-rt"
+        no_bus_rt.mkdir(mode=0o700)
+        monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", addr)
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(no_bus_rt))
+        upstream, resolved_path = get_upstream_dbus_address()
+        assert resolved_path == str(sock_file)
+        assert upstream.startswith("unix:path=")

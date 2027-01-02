@@ -539,7 +539,7 @@ class TestExposePortSpecAndIptablesHardening:
         )
         v4, v6 = generate_iptables_rules(nf)
         mark_idx = v4.index("iptables -A OUTPUT -m mark --mark 0x54 -j ACCEPT")
-        hport_idx = v4.index("iptables -A OUTPUT -o lo -p tcp --dport 5432 -j ACCEPT")
+        hport_idx = v4.index("iptables -A OUTPUT -o lo -d 127.0.0.1/32 -p tcp --dport 5432 -j ACCEPT")
         drop_lan_idx = v4.index("iptables -A OUTPUT -d 192.168.0.0/16 -j DROP")
         est_idx = v4.index("iptables -A OUTPUT -d 127.0.0.0/8 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT")
         drop_lo_idx = v4.index("iptables -A OUTPUT -d 127.0.0.0/8 -j DROP")
@@ -548,7 +548,7 @@ class TestExposePortSpecAndIptablesHardening:
         assert mark_idx < hport_idx < drop_lan_idx < est_idx < drop_lo_idx
         assert "ip6tables -A OUTPUT -d ::1/128 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT" in v6
         assert "ip6tables -A OUTPUT -m mark --mark 0x54 -j ACCEPT" in v6
-        assert "ip6tables -A OUTPUT -o lo -p tcp --dport 5432 -j ACCEPT" in v6
+        assert "ip6tables -A OUTPUT -o lo -d ::1/128 -p tcp --dport 5432 -j ACCEPT" in v6
 
 
 class TestGetPastaStatus:
@@ -937,7 +937,7 @@ class TestDiscoveryWarningsInQuietMode:
                 "validate_filtering_requirements",
                 return_value=("/sbin/iptables", "/sbin/ip6tables", False),
             ),
-            patch.object(pasta_exec, "create_wrapper_script", return_value=tmp_path / "wrap.sh"),
+            patch.object(pasta_exec, "create_launch_plan", return_value=tmp_path / "launch.json"),
             patch.object(pasta_exec, "pasta_supports_scoped_auto", return_value=False),
             patch.object(pasta_exec, "_check_port_availability", return_value=set()),
             patch.object(pasta_exec, "_run_pasta_detached", side_effect=_fake_detached),
@@ -1003,7 +1003,7 @@ class TestDiscoveryWarningsInQuietMode:
                 "validate_filtering_requirements",
                 return_value=("/sbin/iptables", "/sbin/ip6tables", False),
             ),
-            patch.object(pasta_exec, "create_wrapper_script", return_value=tmp_path / "wrap.sh"),
+            patch.object(pasta_exec, "create_launch_plan", return_value=tmp_path / "launch.json"),
             patch.object(pasta_exec, "pasta_supports_scoped_auto", return_value=False),
             patch.object(pasta_exec, "_check_port_availability", return_value=set()),
             patch.object(pasta_exec, "_run_pasta_detached", side_effect=_fake_detached),
@@ -1088,8 +1088,8 @@ class TestVpnAndTunnelRouteDiscovery:
             cidrs, warnings = discover_host_and_lan_cidrs_with_status()
         assert cidrs == []
         assert warnings == []
-        assert ["/sbin/ip", "-4", "-d", "-j", "route", "show"] in seen_cmds
-        assert ["/sbin/ip", "-6", "-d", "-j", "route", "show"] in seen_cmds
+        assert ["/sbin/ip", "-4", "-d", "-j", "route", "show", "table", "all"] in seen_cmds
+        assert ["/sbin/ip", "-6", "-d", "-j", "route", "show", "table", "all"] in seen_cmds
 
 
 # ---------------------------------------------------------------------------
@@ -1743,3 +1743,137 @@ class TestLoopbackInversionRegression:
         assert ["-A", "OUTPUT", "-d", "::1/128", "-j", "DROP"] in v6_wl
         assert ["-A", "OUTPUT", "-d", "198.51.100.1/32", "-j", "ACCEPT"] in v4_wl
         assert ["-A", "OUTPUT", "-d", "2001:db8::1/128", "-j", "ACCEPT"] in v6_wl
+
+
+class TestIpJsonParsingValidation365:
+    """#365: _parse_ip_addr_json / _parse_ip_route_json warn on corrupt/unexpected ip -j output (or raise in strict mode)."""
+
+    @pytest.mark.parametrize("bad_payload", ["{not json", '{"unexpected": "dict"}', "[123]"])
+    def test_parse_ip_addr_and_route_json_warn_and_strict_raise(self, bad_payload):
+        from bui.core.net.utils import _parse_ip_addr_json, _parse_ip_route_json
+
+        addr_warnings: list[str] = []
+        v4, v6 = _parse_ip_addr_json(bad_payload, warnings_out=addr_warnings)
+        assert v4 == [] and v6 == []
+        assert addr_warnings
+
+        with pytest.raises(ValueError):
+            _parse_ip_addr_json(bad_payload, strict=True)
+
+        route_warnings: list[str] = []
+        r4, r6 = _parse_ip_route_json(bad_payload, ipv6=False, warnings_out=route_warnings)
+        assert r4 == [] and r6 == []
+        assert route_warnings
+
+        with pytest.raises(ValueError):
+            _parse_ip_route_json(bad_payload, ipv6=True, strict=True)
+
+    def test_discover_host_and_lan_cidrs_surfaces_json_warnings(self):
+        from unittest.mock import MagicMock, patch
+        from bui.core.net.utils import discover_host_and_lan_cidrs_with_status
+
+        class _FakeProc:
+            returncode = 0
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def communicate(self, timeout=None):
+                return ("{corrupt", "")
+
+        with (
+            patch("bui.core.net.utils.shutil.which", return_value="/sbin/ip"),
+            patch("bui.core.net.utils.subprocess.Popen", return_value=_FakeProc()),
+        ):
+            cidrs, warnings = discover_host_and_lan_cidrs_with_status()
+        assert cidrs == []
+        assert len(warnings) == 3
+        assert all("Malformed JSON" in w for w in warnings)
+
+
+class TestSecretsHandoffHostPortsMulticallAndAuditSigxfsz:
+    """Verify secrets_handoff fail-closed checks, host_ports bool rejection, per-family multicall, and Audit SIGXFSZ (#385)."""
+
+    def test_secrets_handoff_fail_closed_self_root_none_and_deep_ancestor_cap(self):
+        import os
+        import struct
+        from unittest.mock import MagicMock, patch
+        from bui.core.net.secrets_handoff import _has_bwrap_ancestor, _verify_peer
+
+        with patch(
+            "bui.core.net.secrets_handoff._read_proc_comm_and_ppid",
+            side_effect=lambda p: ("bash", p + 1),
+        ):
+            assert _has_bwrap_ancestor(10, max_depth=64) is True
+
+        fake_conn = MagicMock()
+        fake_conn.getsockopt.return_value = struct.pack("3i", os.getpid(), os.getuid(), os.getgid())
+        with patch("bui.core.net.secrets_handoff._read_root_mount_identity", return_value=None):
+            assert _verify_peer(fake_conn) is False
+
+    def test_host_ports_reject_bool_dns_safe_ip_per_family_multicall_and_audit_sigxfsz(self):
+        import signal
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from bui.core.model.network_filter import NetworkFilter, PortForwarding
+        from bui.core.net.dns_forward import DNSForwarding
+        from bui.core.net.iptables import generate_iptables_rules, resolve_family_multicall
+        from bui.core.net.pasta_args import generate_pasta_args
+        from bui.core.net.pasta_bootstrap import apply_firewall_plan, run_bootstrap
+
+        nf_bool = NetworkFilter(port_forwarding=PortForwarding(host_ports=[True]))  # type: ignore[list-item]
+        with pytest.raises(ValueError):
+            generate_pasta_args(nf_bool)
+        with pytest.raises(ValueError):
+            generate_iptables_rules(nf_bool)
+
+        bad_dns = DNSForwarding(servers=(("169.254.53.53;id", "127.0.0.53"),))
+        with pytest.raises(ValueError):
+            generate_iptables_rules(NetworkFilter(), dns_forwarding=bad_dns)
+
+        assert resolve_family_multicall("/usr/sbin/xtables-nft-multi", "/usr/sbin/ip6tables", True) == (True, False)
+        assert resolve_family_multicall("/usr/sbin/iptables", "/usr/sbin/xtables-nft-multi", False) == (False, True)
+
+        seen_cmds: list[list[str]] = []
+
+        def _fake_run(cmd, **_kw):
+            seen_cmds.append(list(cmd))
+            return SimpleNamespace(returncode=0, stderr=b"")
+
+        apply_firewall_plan(
+            {
+                "iptables_path": "/usr/sbin/xtables-nft-multi",
+                "ip6tables_path": "/usr/sbin/ip6tables",
+                "is_multicall": True,
+                "v4_is_multicall": True,
+                "v6_is_multicall": False,
+                "v4_rules": [["-A", "OUTPUT", "-j", "ACCEPT"]],
+                "v6_rules": [["-A", "OUTPUT", "-j", "ACCEPT"]],
+            },
+            run_fn=_fake_run,
+        )
+        assert seen_cmds[0][:2] == ["/usr/sbin/xtables-nft-multi", "iptables-restore"]
+        assert seen_cmds[1][0] != "/usr/sbin/ip6tables" or "ip6tables-restore" not in seen_cmds[1][1:]
+
+        with patch("bui.core.net.pasta_bootstrap.signal.signal") as mock_sig:
+            run_bootstrap(
+                {
+                    "schema_version": 1,
+                    "mode": "audit",
+                    "firewall": None,
+                    "dns_proxy": None,
+                    "control_server": None,
+                    "seccomp_filter_path": None,
+                    "secrets_file_path": None,
+                    "cgroup_payload": False,
+                    "restore_sigint": False,
+                    "restore_umask": None,
+                    "restore_fsize_soft": None,
+                    "exec_argv": ["/bin/true"],
+                },
+                exec_fn=lambda *_a: None,
+            )
+        mock_sig.assert_any_call(signal.SIGXFSZ, signal.SIG_DFL)

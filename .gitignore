@@ -12,6 +12,11 @@ __pycache__/
 .eggs/
 dist/
 build/
+.coverage
+.coverage.*
+
+# Local alpha review notes
+alpha-notes/
 
 # IDE
 .idea/

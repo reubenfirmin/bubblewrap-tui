@@ -232,8 +232,8 @@ class TestCreateVirtualFiles:
         """Regression (#168): chroot is blocked when disable_userns=True, exempted when False (Chromium sandbox)."""
         captured: list[list[str]] = []
 
-        def fake_gen(blocked=None):
-            captured.append(list(blocked or []))
+        def fake_gen(blocked=None, *, block_userns=False):
+            captured.append((list(blocked or []), block_userns))
             return b"BPF"
 
         with patch("bui.core.seccomp_filter.check_seccomp", return_value=True), \
@@ -248,8 +248,10 @@ class TestCreateVirtualFiles:
             m2 = create_virtual_files(cfg_browser)
             m2.cleanup()
 
-        assert "chroot" in captured[0]
-        assert "chroot" not in captured[1]
+        assert "chroot" in captured[0][0]
+        assert captured[0][1] is True
+        assert "chroot" not in captured[1][0]
+        assert captured[1][1] is False
 
 
 class TestVirtualFileManagerCleanup:
@@ -389,3 +391,101 @@ class TestVirtualFileManagerCleanup:
         )
         assert captured_maps == [None]
         assert list(tmp_path.glob("bui-vfiles-*")) == []
+
+
+class TestBatch6PrivateStagingAndFdChecks372:
+    """#372: Stage vfiles, seccomp temp files, and git snapshots outside /tmp with strict FD checks."""
+
+    def test_vfiles_seccomp_and_git_snapshot_stage_in_private_helpers_dir_not_tmp(self, tmp_path, monkeypatch):
+        from bui.core.git_protect.quarantine import (
+            GitProtectionSnapshot,
+            load_git_snapshot_file,
+            write_git_snapshot_file,
+        )
+        from bui.core.net.secrets_handoff import get_private_helpers_dir
+        from bui.core.seccomp_filter import check_seccomp, generate_seccomp_filter
+
+        rt_dir = tmp_path / "rt"
+        rt_dir.mkdir(mode=0o700)
+        fake_tmp = tmp_path / "shared-tmp"
+        fake_tmp.mkdir()
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(rt_dir))
+        monkeypatch.setenv("TMPDIR", str(fake_tmp))
+        helpers_root = get_private_helpers_dir()
+        assert helpers_root == rt_dir / "bui" / "helpers"
+
+        # 1. VirtualFileManager stages under helpers_root, zero files in fake_tmp
+        mgr = VirtualFileManager()
+        try:
+            p = Path(mgr.add_file("x", "/etc/passwd", "p"))
+            assert p.parent.parent == helpers_root
+            assert list(fake_tmp.iterdir()) == []
+        finally:
+            mgr.cleanup()
+
+        # 2. GitProtectionSnapshot stages under helpers_root and rejects symlink/FIFO on load
+        snap = GitProtectionSnapshot(rw_roots=(tmp_path,), known_git_entries=frozenset())
+        snap_path = write_git_snapshot_file(snap)
+        try:
+            assert snap_path.parent == helpers_root
+            assert list(fake_tmp.iterdir()) == []
+            loaded = load_git_snapshot_file(snap_path)
+            assert loaded.rw_roots == (tmp_path,)
+
+            sym_snap = tmp_path / "sym-snap.json"
+            sym_snap.symlink_to(snap_path)
+            with pytest.raises(OSError):
+                load_git_snapshot_file(sym_snap)
+        finally:
+            snap_path.unlink(missing_ok=True)
+
+        # 3. generate_seccomp_filter stages under helpers_root (never fake_tmp)
+        if check_seccomp():
+            bpf = generate_seccomp_filter(["kexec_load"])
+            assert bpf is not None and len(bpf) > 0
+            assert list(fake_tmp.iterdir()) == []
+
+    def test_add_binary_file_handles_short_writes_and_prepare_seccomp_fd_rejects_symlink(self, tmp_path):
+        from bui.core.process_runner import prepare_seccomp_fd
+
+        # 1. Short os.write loop writes all bytes intact
+        mgr = VirtualFileManager()
+        real_write = os.write
+        payload = b"ABCDEFGHIJ"
+        write_calls = 0
+
+        def _chunked_write(fd: int, data) -> int:
+            nonlocal write_calls
+            write_calls += 1
+            return real_write(fd, bytes(data)[:3])
+
+        try:
+            with patch("bui.core.virtual_files.os.write", side_effect=_chunked_write):
+                p = Path(mgr.add_binary_file(payload, "/seccomp.bpf", "BPF"))
+            assert p.read_bytes() == payload
+            assert write_calls >= 4
+        finally:
+            mgr.cleanup()
+
+        # 2. prepare_seccomp_fd rejects symlink and directory
+        real_bpf = tmp_path / "real.bpf"
+        real_bpf.write_bytes(b"BPF")
+        sym_bpf = tmp_path / "sym.bpf"
+        sym_bpf.symlink_to(real_bpf)
+        with pytest.raises(OSError):
+            prepare_seccomp_fd(["bwrap", "--", "/bin/true"], {"/seccomp.bpf": str(sym_bpf)})
+
+        dir_bpf = tmp_path / "dir.bpf"
+        dir_bpf.mkdir()
+        with pytest.raises(ValueError, match="non-regular"):
+            prepare_seccomp_fd(["bwrap", "--", "/bin/true"], {"/seccomp.bpf": str(dir_bpf)})
+
+    def test_ensure_private_dir_verifies_fstat_uid(self, tmp_path):
+        from bui.core.fileutils import ensure_private_dir
+
+        d = tmp_path / "priv"
+        d.mkdir(mode=0o755)
+        fake_st = os.stat_result((0o40700, 1, 1, 2, os.getuid() + 1, os.getgid(), 0, 0, 0, 0))
+        with patch("bui.core.fileutils.os.fstat", return_value=fake_st):
+            with pytest.raises(PermissionError, match="another user"):
+                ensure_private_dir(d)

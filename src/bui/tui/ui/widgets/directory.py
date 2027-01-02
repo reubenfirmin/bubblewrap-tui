@@ -8,6 +8,7 @@ from textual.app import ComposeResult
 from textual.containers import Container
 from textual.widgets import Button, DirectoryTree, Label
 
+from bui.core.fileutils import sanitize_terminal_text
 from bui.core.model import BoundDirectory
 
 
@@ -45,9 +46,13 @@ class BoundDirItem(Container):
     def compose(self) -> ComposeResult:
         mode = "ro" if self.bound_dir.readonly else "rw"
         variant = "default" if self.bound_dir.readonly else "warning"
-        # Disable RW toggle if not user-owned
+        # Disable RW toggle if not user-owned; render path without Rich markup/escapes (#369)
         yield Button(mode, classes="mode-btn", variant=variant, disabled=not self._user_owned)
-        yield Label(str(self.bound_dir.path), classes="bound-path")
+        yield Label(
+            sanitize_terminal_text(str(self.bound_dir.path)),
+            classes="bound-path",
+            markup=False,
+        )
         yield Button("x", classes="remove-btn", variant="error")
 
     @on(Button.Pressed, ".mode-btn")

@@ -14,6 +14,7 @@ from textual.widgets.option_list import Option
 
 from bui import BUI_VERSION
 from bui.core.desktop import DesktopEntryInfo, discover_host_desktop_entries
+from bui.core.fileutils import sanitize_terminal_text
 from bui.core.model.bound_directory import BoundDirectory
 from bui.core.net import ExposePortSpec, validate_port
 from bui.core.profiles import Profile, ProfileError, check_protected_bind_path
@@ -49,7 +50,11 @@ class SandboxAppPickerModal(BaseFormModal[DesktopEntryInfo | None]):
 
     def compose(self) -> ComposeResult:
         with Vertical(classes="manager-modal picker-modal", id="sandbox-app-picker"):
-            yield Label(f"Sandbox an App into '{self._compartment_name}'", classes="modal-title")
+            yield Label(
+                f"Sandbox an App into '{sanitize_terminal_text(self._compartment_name)}'",
+                classes="modal-title",
+                markup=False,
+            )
             yield Input(placeholder="Filter apps by name or ID...", id="app-search-input")
             yield DataTable(id="host-apps-table", cursor_type="row", zebra_stripes=True)
             yield Static("", classes="modal-error", id="app-picker-error")
@@ -79,9 +84,9 @@ class SandboxAppPickerModal(BaseFormModal[DesktopEntryInfo | None]):
         table.clear(columns=False)
         for entry in self._filtered:
             table.add_row(
-                Text(entry.name),
-                Text(entry.desktop_id),
-                Text(entry.comment[:40]),
+                Text(sanitize_terminal_text(entry.name)),
+                Text(sanitize_terminal_text(entry.desktop_id)),
+                Text(sanitize_terminal_text(entry.comment)[:40]),
                 key=entry.desktop_id,
             )
         if self._filtered:
@@ -180,10 +185,10 @@ class AddMountModal(BaseFormModal[BoundDirectory | None]):
 
         hint = self.query_one("#mount-path-hint", Static)
         if hint_msg:
-            hint.update(hint_msg)
+            hint.update(Text(sanitize_terminal_text(hint_msg)))
         else:
             hint.update(
-                f"{len(suggestions)} match(es) • ↑/↓ select • Tab complete • Enter confirm"
+                Text(f"{len(suggestions)} match(es) • ↑/↓ select • Tab complete • Enter confirm")
             )
 
     def _highlighted_suggestion(self) -> PathSuggestion | None:
@@ -390,6 +395,9 @@ class PolicyEditorModal(BaseFormModal[bool]):
         self._profile_path = profile_path
         self._profile = Profile(profile_path)
         self._config, _warnings = self._profile.load(["/bin/bash"])
+        self._initial_secrets_delivery: str = getattr(
+            self._config.environment, "secrets_delivery", "all"
+        )
 
     @property
     def editor(self) -> ProfileEditorTabs:
@@ -398,7 +406,11 @@ class PolicyEditorModal(BaseFormModal[bool]):
     def compose(self) -> ComposeResult:
         with Vertical(classes="manager-modal policy-editor-modal", id="policy-editor-modal"):
             yield Label(
-                Text(f"Edit Base Policy: {self._profile.name}", no_wrap=True, overflow="ellipsis"),
+                Text(
+                    f"Edit Base Policy: {sanitize_terminal_text(self._profile.name)}",
+                    no_wrap=True,
+                    overflow="ellipsis",
+                ),
                 classes="modal-title",
             )
             yield ProfileEditorTabs(
@@ -436,12 +448,13 @@ class PolicyEditorModal(BaseFormModal[bool]):
     @on(EditorStatus)
     def _on_editor_status(self, event: EditorStatus) -> None:
         status = self.query_one("#policy-editor-status", Static)
+        safe_text = Text(sanitize_terminal_text(event.text))
         if event.is_error:
             status.add_class("status-error")
-            status.update(event.text)
+            status.update(safe_text)
         else:
             status.remove_class("status-error")
-            status.update(event.text)
+            status.update(safe_text)
             self.clear_error(hide=True)
 
     def _show_error(self, message: str) -> None:
@@ -453,17 +466,42 @@ class PolicyEditorModal(BaseFormModal[bool]):
     def on_save(self) -> None:
         self._submit()
 
+    def _save_policy_now(self) -> None:
+        try:
+            self._profile.save(self._config)
+            self.dismiss(True)
+        except ProfileError as e:
+            self._show_error(str(e))
+
     def _submit(self) -> None:
         self.editor.sync_to_config()
         error = self.editor.validate_config(for_save=True)
         if error:
             self._show_error(error)
             return
-        try:
-            self._profile.save(self._config)
-            self.dismiss(True)
-        except ProfileError as e:
-            self._show_error(str(e))
+        new_delivery = getattr(self._config.environment, "secrets_delivery", "all")
+        if self._initial_secrets_delivery == "explicit" and new_delivery == "all":
+            from bui.manager.modals import ConfirmActionModal
+
+            def _on_confirm(confirmed: bool) -> None:
+                if confirmed:
+                    self._save_policy_now()
+
+            self.app.push_screen(
+                ConfirmActionModal(
+                    "Expand managed secret delivery?",
+                    (
+                        f"Policy '{self._profile.name}' will change from explicit secret selection "
+                        "(--secret KEY) to delivering ALL stored compartment secrets automatically "
+                        "on persistent launches.\n\nProceed with expanded credential access?"
+                    ),
+                    confirm_label="Allow All Secrets",
+                    confirm_variant="warning",
+                ),
+                _on_confirm,
+            )
+            return
+        self._save_policy_now()
 
 
 class ExposePortModal(BaseFormModal[dict[str, Any] | None]):

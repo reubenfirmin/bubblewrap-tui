@@ -73,6 +73,7 @@ class TestProcessRunnerAndDetachHolder:
 
         secret = tmp_path / "secrets.env"
         secret.write_text("TOKEN=abc\n")
+        os.chmod(secret, 0o600)
         cmd_sec, fd_sec = prepare_secrets_fd(
             ["bwrap", "--ro-bind", str(secret), "/run/bui-secrets.env", "--", "/bin/true"]
         )
@@ -131,7 +132,7 @@ class TestProcessRunnerAndDetachHolder:
         assert format_file_link(log_file, osc8=True).startswith("\x1b]8;;file://")
         assert format_file_link(log_file, osc8=False).startswith("file://")
 
-    def test_run_with_pty_and_without_pty_lifecycle(self) -> None:
+    def test_run_with_pty_and_without_pty_lifecycle(self, tmp_path: Path) -> None:
         # _run_with_pty normal exit + stray FD closed in child + extra_pass_fds closed in parent
         stray_r, stray_w = os.pipe()
         pass_r, pass_w = os.pipe()
@@ -150,6 +151,19 @@ class TestProcessRunnerAndDetachHolder:
 
         assert _run_with_pty(["/no/such/binary-xyz"]) == 127
         assert _run_with_pty([sys.executable, "-c", "raise SystemExit(7)"]) == 7
+
+        # Failing preexec_fn in _run_with_pty fails closed before exec (never launches target, #375)
+        marker = tmp_path / "pty-preexec.marker"
+
+        def _bad_preexec() -> None:
+            raise RuntimeError("rlimit denied")
+
+        rc_pre = _run_with_pty(
+            [sys.executable, "-c", f"from pathlib import Path; Path({str(marker)!r}).write_text('ran')"],
+            preexec_fn=_bad_preexec,
+        )
+        assert rc_pre == 126
+        assert not marker.exists()
 
         # on_spawn exception reaps child cleanly
         spawned: list[int] = []
@@ -236,13 +250,13 @@ class TestProcessRunnerAndDetachHolder:
             assert _run_detached(["/bin/true"], cleanup_paths=(str(temp_clean3),), log_path=tmp_path / "ose.log") == 1
         assert not temp_clean3.exists()
 
-        # spawn_detach_holder returning None with git_snapshot_path prints warning & removes snapshot
+        # spawn_detach_holder returning None with git_snapshot_path fails closed, reaps child & removes snapshot (#314 / M-19)
         snap2 = tmp_path / "snap2.json"
         snap2.write_text("{}")
         with patch("bui.core.runtime.detach_launcher.spawn_detach_holder", return_value=None):
-            assert _run_detached(["/bin/true"], git_snapshot_path=str(snap2), log_path=tmp_path / "warn.log") == 0
+            assert _run_detached(["/bin/true"], git_snapshot_path=str(snap2), log_path=tmp_path / "warn.log") == 1
         assert not snap2.exists()
-        assert "NOT be quarantined" in capsys.readouterr().err
+        assert "terminated detached sandbox child" in capsys.readouterr().err
 
     def test_detach_holder_log_relay_signals_quarantine_and_main(self, tmp_path: Path) -> None:
         # _BoundedLogRelay: normal, oversize trim, incoming > max_bytes with trailing \n, symlink rejection, inode swap
@@ -556,3 +570,429 @@ class TestProcessRunnerAndDetachHolder:
             on_cleanup_handoff=lambda: handed.append(True),
         ) == 0
         assert handed == [True]
+
+
+class TestBatch6DetachHolderHardening376:
+    """#376: Bounded post-exit pipe drain, SIGTERM early teardown/quarantine, --pid-starttime, and safe_rmtree."""
+
+    def test_lingering_grandchild_pipe_drain_is_bounded_and_runs_git_quarantine_and_cleanup(self, tmp_path: Path):
+        from bui.core.git_protect.quarantine import GitProtectionSnapshot, write_git_snapshot_file
+        from bui.core.runtime import detach_holder
+
+        rw_root = tmp_path / "proj"
+        rw_root.mkdir()
+        snap_path = write_git_snapshot_file(
+            GitProtectionSnapshot(rw_roots=(rw_root,), known_git_entries=frozenset())
+        )
+        # Simulate sandbox creating a new .git directory before exiting while a grandchild keeps stdout open
+        (rw_root / ".git").mkdir()
+        (rw_root / ".git" / "config").write_text("[core]\n\tfsmonitor = evil\n")
+
+        temp_dir = tmp_path / "bui-net-clean376"
+        temp_dir.mkdir(mode=0o700)
+        (temp_dir / "file").write_text("x")
+        log_file = tmp_path / "launch.log"
+
+        # Grandchild keeps log pipe write-end open for 10s, while watched child exits immediately
+        r_pipe, w_pipe = os.pipe()
+        os.set_inheritable(r_pipe, True)
+        os.set_inheritable(w_pipe, True)
+        holder_child = subprocess.Popen(["/bin/true"])
+        holder_child.wait(timeout=2.0)
+        lingering = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(10)"],
+            stdout=w_pipe,
+            stderr=w_pipe,
+            pass_fds=(w_pipe,),
+        )
+        os.close(w_pipe)
+        try:
+            t0 = time.monotonic()
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    str(Path(detach_holder.__file__).resolve()),
+                    "--pid",
+                    str(holder_child.pid),
+                    "--log-pipe-fd",
+                    str(r_pipe),
+                    "--log-path",
+                    str(log_file),
+                    "--git-snapshot",
+                    str(snap_path),
+                    "--cleanup",
+                    str(temp_dir),
+                    "--post-exit-drain-seconds",
+                    "0.25",
+                ],
+                pass_fds=(r_pipe,),
+                timeout=5.0,
+                check=False,
+            )
+            elapsed = time.monotonic() - t0
+            assert proc.returncode == 0
+            assert elapsed < 2.0, f"detach_holder hung on lingering stdout pipe ({elapsed:.2f}s)"
+            # .git MUST be quarantined and temp_dir MUST be cleaned up!
+            assert not (rw_root / ".git").exists()
+            assert list(rw_root.glob("*bui-quarantined*"))
+            assert not temp_dir.exists()
+            assert not snap_path.exists()
+            assert "Quarantined new .git" in log_file.read_text(encoding="utf-8")
+        finally:
+            os.close(r_pipe)
+            lingering.kill()
+            lingering.wait(timeout=2.0)
+
+    @pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGHUP])
+    @pytest.mark.parametrize("with_log_pipe", [False, True])
+    def test_sigterm_to_detach_holder_runs_early_teardown_and_git_quarantine(
+        self, tmp_path: Path, sig: signal.Signals, with_log_pipe: bool
+    ):
+        from bui.core.git_protect.quarantine import GitProtectionSnapshot, write_git_snapshot_file
+        from bui.core.runtime import detach_holder
+
+        rw_root = tmp_path / f"proj-{sig.name}-{int(with_log_pipe)}"
+        rw_root.mkdir()
+        snap_path = write_git_snapshot_file(
+            GitProtectionSnapshot(rw_roots=(rw_root,), known_git_entries=frozenset())
+        )
+        (rw_root / ".git").mkdir()
+        temp_dir = tmp_path / f"bui-net-term376-{sig.name}-{int(with_log_pipe)}"
+        temp_dir.mkdir(mode=0o700)
+        log_file = tmp_path / f"term-{sig.name}-{int(with_log_pipe)}.log"
+
+        watched = subprocess.Popen(["/bin/sleep", "30"])
+        ready_r, ready_w = os.pipe()
+        os.set_inheritable(ready_w, True)
+        pass_fds: list[int] = [ready_w]
+        cmd = [
+            sys.executable,
+            "-I",
+            str(Path(detach_holder.__file__).resolve()),
+            "--pid",
+            str(watched.pid),
+            "--log-path",
+            str(log_file),
+            "--git-snapshot",
+            str(snap_path),
+            "--cleanup",
+            str(temp_dir),
+            "--ready-fd",
+            str(ready_w),
+        ]
+        pidfd: int | None = None
+        if hasattr(os, "pidfd_open"):
+            pidfd = os.pidfd_open(watched.pid, 0)
+            os.set_inheritable(pidfd, True)
+            pass_fds.append(pidfd)
+            cmd.extend(["--watch-pidfd", str(pidfd)])
+        log_r: int | None = None
+        log_w: int | None = None
+        if with_log_pipe:
+            log_r, log_w = os.pipe()
+            os.set_inheritable(log_r, True)
+            pass_fds.append(log_r)
+            cmd.extend(["--log-pipe-fd", str(log_r)])
+
+        holder = subprocess.Popen(cmd, pass_fds=tuple(pass_fds))
+        os.close(ready_w)
+        if pidfd is not None:
+            os.close(pidfd)
+        if log_r is not None:
+            os.close(log_r)
+        try:
+            assert os.read(ready_r, 16).startswith(b"OK")
+            t0 = time.monotonic()
+            holder.send_signal(sig)
+            assert holder.wait(timeout=3.0) == 0
+            assert (time.monotonic() - t0) < 2.5
+            # Watched process is still alive — holder truly woke from signal
+            assert watched.poll() is None
+            assert not (rw_root / ".git").exists()
+            assert list(rw_root.glob("*bui-quarantined*"))
+            assert not temp_dir.exists()
+            log_text = log_file.read_text(encoding="utf-8")
+            assert sig.name in log_text and "early teardown" in log_text
+        finally:
+            os.close(ready_r)
+            if log_w is not None:
+                os.close(log_w)
+            watched.kill()
+            watched.wait(timeout=2.0)
+            if holder.poll() is None:
+                holder.kill()
+                holder.wait(timeout=2.0)
+
+    def test_pid_poll_exits_immediately_on_starttime_mismatch(self):
+        from bui.core.runtime.detach_holder import _wait_for_pid_poll
+
+        t0 = time.monotonic()
+        # Current process is alive, but expected_starttime doesn't match -> treats as recycled/exited immediately!
+        _wait_for_pid_poll(os.getpid(), pid_starttime=999999999)
+        assert (time.monotonic() - t0) < 0.5
+
+
+class TestStreamSanitizerSecretsFdRedactionAndDetachHolderBranches:
+    """Streaming output sanitizer, secrets FD error checks, arity-aware redaction, and detach_holder branches (#381, #384, #385)."""
+
+    def test_terminal_stream_sanitizer_chunked_c1_osc_csi_and_run_without_pty(self, capsys):
+        from bui.core.process_runner import TerminalStreamSanitizer, _run_without_pty
+
+        san = TerminalStreamSanitizer()
+        payload = b"ok\x1b[31mRED\x1b[0m\x1b]52;c;cHdu\x07\x1b]0;title\x1b\\done\t\n"
+        chunks = [san.feed(payload[i : i + 1]) for i in range(len(payload))]
+        chunks.append(san.feed(b"", final=True))
+        cleaned = b"".join(chunks).decode("utf-8")
+        assert cleaned == "okREDdone\t\n"
+        assert "\x1b" not in cleaned
+        assert "cHdu" not in cleaned
+
+        san2 = TerminalStreamSanitizer()
+        seq = (
+            "a\r\nb\rc\x00\x08\x7fd"
+            "\x1b(Be"
+            "\x1b[31;1mf"
+            "\u009b0mg"
+            "\x1b]52;c;\x1bXpayload\x1b\\h"
+            "\u009d0;title\u009ci"
+            "\x1bP1$r\x1bXbody\x1b\\j"
+            "\u0090dcs\u009ck"
+            "\x1bM"
+            "l\r"
+        ).encode("utf-8")
+        assert san2.feed(seq) + san2.feed(b"", final=True) == b"a\nbcdefghijkl"
+
+        rc = _run_without_pty(
+            [
+                sys.executable,
+                "-c",
+                r"import sys; sys.stdout.write('hi\x1b]52;c;YWJj\x07!\n'); sys.stderr.write('\x1b[31merr\x1b[0m\n')",
+            ],
+            sanitize_output=True,
+        )
+        captured = capsys.readouterr()
+        assert rc == 0
+        assert captured.out == "hi!\n"
+        assert captured.err == "err\n"
+
+    def test_secrets_fd_error_branches_and_arity_aware_redaction(self, tmp_path):
+        from bui.core.compartments.secrets import SANDBOX_SECRETS_MEMFD_SENTINEL, SANDBOX_SECRETS_PATH
+        from bui.core.process_runner import prepare_secrets_fd, redact_command_for_log
+
+        with pytest.raises(ValueError, match="Missing in-memory secrets payload"):
+            prepare_secrets_fd(
+                ["bwrap", "--ro-bind", SANDBOX_SECRETS_MEMFD_SENTINEL, SANDBOX_SECRETS_PATH, "--", "true"]
+            )
+
+        bad_mode = tmp_path / "world.env"
+        bad_mode.write_text("A=1\n", encoding="utf-8")
+        os.chmod(bad_mode, 0o644)
+        with pytest.raises(PermissionError, match="insecure permissions"):
+            prepare_secrets_fd(["bwrap", "--ro-bind", str(bad_mode), SANDBOX_SECRETS_PATH, "--", "true"])
+
+        fifo = tmp_path / "fifo.env"
+        os.mkfifo(fifo, 0o600)
+        with pytest.raises(ValueError, match="non-regular"):
+            prepare_secrets_fd(["bwrap", "--ro-bind", str(fifo), SANDBOX_SECRETS_PATH, "--", "true"])
+
+        ok_file = tmp_path / "ok.env"
+        ok_file.write_text("A=1\n", encoding="utf-8")
+        os.chmod(ok_file, 0o600)
+        with (
+            patch("bui.core.process_runner.os.getuid", return_value=os.getuid() + 1),
+            pytest.raises(PermissionError, match="another user"),
+        ):
+            prepare_secrets_fd(["bwrap", "--ro-bind", str(ok_file), SANDBOX_SECRETS_PATH, "--", "true"])
+
+        # Arity-aware redaction handles option values named "--setenv" without losing sync
+        bwrap_cmd = [
+            "bwrap",
+            "--ro-bind",
+            "/tmp/--setenv",
+            "/dest",
+            "--setenv",
+            "TOKEN",
+            "super-secret-value",
+            "--",
+            "echo",
+            "--setenv",
+            "KEEP",
+            "visible",
+        ]
+        red_bwrap = redact_command_for_log(bwrap_cmd)
+        assert "/tmp/--setenv" in red_bwrap
+        assert "super-secret-value" not in red_bwrap
+        assert red_bwrap[-4:] == ["echo", "--setenv", "KEEP", "visible"]
+
+        red_wrap = redact_command_for_log([
+            "systemd-run",
+            "--setenv=SECRET=val1",
+            "--bind-env",
+            "TOK=val2",
+            "--bind-env=TOK2=val3",
+            "--",
+            "echo",
+            "done",
+        ])
+        assert "--setenv=SECRET=<redacted>" in red_wrap
+        assert "TOK=<redacted>" in red_wrap
+        assert "--bind-env=TOK2=<redacted>" in red_wrap
+
+    def test_detach_holder_cleanup_relay_and_pid_waits(self, tmp_path):
+        from bui.core.runtime import detach_holder
+
+        audit_keep = tmp_path / "bui-audit-keep"
+        audit_keep.mkdir(mode=0o700)
+        (audit_keep / "resolv.conf").write_text("nameserver 127.0.0.1\n", encoding="utf-8")
+        (audit_keep / "audit.pcap").write_bytes(b"pcap")
+        detach_holder._cleanup_path(str(audit_keep))
+        assert audit_keep.is_dir()
+        assert not (audit_keep / "resolv.conf").exists()
+        assert (audit_keep / "audit.pcap").is_file()
+
+        audit_empty = tmp_path / "bui-audit-empty"
+        audit_empty.mkdir(mode=0o700)
+        (audit_empty / "resolv.conf").write_text("nameserver 127.0.0.1\n", encoding="utf-8")
+        detach_holder._cleanup_path(str(audit_empty))
+        assert not audit_empty.exists()
+
+        plain_dir = tmp_path / "bui-net-plain"
+        plain_dir.mkdir(mode=0o700)
+        (plain_dir / "x").write_text("x", encoding="utf-8")
+        detach_holder._cleanup_path(str(plain_dir))
+        assert not plain_dir.exists()
+
+        audit_single = tmp_path / "bui-audit-single"
+        audit_single.mkdir(mode=0o700)
+        helper_f = audit_single / "resolv.conf"
+        helper_f.write_text("x", encoding="utf-8")
+        detach_holder._cleanup_path(str(helper_f))
+        assert not helper_f.exists()
+        assert not audit_single.exists()
+
+        detach_holder._cleanup_path("")
+        detach_holder._cleanup_path(str(tmp_path / "does-not-exist"))
+        sym_parent = tmp_path / "sym-parent"
+        sym_parent.symlink_to(tmp_path)
+        detach_holder._cleanup_path(str(sym_parent / "anything"))
+
+        log_r, log_w = os.pipe()
+        pid_r, pid_w = os.pipe()
+        log_file = tmp_path / "relay.log"
+        os.write(log_w, b"hello detached\n")
+        os.write(pid_w, b"x")
+        os.close(pid_w)
+        os.close(log_w)
+        detach_holder._relay_log_and_wait(
+            pid=os.getpid(),
+            watch_pidfd=pid_r,
+            log_pipe_fd=log_r,
+            log_path=str(log_file),
+            max_log_bytes=4096,
+            post_exit_drain_seconds=0.05,
+        )
+        assert "hello detached" in log_file.read_text(encoding="utf-8")
+
+        r2, w2 = os.pipe()
+        try:
+            detach_holder._relay_log_and_wait(
+                pid=os.getpid(),
+                watch_pidfd=None,
+                log_pipe_fd=r2,
+                log_path=None,
+                max_log_bytes=4096,
+                should_stop=lambda: True,
+            )
+        finally:
+            os.close(w2)
+
+        pr3, pw3 = os.pipe()
+        os.close(pw3)
+        calls = {"n": 0}
+        real_select = detach_holder.select.select
+
+        def _flaky_select(*a, **kw):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise InterruptedError()
+            return real_select(*a, **kw)
+
+        with patch.object(detach_holder.select, "select", side_effect=_flaky_select):
+            detach_holder._wait_for_pidfd(pr3, should_stop=lambda: False)
+        assert calls["n"] >= 2
+
+        pr4, pw4 = os.pipe()
+        try:
+            detach_holder._wait_for_pidfd(pr4, should_stop=lambda: True)
+        finally:
+            os.close(pw4)
+
+        assert detach_holder._is_watched_pid_alive(os.getpid(), expected_starttime=999999999999) is False
+        assert detach_holder._is_watched_pid_alive(99999999, expected_starttime=None) is False
+        with patch.object(detach_holder.os, "kill", side_effect=PermissionError("EPERM")):
+            assert detach_holder._is_watched_pid_alive(1, expected_starttime=None) is True
+        detach_holder._wait_for_pid_poll(os.getpid(), pid_starttime=999999999999)
+        detach_holder._wait_for_pid_poll(os.getpid(), should_stop=lambda: True)
+
+        # Exercise stop_fd wakeup pipe paths across all three wait helpers (#376)
+        wr, ww = os.pipe()
+        try:
+            os.write(ww, b"\x01")
+            lr, lw = os.pipe()
+            pr, pw = os.pipe()
+            try:
+                detach_holder._relay_log_and_wait(
+                    pid=os.getpid(),
+                    watch_pidfd=pr,
+                    log_pipe_fd=lr,
+                    log_path=None,
+                    max_log_bytes=4096,
+                    stop_fd=wr,
+                )
+            finally:
+                os.close(lw)
+                os.close(pw)
+
+            pr2, pw2 = os.pipe()
+            try:
+                detach_holder._wait_for_pidfd(pr2, stop_fd=wr)
+            finally:
+                os.close(pw2)
+
+            detach_holder._wait_for_pid_poll(os.getpid(), stop_fd=wr)
+        finally:
+            os.close(wr)
+            os.close(ww)
+
+        # Exercise _relay_log_and_wait error branches (InterruptedError, BlockingIOError, OSError)
+        r_err, w_err = os.pipe()
+        os.close(w_err)
+        sel_seq = [InterruptedError(), ([r_err], [], []), OSError("boom")]
+
+        def _seq_select(*_a, **_kw):
+            item = sel_seq.pop(0)
+            if isinstance(item, BaseException):
+                raise item
+            return item
+
+        with (
+            patch.object(detach_holder.select, "select", side_effect=_seq_select),
+            patch.object(detach_holder.os, "read", side_effect=BlockingIOError()),
+        ):
+            detach_holder._relay_log_and_wait(
+                pid=os.getpid(),
+                watch_pidfd=None,
+                log_pipe_fd=r_err,
+                log_path=None,
+                max_log_bytes=4096,
+                should_stop=lambda: False,
+            )
+
+        # _wait_for_pidfd exits cleanly on OSError
+        pr_err, pw_err = os.pipe()
+        try:
+            with patch.object(detach_holder.select, "select", side_effect=OSError("bad fd")):
+                detach_holder._wait_for_pidfd(pr_err)
+        finally:
+            os.close(pw_err)

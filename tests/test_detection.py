@@ -188,17 +188,64 @@ class TestFindSslCertPaths:
 class TestFindDnsPaths:
     """Test find_dns_paths() function."""
 
-    @patch("bui.core.detection.Path.exists")
-    @patch("bui.core.detection.Path.resolve")
-    @patch("bui.core.detection.Path.is_symlink")
-    def test_includes_resolv_conf(self, mock_symlink, mock_resolve, mock_exists):
-        """Includes /etc/resolv.conf when it exists."""
-        mock_exists.return_value = True
-        mock_resolve.return_value = Path("/etc/resolv.conf")
-        mock_symlink.return_value = False
-
-        paths = find_dns_paths()
+    def test_includes_resolv_conf(self):
+        """Includes /etc/resolv.conf when it resolves to a regular file."""
+        with (
+            patch("bui.core.detection.Path.exists", return_value=True),
+            patch("bui.core.detection.Path.resolve", return_value=Path("/etc/resolv.conf")),
+            patch("bui.core.detection.Path.is_symlink", return_value=False),
+            patch("bui.core.detection._is_regular_dns_file", return_value=True),
+        ):
+            paths = find_dns_paths()
         assert any("resolv.conf" in p for p in paths)
+
+    def test_never_returns_systemd_resolve_dir_or_socket_313(self, tmp_path):
+        """Regression (#313 / C-02): find_dns_paths never returns /run/systemd/resolve directory or sockets."""
+        import socket as sock_mod
+
+        resolve_dir = tmp_path / "run" / "systemd" / "resolve"
+        resolve_dir.mkdir(parents=True)
+        stub_file = resolve_dir / "stub-resolv.conf"
+        stub_file.write_text("nameserver 127.0.0.53\n", encoding="utf-8")
+        varlink_sock = resolve_dir / "io.systemd.Resolve"
+        srv = sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM)
+        try:
+            srv.bind(str(varlink_sock))
+            etc_dir = tmp_path / "etc"
+            etc_dir.mkdir()
+            etc_resolv = etc_dir / "resolv.conf"
+            etc_resolv.symlink_to(stub_file)
+            etc_nsswitch = etc_dir / "nsswitch.conf"
+            etc_nsswitch.write_text("hosts: files dns\n", encoding="utf-8")
+
+            real_path = Path
+
+            def _redirect_path(raw: str) -> Path:
+                if raw == "/etc/resolv.conf":
+                    return etc_resolv
+                if raw == "/etc/nsswitch.conf":
+                    return etc_nsswitch
+                return real_path(raw)
+
+            with patch("bui.core.detection.Path", side_effect=_redirect_path):
+                paths = find_dns_paths()
+
+            assert str(stub_file.resolve()) in paths
+            assert "/etc/resolv.conf" in paths
+            assert str(resolve_dir) not in paths
+            assert str(resolve_dir.resolve()) not in paths
+            assert str(varlink_sock) not in paths
+            assert all(not Path(p).is_dir() for p in paths if Path(p).exists())
+
+            # If /etc/resolv.conf resolves to a socket instead of a regular file, it is excluded
+            etc_resolv.unlink()
+            etc_resolv.symlink_to(varlink_sock)
+            with patch("bui.core.detection.Path", side_effect=_redirect_path):
+                paths_sock = find_dns_paths()
+            assert str(varlink_sock) not in paths_sock
+            assert "/etc/resolv.conf" not in paths_sock
+        finally:
+            srv.close()
 
     def test_returns_list(self):
         """Always returns a list."""
@@ -300,18 +347,20 @@ class TestResolveCommandExecutable:
         result = resolve_command_executable(["/nonexistent/binary"])
         assert result is None
 
-    @patch("shutil.which")
-    def test_path_lookup(self, mock_which):
-        """Non-absolute path is looked up via PATH."""
-        mock_which.return_value = "/usr/bin/python"
+    def test_path_lookup(self, tmp_path, monkeypatch):
+        """Non-absolute path is looked up via PATH (skipping bui shims, #317 / M-15)."""
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        fake_py = bin_dir / "python"
+        fake_py.write_text("#!/bin/sh\n")
+        fake_py.chmod(0o755)
+        monkeypatch.setenv("PATH", str(bin_dir))
         result = resolve_command_executable(["python"])
-        mock_which.assert_called_with("python")
-        assert result == Path("/usr/bin/python").resolve()
+        assert result == fake_py.resolve()
 
-    @patch("shutil.which")
-    def test_path_lookup_not_found(self, mock_which):
+    def test_path_lookup_not_found(self, tmp_path, monkeypatch):
         """Command not in PATH returns None."""
-        mock_which.return_value = None
+        monkeypatch.setenv("PATH", str(tmp_path))
         result = resolve_command_executable(["nonexistent"])
         assert result is None
 

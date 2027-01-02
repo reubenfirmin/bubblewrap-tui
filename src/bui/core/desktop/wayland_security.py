@@ -66,22 +66,43 @@ class WaylandSecurityContextError(BuiError):
     """Raised when communicating with Wayland wp_security_context_v1 fails."""
 
 
+_MAX_WL_STRING_BYTES = 4096
+# Wire header packs size in upper 16 bits (max 65535, 4-byte aligned -> 65532, #338)
+_MAX_WL_MSG_BYTES = 65532
+_MAX_WL_BUFFER_BYTES = 256 * 1024
+
+
 def _wl_pack_string(s: str) -> bytes:
-    raw = s.encode("utf-8") + b"\x00"
+    if "\x00" in s:
+        raise WaylandSecurityContextError("Wayland string metadata must not contain NUL bytes")
+    raw_bytes = s.encode("utf-8")
+    if len(raw_bytes) >= _MAX_WL_STRING_BYTES:
+        raise WaylandSecurityContextError(
+            f"Wayland string metadata exceeds {_MAX_WL_STRING_BYTES - 1} bytes"
+        )
+    raw = raw_bytes + b"\x00"
     padded_len = (len(raw) + 3) & ~3
     return struct.pack("<I", len(raw)) + raw + (b"\x00" * (padded_len - len(raw)))
 
 
 def _wl_unpack_string(buf: bytes, offset: int) -> tuple[str, int]:
+    if offset < 0 or offset + 4 > len(buf):
+        raise WaylandSecurityContextError("Truncated Wayland string length header")
     (length,) = struct.unpack_from("<I", buf, offset)
     offset += 4
-    raw = buf[offset : offset + max(0, length - 1)]
+    if length == 0 or length > _MAX_WL_STRING_BYTES:
+        raise WaylandSecurityContextError(f"Invalid Wayland string length: {length}")
     padded = (length + 3) & ~3
+    if offset + padded > len(buf):
+        raise WaylandSecurityContextError("Truncated Wayland string payload")
+    raw = buf[offset : offset + length - 1]
     return raw.decode("utf-8", errors="replace"), offset + padded
 
 
 def _wl_pack_msg(obj_id: int, opcode: int, payload: bytes = b"") -> bytes:
     size = 8 + len(payload)
+    if size > _MAX_WL_MSG_BYTES:
+        raise WaylandSecurityContextError(f"Wayland message exceeds {_MAX_WL_MSG_BYTES} bytes")
     header = struct.pack("<II", obj_id, (size << 16) | (opcode & 0xFFFF))
     return header + payload
 
@@ -99,7 +120,7 @@ def _read_until_callback_done(
             obj_id, size_op = struct.unpack_from("<II", buf, 0)
             size = size_op >> 16
             opcode = size_op & 0xFFFF
-            if size < 8:
+            if size < 8 or size > _MAX_WL_MSG_BYTES:
                 raise WaylandSecurityContextError(f"Malformed Wayland message size: {size}")
             if len(buf) < size:
                 break
@@ -107,14 +128,20 @@ def _read_until_callback_done(
             buf = buf[size:]
 
             if obj_id == _WL_DISPLAY_ID and opcode == _WL_DISPLAY_ERROR:
+                if len(payload) < 12:
+                    raise WaylandSecurityContextError("Truncated wl_display::error event")
                 err_obj, err_code = struct.unpack_from("<II", payload, 0)
                 err_msg, _ = _wl_unpack_string(payload, 8)
                 raise WaylandSecurityContextError(
                     f"Wayland protocol error on object {err_obj} (code {err_code}): {err_msg}"
                 )
             elif obj_id == _WL_REGISTRY_ID and opcode == _WL_REGISTRY_GLOBAL:
+                if len(payload) < 12:
+                    raise WaylandSecurityContextError("Truncated wl_registry::global event")
                 name = struct.unpack_from("<I", payload, 0)[0]
                 iface, next_off = _wl_unpack_string(payload, 4)
+                if next_off + 4 > len(payload):
+                    raise WaylandSecurityContextError("Truncated wl_registry::global version field")
                 version = struct.unpack_from("<I", payload, next_off)[0]
                 globals_found.append((name, iface, version))
             elif obj_id == callback_id and opcode == _WL_CALLBACK_DONE:
@@ -123,6 +150,8 @@ def _read_until_callback_done(
         chunk = sock.recv(4096)
         if not chunk:
             raise WaylandSecurityContextError("Wayland compositor closed connection unexpectedly")
+        if len(buf) + len(chunk) > _MAX_WL_BUFFER_BYTES:
+            raise WaylandSecurityContextError("Wayland event stream exceeded buffer limit")
         buf += chunk
 
 
@@ -253,15 +282,12 @@ class WaylandSecurityContextSession:
 
             mgr_name, mgr_ver = mgr_entry
 
-            # 2. Bind listening Unix socket (0600) and lifecycle close_fd pipe
-            old_umask = os.umask(0o177)
-            try:
-                listen_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                listen_sock.bind(str(listen_path))
-                os.chmod(listen_path, 0o600)
-                listen_sock.listen(16)
-            finally:
-                os.umask(old_umask)
+            # 2. Bind listening Unix socket inside private 0o700 base_dir (0600) and
+            # create lifecycle close_fd pipe without mutating process-global umask (#315 / L-03).
+            listen_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            listen_sock.bind(str(listen_path))
+            os.chmod(listen_path, 0o600)
+            listen_sock.listen(16)
 
             close_r, close_w = os.pipe()
             os.set_inheritable(close_w, False)

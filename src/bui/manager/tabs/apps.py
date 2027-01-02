@@ -21,6 +21,7 @@ from bui.core.desktop import (
     remove_desktop_entry,
     remove_shim,
 )
+from bui.core.fileutils import sanitize_terminal_text
 from bui.manager.inspector_modals import AddShimModal, SandboxAppPickerModal
 from bui.manager.services import ManagerContext
 from bui.manager.tabs.messages import InspectorStatus, RefreshRequested
@@ -67,14 +68,22 @@ class AppsTab(Vertical):
             applications_dir=self.ctx.applications_dir,
         ):
             self.launcher_rows.append(("desktop", item.entry_id))
-            table.add_row(".desktop", Text(item.entry_id), Text(item.name))
+            table.add_row(
+                Text(".desktop"),
+                Text(sanitize_terminal_text(item.entry_id)),
+                Text(sanitize_terminal_text(item.name)),
+            )
 
         for shim in list_shims(
             compartment=self.compartment_name,
             bin_dir=self.ctx.bin_dir,
         ):
             self.launcher_rows.append(("shim", shim.name))
-            table.add_row("CLI shim", Text(shim.name), Text(shim.target_binary))
+            table.add_row(
+                Text("CLI shim"),
+                Text(sanitize_terminal_text(shim.name)),
+                Text(sanitize_terminal_text(shim.target_binary)),
+            )
 
         if self.launcher_rows:
             empty.add_class("hidden")

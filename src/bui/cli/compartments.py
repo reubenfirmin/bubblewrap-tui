@@ -19,6 +19,7 @@ from bui.core.compartments import (
     load_compartment,
     reset_compartment,
 )
+from bui.core.fileutils import sanitize_terminal_text
 from bui.core.model import BoundDirectory
 
 
@@ -56,6 +57,12 @@ def _create_compartment_parser() -> argparse.ArgumentParser:
         help="Block intra-compartment 127.0.0.1 / ::1 loopback even if base policy allows it",
     )
     p_create.add_argument("--description", default="", help="Optional description")
+    p_create.add_argument(
+        "--secrets-backend",
+        choices=("auto", "keyring", "plaintext"),
+        default="auto",
+        help="Secrets storage backend (default: auto — encrypted keyring when available, else 0600 plaintext)",
+    )
 
     p_list = sub.add_parser("list", help="List compartments")
     p_list.add_argument("--json", action="store_true", dest="as_json", help="Output as JSON")
@@ -105,6 +112,7 @@ def _cmd_create(args: argparse.Namespace, base_dir: Path | None) -> None:
         if args.allow_loopback is not None
         else None
     )
+    secrets_backend = None if args.secrets_backend == "auto" else args.secrets_backend
     comp = create_compartment(
         args.name,
         policy=args.policy,
@@ -115,10 +123,18 @@ def _cmd_create(args: argparse.Namespace, base_dir: Path | None) -> None:
         env_vars=env_vars,
         network=network,
         description=args.description,
+        secrets_backend=secrets_backend,
         base_dir=base_dir,
     )
-    mode = "disposable (tmpfs)" if comp.disposable else f"persistent ({comp.get_home_dir(base_dir)})"
-    print(f"Created compartment '{comp.name}' [policy={comp.policy}, color={comp.color}, home={mode}]")
+    from bui.core.default_profiles import describe_secret_delivery_default
+
+    mode = "disposable (tmpfs)" if comp.disposable else f"persistent ({sanitize_terminal_text(str(comp.get_home_dir(base_dir)))})"
+    sec_mode, _sec_desc = describe_secret_delivery_default(comp.policy, disposable=comp.disposable)
+    print(
+        f"Created compartment '{sanitize_terminal_text(comp.name)}' "
+        f"[policy={sanitize_terminal_text(comp.policy)}, color={sanitize_terminal_text(comp.color)}, home={mode}, "
+        f"secrets={sanitize_terminal_text(sec_mode)}, storage={sanitize_terminal_text(comp.secrets_backend)}]"
+    )
 
 
 def _cmd_list(args: argparse.Namespace, base_dir: Path | None) -> None:
@@ -132,7 +148,10 @@ def _cmd_list(args: argparse.Namespace, base_dir: Path | None) -> None:
     print("Compartments:")
     for comp in comps:
         kind = "disposable" if comp.disposable else "persistent"
-        print(f"  {comp.name}  [{comp.color}]  policy={comp.policy}  ({kind})")
+        print(
+            f"  {sanitize_terminal_text(comp.name)}  [{sanitize_terminal_text(comp.color)}]  "
+            f"policy={sanitize_terminal_text(comp.policy)}  ({kind})"
+        )
 
 
 def _cmd_show(args: argparse.Namespace, base_dir: Path | None) -> None:
@@ -143,45 +162,67 @@ def _cmd_show(args: argparse.Namespace, base_dir: Path | None) -> None:
         payload["secret_keys"] = secret_keys
         print(json.dumps(payload, indent=2))
         return
-    print(f"Compartment: {comp.name}")
-    print(f"  policy:      {comp.policy}")
-    print(f"  color:       {comp.color}")
+    from bui.core.default_profiles import describe_secret_delivery_default
+
+    sec_mode, sec_desc = describe_secret_delivery_default(comp.policy, disposable=comp.disposable)
+    print(f"Compartment: {sanitize_terminal_text(comp.name)}")
+    print(f"  policy:      {sanitize_terminal_text(comp.policy)}")
+    print(f"  color:       {sanitize_terminal_text(comp.color)}")
     print(f"  disposable:  {comp.disposable}")
+    print(f"  secrets:     {sanitize_terminal_text(sec_mode)} ({sanitize_terminal_text(sec_desc)})")
+    print(f"  storage:     {sanitize_terminal_text(comp.secrets_backend)}")
     print(f"  header:      {'compact' if comp.compact_header else 'verbose'}")
     if not comp.disposable:
-        print(f"  home:        {comp.get_home_dir(base_dir)}")
+        print(f"  home:        {sanitize_terminal_text(str(comp.get_home_dir(base_dir)))}")
     if comp.description:
-        print(f"  description: {comp.description}")
+        print(f"  description: {sanitize_terminal_text(comp.description)}")
     if comp.network.allow_loopback is not None:
         state = "allowed" if comp.network.allow_loopback else "blocked"
         print(f"  loopback:    {state} (override)")
     if comp.bound_dirs:
         print("  bound_dirs:")
         for bd in comp.bound_dirs:
-            print(f"    - {bd}")
+            print(f"    - {sanitize_terminal_text(str(bd))}")
     if comp.env_vars:
-        print(f"  env_vars:    {', '.join(sorted(comp.env_vars))}")
+        print(f"  env_vars:    {', '.join(sanitize_terminal_text(k) for k in sorted(comp.env_vars))}")
     if secret_keys:
-        print(f"  secrets:     {', '.join(secret_keys)}")
+        print(f"  secrets:     {', '.join(sanitize_terminal_text(k) for k in secret_keys)}")
     if comp.launchers.desktop_entries:
-        print(f"  desktop:     {', '.join(comp.launchers.desktop_entries)}")
+        print(
+            f"  desktop:     {', '.join(sanitize_terminal_text(d) for d in comp.launchers.desktop_entries)}"
+        )
     if comp.launchers.shims:
-        print(f"  shims:       {', '.join(comp.launchers.shims)}")
+        print(f"  shims:       {', '.join(sanitize_terminal_text(s) for s in comp.launchers.shims)}")
 
 
 def _cmd_clone(args: argparse.Namespace, base_dir: Path | None) -> None:
+    if not args.no_copy_home:
+        try:
+            src_comp = load_compartment(args.src, base_dir=base_dir)
+            src_home = src_comp.get_home_dir(base_dir)
+            if not src_comp.disposable and src_home.is_dir() and any(src_home.iterdir()):
+                print(
+                    f"Warning: Cloning persistent home of '{sanitize_terminal_text(src_comp.name)}' "
+                    "copies app data inside it (including any browser cookies, OAuth/session tokens, "
+                    "or app credentials). Pass --no-copy-home to start with an empty home.",
+                    file=sys.stderr,
+                )
+        except (CompartmentError, OSError):
+            pass
     comp = clone_compartment(
         args.src,
         args.dst,
         copy_home=not args.no_copy_home,
         base_dir=base_dir,
     )
-    print(f"Cloned compartment '{args.src}' -> '{comp.name}'")
+    print(
+        f"Cloned compartment '{sanitize_terminal_text(args.src)}' -> '{sanitize_terminal_text(comp.name)}'"
+    )
 
 
 def _cmd_reset(args: argparse.Namespace, base_dir: Path | None) -> None:
     reset_compartment(args.name, base_dir=base_dir)
-    print(f"Reset home directory for compartment '{args.name}'")
+    print(f"Reset home directory for compartment '{sanitize_terminal_text(args.name)}'")
 
 
 def _cmd_destroy(args: argparse.Namespace, base_dir: Path | None) -> None:
@@ -192,9 +233,12 @@ def _cmd_destroy(args: argparse.Namespace, base_dir: Path | None) -> None:
         + summary.get("removed_icons", [])
         + summary["removed_dir"]
     ):
-        print(f"Removed: {item}")
+        print(f"Removed: {sanitize_terminal_text(str(item))}")
     for skipped in summary.get("skipped_desktop_entries", []):
-        print(f"Warning: skipped unverified desktop entry cleanup: {skipped}", file=sys.stderr)
+        print(
+            f"Warning: skipped unverified desktop entry cleanup: {sanitize_terminal_text(str(skipped))}",
+            file=sys.stderr,
+        )
 
 
 _COMPARTMENT_HANDLERS = {
@@ -213,5 +257,5 @@ def handle_compartment_command(argv: list[str], base_dir: Path | None = None) ->
     try:
         _COMPARTMENT_HANDLERS[args.action](args, base_dir)
     except CompartmentError as e:
-        print(f"Error: {e}", file=sys.stderr)
+        print(f"Error: {sanitize_terminal_text(str(e))}", file=sys.stderr)
         sys.exit(1)

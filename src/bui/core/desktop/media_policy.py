@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import importlib.resources
 import logging
+import os
 import shutil
+import stat
 import subprocess
 import time
 from pathlib import Path
@@ -36,18 +38,38 @@ from bui.core.desktop.media_discovery import (  # noqa: F401 — re-exported for
     find_pw_metadata,
     get_wireplumber_policy_paths,
 )
-from bui.core.fileutils import write_file_atomic
+from bui.core.fileutils import verify_owned_dir_chain, write_text_atomic_replace
 
 log = logging.getLogger(__name__)
 
 
 def render_wireplumber_conf() -> str:
-    """Render ``50-bui-media.conf`` registering ``bui-media-access.lua`` in WirePlumber 0.5."""
-    return """# Managed by bui (PipeWire-only mediated media controls, #209)
+    """Render ``50-bui-media.conf`` registering ``bui-media-access.lua`` and static fail-closed fallback (#363)."""
+    return """# Managed by bui (PipeWire-only mediated media controls, #209, #309, #363)
+# Static fail-closed fallback: if bui-media-access.lua is unloaded or fails to
+# activate, bui SecurityContext clients receive Perm.NONE ("-") instead of
+# WirePlumber's permissive default_restricted_pm.
+access.rules = [
+  {
+    matches = [
+      {
+        pipewire.sec.engine = "bui"
+      }
+    ]
+    actions = {
+      update-props = {
+        access = "bui-restricted"
+        default_permissions = "-"
+      }
+    }
+  }
+]
+
 wireplumber.components = [
   {
     name = client/bui-media-access.lua, type = script/lua
     provides = script.bui.media-access
+    before = [ support.standard-event-source ]
     requires = [
       script.client.select-access,
       script.client.access-config,
@@ -59,6 +81,9 @@ wireplumber.components = [
 
 wireplumber.profiles = {
   main = {
+    script.bui.media-access = required
+  }
+  policy = {
     script.bui.media-access = required
   }
 }
@@ -144,14 +169,37 @@ def check_media_policy_status(
     )
 
 
-def _restore_or_unlink(path: Path, previous_content: str | None) -> None:
+def _refuse_symlink_target(path: Path) -> None:
+    """Refuse symlinked WirePlumber policy files or untrusted/symlinked parent chains (#309, #383)."""
     try:
+        verify_owned_dir_chain(path.parent, allow_missing_leaf=True)
+    except (PermissionError, OSError) as exc:
+        raise PipeWireMediaError(
+            f"Refusing to use symlink/untrusted WirePlumber policy parent chain for {path.parent}: {exc}"
+        ) from exc
+    if os.path.lexists(path):
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise PipeWireMediaError(
+                f"Refusing to read or overwrite symlink/non-regular WirePlumber policy path: {path}"
+            )
+
+
+def _restore_or_unlink(path: Path, previous_content: str | None) -> str | None:
+    """Restore ``path`` to ``previous_content`` (or unlink if newly created).
+
+    Returns ``None`` on success, or an error string describing why rollback failed (#309).
+    """
+    try:
+        if os.path.lexists(path) and stat.S_ISLNK(os.lstat(path).st_mode):
+            return f"refused to touch symlink at {path}"
         if previous_content is None:
             path.unlink(missing_ok=True)
         else:
-            write_file_atomic(path, previous_content, 0o644)
-    except OSError:
-        pass
+            write_text_atomic_replace(path, previous_content, 0o644, private_dir=False)
+        return None
+    except OSError as exc:
+        return f"{path}: {exc}"
 
 
 def install_wireplumber_policy(
@@ -161,7 +209,7 @@ def install_wireplumber_policy(
     restart_service: bool = True,
     verify_timeout: float = 5.0,
 ) -> tuple[Path, Path, MediaPolicyStatus]:
-    """Install ``50-bui-media.conf`` + ``bui-media-access.lua`` and reload WirePlumber with rollback."""
+    """Install or atomically upgrade ``50-bui-media.conf`` + ``bui-media-access.lua`` with rollback (#309)."""
     pre_status = check_media_policy_status(config_home=config_home, data_home=data_home)
     if restart_service and not pre_status.wireplumber_supported:
         raise PipeWireMediaError(pre_status.reason)
@@ -170,26 +218,58 @@ def install_wireplumber_policy(
         config_home=config_home,
         data_home=data_home,
     )
-    prev_conf = conf_path.read_text(encoding="utf-8") if conf_path.is_file() else None
-    prev_script = script_path.read_text(encoding="utf-8") if script_path.is_file() else None
+    _refuse_symlink_target(conf_path)
+    _refuse_symlink_target(script_path)
 
-    conf_path.parent.mkdir(parents=True, exist_ok=True)
-    script_path.parent.mkdir(parents=True, exist_ok=True)
-    write_file_atomic(conf_path, render_wireplumber_conf(), 0o644)
-    write_file_atomic(script_path, render_wireplumber_lua_script(), 0o644)
+    prev_conf = conf_path.read_text(encoding="utf-8") if os.path.lexists(conf_path) else None
+    prev_script = script_path.read_text(encoding="utf-8") if os.path.lexists(script_path) else None
+
+    def _restore_pair(*, restore_conf: bool = True, restore_script: bool = True) -> list[str]:
+        errors: list[str] = []
+        if restore_conf:
+            err = _restore_or_unlink(conf_path, prev_conf)
+            if err is not None:
+                errors.append(err)
+        if restore_script:
+            err = _restore_or_unlink(script_path, prev_script)
+            if err is not None:
+                errors.append(err)
+        return errors
+
+    def _format_rollback_note(rollback_errors: list[str]) -> str:
+        if rollback_errors:
+            return f"WARNING: rollback failed ({'; '.join(rollback_errors)})"
+        return "rolled back WirePlumber policy files"
+
+    wrote_conf = False
+    wrote_script = False
+    try:
+        verify_owned_dir_chain(conf_path.parent, create_mode=0o755)
+        write_text_atomic_replace(conf_path, render_wireplumber_conf(), 0o644, private_dir=False)
+        wrote_conf = True
+        verify_owned_dir_chain(script_path.parent, create_mode=0o755)
+        write_text_atomic_replace(script_path, render_wireplumber_lua_script(), 0o644, private_dir=False)
+        wrote_script = True
+    except BaseException as exc:
+        rollback_errors = _restore_pair(restore_conf=wrote_conf, restore_script=wrote_script)
+        if isinstance(exc, (OSError, PipeWireMediaError)):
+            note = _format_rollback_note(rollback_errors)
+            raise PipeWireMediaError(
+                f"Failed to write WirePlumber policy files: {exc} ({note})"
+            ) from exc
+        raise
 
     if restart_service:
         systemctl = shutil.which("systemctl")
         if not systemctl:
-            _restore_or_unlink(conf_path, prev_conf)
-            _restore_or_unlink(script_path, prev_script)
+            rollback_errors = _restore_pair()
+            note = _format_rollback_note(rollback_errors)
             raise PipeWireMediaError(
-                "systemctl not found; restart WirePlumber manually to activate the bui media policy."
+                f"systemctl not found; restart WirePlumber manually to activate the bui media policy ({note})."
             )
 
         def _rollback_and_raise(message: str) -> None:
-            _restore_or_unlink(conf_path, prev_conf)
-            _restore_or_unlink(script_path, prev_script)
+            rollback_errors = _restore_pair()
             try:
                 subprocess.run(
                     [systemctl, "--user", "restart", "wireplumber.service"],
@@ -200,7 +280,8 @@ def install_wireplumber_policy(
                 )
             except (OSError, subprocess.SubprocessError):
                 pass
-            raise PipeWireMediaError(f"{message} (rolled back WirePlumber policy files)")
+            note = _format_rollback_note(rollback_errors)
+            raise PipeWireMediaError(f"{message} ({note})")
 
         try:
             res = subprocess.run(

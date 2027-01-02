@@ -166,6 +166,12 @@ COMMON_LAUNCH_FLAG_SPECS: tuple[LaunchFlagSpec, ...] = (
         in_shell=True,
     ),
     LaunchFlagSpec(
+        names=("--sanitize-output",),
+        help="Strip ANSI/OSC/CSI terminal control sequences from untrusted command output (implies --no-pty)",
+        kwargs=(("action", "store_true"),),
+        in_shell=True,
+    ),
+    LaunchFlagSpec(
         names=("--quiet", "-q"),
         help="Suppress execution summary header",
         kwargs=(("action", "store_true"),),
@@ -202,13 +208,115 @@ BUI_TOP_LEVEL_FLAGS: tuple[str, ...] = tuple(
 )
 
 
-def split_bui_argv(argv: Sequence[str]) -> tuple[list[str], list[str], bool]:
-    """Split ``argv`` on the first ``--`` separator into ``(own_args, command_args, has_sep)``."""
-    tokens = list(argv)
-    if "--" in tokens:
-        sep_idx = tokens.index("--")
-        return tokens[:sep_idx], tokens[sep_idx + 1 :], True
-    return tokens, [], False
+def _flag_takes_value(spec: LaunchFlagSpec) -> bool:
+    kw = dict(spec.kwargs)
+    return kw.get("action") not in ("store_true", "store_false", "version", "help")
+
+
+# Flags that consume the following argv token as a value (used by tab completion #270 & pre-splitting #352).
+LAUNCH_VALUE_FLAGS: frozenset[str] = frozenset(
+    name
+    for spec in COMMON_LAUNCH_FLAG_SPECS
+    if _flag_takes_value(spec)
+    for name in spec.names
+)
+
+LAUNCH_BOOL_FLAGS: frozenset[str] = frozenset(
+    name
+    for spec in COMMON_LAUNCH_FLAG_SPECS
+    if not _flag_takes_value(spec)
+    for name in spec.names
+) | frozenset({"-h", "--help"})
+
+BUI_VALUE_FLAGS: frozenset[str] = LAUNCH_VALUE_FLAGS | frozenset({"--refresh"})
+
+BUI_BOOL_FLAGS: frozenset[str] = LAUNCH_BOOL_FLAGS | frozenset(
+    {
+        "--version",
+        "-V",
+        "--list-policies",
+        "--list-profiles",
+        "--clean",
+        "--uninstall",
+        "--keep-data",
+        "--dry-run",
+        "-y",
+        "--yes",
+    }
+)
+
+
+def split_leading_flags_before_command(
+    raw_argv: Sequence[str],
+    *,
+    value_flags: frozenset[str],
+    bool_flags: frozenset[str],
+    stop_at_sep: bool = True,
+) -> tuple[list[str], list[str], bool]:
+    """Split leading CLI flags from the inner command without requiring ``--`` (#317, #352).
+
+    Stops consuming flags at the very first positional command token (or at an
+    explicit ``--`` separator when ``stop_at_sep=True``) so arguments appearing
+    after the command name (e.g. ``--bind-rw``, ``--secret``, ``--policy``,
+    ``-d``, ``--help``) can never be smuggled into sandbox or top-level CLI
+    options. Handles exact flags, ``--flag=value`` forms, and clustered short
+    flags (e.g. ``-dc comp``, ``-dqc comp``, ``-ccomp``, ``-dq``).
+
+    Returns ``(flag_tokens, command_tokens, has_sep)``.
+    """
+    tokens = list(raw_argv)
+    flag_tokens: list[str] = []
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i]
+        if stop_at_sep and tok == "--":
+            return flag_tokens, tokens[i + 1 :], True
+        if tok in value_flags:
+            flag_tokens.append(tok)
+            if i + 1 < n and not (stop_at_sep and tokens[i + 1] == "--"):
+                flag_tokens.append(tokens[i + 1])
+                i += 2
+            else:
+                i += 1
+            continue
+        if "=" in tok and tok.split("=", 1)[0] in value_flags:
+            flag_tokens.append(tok)
+            i += 1
+            continue
+        if tok in bool_flags:
+            flag_tokens.append(tok)
+            i += 1
+            continue
+        # Handle clustered short flags (e.g. `-dc comp`, `-dqc comp`, `-ccomp`, `-dq`, #338, #352).
+        if tok.startswith("-") and not tok.startswith("--") and "=" not in tok and len(tok) > 2:
+            consumes_next = False
+            for j, ch in enumerate(tok[1:], start=1):
+                short = f"-{ch}"
+                if short in bool_flags:
+                    continue
+                if short in value_flags:
+                    # Value is either inline (remaining chars) or the next argv token if at end.
+                    if j == len(tok) - 1:
+                        consumes_next = True
+                    break
+                # Unknown short option: pass token through so argparse rejects it cleanly.
+                break
+            flag_tokens.append(tok)
+            if consumes_next and i + 1 < n and not (stop_at_sep and tokens[i + 1] == "--"):
+                flag_tokens.append(tokens[i + 1])
+                i += 2
+            else:
+                i += 1
+            continue
+        if tok.startswith("-") and tok != "-":
+            # Unknown option before the command name: pass to argparse to reject cleanly.
+            flag_tokens.append(tok)
+            i += 1
+            continue
+        # First positional command token reached — halt option scanning immediately.
+        return flag_tokens, tokens[i:], False
+    return flag_tokens, [], False
 
 
 def extract_leading_subcommand(
@@ -233,20 +341,30 @@ def extract_leading_subcommand(
     return None, tokens, leading_yes
 
 
-def _flag_takes_value(spec: LaunchFlagSpec) -> bool:
-    kw = dict(spec.kwargs)
-    return kw.get("action") not in ("store_true", "store_false", "version", "help")
+def split_bui_argv(argv: Sequence[str]) -> tuple[list[str], list[str], bool]:
+    """Split ``argv`` into ``(own_args, command_args, has_sep)`` (#352).
 
+    - For recognized leading subcommands (optionally preceded by ``-y``/``--yes``),
+      splits strictly on the first ``--`` separator so subcommand parsers see all
+      their own arguments intact.
+    - For top-level launch/manager invocations, stops scanning ``bui`` options at
+      the first ``--`` separator OR the first positional command token, preventing
+      trailing command flags from being smuggled into ``bui`` options.
+    """
+    tokens = list(argv)
+    subcmd, _sub_args, _leading_yes = extract_leading_subcommand(tokens)
+    if subcmd is not None:
+        if "--" in tokens:
+            sep_idx = tokens.index("--")
+            return tokens[:sep_idx], tokens[sep_idx + 1 :], True
+        return tokens, [], False
 
-# Flags that consume the following argv token as a value (used by tab completion #270).
-LAUNCH_VALUE_FLAGS: frozenset[str] = frozenset(
-    name
-    for spec in COMMON_LAUNCH_FLAG_SPECS
-    if _flag_takes_value(spec)
-    for name in spec.names
-)
-
-BUI_VALUE_FLAGS: frozenset[str] = LAUNCH_VALUE_FLAGS | frozenset({"--refresh"})
+    return split_leading_flags_before_command(
+        tokens,
+        value_flags=BUI_VALUE_FLAGS,
+        bool_flags=BUI_BOOL_FLAGS,
+        stop_at_sep=True,
+    )
 
 
 def add_common_launch_args(
@@ -331,6 +449,7 @@ class LaunchRequest:
     no_secrets: bool = False
     secret_names: tuple[str, ...] = ()
     compact_header: bool | None = None
+    sanitize_output: bool = False
 
     def compartment_kwargs(self) -> dict[str, object]:
         """Build keyword arguments for ``bui.core.launch.run_compartment_command``."""
@@ -350,6 +469,8 @@ class LaunchRequest:
         }
         if self.compact_header is not None:
             kwargs["compact_header"] = self.compact_header
+        if self.sanitize_output:
+            kwargs["sanitize_output"] = True
         return kwargs
 
     def profile_kwargs(self, *, default_profile: str = "untrusted") -> dict[str, object]:
@@ -367,6 +488,8 @@ class LaunchRequest:
         }
         if self.compact_header is not None:
             kwargs["compact_header"] = self.compact_header
+        if self.sanitize_output:
+            kwargs["sanitize_output"] = True
         return kwargs
 
 
@@ -382,6 +505,7 @@ def build_launch_request(
     bind_paths = tuple(Path(p).expanduser().resolve() for p in (getattr(args, "bind", None) or ()))
     bind_rw_paths = tuple(Path(p).expanduser().resolve() for p in (getattr(args, "bind_rw", None) or ()))
     bind_env = tuple([*extra_bind_env, *(getattr(args, "bind_env", None) or ())])
+    sanitize_output = bool(getattr(args, "sanitize_output", False))
     return LaunchRequest(
         command=tuple(command),
         compartment_name=resolved_comp,
@@ -391,9 +515,10 @@ def build_launch_request(
         bind_rw_paths=bind_rw_paths,
         bind_env=bind_env,
         detach=bool(getattr(args, "detach", False)),
-        use_pty=not bool(getattr(args, "no_pty", False)),
+        use_pty=not (bool(getattr(args, "no_pty", False)) or sanitize_output),
         quiet=bool(getattr(args, "quiet", False)),
         no_secrets=bool(getattr(args, "no_secrets", False)),
         secret_names=tuple(getattr(args, "secret", None) or ()),
         compact_header=getattr(args, "compact_header", None),
+        sanitize_output=sanitize_output,
     )

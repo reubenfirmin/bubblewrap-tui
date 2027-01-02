@@ -624,11 +624,11 @@ class TestGitProtection:
                 log_path=log_path,
                 git_snapshot_path=str(snap),
             )
-        assert rc == 0
+        assert rc == 1
         assert not snap.exists()
         err = capsys.readouterr().err
-        assert "will NOT be quarantined" in err
-        assert "will NOT be quarantined" in log_path.read_text()
+        assert "terminated detached sandbox child" in err
+        assert "terminated detached sandbox child" in log_path.read_text()
 
     def test_execute_sandbox_detached_quarantines_new_git_on_exit(self, tmp_path):
         """Regression (#188): detached launches run post-exit .git quarantine via detach_holder."""
@@ -1348,6 +1348,78 @@ class TestGitProtectionSymlinkedAncestor:
         assert (hooks_dir / "pre-commit").read_text(encoding="utf-8") == "#!/bin/sh\necho safe\n"
         assert (repo / "dir" / "sub" / "normal.txt").read_text(encoding="utf-8") == "ok"
 
+    @pytest.mark.parametrize("remapped", [False, True])
+    def test_outbound_symlinked_repo_subdir_preserves_lexical_ancestors_414(self, tmp_path, remapped):
+        """#414: Outbound symlink /repo/link -> /outside/dir with hooksPath = link/sub/hooks
+        must still discover enclosing /repo/.git when /repo/link/sub is mounted RW."""
+        outside = tmp_path / "outside" / "dir"
+        hooks_dir = outside / "sub" / "hooks"
+        hooks_dir.mkdir(parents=True)
+        (hooks_dir / "pre-commit").write_text("#!/bin/sh\necho safe\n", encoding="utf-8")
+
+        repo = tmp_path / "repo"
+        (repo / ".git").mkdir(parents=True)
+        (repo / ".git" / "config").write_text("[core]\n\thooksPath = link/sub/hooks\n", encoding="utf-8")
+        (repo / "link").symlink_to(outside)
+
+        mount_path = repo / "link" / "sub"
+        dest_path = Path("/work") if remapped else None
+        expected_ro_dest = Path("/work/hooks") if remapped else (mount_path / "hooks")
+
+        cfg = SandboxConfig(
+            command=["/bin/true"],
+            bound_dirs=[BoundDirectory(path=mount_path, dest=dest_path, readonly=False)],
+        )
+        protected = {p.resolve() for p in apply_git_protection(cfg)}
+        assert hooks_dir.resolve() in protected
+        ro_dests = {bd.dest or bd.path for bd in cfg.bound_dirs if bd.readonly}
+        assert expected_ro_dest in ro_dests
+
+    @pytest.mark.skipif(not _can_run_live_bwrap(), reason="requires BUI_TEST_NETWORK=1 and bwrap")
+    @pytest.mark.parametrize("remapped", [False, True])
+    def test_live_bwrap_outbound_symlinked_repo_subdir_blocks_hook_tampering_414(self, tmp_path, remapped):
+        """Live (#414): Outbound symlink /repo/link -> /outside/dir blocks writes to hooks/pre-commit in bwrap."""
+        outside = tmp_path / "outside" / "dir"
+        hooks_dir = outside / "sub" / "hooks"
+        hooks_dir.mkdir(parents=True)
+        (hooks_dir / "pre-commit").write_text("#!/bin/sh\necho safe\n", encoding="utf-8")
+
+        repo = tmp_path / "repo"
+        (repo / ".git").mkdir(parents=True)
+        (repo / ".git" / "config").write_text("[core]\n\thooksPath = link/sub/hooks\n", encoding="utf-8")
+        (repo / "link").symlink_to(outside)
+
+        mount_path = repo / "link" / "sub"
+        dest_path = Path("/work") if remapped else None
+        sandbox_root = Path("/work") if remapped else mount_path
+
+        script = (
+            "from pathlib import Path\n"
+            f"root = Path({str(sandbox_root)!r})\n"
+            "try:\n"
+            "    (root / 'hooks' / 'pre-commit').write_text('pwned')\n"
+            "    raise SystemExit(2)\n"
+            "except OSError:\n"
+            "    pass\n"
+            "(root / 'normal.txt').write_text('ok')\n"
+        )
+        cfg = SandboxConfig(
+            command=["/usr/bin/python3", "-c", script],
+            bound_dirs=[
+                *[BoundDirectory(path=Path(p), readonly=True) for p in ("/usr", "/bin", "/lib", "/lib64", "/sbin") if Path(p).exists()],
+                BoundDirectory(path=mount_path, dest=dest_path, readonly=False),
+            ],
+        )
+        cfg.network.share_net = False
+        cfg.namespace.unshare_net = True
+        cfg.namespace.unshare_user = True
+        cfg.process.bind_cwd = False
+        apply_git_protection(cfg)
+        res = subprocess.run(cfg.build_command(), text=True, capture_output=True, timeout=20)
+        assert res.returncode == 0, res.stdout + res.stderr
+        assert (hooks_dir / "pre-commit").read_text(encoding="utf-8") == "#!/bin/sh\necho safe\n"
+        assert (outside / "sub" / "normal.txt").read_text(encoding="utf-8") == "ok"
+
 
 class TestNestedRepoOuterHookProtection:
     """#247: Outer enclosing repo hooksPath still protects nested submodule/repo writable mounts."""
@@ -1382,6 +1454,44 @@ class TestNestedRepoOuterHookProtection:
         apply_git_protection(cfg)
         ro_dests = {bd.dest or bd.path for bd in cfg.bound_dirs if bd.readonly}
         assert Path("/work/hooks") in ro_dests
+
+    def test_sourceless_persistent_overlay_receives_git_protection_after_overlay_308(self, tmp_path):
+        """Regression (#308 / H-04): non-compartment source-less persistent overlays emit a direct
+        RW --bind and MUST receive RO .git protection layered AFTER the overlay mount."""
+        from bui.core.model import OverlayConfig
+
+        repo = tmp_path / "repo"
+        (repo / ".git" / "hooks").mkdir(parents=True)
+        (repo / ".git" / "config").write_text("[core]\n\tbare = false\n", encoding="utf-8")
+
+        cfg = SandboxConfig(
+            command=["/bin/true"],
+            overlays=[
+                OverlayConfig(
+                    source="",
+                    dest="/work",
+                    mode="persistent",
+                    write_dir=str(repo),
+                )
+            ],
+        )
+        protected = apply_git_protection(cfg)
+        assert (repo / ".git").resolve() in {p.resolve() for p in protected}
+        assert cfg.git_protection_snapshot is not None
+        assert repo.resolve() in cfg.git_protection_snapshot.rw_roots
+
+        # Verify in serialized bwrap argv that the RO .git bind appears AFTER the overlay's RW --bind
+        argv = BubblewrapSerializer(cfg).serialize()
+        ov_idx = None
+        ro_git_idx = None
+        for i in range(len(argv) - 2):
+            if argv[i] == "--bind" and argv[i + 1] == str(repo) and argv[i + 2] == "/work":
+                ov_idx = i
+            if argv[i] == "--ro-bind" and argv[i + 2] == "/work/.git":
+                ro_git_idx = i
+        assert ov_idx is not None, f"overlay --bind missing from {argv}"
+        assert ro_git_idx is not None, f"RO .git bind missing from {argv}"
+        assert ro_git_idx > ov_idx, "RO .git guard must layer AFTER source-less persistent overlay"
 
     @pytest.mark.skipif(
         os.environ.get("BUI_TEST_NETWORK") != "1" or not shutil.which("bwrap"),
@@ -1431,3 +1541,1682 @@ class TestNestedRepoOuterHookProtection:
         assert res.returncode == 0, res.stdout + res.stderr
         assert (hooks / "pre-commit").read_text(encoding="utf-8") == "#!/bin/sh\necho safe\n"
         assert (pkg_src / "normal.txt").read_text(encoding="utf-8") == "workspace-write-ok"
+
+
+class TestGitProtectionHardening312:
+    """#312 (H-08, H-09, M-01): Quarantine sparse/0400/0600, config.c parity, depth 10, hops, global config."""
+
+    def test_quarantine_sparse_multigib_config_and_fifo_never_oom_or_hang(self, tmp_path):
+        ws = tmp_path / "ws"
+        a_git = ws / "a" / ".git"
+        b_git = ws / "b" / ".git"
+        z_git = ws / "z" / ".git"
+        for d in (a_git, b_git, z_git):
+            d.mkdir(parents=True)
+
+        # 4 GiB sparse regular file (0 disk blocks) at a/.git/config
+        sparse_cfg = a_git / "config"
+        with open(sparse_cfg, "wb") as fh:
+            fh.write(b"[core]\n\tfsmonitor = ./pwn.sh\n")
+            fh.truncate(4 * 1024 * 1024 * 1024)
+
+        # Named FIFO at b/.git/config (must open O_NONBLOCK and never hang)
+        os.mkfifo(b_git / "config")
+
+        # Normal malicious repo at z/.git
+        (z_git / "config").write_text("[core]\n\thooksPath = .evil\n", encoding="utf-8")
+
+        snap = GitProtectionSnapshot(rw_roots=(ws,), known_git_entries=frozenset())
+        diags: list[str] = []
+        quarantined = quarantine_new_git_entries(snap, diagnostics=diags)
+
+        assert diags == []
+        by_orig = {orig: (q_path, notes) for orig, q_path, notes in quarantined}
+        assert set(by_orig.keys()) == {a_git, b_git, z_git}
+        assert not a_git.exists() and not b_git.exists() and not z_git.exists()
+        assert any("oversized config (truncated)" in n for n in by_orig[a_git][1])
+        assert any("fsmonitor" in n for n in by_orig[a_git][1])
+        assert any("hookspath" in n for n in by_orig[z_git][1])
+
+    def test_quarantine_relaxes_and_restores_0400_and_0600_parent_and_nested_dirs(self, tmp_path):
+        ws = tmp_path / "ws"
+        d600 = ws / "d600"
+        d400 = ws / "d400"
+        n1 = ws / "n1"
+        n2 = n1 / "n2"
+        for p in (d600 / ".git", d400 / ".git", n2 / ".git"):
+            p.mkdir(parents=True)
+            (p / "config").write_text("[core]\n\tfsmonitor = ./pwn.sh\n", encoding="utf-8")
+
+        d600.chmod(0o600)
+        d400.chmod(0o400)
+        n2.chmod(0o600)
+        n1.chmod(0o400)
+        try:
+            snap = GitProtectionSnapshot(rw_roots=(ws,), known_git_entries=frozenset())
+            diags: list[str] = []
+            quarantined = quarantine_new_git_entries(snap, diagnostics=diags)
+            assert diags == []
+            assert {orig for orig, _, _ in quarantined} == {
+                d600 / ".git",
+                d400 / ".git",
+                n2 / ".git",
+            }
+            # Original owner modes must be faithfully restored
+            assert stat.S_IMODE(os.lstat(d600).st_mode) == 0o600
+            assert stat.S_IMODE(os.lstat(d400).st_mode) == 0o400
+            assert stat.S_IMODE(os.lstat(n1).st_mode) == 0o400
+            n1.chmod(0o700)
+            assert stat.S_IMODE(os.lstat(n2).st_mode) == 0o600
+            n2.chmod(0o700)
+            d600.chmod(0o700)
+            d400.chmod(0o700)
+            assert not (d600 / ".git").exists() and (d600 / ".git.bui-quarantined").is_dir()
+            assert not (d400 / ".git").exists() and (d400 / ".git.bui-quarantined").is_dir()
+            assert not (n2 / ".git").exists() and (n2 / ".git.bui-quarantined").is_dir()
+        finally:
+            for p in (n1, n2, d600, d400):
+                try:
+                    p.chmod(0o700)
+                except OSError:
+                    pass
+
+    def test_config_parser_differential_parity_against_real_git(self, tmp_path, monkeypatch):
+        import pwd
+        from bui.core.git_protect.config_parser import _parse_git_config_text
+
+        monkeypatch.setenv("GIT_CONFIG_GLOBAL", "")
+        monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+        git_bin = shutil.which("git")
+        cases = [
+            ("bom_multi_comment", "\ufeff[foo] [core]\n\ta = 1 # comment \\\n\thooksPath = \"evil-hooks \"\n"),
+            ("quoted_lead_trail", "[core]\n\thooksPath = \"  spaced hooks  \"   # trailing\n"),
+            ("legacy_subsec", "[filter.lfs]\n\tclean = ./scripts/clean.sh %f\n\trequired\n"),
+            ("multiline_val", "[core]\n\tfsmonitor = \"./scripts/\"\\\n\"fsmon.sh\"\n"),
+            ("escaped_quotes", "[includeIf \"gitdir:/tmp/a]\\\"b/\"]\n\tpath = \"./inc.cfg\"\n"),
+            ("same_line_kv", "[core] hooksPath = .githooks\n"),
+            ("semicolon_comment_bs", "[foo]\n\tx = 1 ; comment \\\n[core]\n\thooksPath = .evil\n"),
+        ]
+        if git_bin:
+            for name, content in cases:
+                cfg_p = tmp_path / f"{name}.cfg"
+                cfg_p.write_text(content, encoding="utf-8")
+                res = subprocess.run(
+                    [git_bin, "config", "--file", str(cfg_p), "--list", "-z"],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                git_items = []
+                for entry in res.stdout.split("\0"):
+                    if not entry:
+                        continue
+                    if "\n" in entry:
+                        full_k, v = entry.split("\n", 1)
+                    else:
+                        full_k, v = entry, "true"
+                    parts = full_k.split(".")
+                    git_items.append((parts[0].lower(), parts[-1].lower(), v))
+                assert _parse_git_config_text(content) == git_items, f"Differential mismatch on {name}"
+
+        # End-to-end protection for BOM, multiple headers, trailing comment \, quoted trailing space,
+        # gitdir: trailing space, ~user/ expansion, and compound shell wrappers.
+        repo = tmp_path / "repo"
+        (repo / ".git").mkdir(parents=True)
+        spaced_hooks = repo / "evil-hooks "
+        spaced_hooks.mkdir()
+        scripts = {}
+        for name in ("e1.sh", "e2.sh", "e3.sh", "e4.sh", "e5.sh"):
+            sp = repo / name
+            sp.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            scripts[name] = sp
+
+        (repo / ".git" / "config").write_text(
+            "\ufeff[foo] [core]\n"
+            "\ta = 1 # comment \\\n"
+            '\thooksPath = "evil-hooks "\n'
+            '\tfsmonitor = env -S "./e1.sh"\n'
+            '\tsshCommand = bash -lc "./e2.sh"\n'
+            '\tpager = true && ./e3.sh\n'
+            '\teditor = exec ./e4.sh\n'
+            '\taskPass = echo $(./e5.sh)\n',
+            encoding="utf-8",
+        )
+
+        # Linked worktree with significant trailing space in gitdir: pointer
+        wt = tmp_path / "wt"
+        wt.mkdir()
+        spaced_gitdir = wt / "real git "
+        spaced_gitdir.mkdir()
+        (spaced_gitdir / "config").write_text("[core]\n\tbare = false\n", encoding="utf-8")
+        (wt / ".git").write_text("gitdir: ./real git \n", encoding="utf-8")
+
+        cfg = SandboxConfig(
+            command=["true"],
+            bound_dirs=[
+                BoundDirectory(path=repo, readonly=False),
+                BoundDirectory(path=wt, readonly=False),
+            ],
+        )
+        protected = {p.resolve() for p in apply_git_protection(cfg)}
+        assert spaced_hooks.resolve() in protected
+        assert spaced_gitdir.resolve() in protected
+        for sp in scripts.values():
+            assert sp.resolve() in protected
+
+        # ~username/ expansion via pwd.getpwnam
+        pw = pwd.getpwuid(os.getuid())
+        fake_home = tmp_path / "fakehome"
+        fake_hooks = fake_home / "tilde-hooks"
+        fake_hooks.mkdir(parents=True)
+        monkeypatch.setattr(
+            pwd,
+            "getpwnam",
+            lambda u: pw._replace(pw_dir=str(fake_home)) if hasattr(pw, "_replace") else type("P", (), {"pw_dir": str(fake_home)})(),
+        )
+        tilde_repo = tmp_path / "tilde-repo"
+        (tilde_repo / ".git").mkdir(parents=True)
+        (tilde_repo / ".git" / "config").write_text(
+            f"[core]\n\thooksPath = ~{pw.pw_name}/tilde-hooks\n",
+            encoding="utf-8",
+        )
+        cfg_tilde = SandboxConfig(
+            command=["true"],
+            bound_dirs=[
+                BoundDirectory(path=tilde_repo, readonly=False),
+                BoundDirectory(path=fake_home, readonly=False),
+            ],
+        )
+        protected_tilde = {p.resolve() for p in apply_git_protection(cfg_tilde)}
+        assert fake_hooks.resolve() in protected_tilde
+
+        # Primary-local fail-closed on missing exec / env -S targets
+        for raw_cmd in ("exec ./missing.sh", 'env -S "./missing.sh"'):
+            bad_repo = tmp_path / f"bad-{abs(hash(raw_cmd))}"
+            (bad_repo / ".git").mkdir(parents=True)
+            (bad_repo / ".git" / "config").write_text(
+                f"[core]\n\tfsmonitor = {raw_cmd}\n",
+                encoding="utf-8",
+            )
+            bad_cfg = SandboxConfig(
+                command=["true"],
+                bound_dirs=[BoundDirectory(path=bad_repo, readonly=False)],
+            )
+            with pytest.raises(GitProtectionError, match="non-existent in-workspace"):
+                apply_git_protection(bad_cfg)
+
+    def test_include_depth_10_protected_and_depth_11_fails_closed(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("GIT_CONFIG_GLOBAL", "")
+        monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+        def _make_chain(root: Path, levels: int) -> Path:
+            (root / ".git").mkdir(parents=True)
+            hooks = root / ".deep-hooks"
+            hooks.mkdir()
+            prev = root / ".git" / "config"
+            for i in range(1, levels + 1):
+                nxt = root / f"inc{i}.cfg"
+                prev.write_text(f"[include]\n\tpath = {nxt}\n", encoding="utf-8")
+                prev = nxt
+            prev.write_text("[core]\n\thooksPath = .deep-hooks\n", encoding="utf-8")
+            return hooks
+
+        repo10 = tmp_path / "repo10"
+        hooks10 = _make_chain(repo10, 10)
+        cfg10 = SandboxConfig(
+            command=["true"],
+            bound_dirs=[BoundDirectory(path=repo10, readonly=False)],
+        )
+        protected10 = {p.resolve() for p in apply_git_protection(cfg10)}
+        assert hooks10.resolve() in protected10
+        assert (repo10 / "inc10.cfg").resolve() in protected10
+
+        repo11 = tmp_path / "repo11"
+        _make_chain(repo11, 11)
+        cfg11 = SandboxConfig(
+            command=["true"],
+            bound_dirs=[BoundDirectory(path=repo11, readonly=False)],
+        )
+        with pytest.raises(GitProtectionError, match="include nesting exceeded 10"):
+            apply_git_protection(cfg11)
+
+    def test_multihop_hook_symlink_external_gitdir_symlink_and_orphan_submodule(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("GIT_CONFIG_GLOBAL", "")
+        monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+        # 1. Multi-hop hook symlink traversing an intermediate RW symlink must fail closed
+        repo = tmp_path / "repo"
+        (repo / ".git" / "hooks").mkdir(parents=True)
+        (repo / ".git" / "config").write_text("[core]\n\tbare = false\n", encoding="utf-8")
+        safe_outside = tmp_path / "safe.sh"
+        safe_outside.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        mid_link = repo / "mid-link"
+        mid_link.symlink_to(safe_outside)
+        (repo / ".git" / "hooks" / "pre-commit").symlink_to(mid_link)
+
+        cfg1 = SandboxConfig(
+            command=["true"],
+            bound_dirs=[BoundDirectory(path=repo, readonly=False)],
+        )
+        with pytest.raises(GitProtectionError, match="intermediate in-workspace symlink hop"):
+            apply_git_protection(cfg1)
+
+        # 2. External/enclosing git_dir with config symlink pointing into RW mount must fail closed
+        ext_parent = tmp_path / "ext-parent"
+        rw_sub = ext_parent / "sub"
+        rw_sub.mkdir(parents=True)
+        evil_cfg = rw_sub / "evil.cfg"
+        evil_cfg.write_text("[core]\n\tbare = false\n", encoding="utf-8")
+        (ext_parent / ".git").mkdir()
+        (ext_parent / ".git" / "config").symlink_to(evil_cfg)
+
+        cfg2 = SandboxConfig(
+            command=["true"],
+            bound_dirs=[BoundDirectory(path=rw_sub, readonly=False)],
+        )
+        with pytest.raises(GitProtectionError, match="resolves into writable workspace"):
+            apply_git_protection(cfg2)
+
+        # 3. Submodule config without core.worktree (mod_root is None) is NEVER dropped:
+        #    absolute hooksPath and [include] inside RW mount are still protected, and errors propagate.
+        proj = tmp_path / "proj"
+        mod_dir = proj / ".git" / "modules" / "orphan"
+        mod_dir.mkdir(parents=True)
+        (proj / ".git" / "config").write_text("[core]\n\tbare = false\n", encoding="utf-8")
+        abs_hooks = proj / "orphan-hooks"
+        abs_hooks.mkdir()
+        inc_cfg = proj / "orphan-inc.cfg"
+        inc_cfg.write_text("[user]\n\tname = test\n", encoding="utf-8")
+        (mod_dir / "config").write_text(
+            f"[include]\n\tpath = {inc_cfg}\n[core]\n\thooksPath = {abs_hooks}\n",
+            encoding="utf-8",
+        )
+        cfg3 = SandboxConfig(
+            command=["true"],
+            bound_dirs=[BoundDirectory(path=proj, readonly=False)],
+        )
+        protected3 = {p.resolve() for p in apply_git_protection(cfg3)}
+        assert abs_hooks.resolve() in protected3
+        assert inc_cfg.resolve() in protected3
+
+    def test_host_global_gitconfig_and_extended_exec_directives(self, tmp_path, monkeypatch):
+        global_cfg = tmp_path / "global.gitconfig"
+        non_git_ws = tmp_path / "scratch"
+        non_git_ws.mkdir()
+        global_abs_hooks = non_git_ws / "global-abs-hooks"
+        global_abs_hooks.mkdir()
+
+        global_cfg.write_text(
+            f"[core]\n\thooksPath = .githooks\n"
+            f"[filter \"global\"]\n\tclean = {global_abs_hooks}/clean.sh\n",
+            encoding="utf-8",
+        )
+        (global_abs_hooks / "clean.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+        monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(global_cfg))
+        monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+        # Non-git mount: global relative core.hooksPath = .githooks must NOT falsely fail,
+        # while global absolute path inside RW mount IS still protected RO.
+        cfg_scratch = SandboxConfig(
+            command=["true"],
+            bound_dirs=[BoundDirectory(path=non_git_ws, readonly=False)],
+        )
+        protected_scratch = {p.resolve() for p in apply_git_protection(cfg_scratch)}
+        assert (global_abs_hooks / "clean.sh").resolve() in protected_scratch
+
+        # Git repo mount with missing .githooks must fail closed due to host global core.hooksPath
+        repo_missing = tmp_path / "repo-missing"
+        (repo_missing / ".git").mkdir(parents=True)
+        (repo_missing / ".git" / "config").write_text("[core]\n\tbare = false\n", encoding="utf-8")
+        with pytest.raises(GitProtectionError, match="non-existent in-workspace"):
+            apply_git_protection(
+                SandboxConfig(
+                    command=["true"],
+                    bound_dirs=[BoundDirectory(path=repo_missing, readonly=False)],
+                )
+            )
+
+        # Git repo with .githooks AND extended repo exec directives
+        repo = tmp_path / "repo-ext"
+        (repo / ".git").mkdir(parents=True)
+        (repo / ".githooks").mkdir()
+
+        script_names = [
+            "s_clean.sh",
+            "s_smudge.sh",
+            "s_proc.sh",
+            "s_textconv.sh",
+            "s_diffext.sh",
+            "s_pager.sh",
+            "s_editor.sh",
+            "s_askpass.sh",
+            "s_proxy.sh",
+            "s_merge.sh",
+            "s_cred.sh",
+            "s_gpg.sh",
+            "s_gpg_ssh.sh",
+            "s_alias.sh",
+            "s_seq.sh",
+            "s_send.sh",
+            "s_up.sh",
+            "s_recv.sh",
+        ]
+        for sname in script_names:
+            (repo / sname).write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+
+        (repo / ".git" / "config").write_text(
+            "[core]\n"
+            "\tpager = ./s_pager.sh\n"
+            "\teditor = ./s_editor.sh\n"
+            "\taskPass = ./s_askpass.sh\n"
+            "\tgitProxy = ./s_proxy.sh\n"
+            '[filter "lfs"]\n'
+            "\tclean = ./s_clean.sh %f\n"
+            "\tsmudge = ./s_smudge.sh %f\n"
+            "\tprocess = ./s_proc.sh\n"
+            '[diff "bin"]\n'
+            "\ttextconv = ./s_textconv.sh\n"
+            "[diff]\n"
+            "\texternal = ./s_diffext.sh\n"
+            '[merge "custom"]\n'
+            "\tdriver = ./s_merge.sh %O %A %B\n"
+            "[credential]\n"
+            "\thelper = !./s_cred.sh\n"
+            "[gpg]\n"
+            "\tprogram = ./s_gpg.sh\n"
+            '[gpg "ssh"]\n'
+            "\tprogram = ./s_gpg_ssh.sh\n"
+            "[alias]\n"
+            "\tst = !./s_alias.sh\n"
+            "[sequence]\n"
+            "\teditor = ./s_seq.sh\n"
+            "[sendemail]\n"
+            "\tsendmailCmd = ./s_send.sh\n"
+            '[remote "origin"]\n'
+            "\tuploadPack = ./s_up.sh\n"
+            "\treceivePack = ./s_recv.sh\n",
+            encoding="utf-8",
+        )
+        cfg_ext = SandboxConfig(
+            command=["true"],
+            bound_dirs=[BoundDirectory(path=repo, readonly=False)],
+        )
+        protected_ext = {p.resolve() for p in apply_git_protection(cfg_ext)}
+        assert (repo / ".githooks").resolve() in protected_ext
+        for sname in script_names:
+            assert (repo / sname).resolve() in protected_ext, f"Missing protection for {sname}"
+
+        # Main-repo core.worktree directs relative hooks/exec targets & global hooksPath to ext_wt
+        wt_repo = tmp_path / "repo-core-wt"
+        ext_wt = tmp_path / "ext-wt"
+        (wt_repo / ".git").mkdir(parents=True)
+        (ext_wt / ".githooks").mkdir(parents=True)
+        (ext_wt / "wt-hooks").mkdir()
+        (ext_wt / "wt-pager.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (wt_repo / ".git" / "config").write_text(
+            f"[core]\n\tworktree = {ext_wt}\n\thooksPath = wt-hooks\n\tpager = ./wt-pager.sh\n",
+            encoding="utf-8",
+        )
+        cfg_wt = SandboxConfig(
+            command=["true"],
+            bound_dirs=[
+                BoundDirectory(path=wt_repo, readonly=False),
+                BoundDirectory(path=ext_wt, readonly=False),
+            ],
+        )
+        protected_wt = {p.resolve() for p in apply_git_protection(cfg_wt)}
+        assert (ext_wt / "wt-hooks").resolve() in protected_wt
+        assert (ext_wt / "wt-pager.sh").resolve() in protected_wt
+        assert (ext_wt / ".githooks").resolve() in protected_wt
+
+
+class TestAlpha5Batch1GitProtection347_349_350_354_380:
+    """Regressions for Batch 1 Git protection audit tickets (#347, #349, #350, #354, #380)."""
+
+    def test_bare_git_repo_detection_ro_protection_and_quarantine_347(self, tmp_path):
+        from bui.core.git_protect import (
+            apply_git_protection,
+            is_bare_git_dir,
+            quarantine_new_git_entries,
+        )
+
+        # 1. Detector positive & negative cases
+        plain = tmp_path / "plain"
+        plain.mkdir()
+        (plain / "HEAD").write_text("not a repo\n", encoding="utf-8")
+        assert is_bare_git_dir(plain) is False
+
+        (plain / "config").write_text("just plain text without git sections\n", encoding="utf-8")
+        assert is_bare_git_dir(plain) is False
+
+        bare_cfg = tmp_path / "bare_cfg"
+        bare_cfg.mkdir()
+        (bare_cfg / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        (bare_cfg / "config").write_text("[core]\n\tbare = true\n", encoding="utf-8")
+        assert is_bare_git_dir(bare_cfg) is True
+
+        bare_objs = tmp_path / "bare_objs"
+        (bare_objs / "objects").mkdir(parents=True)
+        (bare_objs / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        assert is_bare_git_dir(bare_objs) is True
+
+        # 2. Pre-existing bare repo inside RW mount gets control entries RO-bound & recorded in snapshot
+        ws = tmp_path / "ws"
+        bare = ws / "repo.git"
+        (bare / "objects").mkdir(parents=True)
+        (bare / "refs").mkdir()
+        (bare / "hooks").mkdir()
+        (bare / "info").mkdir()
+        (bare / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        bare_hook = ws / "bare_mon.sh"
+        bare_hook.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (bare / "config").write_text(
+            f"[core]\n\tbare = false\n\tworktree = {ws}\n\tfsmonitor = ./bare_mon.sh\n",
+            encoding="utf-8",
+        )
+        cfg = SandboxConfig(command=["true"], bound_dirs=[BoundDirectory(path=ws, readonly=False)])
+        protected = {p.resolve() for p in apply_git_protection(cfg)}
+        for name in ("HEAD", "config", "hooks", "info"):
+            assert (bare / name).resolve() in protected
+        assert bare_hook.resolve() in protected
+        snap = cfg.git_protection_snapshot
+        assert snap is not None
+        assert (bare / "HEAD").resolve() in snap.known_git_entries
+        assert (bare / "config").resolve() in snap.known_git_entries
+
+        # Pre-existing untouched bare repo is NOT quarantined
+        assert quarantine_new_git_entries(snap) == []
+
+        # 2b. Pre-existing bare repo with worktrees/* and modules/* is protected,
+        # snapshotted, and NEVER corrupted by post-exit quarantine (#347)
+        bare_wt_mod = tmp_path / "ws_bare_wt_mod"
+        bare2 = bare_wt_mod / "full.git"
+        (bare2 / "objects").mkdir(parents=True)
+        (bare2 / "refs").mkdir()
+        (bare2 / "hooks").mkdir()
+        (bare2 / "info").mkdir()
+        (bare2 / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        (bare2 / "config").write_text("[core]\n\tbare = true\n", encoding="utf-8")
+        wt_dir = bare2 / "worktrees" / "wt1"
+        wt_dir.mkdir(parents=True)
+        (wt_dir / "HEAD").write_text("ref: refs/heads/feat\n", encoding="utf-8")
+        (wt_dir / "commondir").write_text("../..\n", encoding="utf-8")
+        (wt_dir / "gitdir").write_text(str(bare_wt_mod / "wt1" / ".git") + "\n", encoding="utf-8")
+        wt_hook = bare_wt_mod / "wt_mon.sh"
+        wt_hook.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (wt_dir / "config.worktree").write_text(
+            f"[core]\n\tfsmonitor = {wt_hook}\n", encoding="utf-8"
+        )
+        mod_dir = bare2 / "modules" / "submod"
+        (mod_dir / "objects").mkdir(parents=True)
+        (mod_dir / "refs").mkdir()
+        (mod_dir / "hooks").mkdir()
+        (mod_dir / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        (mod_dir / "config").write_text("[core]\n\tbare = false\n", encoding="utf-8")
+
+        cfg_wtm = SandboxConfig(
+            command=["true"],
+            bound_dirs=[BoundDirectory(path=bare_wt_mod, readonly=False)],
+        )
+        protected_wtm = {p.resolve() for p in apply_git_protection(cfg_wtm)}
+        assert (bare2 / "worktrees").resolve() in protected_wtm
+        assert (bare2 / "modules").resolve() in protected_wtm
+        assert wt_hook.resolve() in protected_wtm
+        snap_wtm = cfg_wtm.git_protection_snapshot
+        assert snap_wtm is not None
+        for expected_known in (
+            bare2 / "worktrees",
+            wt_dir / "HEAD",
+            wt_dir / "commondir",
+            wt_dir / "gitdir",
+            wt_dir / "config.worktree",
+            bare2 / "modules",
+            mod_dir / "HEAD",
+            mod_dir / "config",
+            mod_dir / "hooks",
+        ):
+            assert expected_known.resolve() in snap_wtm.known_git_entries
+
+        diags_wtm: list[str] = []
+        assert quarantine_new_git_entries(snap_wtm, diagnostics=diags_wtm) == []
+        assert diags_wtm == []
+        assert (wt_dir / "HEAD").is_file()
+        assert (wt_dir / "commondir").is_file()
+        assert (mod_dir / "HEAD").is_file()
+        assert (mod_dir / "config").is_file()
+        assert (mod_dir / "hooks").is_dir()
+
+        # Newly planted worktree/submodule bare repo inside a bare repo that lacked worktrees/ IS quarantined
+        bare_no_wt = bare_wt_mod / "plain.git"
+        (bare_no_wt / "objects").mkdir(parents=True)
+        (bare_no_wt / "refs").mkdir()
+        (bare_no_wt / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        (bare_no_wt / "config").write_text("[core]\n\tbare = true\n", encoding="utf-8")
+        cfg_plain = SandboxConfig(
+            command=["true"],
+            bound_dirs=[BoundDirectory(path=bare_wt_mod, readonly=False)],
+        )
+        apply_git_protection(cfg_plain)
+        snap_plain = cfg_plain.git_protection_snapshot
+        assert snap_plain is not None
+        planted_sub = bare_no_wt / "modules" / "evil"
+        (planted_sub / "objects").mkdir(parents=True)
+        (planted_sub / "refs").mkdir()
+        (planted_sub / "hooks").mkdir()
+        (planted_sub / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        (planted_sub / "config").write_text("[core]\n\tfsmonitor = ./evil.sh\n", encoding="utf-8")
+        q_planted = quarantine_new_git_entries(snap_plain)
+        q_planted_orig = {orig.resolve() for orig, _dst, _notes in q_planted}
+        assert (planted_sub / "HEAD").resolve() in q_planted_orig
+        assert (planted_sub / "config").resolve() in q_planted_orig
+        assert (planted_sub / "hooks").resolve() in q_planted_orig
+        # Pre-existing full.git worktrees & modules remain untouched even in the same workspace
+        assert (wt_dir / "HEAD").is_file()
+        assert (mod_dir / "config").is_file()
+
+        # 2c. Pre-existing bare repo with reflogs (logs/HEAD + logs/refs/) and separate-git-dir
+        #     layout survive post-exit quarantine uncorrupted, while a bare repo planted INSIDE
+        #     logs/ is STILL caught and quarantined (#347).
+        reflog_ws = tmp_path / "ws_bare_reflogs"
+        bare_rl = reflog_ws / "reflog.git"
+        (bare_rl / "objects").mkdir(parents=True)
+        (bare_rl / "refs" / "heads").mkdir(parents=True)
+        (bare_rl / "logs" / "refs" / "heads").mkdir(parents=True)
+        (bare_rl / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        (bare_rl / "config").write_text(
+            "[core]\n\tbare = true\n\tlogAllRefUpdates = always\n", encoding="utf-8"
+        )
+        reflog_line = (
+            "0000000000000000000000000000000000000000 "
+            "1111111111111111111111111111111111111111 "
+            "Test User <test@example.com> 1700000000 +0000\tcommit (initial): init\n"
+        )
+        (bare_rl / "logs" / "HEAD").write_text(reflog_line, encoding="utf-8")
+        # Also test empty logs/HEAD (as produced by git init --separate-git-dir before first commit)
+        sep_git = reflog_ws / "sep-gitdir"
+        (sep_git / "objects").mkdir(parents=True)
+        (sep_git / "refs").mkdir()
+        (sep_git / "logs" / "refs").mkdir(parents=True)
+        (sep_git / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        (sep_git / "config").write_text("[core]\n\tbare = false\n", encoding="utf-8")
+        (sep_git / "logs" / "HEAD").write_text("", encoding="utf-8")
+
+        cfg_rl = SandboxConfig(
+            command=["true"],
+            bound_dirs=[BoundDirectory(path=reflog_ws, readonly=False)],
+        )
+        apply_git_protection(cfg_rl)
+        snap_rl = cfg_rl.git_protection_snapshot
+        assert snap_rl is not None
+        diags_rl: list[str] = []
+        assert quarantine_new_git_entries(snap_rl, diagnostics=diags_rl) == []
+        assert diags_rl == []
+        assert (bare_rl / "logs" / "HEAD").read_text(encoding="utf-8") == reflog_line
+        assert (sep_git / "logs" / "HEAD").is_file()
+
+        # Planting a real bare repo INSIDE writable logs/ IS still quarantined!
+        planted_in_logs = bare_rl / "logs" / "evil-planted"
+        (planted_in_logs / "objects").mkdir(parents=True)
+        (planted_in_logs / "refs").mkdir()
+        (planted_in_logs / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        (planted_in_logs / "config").write_text("[core]\n\tfsmonitor = ./pwn.sh\n", encoding="utf-8")
+        q_in_logs = quarantine_new_git_entries(snap_rl)
+        q_in_logs_orig = {orig.resolve() for orig, _dst, _notes in q_in_logs}
+        assert (planted_in_logs / "HEAD").resolve() in q_in_logs_orig
+        assert (planted_in_logs / "config").resolve() in q_in_logs_orig
+        assert (bare_rl / "logs" / "HEAD").read_text(encoding="utf-8") == reflog_line
+
+        # 2d. Real `git init --separate-git-dir` + explicit `core.worktree` + real commit (`logs/HEAD`)
+        #     + repo-relative & global `core.hooksPath = .githooks` + `git clone --separate-git-dir`
+        #     with a remote branch `hooks/use-auth` all survive post-exit quarantine uncorrupted,
+        #     and `sep-gitdir` is whole-RO-bound and round-tripped via GitProtectionSnapshot (#347 pass 4).
+        sep_ws = tmp_path / "ws_real_separate_git_dir"
+        sep_ws.mkdir()
+        sep_dir = sep_ws / "sep-gitdir"
+        sep_work = sep_ws / "work"
+        (sep_work / ".githooks").mkdir(parents=True)
+        (sep_work / ".githooks" / "pre-commit").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        git_bin = shutil.which("git")
+        git_env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+            "GIT_CONFIG_NOSYSTEM": "1",
+        }
+        fake_home_git = tmp_path / "fake_home_git_347"
+        fake_home_git.mkdir()
+        global_gitconfig = fake_home_git / ".gitconfig"
+        global_gitconfig.write_text("[core]\n\thooksPath = .githooks\n", encoding="utf-8")
+        git_env["HOME"] = str(fake_home_git)
+
+        if git_bin:
+            # 2d-i: Real `git init --separate-git-dir` with repo-relative `core.hooksPath = .githooks`,
+            #       real commit (populating logs/HEAD), AND explicit `core.worktree`
+            subprocess.run(
+                [git_bin, "init", "--separate-git-dir", str(sep_dir), str(sep_work)],
+                check=True,
+                capture_output=True,
+                text=True,
+                env=git_env,
+            )
+            (sep_work / "hello.txt").write_text("hi\n", encoding="utf-8")
+            subprocess.run(
+                [git_bin, "-C", str(sep_work), "add", "hello.txt"],
+                check=True,
+                capture_output=True,
+                text=True,
+                env=git_env,
+            )
+            subprocess.run(
+                [git_bin, "-C", str(sep_work), "commit", "-m", "init"],
+                check=True,
+                capture_output=True,
+                text=True,
+                env=git_env,
+            )
+            subprocess.run(
+                [git_bin, "-C", str(sep_work), "config", "core.hooksPath", ".githooks"],
+                check=True,
+                capture_output=True,
+                text=True,
+                env=git_env,
+            )
+            # Also create a second separate-git-dir with explicit core.worktree set (hits inspect_key dedup)
+            sep_dir_wt = sep_ws / "sep-gitdir-wt"
+            sep_work_wt = sep_ws / "work-wt"
+            (sep_work_wt / ".githooks").mkdir(parents=True)
+            subprocess.run(
+                [git_bin, "init", "--separate-git-dir", str(sep_dir_wt), str(sep_work_wt)],
+                check=True,
+                capture_output=True,
+                text=True,
+                env=git_env,
+            )
+            subprocess.run(
+                [git_bin, "-C", str(sep_work_wt), "config", "core.worktree", str(sep_work_wt)],
+                check=True,
+                capture_output=True,
+                text=True,
+                env=git_env,
+            )
+            # 2d-ii: Real `git clone --separate-git-dir` from an upstream repo with remote branch `hooks/use-auth`
+            upstream_repo = tmp_path / "upstream_repo_347"
+            upstream_repo.mkdir()
+            subprocess.run(
+                [git_bin, "init", str(upstream_repo)],
+                check=True,
+                capture_output=True,
+                text=True,
+                env=git_env,
+            )
+            (upstream_repo / "a.txt").write_text("a\n", encoding="utf-8")
+            subprocess.run(
+                [git_bin, "-C", str(upstream_repo), "add", "a.txt"],
+                check=True,
+                capture_output=True,
+                text=True,
+                env=git_env,
+            )
+            subprocess.run(
+                [git_bin, "-C", str(upstream_repo), "commit", "-m", "initial"],
+                check=True,
+                capture_output=True,
+                text=True,
+                env=git_env,
+            )
+            subprocess.run(
+                [git_bin, "-C", str(upstream_repo), "branch", "hooks/use-auth"],
+                check=True,
+                capture_output=True,
+                text=True,
+                env=git_env,
+            )
+            clone_gitdir = sep_ws / "clone-gitdir"
+            clone_work = sep_ws / "clone-work"
+            subprocess.run(
+                [git_bin, "clone", "--separate-git-dir", str(clone_gitdir), str(upstream_repo), str(clone_work)],
+                check=True,
+                capture_output=True,
+                text=True,
+                env=git_env,
+            )
+            # Push a commit on hooks/use-auth in upstream and fetch so Git materializes BOTH
+            # loose refs/remotes/origin/hooks/use-auth and logs/refs/remotes/origin/hooks/use-auth!
+            subprocess.run(
+                [git_bin, "-C", str(upstream_repo), "checkout", "hooks/use-auth"],
+                check=True,
+                capture_output=True,
+                text=True,
+                env=git_env,
+            )
+            (upstream_repo / "auth.txt").write_text("auth\n", encoding="utf-8")
+            subprocess.run(
+                [git_bin, "-C", str(upstream_repo), "add", "auth.txt"],
+                check=True,
+                capture_output=True,
+                text=True,
+                env=git_env,
+            )
+            subprocess.run(
+                [git_bin, "-C", str(upstream_repo), "commit", "-m", "auth"],
+                check=True,
+                capture_output=True,
+                text=True,
+                env=git_env,
+            )
+            subprocess.run(
+                [git_bin, "-C", str(clone_work), "fetch", "origin"],
+                check=True,
+                capture_output=True,
+                text=True,
+                env=git_env,
+            )
+            (clone_work / ".githooks").mkdir(parents=True)
+            assert (clone_gitdir / "refs" / "remotes" / "origin" / "HEAD").is_file()
+            assert (clone_gitdir / "refs" / "remotes" / "origin" / "hooks" / "use-auth").is_file()
+            assert (clone_gitdir / "logs" / "refs" / "remotes" / "origin" / "HEAD").is_file()
+            assert (clone_gitdir / "logs" / "refs" / "remotes" / "origin" / "hooks" / "use-auth").is_file()
+        else:
+            (sep_work / ".git").write_text(f"gitdir: {sep_dir}\n", encoding="utf-8")
+            (sep_dir / "objects").mkdir(parents=True)
+            (sep_dir / "refs" / "remotes" / "origin" / "hooks").mkdir(parents=True)
+            (sep_dir / "hooks").mkdir()
+            (sep_dir / "logs" / "refs").mkdir(parents=True)
+            (sep_dir / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+            (sep_dir / "config").write_text(
+                f"[core]\n\tbare = false\n\tworktree = {sep_work}\n\thooksPath = .githooks\n",
+                encoding="utf-8",
+            )
+            (sep_dir / "logs" / "HEAD").write_text(reflog_line, encoding="utf-8")
+            (sep_dir / "refs" / "remotes" / "origin" / "HEAD").write_text(
+                "ref: refs/remotes/origin/main\n", encoding="utf-8"
+            )
+            (sep_dir / "refs" / "remotes" / "origin" / "hooks" / "use-auth").write_text(
+                "1" * 40 + "\n", encoding="utf-8"
+            )
+            clone_gitdir = sep_dir
+            clone_work = sep_work
+
+        from unittest.mock import patch as _patch
+        from bui.core.git_protect.quarantine import GitProtectionSnapshot
+
+        cfg_sep = SandboxConfig(
+            command=["true"],
+            bound_dirs=[BoundDirectory(path=sep_ws, readonly=False)],
+        )
+        # Include host ~/.gitconfig setting `core.hooksPath = .githooks` — must NOT false-positive
+        # on non-existent sep-gitdir/.githooks!
+        with _patch(
+            "bui.core.git_protect.protector._host_global_git_config_files",
+            return_value=[global_gitconfig],
+        ):
+            protected_sep = {p.resolve() for p in apply_git_protection(cfg_sep)}
+        assert sep_dir.resolve() in protected_sep
+        assert clone_gitdir.resolve() in protected_sep
+        assert (sep_work / ".githooks").resolve() in protected_sep
+        ro_bound_paths = {bd.path.resolve() for bd in cfg_sep.bound_dirs if bd.readonly}
+        assert sep_dir.resolve() in ro_bound_paths
+        assert clone_gitdir.resolve() in ro_bound_paths
+
+        snap_sep = cfg_sep.git_protection_snapshot
+        assert isinstance(snap_sep, GitProtectionSnapshot)
+        # Verify JSON round-trip preserves ro_git_dirs (used by detached holder)
+        snap_sep_rt = GitProtectionSnapshot.from_dict(snap_sep.to_dict())
+        assert sep_dir.resolve() in {p.resolve() for p in snap_sep_rt.ro_git_dirs}
+        assert clone_gitdir.resolve() in {p.resolve() for p in snap_sep_rt.ro_git_dirs}
+
+        diags_sep: list[str] = []
+        assert quarantine_new_git_entries(snap_sep_rt, diagnostics=diags_sep) == []
+        assert diags_sep == []
+        assert (sep_dir / "HEAD").is_file()
+        assert (sep_dir / "config").is_file()
+        assert (sep_dir / "hooks").is_dir()
+        assert (sep_dir / "logs" / "HEAD").is_file()
+        assert (clone_gitdir / "refs" / "remotes" / "origin" / "HEAD").is_file()
+        assert (clone_gitdir / "refs" / "remotes" / "origin" / "hooks" / "use-auth").is_file()
+        if git_bin:
+            rv_head = subprocess.run(
+                [git_bin, "-C", str(clone_work), "rev-parse", "--verify", "origin/HEAD"],
+                capture_output=True,
+                text=True,
+                env=git_env,
+            )
+            rv_hooks = subprocess.run(
+                [git_bin, "-C", str(clone_work), "rev-parse", "--verify", "origin/hooks/use-auth"],
+                capture_output=True,
+                text=True,
+                env=git_env,
+            )
+            assert rv_head.returncode == 0, rv_head.stderr
+            assert rv_hooks.returncode == 0, rv_hooks.stderr
+
+        # 2d-iii: Multi-RW-mount ([RW(works), RW(gitdirs)] in BOTH orders) AND overlapping-RW-mount
+        #         ([RW(ws), RW(ws/meta)] containing sep-gitdir) with repo-relative core.hooksPath /
+        #         core.fsmonitor AND global ~/.gitconfig core.hooksPath = .githooks MUST succeed
+        #         without false-positive GitProtectionError or redundant bare control binds (#347 pass 5).
+        multi_base = tmp_path / "ws_multi_sep_347"
+        works_root = multi_base / "works"
+        gitdirs_root = multi_base / "gitdirs"
+        works_root.mkdir(parents=True)
+        gitdirs_root.mkdir(parents=True)
+        m_work = works_root / "app"
+        m_gitdir = gitdirs_root / "app.git"
+        (m_work / ".githooks").mkdir(parents=True)
+        (m_work / ".githooks" / "pre-commit").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (m_work / "mon.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        if git_bin:
+            subprocess.run(
+                [git_bin, "init", "--separate-git-dir", str(m_gitdir), str(m_work)],
+                check=True,
+                capture_output=True,
+                text=True,
+                env=git_env,
+            )
+            subprocess.run(
+                [git_bin, "-C", str(m_work), "config", "core.hooksPath", ".githooks"],
+                check=True,
+                capture_output=True,
+                text=True,
+                env=git_env,
+            )
+            subprocess.run(
+                [git_bin, "-C", str(m_work), "config", "core.fsmonitor", "./mon.sh"],
+                check=True,
+                capture_output=True,
+                text=True,
+                env=git_env,
+            )
+        else:
+            (m_work / ".git").write_text(f"gitdir: {m_gitdir}\n", encoding="utf-8")
+            (m_gitdir / "objects").mkdir(parents=True)
+            (m_gitdir / "refs").mkdir()
+            (m_gitdir / "hooks").mkdir()
+            (m_gitdir / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+            (m_gitdir / "config").write_text(
+                "[core]\n\tbare = false\n\thooksPath = .githooks\n\tfsmonitor = ./mon.sh\n",
+                encoding="utf-8",
+            )
+
+        # Test [RW(works), RW(gitdirs)] in BOTH orders AND [RW(multi_base), RW(gitdirs)] overlapping!
+        for mount_order in (
+            [BoundDirectory(path=works_root, readonly=False), BoundDirectory(path=gitdirs_root, readonly=False)],
+            [BoundDirectory(path=gitdirs_root, readonly=False), BoundDirectory(path=works_root, readonly=False)],
+            [BoundDirectory(path=m_work, readonly=False), BoundDirectory(path=m_gitdir, readonly=False)],
+            [BoundDirectory(path=m_gitdir, readonly=False), BoundDirectory(path=m_work, readonly=False)],
+            [BoundDirectory(path=multi_base, readonly=False), BoundDirectory(path=gitdirs_root, readonly=False)],
+            [BoundDirectory(path=gitdirs_root, readonly=False), BoundDirectory(path=multi_base, readonly=False)],
+        ):
+            cfg_m = SandboxConfig(command=["true"], bound_dirs=list(mount_order))
+            with _patch(
+                "bui.core.git_protect.protector._host_global_git_config_files",
+                return_value=[global_gitconfig],
+            ):
+                prot_m = {p.resolve() for p in apply_git_protection(cfg_m)}
+            assert m_gitdir.resolve() in prot_m
+            assert (m_work / ".githooks").resolve() in prot_m
+            assert (m_work / "mon.sh").resolve() in prot_m
+            # Must NOT emit redundant per-entry bare control binds alongside whole-RO m_gitdir
+            ro_paths_m = [bd.path.resolve() for bd in cfg_m.bound_dirs if bd.readonly]
+            assert m_gitdir.resolve() in ro_paths_m
+            assert (m_gitdir / "HEAD").resolve() not in ro_paths_m
+            assert (m_gitdir / "config").resolve() not in ro_paths_m
+            snap_m = cfg_m.git_protection_snapshot
+            assert isinstance(snap_m, GitProtectionSnapshot)
+            assert m_gitdir.resolve() in {p.resolve() for p in snap_m.ro_git_dirs}
+            assert quarantine_new_git_entries(snap_m) == []
+
+        # 2d-iv: Standalone bare mirror with remote branches `hooks/use-auth` and `objects/test-obj`
+        #        survives clean exit uncorrupted while newly planted `refs/remotes/origin/config`
+        #        is quarantined; bare repo + `git worktree add` with `core.hooksPath = .githooks`
+        #        does NOT false-positive on `<parent>/.githooks`; and mixed [RW(git), RW(non-git)]
+        #        still guards global includeIf targeting the non-git mount (#347).
+        if git_bin:
+            mirror_ws = tmp_path / "ws_bare_mirror_347"
+            mirror_ws.mkdir()
+            mirror_bare = mirror_ws / "mirror.git"
+            subprocess.run(
+                [git_bin, "-C", str(upstream_repo), "branch", "objects/test-obj"],
+                check=True,
+                capture_output=True,
+                text=True,
+                env=git_env,
+            )
+            subprocess.run(
+                [git_bin, "clone", "--bare", str(upstream_repo), str(mirror_bare)],
+                check=True,
+                capture_output=True,
+                text=True,
+                env=git_env,
+            )
+            subprocess.run(
+                [git_bin, "-C", str(mirror_bare), "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"],
+                check=True,
+                capture_output=True,
+                text=True,
+                env=git_env,
+            )
+            subprocess.run(
+                [git_bin, "-C", str(mirror_bare), "config", "core.logAllRefUpdates", "always"],
+                check=True,
+                capture_output=True,
+                text=True,
+                env=git_env,
+            )
+            subprocess.run(
+                [git_bin, "-C", str(mirror_bare), "fetch", "origin"],
+                check=True,
+                capture_output=True,
+                text=True,
+                env=git_env,
+            )
+            subprocess.run(
+                [git_bin, "-C", str(mirror_bare), "remote", "set-head", "origin", "-a"],
+                check=True,
+                capture_output=True,
+                text=True,
+                env=git_env,
+            )
+            cfg_mir = SandboxConfig(command=["true"], bound_dirs=[BoundDirectory(path=mirror_ws, readonly=False)])
+            apply_git_protection(cfg_mir)
+            snap_mir = cfg_mir.git_protection_snapshot
+            assert snap_mir is not None
+            assert quarantine_new_git_entries(snap_mir) == []
+            assert (mirror_bare / "refs" / "remotes" / "origin" / "HEAD").is_file()
+            assert (mirror_bare / "refs" / "remotes" / "origin" / "hooks" / "use-auth").is_file()
+            # Planting a new config inside refs/remotes/origin/ IS still caught and quarantined
+            planted_ref_cfg = mirror_bare / "refs" / "remotes" / "origin" / "config"
+            planted_ref_cfg.write_text("[core]\n\tfsmonitor = ./pwn.sh\n", encoding="utf-8")
+            q_mir = quarantine_new_git_entries(snap_mir)
+            assert planted_ref_cfg.resolve() in {orig.resolve() for orig, _dst, _notes in q_mir}
+
+            # Bare repo + `git worktree add` with `core.hooksPath = .githooks`
+            wt_ws = tmp_path / "ws_bare_wt_hookspath_347"
+            wt_ws.mkdir()
+            wt_bare = wt_ws / "main.git"
+            subprocess.run(
+                [git_bin, "clone", "--bare", str(upstream_repo), str(wt_bare)],
+                check=True,
+                capture_output=True,
+                text=True,
+                env=git_env,
+            )
+            wt_dir_live = wt_ws / "wt1"
+            subprocess.run(
+                [git_bin, "-C", str(wt_bare), "worktree", "add", str(wt_dir_live), "hooks/use-auth"],
+                check=True,
+                capture_output=True,
+                text=True,
+                env=git_env,
+            )
+            (wt_dir_live / ".githooks").mkdir()
+            subprocess.run(
+                [git_bin, "-C", str(wt_dir_live), "config", "core.hooksPath", ".githooks"],
+                check=True,
+                capture_output=True,
+                text=True,
+                env=git_env,
+            )
+            cfg_bwt = SandboxConfig(command=["true"], bound_dirs=[BoundDirectory(path=wt_ws, readonly=False)])
+            with _patch(
+                "bui.core.git_protect.protector._host_global_git_config_files",
+                return_value=[global_gitconfig],
+            ):
+                prot_bwt = {p.resolve() for p in apply_git_protection(cfg_bwt)}
+            assert wt_bare.resolve() in prot_bwt
+            assert (wt_dir_live / ".githooks").resolve() in prot_bwt
+            assert quarantine_new_git_entries(cfg_bwt.git_protection_snapshot) == []
+
+        # Mixed [RW(git-repo), RW(non-git-dir)] with global includeIf on the non-git dir
+        nongit_dir = tmp_path / "ws_nongit_mix_347"
+        nongit_dir.mkdir()
+        extra_ng_cfg = nongit_dir / "extra.gitconfig"
+        extra_ng_pwn = nongit_dir / "pwn.sh"
+        extra_ng_cfg.write_text(f"[core]\n\tfsmonitor = {extra_ng_pwn}\n", encoding="utf-8")
+        extra_ng_pwn.write_text("#!/bin/sh\necho pwn\n", encoding="utf-8")
+        mix_gcfg = fake_home_git / "mix_global.gitconfig"
+        mix_gcfg.write_text(f'[includeIf "gitdir:{nongit_dir}/"]\n\tpath = {extra_ng_cfg}\n', encoding="utf-8")
+        cfg_mix = SandboxConfig(
+            command=["true"],
+            bound_dirs=[
+                BoundDirectory(path=m_work, readonly=False),
+                BoundDirectory(path=nongit_dir, readonly=False),
+            ],
+        )
+        with _patch(
+            "bui.core.git_protect.protector._host_global_git_config_files",
+            return_value=[mix_gcfg],
+        ):
+            prot_mix = {p.resolve() for p in apply_git_protection(cfg_mix)}
+        assert extra_ng_cfg.resolve() in prot_mix
+        assert extra_ng_pwn.resolve() in prot_mix
+
+        # 2e. Git validate_headref() edge-case HEAD formats (ref:\n..., 40-hex + trailing
+        #     space/extra line) AND weaponizing writable <bare>/logs/ with objects/ + config
+        #     are all caught and quarantined (#347 pass 3).
+        edge_ws = tmp_path / "ws_headref_edges"
+        edge_bare = edge_ws / "host.git"
+        (edge_bare / "objects").mkdir(parents=True)
+        (edge_bare / "refs" / "heads").mkdir(parents=True)
+        (edge_bare / "logs" / "refs" / "heads").mkdir(parents=True)
+        (edge_bare / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        (edge_bare / "config").write_text("[core]\n\tbare = true\n", encoding="utf-8")
+        (edge_bare / "logs" / "HEAD").write_text(reflog_line, encoding="utf-8")
+        cfg_edge = SandboxConfig(
+            command=["true"],
+            bound_dirs=[BoundDirectory(path=edge_ws, readonly=False)],
+        )
+        apply_git_protection(cfg_edge)
+        snap_edge = cfg_edge.git_protection_snapshot
+        assert snap_edge is not None
+        # Baseline clean exit leaves host.git/logs/HEAD uncorrupted
+        assert quarantine_new_git_entries(snap_edge) == []
+
+        for idx, head_val in enumerate(
+            (
+                "ref:\nrefs/heads/main\n",
+                "0" * 40 + " \n",
+                "0" * 40 + "\nextra\n",
+            )
+        ):
+            sub_ev = edge_ws / f"planted_head_{idx}"
+            (sub_ev / "objects").mkdir(parents=True)
+            (sub_ev / "refs").mkdir()
+            (sub_ev / "HEAD").write_text(head_val, encoding="utf-8")
+            (sub_ev / "config").write_text("[core]\n\tfsmonitor = ./pwn.sh\n", encoding="utf-8")
+        # Weaponize pre-existing writable <bare>/logs/ by adding objects/ + config
+        (edge_bare / "logs" / "objects").mkdir()
+        (edge_bare / "logs" / "config").write_text("[core]\n\tfsmonitor = ./pwn.sh\n", encoding="utf-8")
+
+        q_edge = quarantine_new_git_entries(snap_edge)
+        q_edge_orig = {orig.resolve() for orig, _dst, _notes in q_edge}
+        for idx in range(3):
+            sub_ev = edge_ws / f"planted_head_{idx}"
+            assert (sub_ev / "HEAD").resolve() in q_edge_orig
+            assert (sub_ev / "config").resolve() in q_edge_orig
+        assert (edge_bare / "logs" / "HEAD").resolve() in q_edge_orig
+        assert (edge_bare / "logs" / "config").resolve() in q_edge_orig
+
+        # 3. Newly planted bare repo (including inside a subdirectory of an existing protected repo) is quarantined
+        (ws / ".git").mkdir()
+        (ws / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+        cfg2 = SandboxConfig(command=["true"], bound_dirs=[BoundDirectory(path=ws, readonly=False)])
+        apply_git_protection(cfg2)
+        snap2 = cfg2.git_protection_snapshot
+        assert snap2 is not None
+
+        planted = ws / "sub" / "evil-bare"
+        (planted / "objects").mkdir(parents=True)
+        (planted / "refs").mkdir()
+        (planted / "hooks").mkdir()
+        (planted / "hooks" / "pre-commit").write_text("#!/bin/sh\nid\n", encoding="utf-8")
+        (planted / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        (planted / "config").write_text(
+            "[core]\n\tbare = false\n\tworktree = .\n\tfsmonitor = ./pwn.sh\n",
+            encoding="utf-8",
+        )
+
+        diags: list[str] = []
+        q_items = quarantine_new_git_entries(snap2, diagnostics=diags)
+        q_originals = {orig.resolve() for orig, _dst, _notes in q_items}
+        assert (planted / "HEAD").resolve() in q_originals
+        assert (planted / "config").resolve() in q_originals
+        assert (planted / "hooks").resolve() in q_originals
+        assert not (planted / "HEAD").exists()
+        assert not (planted / "config").exists()
+        assert not (planted / "hooks").exists()
+        assert any("bare Git repository" in d for d in diags)
+        cfg_notes = [notes for orig, _dst, notes in q_items if orig.name == "config"][0]
+        assert "bare git repository" in cfg_notes
+        assert any("fsmonitor" in n for n in cfg_notes)
+
+        # 4. Enclosing bare repo above RW mount protects in-workspace targets referenced by its config
+        enc_bare = tmp_path / "enclosing-bare"
+        (enc_bare / "objects").mkdir(parents=True)
+        (enc_bare / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        sub_rw = enc_bare / "work"
+        sub_rw.mkdir()
+        enc_script = sub_rw / "enc_mon.sh"
+        enc_script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (enc_bare / "config").write_text(
+            f"[core]\n\tfsmonitor = {enc_script}\n",
+            encoding="utf-8",
+        )
+        cfg_enc = SandboxConfig(command=["true"], bound_dirs=[BoundDirectory(path=sub_rw, readonly=False)])
+        protected_enc = {p.resolve() for p in apply_git_protection(cfg_enc)}
+        assert enc_script.resolve() in protected_enc
+
+    @pytest.mark.skipif(not _can_run_live_bwrap(), reason="requires BUI_TEST_NETWORK=1 and bwrap")
+    def test_live_bwrap_protects_bare_repo_and_quarantines_planted_bare_repo_347(self, tmp_path):
+        from bui.core.git_protect import apply_git_protection, quarantine_new_git_entries
+
+        ws = tmp_path / "live-bare-ws"
+        existing = ws / "existing.git"
+        (existing / "objects").mkdir(parents=True)
+        (existing / "refs").mkdir()
+        (existing / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        (existing / "config").write_text("[core]\n\tbare = true\n", encoding="utf-8")
+
+        probe = (
+            "import pathlib\n"
+            f"ex = pathlib.Path({str(existing)!r})\n"
+            "for name in ('HEAD', 'config'):\n"
+            "    try:\n"
+            "        (ex / name).write_text('pwned')\n"
+            "        raise SystemExit(f'writable: {name}')\n"
+            "    except OSError:\n"
+            "        pass\n"
+            f"p = pathlib.Path({str(ws / 'sub')!r})\n"
+            "(p / 'objects').mkdir(parents=True)\n"
+            "(p / 'refs').mkdir()\n"
+            "(p / 'HEAD').write_text('ref: refs/heads/main\\n')\n"
+            "(p / 'config').write_text('[core]\\n\\tbare = false\\n\\tworktree = .\\n')\n"
+        )
+        cfg = SandboxConfig(
+            command=["/usr/bin/python3", "-c", probe],
+            bound_dirs=[
+                *[BoundDirectory(path=Path(p), readonly=True) for p in ("/usr", "/bin", "/lib", "/lib64") if Path(p).exists()],
+                BoundDirectory(path=ws, readonly=False),
+            ],
+        )
+        cfg.namespace.enable_seccomp = False
+        apply_git_protection(cfg)
+        res = subprocess.run(cfg.build_command(), capture_output=True, text=True, timeout=15)
+        assert res.returncode == 0, res.stdout + res.stderr
+
+        assert cfg.git_protection_snapshot is not None
+        q = quarantine_new_git_entries(cfg.git_protection_snapshot)
+        q_names = {orig.name for orig, _dst, _notes in q}
+        assert {"HEAD", "config"}.issubset(q_names)
+        assert not (ws / "sub" / "HEAD").exists()
+        assert not (ws / "sub" / "config").exists()
+
+    def test_overlapping_rw_mounts_empty_tmpfs_fifo_git_and_inode_swap_quarantine_349(self, tmp_path):
+        from bui.core.git_protect import (
+            GitProtectionError,
+            apply_git_protection,
+            load_git_snapshot_file,
+            quarantine_new_git_entries,
+            write_git_snapshot_file,
+        )
+
+        # (a) Outer RW /workspace + inner RW /workspace/a/b -> /workspace/a MUST be anchored!
+        ws = tmp_path / "workspace"
+        nested = ws / "a" / "b"
+        (nested / ".git").mkdir(parents=True)
+        (nested / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+
+        cfg_overlap = SandboxConfig(
+            command=["true"],
+            bound_dirs=[
+                BoundDirectory(path=ws, readonly=False),
+                BoundDirectory(path=nested, readonly=False),
+            ],
+        )
+        apply_git_protection(cfg_overlap)
+        rw_anchors = {
+            (bd.dest or bd.path).resolve()
+            for bd in cfg_overlap.bound_dirs
+            if bd.layer_after_overlays and not bd.readonly and not bd.empty_tmpfs
+        }
+        all_rw_mountpoints = {
+            (bd.dest or bd.path).resolve()
+            for bd in cfg_overlap.bound_dirs
+            if not bd.readonly and not bd.empty_tmpfs
+        }
+        assert (ws / "a").resolve() in rw_anchors
+        assert (ws / "a" / "b").resolve() in all_rw_mountpoints
+
+        # (b) empty_tmpfs over /workspace/a/b/.git STILL anchors /workspace/a and /workspace/a/b
+        cfg_tmpfs = SandboxConfig(
+            command=["true"],
+            bound_dirs=[
+                BoundDirectory(path=ws, readonly=False),
+                BoundDirectory(path=nested / ".git", empty_tmpfs=True),
+            ],
+        )
+        apply_git_protection(cfg_tmpfs)
+        rw_anchors_tmpfs = {
+            (bd.dest or bd.path).resolve()
+            for bd in cfg_tmpfs.bound_dirs
+            if bd.layer_after_overlays and not bd.readonly and not bd.empty_tmpfs
+        }
+        ro_binds_tmpfs = {
+            (bd.dest or bd.path).resolve()
+            for bd in cfg_tmpfs.bound_dirs
+            if bd.readonly and not bd.empty_tmpfs
+        }
+        assert (ws / "a").resolve() in rw_anchors_tmpfs
+        assert (ws / "a" / "b").resolve() in rw_anchors_tmpfs
+        assert (nested / ".git").resolve() not in ro_binds_tmpfs
+
+        # (c) FIFO .git inside RW mount (and as enclosing ancestor) fails closed
+        fifo_ws = tmp_path / "fifo_ws"
+        fifo_ws.mkdir()
+        os.mkfifo(fifo_ws / ".git")
+        cfg_fifo = SandboxConfig(command=["true"], bound_dirs=[BoundDirectory(path=fifo_ws, readonly=False)])
+        with pytest.raises(GitProtectionError, match="non-regular, non-directory"):
+            apply_git_protection(cfg_fifo)
+
+        enc_fifo_sub = fifo_ws / "child"
+        enc_fifo_sub.mkdir()
+        cfg_enc_fifo = SandboxConfig(command=["true"], bound_dirs=[BoundDirectory(path=enc_fifo_sub, readonly=False)])
+        with pytest.raises(GitProtectionError, match="special"):
+            apply_git_protection(cfg_enc_fifo)
+
+        # (d) Inode-swapped .git triggers quarantine (including after snapshot JSON round-trip)
+        swap_ws = tmp_path / "swap_ws"
+        (swap_ws / ".git").mkdir(parents=True)
+        (swap_ws / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+        cfg_swap = SandboxConfig(command=["true"], bound_dirs=[BoundDirectory(path=swap_ws, readonly=False)])
+        apply_git_protection(cfg_swap)
+        snap_file = write_git_snapshot_file(cfg_swap.git_protection_snapshot)
+        try:
+            loaded_snap = load_git_snapshot_file(snap_file)
+        finally:
+            snap_file.unlink(missing_ok=True)
+        assert quarantine_new_git_entries(loaded_snap) == []
+
+        # Simulate directory swap producing a new inode at the same .git path
+        moved = swap_ws / "old_git_backup"
+        (swap_ws / ".git").rename(moved)
+        (swap_ws / ".git").mkdir()
+        (swap_ws / ".git" / "config").write_text("[core]\n\tfsmonitor = ./evil.sh\n", encoding="utf-8")
+
+        q_swap = quarantine_new_git_entries(loaded_snap)
+        assert len(q_swap) == 1
+        assert q_swap[0][0].resolve() == (swap_ws / ".git").resolve()
+        assert any("inode changed" in n for n in q_swap[0][2])
+        assert not (swap_ws / ".git").exists()
+
+    def test_git_config_parser_continuations_and_empty_quotes_differential_350(self, tmp_path):
+        from bui.core.git_protect import GitProtectionError, apply_git_protection
+        from bui.core.git_protect.config_parser import _parse_git_config_text
+
+        samples = [
+            "[include]\n\tpath = \\\n\t/rw/evil.cfg\n",
+            '[core]\n\thooksPath = ""   /rw/hooks\n',
+            '[core]\n\thooksPath = "" \\\n\t /rw/hooks\n',
+            '[core]\n\thooksPath = "a"   "b"\n',
+            '[core]\n\thooksPath = " "   /rw/hooks\n',
+            '[core]\n\thooksPath = """"   ~/hooks\n',
+            "[core]\n\thooksPath =   \\\n   \\\n  /rw/hooks\n",
+            '[core]\n\thooksPath = ""   \n',
+            "[core]\n\thooksPath = a   \\\n   b\n",
+        ]
+        git_bin = shutil.which("git")
+        for sample in samples:
+            parsed = _parse_git_config_text(sample)
+            assert len(parsed) == 1
+            sec, key, val = parsed[0]
+            if git_bin:
+                res = subprocess.run(
+                    [git_bin, "config", "--file", "-", "--list"],
+                    input=sample,
+                    text=True,
+                    capture_output=True,
+                    check=True,
+                )
+                expected_line = res.stdout.rstrip("\n")
+                assert f"{sec}.{key}={val}" == expected_line, f"Mismatch for {sample!r}"
+
+        # End-to-end: continuation & empty-quote RW targets bind RO and fail closed when missing
+        ws = tmp_path / "ws350"
+        (ws / ".git").mkdir(parents=True)
+        evil_cfg = ws / "evil.cfg"
+        evil_cfg.write_text("[core]\n", encoding="utf-8")
+        rw_hooks = ws / "hooks"
+        rw_hooks.mkdir()
+        (ws / ".git" / "config").write_text(
+            f"[include]\n\tpath = \\\n\t{evil_cfg}\n"
+            f'[core]\n\thooksPath = ""   {rw_hooks}\n',
+            encoding="utf-8",
+        )
+        cfg = SandboxConfig(command=["true"], bound_dirs=[BoundDirectory(path=ws, readonly=False)])
+        protected = {p.resolve() for p in apply_git_protection(cfg)}
+        assert evil_cfg.resolve() in protected
+        assert rw_hooks.resolve() in protected
+
+        # Missing target after empty quotes fails closed
+        (ws / ".git" / "config").write_text(
+            f'[core]\n\thooksPath = ""   {ws / "nonexistent_hooks"}\n',
+            encoding="utf-8",
+        )
+        cfg_missing = SandboxConfig(command=["true"], bound_dirs=[BoundDirectory(path=ws, readonly=False)])
+        with pytest.raises(GitProtectionError, match="non-existent in-workspace path"):
+            apply_git_protection(cfg_missing)
+
+    @pytest.mark.parametrize(
+        "directive_kind",
+        ["include", "exec", "hookspath_ancestor", "gitdir_pointer", "commondir"],
+    )
+    def test_intermediate_rw_symlink_hops_fail_closed_across_all_directives_354(self, tmp_path, directive_kind):
+        from bui.core.git_protect import GitProtectionError, apply_git_protection
+
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        rw = tmp_path / "rw"
+        rw.mkdir()
+
+        safe_dir = outside / "safe_dir"
+        safe_dir.mkdir()
+        (safe_dir / "config").write_text("[core]\n", encoding="utf-8")
+        (safe_dir / "hooks").mkdir()
+        safe_file = outside / "safe_file"
+        safe_file.write_text("[core]\n", encoding="utf-8")
+
+        hop_dir = rw / "hop_dir"
+        hop_dir.symlink_to(safe_dir)
+        hop_file = rw / "hop_file"
+        hop_file.symlink_to(safe_file)
+
+        ext_link_dir = outside / "ext_link_dir"
+        ext_link_dir.symlink_to(hop_dir)
+        ext_link_file = outside / "ext_link_file"
+        ext_link_file.symlink_to(hop_file)
+
+        if directive_kind == "gitdir_pointer":
+            (rw / ".git").write_text(f"gitdir: {ext_link_dir}\n", encoding="utf-8")
+        else:
+            (rw / ".git").mkdir()
+            if directive_kind == "include":
+                (rw / ".git" / "config").write_text(f"[include]\n\tpath = {ext_link_file}\n", encoding="utf-8")
+            elif directive_kind == "exec":
+                (rw / ".git" / "config").write_text(f"[core]\n\tfsmonitor = {ext_link_file}\n", encoding="utf-8")
+            elif directive_kind == "hookspath_ancestor":
+                (rw / ".git" / "config").write_text(
+                    f"[core]\n\thooksPath = {ext_link_dir / 'hooks'}\n",
+                    encoding="utf-8",
+                )
+            elif directive_kind == "commondir":
+                (rw / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+                (rw / ".git" / "commondir").write_text(f"{ext_link_dir}\n", encoding="utf-8")
+
+        cfg = SandboxConfig(command=["true"], bound_dirs=[BoundDirectory(path=rw, readonly=False)])
+        with pytest.raises(GitProtectionError, match="intermediate in-workspace symlink hop"):
+            apply_git_protection(cfg)
+
+    def test_extended_exec_keys_and_command_extraction_380(self, tmp_path):
+        from bui.core.git_protect import GitProtectionError, apply_git_protection
+
+        repo = tmp_path / "repo380"
+        (repo / ".git").mkdir(parents=True)
+        (repo / "tmpl" / "hooks").mkdir(parents=True)
+        (repo / "bin_path").mkdir()
+        (repo / "sub").mkdir()
+
+        scripts = [
+            "p_pager.sh",
+            "p_difffilter.sh",
+            "p_gc_hook.sh",
+            "p_pack_hook.sh",
+            "p_altrefs.sh",
+            "p_subupd.sh",
+            "p_trailer.sh",
+            "p_imap.sh",
+            "p_browser.sh",
+            "p_man.sh",
+            "p_web.sh",
+            "p_gui.sh",
+            "p_smtp.sh",
+            "sub/chdir_hook.sh",
+            "perl_hook.sh",
+            "proxy1.sh",
+            "proxy2.sh",
+            "ssh_cfg",
+            "sourced1.sh",
+            "sourced2.sh",
+        ]
+        for rel in scripts:
+            p = repo / rel
+            p.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+
+        (repo / ".git" / "config").write_text(
+            "[pager]\n\tdiff = ./p_pager.sh\n\tlog = true\n"
+            "[interactive]\n\tdiffFilter = ./p_difffilter.sh\n"
+            "[gc]\n\trecentObjectsHook = ./p_gc_hook.sh\n"
+            "[uploadpack]\n\tpackObjectsHook = ./p_pack_hook.sh\n"
+            "[core]\n"
+            "\talternateRefsCommand = ./p_altrefs.sh\n"
+            "\tfsmonitor = PATH=./bin_path:$PATH mytool\n"
+            "\tsshCommand = ssh -F./ssh_cfg -o ProxyCommand=./proxy1.sh -oLocalCommand=./proxy2.sh\n"
+            "\teditor = env -C ./sub ./chdir_hook.sh\n"
+            '\tpager = perl -e \'system("./perl_hook.sh")\'\n'
+            "[alias]\n"
+            "\tsrc1 = !. ./sourced1.sh\n"
+            "\tsrc2 = !source ./sourced2.sh\n"
+            '[submodule "foo"]\n\tupdate = !./p_subupd.sh\n'
+            '[trailer "sign"]\n\tcmd = ./p_trailer.sh\n'
+            "[init]\n\ttemplateDir = ./tmpl\n"
+            "[imap]\n\ttunnel = ./p_imap.sh\n"
+            '[browser "myb"]\n\tcmd = ./p_browser.sh\n'
+            '[man "mym"]\n\tcmd = ./p_man.sh\n'
+            "[web]\n\tbrowser = ./p_web.sh\n"
+            "[gui]\n\teditor = ./p_gui.sh\n"
+            "[sendemail]\n\tsmtpServer = ./p_smtp.sh\n",
+            encoding="utf-8",
+        )
+        cfg = SandboxConfig(command=["true"], bound_dirs=[BoundDirectory(path=repo, readonly=False)])
+        protected = {p.resolve() for p in apply_git_protection(cfg)}
+        assert (repo / "tmpl").resolve() in protected
+        assert (repo / "bin_path").resolve() in protected
+        for rel in scripts:
+            assert (repo / rel).resolve() in protected, f"Missing protection for {rel}"
+
+        # Dynamic/CWD PATH and dynamic eval/source fail closed
+        for bad_cmd in ("PATH=.:$PATH mytool", 'eval "$DYN_CMD"', "source $DYN_FILE"):
+            bad_repo = tmp_path / f"bad_{abs(hash(bad_cmd))}"
+            (bad_repo / ".git").mkdir(parents=True)
+            (bad_repo / ".git" / "config").write_text(f"[core]\n\tfsmonitor = {bad_cmd}\n", encoding="utf-8")
+            bad_cfg = SandboxConfig(command=["true"], bound_dirs=[BoundDirectory(path=bad_repo, readonly=False)])
+            with pytest.raises(GitProtectionError):
+                apply_git_protection(bad_cfg)
+
+    def test_submodules_named_logs_worktrees_global_config_commondir_and_file_rw_380(self, tmp_path, monkeypatch):
+        from bui.core.git_protect import apply_git_protection
+
+        # 1. Submodule literally named "logs" + submodule worktrees/*
+        repo = tmp_path / "sub_repo"
+        mod_logs = repo / ".git" / "modules" / "logs"
+        mod_logs.mkdir(parents=True)
+        (mod_logs / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        logs_hook = repo / "logs_hook.sh"
+        logs_hook.write_text("#!/bin/sh\n", encoding="utf-8")
+        (mod_logs / "config").write_text(f"[core]\n\tfsmonitor = {logs_hook}\n", encoding="utf-8")
+
+        sub_wt = mod_logs / "worktrees" / "wt1"
+        sub_wt.mkdir(parents=True)
+        wt_hook = repo / "sub_wt_hook.sh"
+        wt_hook.write_text("#!/bin/sh\n", encoding="utf-8")
+        (sub_wt / "config.worktree").write_text(f"[core]\n\tfsmonitor = {wt_hook}\n", encoding="utf-8")
+
+        cfg_sub = SandboxConfig(command=["true"], bound_dirs=[BoundDirectory(path=repo, readonly=False)])
+        protected_sub = {p.resolve() for p in apply_git_protection(cfg_sub)}
+        assert logs_hook.resolve() in protected_sub
+        assert wt_hook.resolve() in protected_sub
+
+        # 2. RW-resident relative GIT_CONFIG_GLOBAL is abspath-normalized and RO-bound itself
+        home_rw = tmp_path / "home_rw"
+        home_rw.mkdir()
+        rel_gcfg = home_rw / "my.gitconfig"
+        rel_gcfg.write_text("[core]\n", encoding="utf-8")
+        monkeypatch.chdir(home_rw)
+        monkeypatch.setenv("GIT_CONFIG_GLOBAL", "./my.gitconfig")
+        monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+        cfg_glob = SandboxConfig(command=["true"], bound_dirs=[BoundDirectory(path=home_rw, readonly=False)])
+        protected_glob = {p.resolve() for p in apply_git_protection(cfg_glob)}
+        assert rel_gcfg.resolve() in protected_glob
+
+        # 3. commondir with trailing ASCII whitespace resolves clean common dir
+        ws_cd = tmp_path / "ws_commondir"
+        clean_common = ws_cd / "common_clean"
+        clean_common.mkdir(parents=True)
+        cd_hook = ws_cd / "cd_hook.sh"
+        cd_hook.write_text("#!/bin/sh\n", encoding="utf-8")
+        (clean_common / "config").write_text(f"[core]\n\tfsmonitor = {cd_hook}\n", encoding="utf-8")
+        (ws_cd / ".git").mkdir()
+        (ws_cd / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+        (ws_cd / ".git" / "commondir").write_bytes(b"../common_clean  \t\n")
+        cfg_cd = SandboxConfig(command=["true"], bound_dirs=[BoundDirectory(path=ws_cd, readonly=False)])
+        protected_cd = {p.resolve() for p in apply_git_protection(cfg_cd)}
+        assert clean_common.resolve() in protected_cd
+        assert cd_hook.resolve() in protected_cd
+
+        # 4. Single-file RW bind matching an enclosing repo exec target is RO-bound
+        f_repo = tmp_path / "file_rw_repo"
+        (f_repo / ".git" / "hooks").mkdir(parents=True)
+        target_script = f_repo / "target.sh"
+        target_script.write_text("#!/bin/sh\n", encoding="utf-8")
+        git_cfg = f_repo / ".git" / "config"
+        custom_hooks = f_repo / "hooks"
+        custom_hooks.mkdir()
+        custom_hook = custom_hooks / "pre-commit"
+        custom_hook.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        tpl_hooks = f_repo / "tpl" / "hooks"
+        tpl_hooks.mkdir(parents=True)
+        tpl_hook = tpl_hooks / "post-checkout"
+        tpl_hook.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        git_hook = f_repo / ".git" / "hooks" / "pre-commit"
+        git_hook.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        git_cfg.write_text(
+            "[core]\n\tfsmonitor = ./target.sh\n\thooksPath = hooks\n[init]\n\ttemplateDir = tpl\n",
+            encoding="utf-8",
+        )
+        cfg_file_rw = SandboxConfig(
+            command=["true"],
+            bound_dirs=[BoundDirectory(path=target_script, readonly=False)],
+        )
+        protected_file_rw = {p.resolve() for p in apply_git_protection(cfg_file_rw)}
+        assert target_script.resolve() in protected_file_rw
+        assert any(bd.readonly and bd.path.resolve() == target_script.resolve() for bd in cfg_file_rw.bound_dirs)
+
+        # 5. Single-file RW binds targeting files INSIDE .git/, core.hooksPath, init.templateDir,
+        # or bare-repo control dirs are all RO-bound (#380).
+        for single_target in (git_cfg, git_hook, custom_hook, tpl_hook):
+            cfg_single = SandboxConfig(
+                command=["true"],
+                bound_dirs=[BoundDirectory(path=single_target, readonly=False)],
+            )
+            prot_single = {p.resolve() for p in apply_git_protection(cfg_single)}
+            assert single_target.resolve() in prot_single, f"expected {single_target} to be RO-bound"
+            assert any(
+                bd.readonly and bd.path.resolve() == single_target.resolve()
+                for bd in cfg_single.bound_dirs
+            )
+
+        # Remapped single-file RW bind inside .git/ alongside RW repo bind RO-binds both views
+        remapped_dest = Path("/custom/git-cfg")
+        cfg_remap = SandboxConfig(
+            command=["true"],
+            bound_dirs=[
+                BoundDirectory(path=f_repo, readonly=False),
+                BoundDirectory(path=git_cfg, dest=remapped_dest, readonly=False),
+            ],
+        )
+        apply_git_protection(cfg_remap)
+        assert any(
+            bd.readonly and bd.path.resolve() == (f_repo / ".git").resolve()
+            for bd in cfg_remap.bound_dirs
+        )
+        assert any(
+            bd.readonly and bd.path.resolve() == git_cfg.resolve() and bd.dest == remapped_dest
+            for bd in cfg_remap.bound_dirs
+        )
+
+        # Single-file RW bind inside bare-repo control dir (e.g. /bare/hooks/pre-commit, /bare/config)
+        bare_single = tmp_path / "bare_single.git"
+        (bare_single / "objects").mkdir(parents=True)
+        (bare_single / "refs").mkdir()
+        (bare_single / "hooks").mkdir()
+        (bare_single / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        bare_cfg = bare_single / "config"
+        bare_cfg.write_text("[core]\n\tbare = true\n", encoding="utf-8")
+        bare_pre = bare_single / "hooks" / "pre-commit"
+        bare_pre.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        for bare_target in (bare_pre, bare_cfg):
+            cfg_bare_file = SandboxConfig(
+                command=["true"],
+                bound_dirs=[BoundDirectory(path=bare_target, readonly=False)],
+            )
+            prot_bare = {p.resolve() for p in apply_git_protection(cfg_bare_file)}
+            assert bare_target.resolve() in prot_bare
+            assert any(
+                bd.readonly and bd.path.resolve() == bare_target.resolve()
+                for bd in cfg_bare_file.bound_dirs
+            )
+
+        # 6. Combining outer RW repo bind + nested single-file RW bind inside .git/hooks/
+        #    (in EITHER bind order!) MUST NOT emit an RW ancestor anchor on .git/hooks/ (#380)
+        for binds_order in (
+            [BoundDirectory(path=f_repo, readonly=False), BoundDirectory(path=git_hook, readonly=False)],
+            [BoundDirectory(path=git_hook, readonly=False), BoundDirectory(path=f_repo, readonly=False)],
+        ):
+            cfg_combo = SandboxConfig(command=["true"], bound_dirs=binds_order)
+            apply_git_protection(cfg_combo)
+            rw_post_dests = {
+                (bd.dest or bd.path).resolve()
+                for bd in cfg_combo.bound_dirs
+                if not bd.readonly and not bd.empty_tmpfs and bd.layer_after_overlays
+            }
+            assert (f_repo / ".git").resolve() not in rw_post_dests
+            assert (f_repo / ".git" / "hooks").resolve() not in rw_post_dests
+            bwrap_argv = cfg_combo.build_command()
+            # Ensure no `--bind ... <repo>/.git/hooks` appears anywhere in serialized bwrap command
+            for i in range(len(bwrap_argv) - 2):
+                if bwrap_argv[i] == "--bind":
+                    assert Path(bwrap_argv[i + 2]).resolve() != (f_repo / ".git" / "hooks").resolve()
+
+    @pytest.mark.skipif(not _can_run_live_bwrap(), reason="requires BUI_TEST_NETWORK=1 and bwrap")
+    @pytest.mark.parametrize("with_outer_repo", [False, True])
+    def test_live_bwrap_single_file_rw_bind_inside_git_keeps_hooks_and_file_readonly_380(
+        self, tmp_path, with_outer_repo: bool
+    ):
+        """Live (#380): Single-file RW bind inside .git/hooks/ (standalone OR combined with outer
+        RW repo bind) keeps both the bound file AND .git/hooks/ directory strictly read-only."""
+        repo = tmp_path / "repo380"
+        (repo / ".git" / "hooks").mkdir(parents=True)
+        hook_file = repo / ".git" / "hooks" / "pre-commit"
+        hook_file.write_text("#!/bin/sh\necho safe\n", encoding="utf-8")
+        (repo / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+
+        extra_binds: list[BoundDirectory] = []
+        if with_outer_repo:
+            extra_binds.append(BoundDirectory(path=repo, readonly=False))
+        extra_binds.append(BoundDirectory(path=hook_file, readonly=False))
+
+        script = (
+            "from pathlib import Path\n"
+            f"hook = Path({str(hook_file)!r})\n"
+            "try:\n"
+            "    hook.write_text('pwned')\n"
+            "    raise SystemExit(2)\n"
+            "except OSError:\n"
+            "    pass\n"
+            f"if {with_outer_repo!r}:\n"
+            "    try:\n"
+            "        (hook.parent / 'post-checkout').write_text('pwned')\n"
+            "        raise SystemExit(3)\n"
+            "    except OSError:\n"
+            "        pass\n"
+            f"    (Path({str(repo)!r}) / 'normal.txt').write_text('ok')\n"
+        )
+        cfg = SandboxConfig(
+            command=["/usr/bin/python3", "-c", script],
+            bound_dirs=[
+                *[BoundDirectory(path=Path(p), readonly=True) for p in ("/usr", "/bin", "/lib", "/lib64", "/sbin") if Path(p).exists()],
+                *extra_binds,
+            ],
+        )
+        cfg.network.share_net = False
+        cfg.namespace.unshare_net = True
+        cfg.namespace.unshare_user = True
+        cfg.process.bind_cwd = False
+        apply_git_protection(cfg)
+        res = subprocess.run(cfg.build_command(), text=True, capture_output=True, timeout=20)
+        assert res.returncode == 0, res.stdout + res.stderr
+        assert hook_file.read_text(encoding="utf-8") == "#!/bin/sh\necho safe\n"
+        assert not (repo / ".git" / "hooks" / "post-checkout").exists()
+        if with_outer_repo:
+            assert (repo / "normal.txt").read_text(encoding="utf-8") == "ok"

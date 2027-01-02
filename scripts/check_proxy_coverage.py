@@ -33,9 +33,13 @@ COVERAGE_FLOORS: dict[str, tuple[float, float]] = {
     "src/bui/core/desktop/dbus_proxy.py": (85.0, 80.0),
     "src/bui/core/net/control_server.py": (80.0, 75.0),
     "src/bui/core/net/dns_proxy_script.py": (80.0, 75.0),
+    "src/bui/core/net/pasta_bootstrap.py": (80.0, 75.0),
     "src/bui/core/net/port_forwarder.py": (78.0, 74.0),
+    "src/bui/core/net/port_forward_client.py": (85.0, 82.0),
     "src/bui/core/process_runner.py": (70.0, 70.0),
     "src/bui/core/runtime/detach_holder.py": (72.0, 75.0),
+    "src/bui/core/runtime/detach_launcher.py": (71.0, 70.0),
+    "src/bui/core/runtime/launch_log.py": (78.0, 74.0),
 }
 
 UNMEASURED_NOTES: tuple[str, ...] = (
@@ -61,6 +65,13 @@ STANDALONE_TEST_FILES: tuple[str, ...] = (
     "tests/test_final_audit_cleanup.py",
     "tests/test_audit.py",
     "tests/test_desktop.py",
+    "tests/test_alpha5_batch3.py",
+    "tests/test_alpha5_batch4.py",
+    "tests/test_alpha5_batch5.py",
+    "tests/test_alpha5_qa_batch1.py",
+    "tests/test_alpha5_qa_batch3.py",
+    "tests/test_alpha5_qa_batch4.py",
+    "tests/test_pasta_bootstrap.py",
 )
 
 

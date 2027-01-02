@@ -364,12 +364,15 @@ class TestShellCompletion:
         rdir.mkdir()
         create_compartment("tuneconsole", base_dir=comp_root)
         create_compartment("work", base_dir=comp_root)
+        from bui.core.runtime.registry import read_pid_starttime
+
         register_running_instance(
             RunningInstance(
                 instance_id="run1",
                 compartment="tuneconsole",
                 command=["agy"],
                 root_pid=os.getpid(),
+                root_pid_starttime=read_pid_starttime(os.getpid()),
             ),
             running_dir=rdir,
         )
@@ -477,16 +480,20 @@ class TestHostPathBinding:
         local_bin.mkdir(parents=True)
         (local_bin / "agy").write_text("#!/bin/sh\n")
 
-        # Parent state dir ~/.gemini/antigravity-cli holds secrets alongside bin/
-        ag_root = home / ".gemini" / "antigravity-cli"
-        ag_bin = ag_root / "bin"
-        ag_versions = ag_root / "versions" / "1.0"
-        ag_bin.mkdir(parents=True)
-        ag_versions.mkdir(parents=True)
-        (ag_root / "credentials.json").write_text("SECRET")
-        real_bin = ag_versions / "agy-real"
+        # Non-sensitive custom tool dir ~/.mytool holds state alongside bin/
+        tool_root = home / ".mytool"
+        tool_bin = tool_root / "bin"
+        tool_versions = tool_root / "versions" / "1.0"
+        tool_bin.mkdir(parents=True)
+        tool_versions.mkdir(parents=True)
+        (tool_root / "credentials.json").write_text("SECRET")
+        real_bin = tool_versions / "tool-real"
         real_bin.write_text("#!/bin/sh\n")
-        (ag_bin / "agy-link").symlink_to(real_bin)
+        (tool_bin / "tool-link").symlink_to(real_bin)
+
+        # Sensitive AI CLI subtree ~/.gemini/** must be skipped even for nested bin/ (#377)
+        gemini_bin = home / ".gemini" / "antigravity-cli" / "bin"
+        gemini_bin.mkdir(parents=True)
 
         # npm global bin -> ../lib/node_modules/<pkg>/cli.js
         npm_bin = home / ".npm-global" / "bin"
@@ -528,13 +535,14 @@ class TestHostPathBinding:
                 str(home),
                 str(home / ".local" / "share"),
                 str(home / ".gemini"),
+                str(gemini_bin),
                 str(ssh_dir),
                 str(cfg_bin),
                 str(claude_dir),
                 str(mozilla_dir),
                 str(sock_dir),
                 str(local_bin),
-                str(ag_bin),
+                str(tool_bin),
                 str(npm_bin),
                 "/usr/bin",
             ])
@@ -544,21 +552,21 @@ class TestHostPathBinding:
 
         # Safe bin dirs included
         assert str(local_bin) in path_entries
-        assert str(ag_bin) in path_entries
+        assert str(tool_bin) in path_entries
         assert str(npm_bin) in path_entries
 
         # Dangerous dirs excluded from both binds and PATH
         for forbidden in (
             Path("/"), Path("/tmp"), Path("/etc"), home,
-            home / ".local" / "share", home / ".gemini",
-            ssh_dir, cfg_bin, claude_dir, mozilla_dir, sock_dir, ag_root,
+            home / ".local" / "share", home / ".gemini", gemini_bin,
+            ssh_dir, cfg_bin, claude_dir, mozilla_dir, sock_dir, tool_root,
         ):
             assert forbidden not in ro_binds
             assert str(forbidden) not in path_entries
 
         # Narrow symlink/shebang targets included cleanly
-        assert real_bin in ro_binds  # single file only, NOT ag_root or ag_versions
-        assert ag_versions not in ro_binds
+        assert real_bin in ro_binds  # single file only, NOT tool_root or tool_versions
+        assert tool_versions not in ro_binds
         assert (home / ".npm-global" / "lib" / "node_modules") in ro_binds
         assert venv_bin.parent in ro_binds
 
@@ -589,6 +597,88 @@ class TestHostPathBinding:
         assert cfg.bound_dirs[-1].path == local_bin
         assert cfg.bound_dirs[-1].readonly is True
         assert str(local_bin) in cfg.environment.custom_env_vars["PATH"].split(os.pathsep)
+
+    def test_socket_scan_fails_closed_on_nested_socket_budget_exhaustion_and_unreadable_subtree_377(
+        self, tmp_path, monkeypatch
+    ):
+        """#377: Incomplete/unreadable socket scans fail closed and never approve wide node_modules/venv binds."""
+        import socket
+        import bui.core.host_path as host_path_mod
+        from bui.core.host_path import (
+            _dir_contains_socket,
+            _narrow_target_bind,
+            _scan_dir_for_sockets,
+        )
+
+        home = tmp_path / "home"
+        home.mkdir()
+
+        def _make_npm_pkg(label: str) -> tuple[Path, Path]:
+            nm = home / f".npm-{label}" / "lib" / "node_modules"
+            cli = nm / "pkg" / "bin" / "cli.js"
+            cli.parent.mkdir(parents=True)
+            cli.write_text("#!/usr/bin/env node\n", encoding="utf-8")
+            return nm, cli
+
+        # 1. Clean-tree control: completely readable, within budget, no sockets -> approved
+        clean_nm, clean_cli = _make_npm_pkg("clean")
+        assert _scan_dir_for_sockets(clean_nm) == "clean"
+        assert _dir_contains_socket(clean_nm) is False
+        assert _narrow_target_bind(clean_cli, home) == clean_nm
+
+        # 2. Nested Unix socket inside node_modules -> rejected
+        import tempfile
+
+        with tempfile.TemporaryDirectory(prefix="bui-hp-") as short_td:
+            short_home = Path(short_td) / "h"
+            sock_nm = short_home / "npm" / "node_modules"
+            sock_cli = sock_nm / "p" / "cli.js"
+            sock_sub = sock_nm / "p" / "r"
+            sock_sub.mkdir(parents=True)
+            sock_cli.write_text("#!/usr/bin/env node\n", encoding="utf-8")
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                srv.bind(str(sock_sub / "a.sock"))
+                assert _scan_dir_for_sockets(sock_nm) == "socket"
+                assert _dir_contains_socket(sock_nm) is True
+                assert _narrow_target_bind(sock_cli, short_home) is None
+            finally:
+                srv.close()
+
+        # 3. Exhausted depth budget -> incomplete -> fail closed (never returns clean)
+        deep_nm, deep_cli = _make_npm_pkg("deep")
+        (deep_nm / "a" / "b" / "c" / "d").mkdir(parents=True)
+        assert _scan_dir_for_sockets(deep_nm, max_depth=2) == "incomplete"
+        with monkeypatch.context() as mp:
+            mp.setattr(host_path_mod, "_SOCKET_SCAN_MAX_DEPTH", 2)
+            assert _narrow_target_bind(deep_cli, home) is None
+
+        # 4. Exhausted entry budget -> incomplete -> fail closed
+        many_nm, many_cli = _make_npm_pkg("many")
+        for i in range(12):
+            (many_nm / "pkg" / f"f{i}.js").write_text("x\n", encoding="utf-8")
+        assert _scan_dir_for_sockets(many_nm, max_entries=5) == "incomplete"
+        with monkeypatch.context() as mp:
+            mp.setattr(host_path_mod, "_SOCKET_SCAN_MAX_ENTRIES", 5)
+            assert _narrow_target_bind(many_cli, home) is None
+
+        # 5. Unreadable nested subtree inside venv -> incomplete -> fail closed
+        venv_root = home / ".venvs" / "tool"
+        venv_bin = venv_root / "bin"
+        venv_bin.mkdir(parents=True)
+        (venv_root / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+        venv_py = venv_bin / "python"
+        venv_py.write_text("#!/bin/sh\n", encoding="utf-8")
+        secret_sub = venv_root / "lib" / "locked"
+        secret_sub.mkdir(parents=True)
+        os.chmod(secret_sub, 0o000)
+        try:
+            if os.geteuid() != 0:
+                assert _scan_dir_for_sockets(venv_root) == "incomplete"
+                assert _dir_contains_socket(venv_root) is True
+                assert _narrow_target_bind(venv_py, home) is None
+        finally:
+            os.chmod(secret_sub, 0o700)
 
 
 class TestColoredCommandOutput:
@@ -662,10 +752,19 @@ class TestColoredCommandOutput:
         out = capsys.readouterr().out
         assert (
             "Running in a bui compartment: [my-project]. "
-            "This compartment has limited filesystem and network access."
+            "Filesystem is sandboxed; network is offline (no network access)."
         ) in out
         assert "bwrap" not in out
         assert "pasta" not in out
+
+        print_execution_header(
+            ["bwrap", "--share-net", "--ro-bind", "/usr", "/usr", "--", "/bin/sh"],
+            sandbox_name="my-project",
+            compact=True,
+        )
+        direct_out = capsys.readouterr().out
+        assert "network is DIRECT (shared host network" in direct_out
+        assert "limited filesystem and network access" not in direct_out
 
         pcap = tmp_path / "audit.pcap"
         print_audit_header(
@@ -678,7 +777,7 @@ class TestColoredCommandOutput:
         audit_out = capsys.readouterr().out
         assert (
             "Running in a bui compartment: [my-project]. "
-            "This compartment has limited filesystem and network access."
+            "Filesystem is sandboxed; network is audited (isolated namespace, traffic recorded)."
         ) in audit_out
         assert str(pcap) in audit_out
         assert "4.0 KB" in audit_out
@@ -931,3 +1030,12 @@ class TestShellCwdModesAndValidation:
 
         assert exc.value.code == 2
         assert capsys.readouterr().err.strip()
+
+
+def test_build_interactive_shell_command_validates_compartment_name():
+    """shell.py must reject invalid/injected compartment names before constructing PS1/PROMPT (#385)."""
+    from bui.core.compartments.model import CompartmentValidationError
+    from bui.core.shell import build_interactive_shell_command
+
+    with pytest.raises(CompartmentValidationError):
+        build_interactive_shell_command("evil$(id)")

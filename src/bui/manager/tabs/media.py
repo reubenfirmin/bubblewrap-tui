@@ -9,6 +9,7 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widgets import Button, Static
 
 from bui.core.compartments import Compartment
+from bui.core.fileutils import sanitize_terminal_text
 from bui.core.desktop.pipewire_media import (
     MEDIA_CLASSES,
     PipeWireMediaError,
@@ -72,12 +73,12 @@ class MediaTab(VerticalScroll):
         setup.disabled = not can_offer_wireplumber_setup(status)
         self.query_one("#media-controls").set_class(not status.ready, "hidden")
         if error:
-            hint.update(f"Device access unknown. Press r to refresh. {error}")
+            hint.update(f"Device access unknown. Press r to refresh. {sanitize_terminal_text(str(error))}")
         elif not status.ready:
             hint.update(
                 "Set up WirePlumber to control speaker, camera and microphone access."
                 if can_offer_wireplumber_setup(status) and not status.policy_files_installed
-                else status.reason
+                else sanitize_terminal_text(status.reason)
             )
         else:
             hint.update("Enable both switches for access. Global affects every compartment.")
@@ -93,7 +94,7 @@ class MediaTab(VerticalScroll):
                 button.disabled = enabled is None
                 button.label = "?" if enabled is None else ("On" if enabled else "Off")
                 button.variant = "success" if enabled else "default"
-                target = "all compartments" if scope == "global" else comp.name
+                target = "all compartments" if scope == "global" else sanitize_terminal_text(comp.name)
                 button.tooltip = f"{MEDIA_LABELS[device]} · {target}"
 
             access = self.query_one(f"#access-{device}", Static)
@@ -123,10 +124,12 @@ class MediaTab(VerticalScroll):
             else:
                 enabled = not state.compartment_perms(comp.media_id).get(device)
                 updated = set_compartment_media_permission(comp.media_id, device, enabled)
-                target = comp.name
+                target = sanitize_terminal_text(comp.name)
         except PipeWireMediaError as exc:
             self._render_controls(read_media_snapshot())
-            self.post_message(InspectorStatus(f"Could not change access. {exc}"))
+            self.post_message(
+                InspectorStatus(f"Could not change access. {sanitize_terminal_text(str(exc))}")
+            )
             return
         self._render_controls(MediaSnapshot(snapshot.status, updated))
         self.post_message(InspectorStatus(f"{target} · {MEDIA_LABELS[device]} {'on' if enabled else 'off'}"))
@@ -159,7 +162,7 @@ class MediaTab(VerticalScroll):
         try:
             install_wireplumber_policy(restart_service=True)
         except (OSError, PipeWireMediaError) as exc:
-            message = f"Setup failed. {exc}"
+            message = f"Setup failed. {sanitize_terminal_text(str(exc))}"
         else:
             message = "WirePlumber policy installed."
         self.app.call_from_thread(self._finish_setup, read_media_snapshot(), message)

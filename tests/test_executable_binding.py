@@ -70,7 +70,11 @@ def executable_command(request, executable_files):
 @pytest.fixture
 def isolated_cli(tmp_path, monkeypatch):
     # Exercise parsing/loading/launch while keeping real installation state intact.
-    monkeypatch.setattr("bui.core.virtual_files.tempfile.tempdir", str(tmp_path))
+    rt_dir = tmp_path / "runtime"
+    rt_dir.mkdir(mode=0o700)
+    os.chmod(rt_dir, 0o700)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(rt_dir))
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
 
 
 def run_cli(profile_path, command, monkeypatch, extra=()):

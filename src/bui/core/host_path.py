@@ -30,6 +30,7 @@ from bui.core.primitives.path_policy import (
     SENSITIVE_HOME_EXACT as _BLOCKED_HOME_EXACT,
     SENSITIVE_HOME_SUBDIRS as _BLOCKED_HOME_SUBDIRS,
     STANDARD_SYSTEM_ROOTS as _SYSTEM_ROOTS,
+    canonical_posix_path,
     is_within_path as _is_within,
 )
 
@@ -92,11 +93,20 @@ def _is_blocked_path(
     dynamic_subtrees: list[Path] | None = None,
     dynamic_exact: list[Path] | None = None,
 ) -> bool:
+    from bui.core.profiles import check_protected_bind_path
+
     if path == Path("/"):
         return True
-    if dynamic_exact and any(path == d for d in dynamic_exact):
+    if check_protected_bind_path(path) is not None:
         return True
-    if dynamic_subtrees and any(_is_within(path, root) for root in dynamic_subtrees):
+    # Reject any path that equals or is an ancestor of $HOME or XDG roots (#377).
+    if home_dir is not None and _is_within(home_dir, path):
+        return True
+    if dynamic_exact and any(path == d or _is_within(d, path) for d in dynamic_exact):
+        return True
+    if dynamic_subtrees and any(
+        _is_within(path, root) or _is_within(root, path) for root in dynamic_subtrees
+    ):
         return True
     if home_dir is not None and _is_within(path, home_dir):
         if path == home_dir:
@@ -107,19 +117,65 @@ def _is_blocked_path(
     return any(_is_within(path, root) for root in _BLOCKED_SYSTEM_ROOTS)
 
 
-def _dir_contains_socket(directory: Path) -> bool:
-    try:
-        with os.scandir(directory) as it:
-            for entry in it:
-                try:
-                    st = entry.stat(follow_symlinks=False)
-                except OSError:
-                    continue
-                if stat.S_ISSOCK(st.st_mode):
-                    return True
-    except OSError:
-        return True
-    return False
+_SOCKET_SCAN_MAX_DEPTH = 16
+_SOCKET_SCAN_MAX_ENTRIES = 10_000
+
+
+def _scan_dir_for_sockets(
+    directory: Path,
+    *,
+    max_depth: int | None = None,
+    max_entries: int | None = None,
+) -> str:
+    """Scan ``directory`` within depth and entry budgets for Unix domain sockets (#377).
+
+    Returns ``"clean"`` only when the entire directory tree was readable and
+    exhaustively scanned within budget with zero sockets found; returns
+    ``"socket"`` if any socket is found, or ``"incomplete"`` on depth/entry
+    budget exhaustion or any unreadable subdirectory/entry so callers fail closed.
+    """
+    depth_limit = _SOCKET_SCAN_MAX_DEPTH if max_depth is None else max_depth
+    entry_limit = _SOCKET_SCAN_MAX_ENTRIES if max_entries is None else max_entries
+    queue: list[tuple[Path, int]] = [(directory, 0)]
+    scanned = 0
+    while queue:
+        cur, depth = queue.pop(0)
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    scanned += 1
+                    if scanned > entry_limit:
+                        return "incomplete"
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        return "incomplete"
+                    if stat.S_ISSOCK(st.st_mode):
+                        return "socket"
+                    if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+                        if depth >= depth_limit:
+                            return "incomplete"
+                        queue.append((Path(entry.path), depth + 1))
+        except OSError:
+            return "incomplete"
+    return "clean"
+
+
+def _dir_contains_socket(
+    directory: Path,
+    *,
+    max_depth: int | None = None,
+    max_entries: int | None = None,
+) -> bool:
+    """Return True if ``directory`` contains a Unix socket or cannot be verified completely clean (#377)."""
+    return (
+        _scan_dir_for_sockets(
+            directory,
+            max_depth=max_depth,
+            max_entries=max_entries,
+        )
+        != "clean"
+    )
 
 
 def _narrow_target_bind(
@@ -139,26 +195,32 @@ def _narrow_target_bind(
     if _is_within(resolved, Path("/nix/store")):
         return Path("/nix/store")
 
-    # Node/npm packages: bind the enclosing node_modules directory (read-only).
+    # Node/npm packages: bind the enclosing node_modules directory (read-only),
+    # verifying it is not blocked and completely socket-free within budget (#377).
     parts = resolved.parts
     if "node_modules" in parts:
         idx = parts.index("node_modules")
         nm_dir = Path(*parts[: idx + 1])
         if (
-            not _is_blocked_path(
+            nm_dir.is_dir()
+            and not _is_blocked_path(
                 nm_dir, home_dir, dynamic_subtrees=dynamic_subtrees, dynamic_exact=dynamic_exact
             )
-            and nm_dir.is_dir()
+            and not _dir_contains_socket(nm_dir)
         ):
             return nm_dir
+        return None
 
-    # Python virtualenvs (uv tools, pipx, venv): bind only that single venv root.
+    # Python virtualenvs (uv tools, pipx, venv): bind only that single venv root,
+    # verifying it is not blocked and completely socket-free within budget (#377).
     if len(resolved.parents) >= 2:
         venv_root = resolved.parent.parent
-        if (venv_root / "pyvenv.cfg").is_file() and not _is_blocked_path(
-            venv_root, home_dir, dynamic_subtrees=dynamic_subtrees, dynamic_exact=dynamic_exact
-        ):
-            return venv_root
+        if (venv_root / "pyvenv.cfg").is_file():
+            if not _is_blocked_path(
+                venv_root, home_dir, dynamic_subtrees=dynamic_subtrees, dynamic_exact=dynamic_exact
+            ) and not _dir_contains_socket(venv_root):
+                return venv_root
+            return None
 
     # Fallback: bind ONLY the single resolved file, never its parent directory.
     if resolved.is_file():
@@ -167,12 +229,29 @@ def _narrow_target_bind(
 
 
 def _parse_shebang_interpreter(file_path: Path) -> Path | None:
-    """Return absolute interpreter path if ``file_path`` has a non-env shebang."""
+    """Return absolute interpreter path if ``file_path`` is a regular file with a non-env shebang."""
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
     try:
-        with file_path.open("rb") as f:
-            head = f.read(256)
+        fd = os.open(str(file_path), flags)
     except OSError:
         return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        head = os.read(fd, 256)
+    except OSError:
+        return None
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
     if not head.startswith(b"#!"):
         return None
     first_line = head.splitlines()[0][2:].decode("utf-8", errors="ignore").strip()
@@ -236,9 +315,13 @@ def _discover_host_path_details(
         entry_str = raw_entry.strip()
         if not entry_str:
             continue
-        p = Path(entry_str)
-        if not p.is_absolute():
+        if not os.path.isabs(entry_str):
             continue
+        # Canonicalize lexical traversal/redundant slashes in $PATH entries (#317 / M-15).
+        norm_entry = os.path.normpath(entry_str)
+        if norm_entry.startswith("//"):
+            norm_entry = "/" + norm_entry.lstrip("/")
+        p = Path(norm_entry)
         try:
             if not p.is_dir():
                 continue
@@ -263,9 +346,9 @@ def _discover_host_path_details(
         if resolved_dir != p:
             _add_ro_bind(resolved_dir)
 
-        if entry_str not in path_seen:
-            path_seen.add(entry_str)
-            path_entries.append(entry_str)
+        if norm_entry not in path_seen:
+            path_seen.add(norm_entry)
+            path_entries.append(norm_entry)
 
         # Inspect direct entries for symlinks and venv shebangs so wrapped tools work.
         # Mask bui-managed shims with /dev/null so they never leak other compartments'
@@ -286,6 +369,13 @@ def _discover_host_path_details(
                             continue
                         if item.is_symlink():
                             target = item_path.resolve()
+                            if is_bui_shim(target):
+                                for candidate_dir in (p, resolved_dir):
+                                    mask_dest = candidate_dir / item.name
+                                    if mask_dest not in masked_seen:
+                                        masked_seen.add(mask_dest)
+                                        masked_shims.append(mask_dest)
+                                continue
                             if target.exists():
                                 bind_target = _narrow_target_bind(
                                     target,
@@ -297,15 +387,46 @@ def _discover_host_path_details(
                                     _add_ro_bind(bind_target)
                         elif item.is_file(follow_symlinks=False):
                             interp = _parse_shebang_interpreter(item_path)
-                            if interp is not None and interp.exists():
-                                bind_target = _narrow_target_bind(
-                                    interp,
-                                    home_dir,
-                                    dynamic_subtrees=dynamic_subtrees,
-                                    dynamic_exact=dynamic_exact,
+                            if interp is not None:
+                                # Block if lexical, parent-resolved, or symlink-resolved interpreter
+                                # hits any blocked path (#317 / M-15, #339).
+                                lexical_interp = canonical_posix_path(interp, abspath=False)
+                                resolved_interp = lexical_interp.resolve()
+                                parent_resolved_interp = (
+                                    (lexical_interp.parent.resolve() / lexical_interp.name)
+                                    if lexical_interp.parent.exists()
+                                    else lexical_interp
                                 )
-                                if bind_target is not None:
-                                    _add_ro_bind(bind_target)
+                                if any(
+                                    _is_blocked_path(
+                                        cand,
+                                        home_dir,
+                                        dynamic_subtrees=dynamic_subtrees,
+                                        dynamic_exact=dynamic_exact,
+                                    )
+                                    for cand in (lexical_interp, parent_resolved_interp, resolved_interp)
+                                ):
+                                    continue
+                                # Preserve lexical interpreter path binding (e.g. symlinked venv/pipx/uv
+                                # tool python) and also bind resolved target when distinct (#339).
+                                if lexical_interp.exists():
+                                    interp_bind = _narrow_target_bind(
+                                        lexical_interp,
+                                        home_dir,
+                                        dynamic_subtrees=dynamic_subtrees,
+                                        dynamic_exact=dynamic_exact,
+                                    )
+                                    if interp_bind is not None:
+                                        _add_ro_bind(interp_bind)
+                                if resolved_interp != lexical_interp and resolved_interp.exists():
+                                    resolved_bind = _narrow_target_bind(
+                                        resolved_interp,
+                                        home_dir,
+                                        dynamic_subtrees=dynamic_subtrees,
+                                        dynamic_exact=dynamic_exact,
+                                    )
+                                    if resolved_bind is not None:
+                                        _add_ro_bind(resolved_bind)
                     except OSError:
                         continue
         except OSError:
@@ -360,7 +481,12 @@ def apply_host_path_binds(
         if any(_is_within(bind_path, ro) for ro in existing_ro):
             continue
         config.bound_dirs.append(
-            BoundDirectory(path=bind_path, readonly=True, layer_after_overlays=True)
+            BoundDirectory(
+                path=bind_path,
+                readonly=True,
+                layer_after_overlays=True,
+                internal_system=True,
+            )
         )
         existing_ro.append(bind_path)
 
@@ -376,6 +502,7 @@ def apply_host_path_binds(
                 dest=shim_dest,
                 readonly=True,
                 layer_after_overlays=True,
+                internal_system=True,
             )
         )
         existing_masks.add(shim_dest)

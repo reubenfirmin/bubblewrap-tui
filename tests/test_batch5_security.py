@@ -161,7 +161,7 @@ class TestLaunchersShimsAndDesktop:
     def test_spawn_compartment_launcher_uses_python_isolated_mode_fallback(self, monkeypatch):
         run = Mock(return_value=SimpleNamespace(returncode=0, stderr=""))
         monkeypatch.setattr("bui.manager.models.subprocess.run", run)
-        monkeypatch.setattr("bui.manager.models.shutil.which", lambda _: None)
+        monkeypatch.setattr("bui.core.desktop.shims.resolve_trusted_bui_bin", lambda _: None)
         ok, _ = spawn_compartment_launcher("demo", ["true"], detach=True, bind_cwd=False)
         assert ok is True
         argv = run.call_args.args[0]
@@ -252,9 +252,10 @@ class TestBoundedLogsLimitsAndAuditCleanup:
 
         def _fake_popen(_cmd):
             if created_tmp_dirs:
-                w = created_tmp_dirs[0] / "audit-wrapper.sh"
-                if w.exists():
-                    wrapper_contents.append(w.read_text(encoding="utf-8"))
+                p = created_tmp_dirs[0] / "launch.json"
+                if p.exists():
+                    wrapper_contents.append(p.read_text(encoding="utf-8"))
+                assert list(created_tmp_dirs[0].glob("*.sh")) == []
             custom_pcap.write_bytes(b"pcap-placeholder")
             return SimpleNamespace(pid=12345, wait=lambda: 0, terminate=lambda: None)
 

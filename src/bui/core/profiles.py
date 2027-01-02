@@ -81,15 +81,16 @@ def check_protected_bind_path(
 
     Unconditionally refuses non-internal host binds exposing:
     - Root filesystem ``/``
-    - Host ``/tmp`` (and ``tempfile.gettempdir()``) or ``/tmp/bui-*`` internal helper dirs
-      (narrow non-bui subdirectories like ``/tmp/my-project`` remain allowed)
-    - ``/run``, ``/run/user``, ``/run/user/<uid>``, ``$XDG_RUNTIME_DIR``, and any path
-      at or beneath ``$XDG_RUNTIME_DIR/bui*`` or ``$XDG_STATE_HOME/bui/runtime``
+    - Host ``/tmp`` (and ``tempfile.gettempdir()``), ``/tmp/bui-*`` internal helper dirs,
+      and the entire ``/tmp/.X11-unix`` subtree (#346)
+    - The entire ``/run``, ``/var/run``, and ``$XDG_RUNTIME_DIR`` subtrees (for both RO
+      and RW binds and overlay sources, #346), as well as ``$XDG_STATE_HOME/bui/runtime``
     - ``bui``'s own state and config directories (``$XDG_STATE_HOME/bui``,
       ``$XDG_CONFIG_HOME/bui``) and ``$XDG_STATE_HOME`` itself
 
     Explicit ``$HOME`` and ``~/.config`` binds are not refused here (they emit
-    warnings in :func:`validate_config`).
+    warnings in :func:`validate_config` and receive automatic post-overlay masks
+    in :class:`~bui.core.bwrap.BubblewrapSerializer`).
     """
     from bui.core.detection import RuntimeDirError, get_runtime_dir
     from bui.core.primitives.path_policy import canonical_posix_path, is_within_path
@@ -111,19 +112,42 @@ def check_protected_bind_path(
         home_forms = set()
     xdg_config_home_forms: set[Path] = set(_path_forms(get_xdg_config_home()))
 
-    # 1. Root filesystem /
+    # 1. Root filesystem / and internal /run/bui-secrets.env delivery path (#343)
     if Path("/") in src_forms or dest_norm == Path("/"):
         return (
             "Blocked: binding '/' exposes the entire host filesystem, runtime sockets, "
             "and bui state. Bind only the specific project directory you need."
         )
+    from bui.core.compartments.secrets import SANDBOX_SECRETS_PATH
 
-    # 2. Host /tmp (and $TMPDIR) as well as /tmp/bui-* internal helper directories
+    if dest_norm == Path(SANDBOX_SECRETS_PATH):
+        return (
+            f"Blocked: binding to '{SANDBOX_SECRETS_PATH}' conflicts with bui's internal "
+            "secrets delivery path."
+        )
+
+    # 2. Host /tmp (and $TMPDIR), /tmp/bui-* internal helper directories,
+    #    and the entire /tmp/.X11-unix subtree (#346)
     tmp_roots: list[Path] = []
     for raw_tmp in (Path("/tmp"), Path(tempfile.gettempdir())):
         for form in _path_forms(raw_tmp):
             if form not in tmp_roots:
                 tmp_roots.append(form)
+
+    x11_roots: list[Path] = []
+    for raw_x11 in (Path("/tmp/.X11-unix"), *(r / ".X11-unix" for r in tmp_roots)):
+        for form in _path_forms(raw_x11):
+            if form not in x11_roots:
+                x11_roots.append(form)
+
+    for p in (*src_forms, dest_norm):
+        for x11_root in x11_roots:
+            if is_within_path(p, x11_root):
+                return (
+                    f"Blocked: binding '{path}' exposes host X11/XWayland sockets "
+                    "(/tmp/.X11-unix), which allow keylogging and input injection. "
+                    "Use the policy's Display / allow_x11 setting only if you explicitly accept raw X11 access."
+                )
 
     for p in src_forms:
         if p in tmp_roots:
@@ -147,41 +171,33 @@ def check_protected_bind_path(
                         "and runtime files."
                     )
 
-    # 3. Host /run, /run/user, /run/user/<uid>, $XDG_RUNTIME_DIR, $XDG_RUNTIME_DIR/bui*,
-    #    and any enclosing ancestor of $XDG_RUNTIME_DIR/bui (except explicit $HOME)
+    # 3. Entire /run, /var/run, and $XDG_RUNTIME_DIR subtrees (RO & RW, #346),
+    #    plus any enclosing ancestor of $XDG_RUNTIME_DIR (except explicit $HOME)
     uid_rt = Path(f"/run/user/{os.getuid()}")
-    runtime_ancestors: set[Path] = set()
+    blocked_runtime_roots: list[Path] = []
     for anc in (Path("/run"), Path("/var/run"), Path("/run/user"), uid_rt):
-        runtime_ancestors.update(_path_forms(anc))
+        for form in _path_forms(anc):
+            if form not in blocked_runtime_roots:
+                blocked_runtime_roots.append(form)
 
     user_rt_bases: list[Path] = list(_path_forms(uid_rt))
     env_rt = os.environ.get("XDG_RUNTIME_DIR", "").strip()
     if env_rt and Path(env_rt).is_absolute():
         for form in _path_forms(Path(env_rt)):
-            runtime_ancestors.add(form)
+            if form not in blocked_runtime_roots:
+                blocked_runtime_roots.append(form)
             if form not in user_rt_bases:
                 user_rt_bases.append(form)
     try:
         for form in _path_forms(Path(get_runtime_dir())):
-            runtime_ancestors.add(form)
+            if form not in blocked_runtime_roots:
+                blocked_runtime_roots.append(form)
             if form not in user_rt_bases:
                 user_rt_bases.append(form)
     except RuntimeDirError:
         pass
 
-    src_hits_rt_ancestor = any(p in runtime_ancestors for p in src_forms)
-    dest_hits_rt_ancestor = dest_norm in runtime_ancestors
-    if src_hits_rt_ancestor or dest_hits_rt_ancestor:
-        if dest is not None and dest_hits_rt_ancestor and not src_hits_rt_ancestor:
-            return (
-                f"Blocked: mounting onto '{dest_norm}' would shadow or expose host "
-                "runtime sockets (D-Bus, Wayland, PipeWire, and bui control sockets)."
-            )
-        return (
-            f"Blocked: binding '{path}' exposes host runtime sockets "
-            "(D-Bus, Wayland, PipeWire, and bui control sockets)."
-        )
-
+    # Check bui's private runtime dir first so diagnostics stay specific.
     for p in (*src_forms, dest_norm):
         for rt_base in user_rt_bases:
             if p != rt_base and is_within_path(p, rt_base):
@@ -192,6 +208,24 @@ def check_protected_bind_path(
                         f"({rt_base / rel.parts[0]}), which holds compartment control, "
                         "proxy, and secrets handoff sockets."
                     )
+
+    src_hits_rt_subtree = any(
+        is_within_path(p, root) for p in src_forms for root in blocked_runtime_roots
+    )
+    dest_hits_rt_subtree = any(
+        is_within_path(dest_norm, root) for root in blocked_runtime_roots
+    )
+    if src_hits_rt_subtree or dest_hits_rt_subtree:
+        if dest is not None and dest_hits_rt_subtree and not src_hits_rt_subtree:
+            return (
+                f"Blocked: mounting onto '{dest_norm}' would shadow or expose host "
+                "runtime sockets (D-Bus, Wayland, PipeWire, and bui control sockets)."
+            )
+        return (
+            f"Blocked: binding '{path}' exposes host runtime sockets "
+            "(/run, /var/run, or $XDG_RUNTIME_DIR — D-Bus, Wayland, PipeWire, systemd, "
+            "Docker, and bui control sockets)."
+        )
 
     for p in src_forms:
         if p in home_forms:
@@ -293,42 +327,82 @@ def validate_config(config: SandboxConfig, profile_name: str | None = None) -> l
                 f"{prefix}Invalid GID: {config.user.gid} (must be 0-{MAX_UID_GID})"
             )
 
-    # Validate username (blocks /etc/passwd newline/colon injection and /home/.. traversal)
+    def _check_strict_validated(
+        field_label: str,
+        raw: object,
+        validated: str | None,
+        *,
+        case_insensitive: bool = False,
+    ) -> None:
+        if not isinstance(raw, str) or validated is None:
+            raise ProfileValidationError(f"{prefix}Invalid {field_label}: {raw!r}")
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw) or raw != raw.strip():
+            raise ProfileValidationError(
+                f"{prefix}Invalid {field_label}: {raw!r} "
+                "(leading/trailing whitespace and control characters are not allowed)"
+            )
+        matches = (validated.lower() == raw.lower()) if case_insensitive else (validated == raw)
+        if not validated or not matches:
+            raise ProfileValidationError(f"{prefix}Invalid {field_label}: {raw!r}")
+
+    # Validate username (blocks /etc/passwd newline/colon injection and /home/.. traversal, #317 / M-17)
     raw_username = config.user.username
     if raw_username:
-        if not isinstance(raw_username, str) or validate_username(raw_username) is None:
-            raise ProfileValidationError(f"{prefix}Invalid username: {raw_username!r}")
+        _check_strict_validated(
+            "username",
+            raw_username,
+            validate_username(raw_username) if isinstance(raw_username, str) else None,
+        )
 
     # Validate custom hostname
     raw_hostname = config.hostname.custom_hostname
     if raw_hostname:
-        if not isinstance(raw_hostname, str) or validate_hostname(raw_hostname) is None:
-            raise ProfileValidationError(f"{prefix}Invalid hostname: {raw_hostname!r}")
+        _check_strict_validated(
+            "hostname",
+            raw_hostname,
+            validate_hostname(raw_hostname) if isinstance(raw_hostname, str) else None,
+        )
 
     # Validate tmpfs size
     raw_tmpfs_size = config.vfs.tmpfs_size
     if raw_tmpfs_size:
-        if not isinstance(raw_tmpfs_size, str) or validate_tmpfs_size(raw_tmpfs_size) is None:
-            raise ProfileValidationError(f"{prefix}Invalid tmpfs_size: {raw_tmpfs_size!r}")
+        _check_strict_validated(
+            "tmpfs_size",
+            raw_tmpfs_size,
+            validate_tmpfs_size(raw_tmpfs_size) if isinstance(raw_tmpfs_size, str) else None,
+        )
 
     # Validate systemd cgroup v2 resource limits
-    for field_name, validator in (
-        ("tasks_max", validate_tasks_max),
-        ("memory_max", validate_memory_max),
-        ("cpu_quota", validate_cpu_quota),
+    for field_name, validator, ci in (
+        ("tasks_max", validate_tasks_max, True),
+        ("memory_max", validate_memory_max, True),
+        ("cpu_quota", validate_cpu_quota, False),
     ):
         raw_val = getattr(config.process, field_name)
         if raw_val:
-            if not isinstance(raw_val, str) or validator(raw_val) is None:
-                raise ProfileValidationError(f"{prefix}Invalid {field_name}: {raw_val!r}")
+            _check_strict_validated(
+                field_name,
+                raw_val,
+                validator(raw_val) if isinstance(raw_val, str) else None,
+                case_insensitive=ci,
+            )
 
-    # Validate optional explicit upstream DNS server IP (#201)
+    # Validate optional explicit upstream DNS server IP (#201, #317 / M-17)
+    import ipaddress
+
     raw_dns_server = config.network.dns_server
     if raw_dns_server:
-        import ipaddress
-
+        if (
+            not isinstance(raw_dns_server, str)
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_dns_server)
+            or raw_dns_server != raw_dns_server.strip()
+        ):
+            raise ProfileValidationError(
+                f"{prefix}Invalid network.dns_server: {raw_dns_server!r} "
+                "(leading/trailing whitespace and control characters are not allowed)"
+            )
         try:
-            dns_ip = ipaddress.ip_address(raw_dns_server.strip())
+            dns_ip = ipaddress.ip_address(raw_dns_server)
         except ValueError as e:
             raise ProfileValidationError(
                 f"{prefix}Invalid network.dns_server: {raw_dns_server!r} (must be an IPv4 or IPv6 address)"
@@ -338,6 +412,97 @@ def validate_config(config: SandboxConfig, profile_name: str | None = None) -> l
                 f"{prefix}Invalid network.dns_server: {raw_dns_server!r} "
                 "(loopback, unspecified, and multicast addresses are not allowed)"
             )
+
+    # Validate network modes, IP CIDRs, port forwards, and chdir at load time (#316 / L-02)
+    if config.network.network_mode not in ("off", "filter", "audit"):
+        raise ProfileValidationError(
+            f"{prefix}Invalid network.network_mode: {config.network.network_mode!r} "
+            "(must be 'off', 'filter', or 'audit')"
+        )
+    if config.network.hostname_mode not in ("off", "whitelist", "blacklist"):
+        raise ProfileValidationError(
+            f"{prefix}Invalid network.hostname_mode: {config.network.hostname_mode!r} "
+            "(must be 'off', 'whitelist', or 'blacklist')"
+        )
+    if config.network.ip_mode not in ("off", "whitelist", "blacklist"):
+        raise ProfileValidationError(
+            f"{prefix}Invalid network.ip_mode: {config.network.ip_mode!r} "
+            "(must be 'off', 'whitelist', or 'blacklist')"
+        )
+    ip_cidrs = getattr(config.network, "ip_cidrs", None) or []
+    if not isinstance(ip_cidrs, list):
+        raise ProfileValidationError(f"{prefix}network.ip_cidrs must be a list")
+    for raw_cidr in ip_cidrs:
+        if (
+            not isinstance(raw_cidr, str)
+            or not raw_cidr
+            or raw_cidr != raw_cidr.strip()
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_cidr)
+        ):
+            raise ProfileValidationError(f"{prefix}Invalid network.ip_cidrs entry: {raw_cidr!r}")
+        try:
+            ipaddress.ip_network(raw_cidr, strict=False)
+        except ValueError as e:
+            raise ProfileValidationError(
+                f"{prefix}Invalid network.ip_cidrs entry {raw_cidr!r}: {e}"
+            ) from e
+
+    host_ports = getattr(config.network, "host_ports", None) or []
+    if not isinstance(host_ports, list):
+        raise ProfileValidationError(f"{prefix}network.host_ports must be a list")
+    for raw_hp in host_ports:
+        if isinstance(raw_hp, bool) or not isinstance(raw_hp, int) or not (1 <= raw_hp <= 65535):
+            raise ProfileValidationError(
+                f"{prefix}Invalid network.host_ports entry: {raw_hp!r} (must be integer 1..65535)"
+            )
+
+    from bui.core.net.utils import parse_expose_port_spec
+
+    expose_ports = getattr(config.network, "expose_ports", None) or []
+    if not isinstance(expose_ports, list):
+        raise ProfileValidationError(f"{prefix}network.expose_ports must be a list")
+    for raw_ep in expose_ports:
+        try:
+            parse_expose_port_spec(raw_ep)
+        except ValueError as e:
+            raise ProfileValidationError(
+                f"{prefix}Invalid network.expose_ports entry {raw_ep!r}: {e}"
+            ) from e
+
+    raw_chdir = getattr(config.process, "chdir", "")
+    if raw_chdir:
+        if (
+            not isinstance(raw_chdir, str)
+            or not raw_chdir.startswith("/")
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_chdir)
+            or raw_chdir != raw_chdir.strip()
+        ):
+            raise ProfileValidationError(
+                f"{prefix}Invalid process.chdir: {raw_chdir!r} "
+                "(must be an absolute path without control characters or surrounding whitespace)"
+            )
+
+    # Validate hostname filter lists against leading-dot / empty-label / invalid wildcards (#311)
+    from bui.core.net.control_server import _validate_host as _validate_dns_host_pattern
+
+    for net_field in ("hostname_hosts", "hostname_deny_hosts"):
+        host_entries = getattr(config.network, net_field, None) or []
+        if not isinstance(host_entries, list):
+            raise ProfileValidationError(f"{prefix}network.{net_field} must be a list")
+        for entry in host_entries:
+            if (
+                not isinstance(entry, str)
+                or entry != entry.strip()
+                or any(ord(ch) < 32 or ord(ch) == 127 for ch in entry)
+            ):
+                raise ProfileValidationError(
+                    f"{prefix}network.{net_field}: invalid hostname entry {entry!r} "
+                    "(must not contain leading/trailing whitespace or control characters)"
+                )
+            try:
+                _validate_dns_host_pattern(entry)
+            except ValueError as e:
+                raise ProfileValidationError(f"{prefix}network.{net_field}: {e}") from e
 
     # Validate audit recording byte cap (#219)
     raw_max_pcap = config.network.max_pcap_bytes
@@ -381,35 +546,109 @@ def validate_config(config: SandboxConfig, profile_name: str | None = None) -> l
         )
         config.vfs.dev_mode = "minimal"
 
-    # Validate overlay configs (#202: preserve copy-on-write RAM 'overlay' mode; #243 dest traversal)
+    # Refuse Direct --share-net when display isolation is active so XWayland's abstract
+    # Unix socket (@/tmp/.X11-unix/X*) is never reachable through the host network namespace (#358).
+    if (
+        config.desktop.allow_display
+        and (config.desktop.require_wayland_security_context or not config.desktop.allow_x11)
+        and config.network.share_net
+        and not config.network_filter.requires_pasta()
+    ):
+        raise ProfileValidationError(
+            f"{prefix}Direct host networking (--share-net) cannot be combined with isolated "
+            "display access (require_wayland_security_context=true or allow_x11=false) "
+            "because sharing the host network namespace exposes XWayland's abstract Unix "
+            "socket (@/tmp/.X11-unix/X*). Use Filter/Audit networking (pasta) or Offline "
+            "mode, or explicitly enable allow_x11=true with require_wayland_security_context=false."
+        )
+
+    # Validate overlay configs (#202: preserve copy-on-write RAM 'overlay' mode; #243, #356, #377)
+    import tempfile as _tempfile
+    from bui.core.primitives.path_policy import (
+        canonical_posix_path as _ov_canonical_posix_path,
+        is_within_path as _ov_is_within_path,
+        validate_canonical_absolute_posix_path,
+    )
+
+    shared_tmp_roots: set[Path] = {Path("/tmp"), Path("/var/tmp"), Path("/dev/shm")}
+    for extra_tmp in (Path("/tmp"), Path(_tempfile.gettempdir())):
+        shared_tmp_roots.add(_ov_canonical_posix_path(extra_tmp, abspath=False))
+        try:
+            shared_tmp_roots.add(extra_tmp.resolve())
+        except OSError:
+            pass
+
+    seen_overlay_work_dirs: list[tuple[int, Path, Path]] = []
+
     for i, overlay in enumerate(config.overlays):
         if overlay.mode not in ("tmpfs", "overlay", "persistent"):
             warnings.append(f"Overlay {i}: unknown mode '{overlay.mode}', using 'tmpfs'")
             overlay.mode = "tmpfs"
         dest_raw = getattr(overlay, "dest", "")
-        if (
-            not isinstance(dest_raw, str)
-            or not dest_raw
-            or "\x00" in dest_raw
-            or not dest_raw.startswith("/")
-            or any(part in (".", "..") for part in dest_raw.split("/"))
-        ):
-            raise ProfileValidationError(
-                f"{prefix}Overlay {i}: invalid dest {dest_raw!r} "
-                "(must be an absolute path without '.' or '..' components)"
+        try:
+            canon_dest = validate_canonical_absolute_posix_path(
+                dest_raw,
+                field_label="dest",
             )
-        canon_dest = os.path.normpath(dest_raw)
-        if canon_dest.startswith("//"):
-            canon_dest = "/" + canon_dest.lstrip("/")
-        if dest_raw != canon_dest:
+        except ValueError as e:
+            raise ProfileValidationError(f"{prefix}Overlay {i}: {e}") from e
+
+        for ov_field in ("source", "write_dir", "work_dir"):
+            raw_val = getattr(overlay, ov_field, "")
+            if raw_val:
+                try:
+                    validate_canonical_absolute_posix_path(
+                        raw_val,
+                        field_label=ov_field,
+                    )
+                except ValueError as e:
+                    raise ProfileValidationError(f"{prefix}Overlay {i}: {e}") from e
+        # Validate overlay host paths and destinations against protected host boundaries (#308)
+        if canon_dest == "/":
             raise ProfileValidationError(
-                f"{prefix}Overlay {i}: non-canonical dest {dest_raw!r} "
-                f"(use normalized path {canon_dest!r} without repeated or trailing slashes)"
+                f"{prefix}Overlay {i}: Blocked: mounting an overlay onto '/' would shadow "
+                "the entire sandbox root filesystem."
             )
-        # Validate write_dir doesn't conflict with source/dest (would cause issues)
-        # Note: persistent overlays without write_dir are valid - compartments bind
-        # their persistent home/overlay dir there at runtime, while ad-hoc profile
-        # runs convert unbacked overlays to in-memory tmpfs/overlay mounts.
+        dest_blocked = check_protected_bind_path(Path("/nonexistent-bui-overlay-dest-check"), Path(canon_dest))
+        if dest_blocked:
+            raise ProfileValidationError(f"{prefix}Overlay {i}: {dest_blocked}")
+
+        if overlay.mode in ("overlay", "persistent") and overlay.source:
+            src_blocked = check_protected_bind_path(Path(overlay.source), Path(canon_dest))
+            if src_blocked:
+                raise ProfileValidationError(f"{prefix}Overlay {i} (source): {src_blocked}")
+
+        effective_work_dir = overlay.get_work_dir() if overlay.mode == "persistent" else ""
+        is_internal = bool(getattr(overlay, "internal_compartment_storage", False))
+
+        if overlay.mode == "persistent" and not is_internal:
+            if overlay.write_dir:
+                write_blocked = check_protected_bind_path(Path(overlay.write_dir), Path(canon_dest))
+                if write_blocked:
+                    raise ProfileValidationError(
+                        f"{prefix}Overlay {i} (write_dir): {write_blocked}"
+                    )
+            if effective_work_dir:
+                work_path = Path(effective_work_dir)
+                work_blocked = check_protected_bind_path(work_path, Path(canon_dest))
+                if work_blocked:
+                    raise ProfileValidationError(
+                        f"{prefix}Overlay {i} (work_dir): {work_blocked}"
+                    )
+                # Forbid synthesizing or placing .overlay-work directly inside shared /tmp (#377).
+                work_parent_forms = {_ov_canonical_posix_path(work_path.parent, abspath=False)}
+                try:
+                    work_parent_forms.add(work_path.parent.resolve())
+                except OSError:
+                    pass
+                if any(wp in shared_tmp_roots for wp in work_parent_forms):
+                    raise ProfileValidationError(
+                        f"{prefix}Overlay {i} (work_dir): Blocked: refusing overlay work_dir "
+                        f"'{effective_work_dir}' inside shared temp directory '{work_path.parent}'. "
+                        "Place write_dir in a private subdirectory or set an explicit private work_dir."
+                    )
+
+        # Validate write_dir and effective work_dir disjointness and uniqueness (#377)
         if overlay.mode == "persistent" and overlay.write_dir:
             src = Path(overlay.source).resolve() if overlay.source else None
             dest = Path(overlay.dest).resolve() if overlay.dest else None
@@ -422,6 +661,45 @@ def validate_config(config: SandboxConfig, profile_name: str | None = None) -> l
                 raise ProfileValidationError(
                     f"Overlay {i}: write_dir cannot be same as mount point"
                 )
+            if effective_work_dir and (overlay.source or overlay.work_dir):
+                work_lex = _ov_canonical_posix_path(effective_work_dir, abspath=False)
+                work_res = Path(effective_work_dir).resolve()
+                write_lex = _ov_canonical_posix_path(overlay.write_dir, abspath=False)
+                if (
+                    _ov_is_within_path(work_res, write)
+                    or _ov_is_within_path(write, work_res)
+                    or _ov_is_within_path(work_lex, write_lex)
+                    or _ov_is_within_path(write_lex, work_lex)
+                ):
+                    raise ProfileValidationError(
+                        f"{prefix}Overlay {i}: work_dir '{effective_work_dir}' must be disjoint "
+                        f"from write_dir '{overlay.write_dir}'"
+                    )
+                if src is not None:
+                    src_lex = _ov_canonical_posix_path(overlay.source, abspath=False)
+                    if (
+                        _ov_is_within_path(work_res, src)
+                        or _ov_is_within_path(src, work_res)
+                        or _ov_is_within_path(work_lex, src_lex)
+                        or _ov_is_within_path(src_lex, work_lex)
+                    ):
+                        raise ProfileValidationError(
+                            f"{prefix}Overlay {i}: work_dir '{effective_work_dir}' must be disjoint "
+                            f"from source '{overlay.source}'"
+                        )
+                for prev_idx, prev_lex, prev_res in seen_overlay_work_dirs:
+                    if (
+                        _ov_is_within_path(work_res, prev_res)
+                        or _ov_is_within_path(prev_res, work_res)
+                        or _ov_is_within_path(work_lex, prev_lex)
+                        or _ov_is_within_path(prev_lex, work_lex)
+                    ):
+                        raise ProfileValidationError(
+                            f"{prefix}Overlay {i}: work_dir '{effective_work_dir}' overlaps "
+                            f"Overlay {prev_idx}'s work_dir '{prev_lex}'; each persistent overlay "
+                            "must use a unique work_dir"
+                        )
+                seen_overlay_work_dirs.append((i, work_lex, work_res))
 
     # Strictly validate all bound directories (types + incompatible flag combos) (#203)
     from bui.core.model.bound_directory import BoundDirectory
@@ -464,9 +742,19 @@ def validate_config(config: SandboxConfig, profile_name: str | None = None) -> l
                     f"(use normalized path {canon_bd_path!r} without leading double slashes)"
                 )
 
-    # Unconditionally refuse dangerous host runtime, /tmp, and bui state/config binds (#248, #321).
+    # Unconditionally refuse dangerous host runtime, /tmp, and bui state/config binds (#248, #321, #343).
+    from bui.core.compartments.secrets import SANDBOX_SECRETS_PATH as _SANDBOX_SECRETS_PATH
+    from bui.core.primitives.path_policy import canonical_posix_path as _canonical_posix_path
+
     for i, bd in enumerate(config.bound_dirs):
-        if bd.empty_tmpfs or bd.internal_system:
+        if bd.internal_system:
+            continue
+        if bd.empty_tmpfs:
+            tmpfs_dest = _canonical_posix_path(bd.dest if bd.dest is not None else bd.path, abspath=False)
+            if tmpfs_dest in (Path("/"), Path(_SANDBOX_SECRETS_PATH)):
+                raise ProfileValidationError(
+                    f"{prefix}bound_dirs[{i}]: Blocked: empty tmpfs target '{tmpfs_dest}' is forbidden."
+                )
             continue
         blocked_reason = check_protected_bind_path(bd.path, bd.dest)
         if blocked_reason:
@@ -697,8 +985,14 @@ def resolve_policy(
         repair_errors=repair_errors,
     )
 
-# Fields excluded from profile JSON (system_paths is UI-only, derived from bound_dirs)
-EXCLUDE_FIELDS = {"command", "system_paths", "runtime_bindings"}
+# Fields excluded from profile JSON (system_paths is UI-only; internal_* flags are never persisted, #308)
+EXCLUDE_FIELDS = {
+    "command",
+    "system_paths",
+    "runtime_bindings",
+    "internal_system",
+    "internal_compartment_storage",
+}
 
 # Section attribute names on SandboxConfig mapped to their typed section attributes
 _SECTION_ATTRS = (
@@ -756,6 +1050,21 @@ def deserialize(cls: type, data: dict, **overrides) -> Any:
 
     if cls is SandboxConfig:
         return _deserialize_sandbox_config(data, **overrides)
+
+    from bui.core.model.bound_directory import BoundDirectory
+    from bui.core.model.overlay_config import OverlayConfig
+
+    if cls is BoundDirectory:
+        try:
+            return BoundDirectory.from_dict(data)
+        except ValueError as e:
+            raise ProfileValidationError(str(e)) from e
+
+    if cls is OverlayConfig:
+        try:
+            return OverlayConfig.from_dict(data)
+        except ValueError as e:
+            raise ProfileValidationError(str(e)) from e
 
     if is_dataclass(cls):
         hints = get_type_hints(cls)
@@ -1068,10 +1377,17 @@ class Profile:
 
     @classmethod
     def list_profiles(cls, directory: Path) -> list["Profile"]:
-        """List all profiles in a directory."""
+        """List all valid profiles in a directory, skipping filenames that fail ``validate_profile_name`` (#315 / L-04)."""
         if not directory.exists():
             return []
-        return [cls(p) for p in sorted(directory.glob("*.json"))]
+        result: list[Profile] = []
+        for p in sorted(directory.glob("*.json")):
+            try:
+                validate_profile_name(p.stem)
+            except ProfileValidationError:
+                continue
+            result.append(cls(p))
+        return result
 
 
 def _deserialize_sandbox_config(data: dict, **overrides) -> SandboxConfig:

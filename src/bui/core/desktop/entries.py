@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import os
+import re
 import shutil
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -29,7 +31,15 @@ from bui.core.desktop.parser import (
     slugify_desktop_id as _slugify,
     validate_desktop_value,
 )
-from bui.core.desktop.shims import ShimError, resolve_launcher_bin
+from bui.core.desktop.shims import (
+    LauncherScope,
+    ShimError,
+    parse_launcher_scope_json,
+    resolve_launcher_bin,
+    resolve_trusted_bui_bin,
+    serialize_launcher_scope,
+    unverified_fail_closed_scope,
+)
 from bui.core.paths import get_applications_dir, get_state_dir, get_xdg_data_home
 
 # Default user location per XDG Base Directory Specification
@@ -76,6 +86,10 @@ class ManagedDesktopEntry:
     source_path: str
     exec_line: str
     icon_path: str = ""
+    terminal: bool = False
+    scope: LauncherScope = field(
+        default_factory=lambda: unverified_fail_closed_scope(detach=True)
+    )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -86,6 +100,9 @@ class ManagedDesktopEntry:
             "source_path": self.source_path,
             "exec": self.exec_line,
             "icon_path": self.icon_path,
+            "terminal": self.terminal,
+            "scope": self.scope.to_dict(),
+            "scope_verified": self.scope.verified,
         }
 
 
@@ -156,6 +173,68 @@ def discover_host_desktop_entries(
     return entries
 
 
+# Strict allowlists for imported .desktop sections and keys (#362).
+_DESKTOP_ACTION_SECTION_RE = re.compile(r"^Desktop Action [A-Za-z0-9._-]+$")
+_DESKTOP_KEY_RE = re.compile(r"^[A-Za-z0-9-]+(?:\[[A-Za-z0-9_.@-]+\])?$")
+
+# Safe [Desktop Entry] base keys copied from host entries (Type, Name, Exec, Icon,
+# DBusActivatable, and X-Bui-* are controlled exclusively by bui; URL, Path, TryExec,
+# X-KDE-SubstituteUID, etc. are unconditionally stripped).
+_SAFE_DESKTOP_ENTRY_BASE_KEYS: frozenset[str] = frozenset(
+    {
+        "Version",
+        "GenericName",
+        "Comment",
+        "Keywords",
+        "Categories",
+        "MimeType",
+        "Terminal",
+        "StartupNotify",
+        "StartupWMClass",
+        "NoDisplay",
+        "Hidden",
+        "OnlyShowIn",
+        "NotShowIn",
+        "Actions",
+        "SingleMainWindow",
+        "PrefersNonDefaultGPU",
+        "Implements",
+        "X-GNOME-UsesNotifications",
+        "X-MultipleArgs",
+    }
+)
+
+# Safe [Desktop Action *] base keys (Exec is always rewritten via rewrite_desktop_exec).
+_SAFE_DESKTOP_ACTION_BASE_KEYS: frozenset[str] = frozenset({"Name", "Icon"})
+
+
+def _validate_desktop_section_name(sec_name: str) -> str:
+    validate_desktop_value(sec_name, "desktop section")
+    if not sec_name or "[" in sec_name or "]" in sec_name:
+        raise DesktopEntryError(f"Invalid desktop section name: {sec_name!r}")
+    return sec_name
+
+
+def _validate_desktop_key(key: str) -> str:
+    validate_desktop_value(key, "desktop key")
+    if not _DESKTOP_KEY_RE.match(key):
+        raise DesktopEntryError(f"Invalid desktop key: {key!r}")
+    return key
+
+
+def _check_no_duplicate_sections(
+    sections: list[tuple[str, list[tuple[str, str]]]],
+    source_path: Path,
+) -> None:
+    seen: set[str] = set()
+    for sec_name, _items in sections:
+        if sec_name in seen:
+            raise DesktopEntryError(
+                f"Refusing malformed .desktop entry with duplicate [{sec_name}] section: {source_path}"
+            )
+        seen.add(sec_name)
+
+
 def find_host_desktop_entry(
     spec: str,
     *,
@@ -165,10 +244,16 @@ def find_host_desktop_entry(
     candidate_path = Path(spec).expanduser()
     if candidate_path.is_file():
         sections = parse_desktop_file(candidate_path)
+        _check_no_duplicate_sections(sections, candidate_path)
         main_items = next((items for name, items in sections if name == "Desktop Entry"), None)
         if not main_items:
             raise DesktopEntryError(f"Missing [Desktop Entry] section in {candidate_path}")
         fields = _section_to_dict(main_items)
+        entry_type = fields.get("Type")
+        if entry_type != "Application":
+            raise DesktopEntryError(
+                f"Refusing non-Application .desktop entry (Type={entry_type!r}): {candidate_path}"
+            )
         if not fields.get("Name") or not fields.get("Exec"):
             raise DesktopEntryError(f"Missing Name or Exec in {candidate_path}")
         return DesktopEntryInfo(
@@ -310,15 +395,31 @@ def add_desktop_entry(
 
     host_entry = find_host_desktop_entry(app_spec, search_dirs=search_dirs)
     sections = parse_desktop_file(host_entry.path)
+    _check_no_duplicate_sections(sections, host_entry.path)
+    main_section_items = next((items for name, items in sections if name == "Desktop Entry"), None)
+    if not main_section_items:
+        raise DesktopEntryError(f"Missing [Desktop Entry] section in {host_entry.path}")
+    main_source_fields = _section_to_dict(main_section_items)
+    if main_source_fields.get("Type") != "Application":
+        raise DesktopEntryError(
+            f"Refusing non-Application .desktop entry (Type={main_source_fields.get('Type')!r}): {host_entry.path}"
+        )
 
     apps_dir = applications_dir if applications_dir is not None else BUI_APPLICATIONS_DIR
     ico_dir = icons_dir if icons_dir is not None else BUI_ICONS_DIR
 
+    from bui.core.fileutils import verify_owned_dir_chain
+
+    try:
+        verify_owned_dir_chain(apps_dir, allow_missing_leaf=True)
+        if os.path.lexists(ico_dir):
+            verify_owned_dir_chain(ico_dir, allow_missing_leaf=True)
+    except (PermissionError, OSError) as e:
+        raise DesktopEntryError(f"Untrusted desktop directory: {e}") from e
+
     app_slug = _slugify(host_entry.desktop_id)
     entry_id = f"bui-{comp.name}-{app_slug}"
     out_path = apps_dir / f"{entry_id}.desktop"
-
-    import os
 
     from bui.core.fileutils import write_text_atomic_replace
 
@@ -353,34 +454,46 @@ def add_desktop_entry(
         )
 
     detach = not host_entry.terminal
+    entry_scope = LauncherScope(
+        no_secrets=bool(no_secrets),
+        secret_names=tuple(dict.fromkeys(validated_secrets)),
+        bind_cwd=False,
+        extra_binds=tuple(str(p) for p in (extra_binds or ())),
+        extra_env=(),
+        detach=detach,
+        verified=True,
+    )
 
     badged_icon_path: Path | None = None
     if badge_icon and host_entry.icon:
-        badged_icon_path = _generate_badged_icon(host_entry.icon, entry_id, comp.color, ico_dir)
+        try:
+            badged_icon_path = _generate_badged_icon(host_entry.icon, entry_id, comp.color, ico_dir)
+        except (PermissionError, OSError) as e:
+            raise DesktopEntryError(f"Untrusted icons directory {ico_dir}: {e}") from e
         if badged_icon_path is not None:
             validate_desktop_value(str(badged_icon_path), "badged icon path")
 
     out_lines: list[str] = []
     rewritten_main_exec = ""
 
+    def _emit_kv(k: str, v: str) -> None:
+        _validate_desktop_key(k)
+        validate_desktop_value(v, f"desktop entry value for {k}")
+        out_lines.append(f"{k}={v}")
+
     for sec_name, items in sections:
-        out_lines.append(f"[{sec_name}]")
         if sec_name == "Desktop Entry":
+            _validate_desktop_section_name(sec_name)
+            out_lines.append(f"[{sec_name}]")
+            # Always force Type=Application and strip URL/TryExec/Path/DBusActivatable (#362).
+            _emit_kv("Type", "Application")
             for key, val in items:
-                if key == "Name" or key.startswith("Name["):
+                base_key = key.split("[", 1)[0]
+                if base_key not in _SAFE_DESKTOP_ENTRY_BASE_KEYS:
                     continue
-                if key in (
-                    "Exec",
-                    "TryExec",
-                    "Path",
-                    "DBusActivatable",
-                    "Icon",
-                    "X-Bui-Compartment",
-                    "X-Bui-Source",
-                    "X-Bui-Icon",
-                ):
+                if not _DESKTOP_KEY_RE.match(key):
                     continue
-                out_lines.append(f"{key}={val}")
+                _emit_kv(key, val)
 
             rewritten_main_exec = rewrite_desktop_exec(
                 host_entry.exec_line,
@@ -391,36 +504,48 @@ def add_desktop_entry(
                 detach=detach,
                 launcher_bin=resolved_launcher,
             )
-            out_lines.append(f"Name={display_name}")
-            out_lines.append(f"Exec={rewritten_main_exec}")
+            _emit_kv("Name", display_name)
+            _emit_kv("Exec", rewritten_main_exec)
             if badged_icon_path is not None:
-                out_lines.append(f"Icon={badged_icon_path}")
-                out_lines.append(f"X-Bui-Icon={badged_icon_path}")
+                _emit_kv("Icon", str(badged_icon_path))
+                _emit_kv("X-Bui-Icon", str(badged_icon_path))
             elif host_entry.icon:
-                out_lines.append(f"Icon={host_entry.icon}")
-            out_lines.append("DBusActivatable=false")
-            out_lines.append(f"X-Bui-Compartment={comp.name}")
-            out_lines.append(f"X-Bui-Source={host_entry.path}")
-        else:
+                _emit_kv("Icon", host_entry.icon)
+            _emit_kv("DBusActivatable", "false")
+            _emit_kv("X-Bui-Compartment", comp.name)
+            _emit_kv("X-Bui-Source", str(host_entry.path))
+            _emit_kv("X-Bui-Scope", serialize_launcher_scope(entry_scope))
+            out_lines.append("")
+        elif _DESKTOP_ACTION_SECTION_RE.match(sec_name):
+            action_exec_raw = next((val for key, val in items if key == "Exec"), None)
+            if not action_exec_raw:
+                continue
+            _validate_desktop_section_name(sec_name)
+            out_lines.append(f"[{sec_name}]")
+            action_exec = rewrite_desktop_exec(
+                action_exec_raw,
+                comp.name,
+                extra_binds=extra_binds,
+                no_secrets=no_secrets,
+                secret_names=validated_secrets or None,
+                detach=detach,
+                launcher_bin=resolved_launcher,
+            )
             for key, val in items:
-                if key == "Exec":
-                    action_exec = rewrite_desktop_exec(
-                        val,
-                        comp.name,
-                        extra_binds=extra_binds,
-                        no_secrets=no_secrets,
-                        secret_names=validated_secrets or None,
-                        detach=detach,
-                        launcher_bin=resolved_launcher,
-                    )
-                    out_lines.append(f"Exec={action_exec}")
-                elif key == "TryExec":
+                base_key = key.split("[", 1)[0]
+                if base_key not in _SAFE_DESKTOP_ACTION_BASE_KEYS:
                     continue
-                else:
-                    out_lines.append(f"{key}={val}")
-        out_lines.append("")
+                if not _DESKTOP_KEY_RE.match(key):
+                    continue
+                _emit_kv(key, val)
+            _emit_kv("Exec", action_exec)
+            out_lines.append("")
+        # Any other unrecognized/crafted section is dropped by the allowlist (#362).
 
-    apps_dir.mkdir(parents=True, exist_ok=True, mode=0o755)
+    try:
+        verify_owned_dir_chain(apps_dir, create_mode=0o755)
+    except (PermissionError, OSError) as e:
+        raise DesktopEntryError(f"Untrusted applications directory {apps_dir}: {e}") from e
     write_text_atomic_replace(out_path, "\n".join(out_lines), 0o644, private_dir=False)
 
     filename = out_path.name
@@ -449,6 +574,8 @@ def add_desktop_entry(
         source_path=str(host_entry.path),
         exec_line=rewritten_main_exec,
         icon_path=str(badged_icon_path) if badged_icon_path else "",
+        terminal=host_entry.terminal,
+        scope=entry_scope,
     )
 
 
@@ -464,19 +591,34 @@ def list_managed_desktop_entries(
 
     results: list[ManagedDesktopEntry] = []
     for path in sorted(apps_dir.glob("bui-*.desktop")):
+        if path.is_symlink() or not path.is_file():
+            continue
         try:
             sections = parse_desktop_file(path)
         except DesktopEntryError:
             continue
-        main_items = next((items for name, items in sections if name == "Desktop Entry"), None)
-        if not main_items:
+        main_sections = [items for name, items in sections if name == "Desktop Entry"]
+        if len(main_sections) != 1 or not main_sections[0]:
             continue
+        main_items = main_sections[0]
         fields = _section_to_dict(main_items)
-        comp_name = fields.get("X-Bui-Compartment")
-        if not comp_name:
+        owners = [val.strip() for key, val in main_items if key == "X-Bui-Compartment"]
+        if len(owners) != 1 or not owners[0]:
             continue
+        comp_name = owners[0]
         if compartment is not None and comp_name != compartment:
             continue
+
+        is_terminal = fields.get("Terminal", "").lower() == "true"
+        scope_vals = [val.strip() for key, val in main_items if key == "X-Bui-Scope"]
+        parsed_scope: LauncherScope | None = None
+        if len(scope_vals) == 1:
+            parsed_scope = parse_launcher_scope_json(scope_vals[0])
+        scope = (
+            parsed_scope
+            if parsed_scope is not None
+            else unverified_fail_closed_scope(detach=not is_terminal)
+        )
         results.append(
             ManagedDesktopEntry(
                 entry_id=path.stem,
@@ -486,6 +628,8 @@ def list_managed_desktop_entries(
                 source_path=fields.get("X-Bui-Source", ""),
                 exec_line=fields.get("Exec", ""),
                 icon_path=fields.get("X-Bui-Icon", ""),
+                terminal=is_terminal,
+                scope=scope,
             )
         )
     return results
@@ -507,6 +651,15 @@ def remove_desktop_entry(
 
     apps_dir = applications_dir if applications_dir is not None else BUI_APPLICATIONS_DIR
     ico_dir = icons_dir if icons_dir is not None else BUI_ICONS_DIR
+
+    from bui.core.fileutils import verify_owned_dir_chain
+
+    try:
+        verify_owned_dir_chain(apps_dir, allow_missing_leaf=True)
+        if os.path.lexists(ico_dir):
+            verify_owned_dir_chain(ico_dir, allow_missing_leaf=True)
+    except (PermissionError, OSError) as e:
+        raise DesktopEntryError(f"Untrusted desktop directory: {e}") from e
 
     stem = entry_id[:-8] if entry_id.endswith(".desktop") else entry_id
     filename = f"{stem}.desktop"
@@ -558,19 +711,59 @@ def install_manager_desktop_entry(
 ) -> Path:
     """Create a ``.desktop`` launcher so the Compartment Manager TUI opens from desktop menus."""
     import os
+    import stat
     import uuid
     from bui.core.fileutils import write_file_atomic
 
+    if not isinstance(exec_cmd, str) or not exec_cmd.strip():
+        raise ValueError("Manager desktop entry exec_cmd must be a non-empty string")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in exec_cmd):
+        raise ValueError(f"Manager desktop entry exec_cmd contains control characters: {exec_cmd!r}")
+
+    effective_exec = exec_cmd
+    if exec_cmd == "bui":
+        trusted_bui = resolve_trusted_bui_bin("bui")
+        if trusted_bui is None:
+            raise DesktopEntryError(
+                "Could not find a trusted absolute executable for 'bui'; "
+                "refusing bare PATH fallback in Manager desktop entry"
+            )
+        effective_exec = str(trusted_bui)
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in effective_exec):
+            raise ValueError(
+                f"Resolved manager desktop entry exec_cmd contains control characters: {effective_exec!r}"
+            )
+    elif not os.path.isabs(exec_cmd.split()[0]):
+        raise DesktopEntryError(
+            f"Manager desktop entry exec_cmd must start with an absolute path (got {exec_cmd!r}); "
+            "refusing bare PATH fallback"
+        )
+
+    my_uid = os.getuid()
     apps_dir = applications_dir if applications_dir is not None else get_applications_dir()
-    apps_dir.mkdir(parents=True, exist_ok=True, mode=0o755)
+    from bui.core.fileutils import verify_owned_dir_chain
+
+    verify_owned_dir_chain(apps_dir, create_mode=0o755)
+
     desktop_path = apps_dir / "bui.desktop"
+    if os.path.lexists(desktop_path):
+        dest_st = os.lstat(desktop_path)
+        if stat.S_ISLNK(dest_st.st_mode) or not stat.S_ISREG(dest_st.st_mode):
+            raise OSError(
+                f"Refusing to overwrite symlink or non-regular desktop entry: {desktop_path}"
+            )
+        if dest_st.st_uid != my_uid:
+            raise PermissionError(
+                f"Refusing to overwrite desktop entry not owned by uid {my_uid}: {desktop_path}"
+            )
+
     content = (
         "[Desktop Entry]\n"
         "Version=1.0\n"
         "Type=Application\n"
         "Name=bui Compartment Manager\n"
         "Comment=Qubes-style compartment manager built on Bubblewrap\n"
-        f"Exec={exec_cmd}\n"
+        f"Exec={effective_exec}\n"
         "Terminal=true\n"
         "Categories=System;Security;Utility;\n"
         "Keywords=sandbox;bubblewrap;qubes;bui;compartments;\n"
@@ -592,15 +785,19 @@ def ensure_manager_desktop_entry(
     state_dir: Path | None = None,
     exec_cmd: str = "bui",
 ) -> Path | None:
-    """Silently install ``bui.desktop`` once on first launch if ``~/Desktop`` exists.
+    """Install ``bui.desktop`` once during interactive first-run setup if ``~/Desktop`` exists.
 
-    Records a sentinel file (``.desktop-installed``) in bui's state directory so
-    subsequent launches do a single ``stat()`` and deleted shortcuts are never
-    recreated. Fails silently on read-only or headless environments.
+    Records a private ``0o600`` sentinel file (``.desktop-installed``) in bui's
+    state directory atomically without following symlinks so deleted shortcuts
+    are never recreated (#314 / M-10). Fails silently on read-only or headless
+    environments.
     """
+    import os
+    from bui.core.fileutils import ensure_private_dir, write_text_atomic_replace
+
     state_root = state_dir if state_dir is not None else get_state_dir()
     sentinel = state_root / ".desktop-installed"
-    if sentinel.exists():
+    if os.path.lexists(sentinel):
         return None
 
     home = home_dir if home_dir is not None else Path.home()
@@ -612,8 +809,8 @@ def ensure_manager_desktop_entry(
             applications_dir=applications_dir,
             exec_cmd=exec_cmd,
         )
-        state_root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        sentinel.write_text(f"{desktop_path}\n", encoding="utf-8")
+        ensure_private_dir(state_root)
+        write_text_atomic_replace(sentinel, f"{desktop_path}\n", 0o600)
         return desktop_path
-    except OSError:
+    except (OSError, ValueError, DesktopEntryError):
         return None

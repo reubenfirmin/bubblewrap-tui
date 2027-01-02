@@ -20,8 +20,10 @@ from pathlib import Path
 DEFAULT_MAX_LOG_BYTES = 1024 * 1024  # 1 MiB continuous cap for detached launch.log (#204)
 MAX_LAUNCH_LOG_BYTES = DEFAULT_MAX_LOG_BYTES
 
-# Shared manifest of transient helper filenames created inside bui-audit-*/bui-net-* dirs (#232, #274).
+# Shared manifest of transient helper filenames created inside bui-audit-*/bui-net-* dirs (#232, #274, #344).
+# Retains legacy wrapper.sh / audit-wrapper.sh entries for safe cleanup of older artifacts.
 TRANSIENT_HELPER_FILENAMES = frozenset({
+    "launch.json",
     "audit-wrapper.sh",
     "wrapper.sh",
     "resolv.conf",

@@ -351,14 +351,14 @@ class TestDnsProxyLifecycle:
             # Already-expired deadline returns False
             assert proxy.allow_resolved_ips(["93.184.216.4"], [], deadline=time.monotonic() - 1.0) is False
 
-        # Pending removal reuse: exists True -> reused; exists None -> skipped
+        # Pending removal reuse: exists True -> reused; exists None -> fail-closed rollback (#417)
         proxy._pending_removals[(False, "93.184.216.9")] = 1
         with patch.object(proxy, "_rule_exists", return_value=True):
             assert proxy.allow_resolved_ips(["93.184.216.9"], [], now=200.0) is True
             assert "93.184.216.9" in proxy._allowed_v4
         proxy._pending_removals[(False, "93.184.216.10")] = 1
         with patch.object(proxy, "_rule_exists", return_value=None):
-            assert proxy.allow_resolved_ips(["93.184.216.10"], [], now=200.0) is True
+            assert proxy.allow_resolved_ips(["93.184.216.10"], [], now=200.0) is False
             assert "93.184.216.10" not in proxy._allowed_v4
 
         # Async log writer with deadline + queue-full drop + rotation

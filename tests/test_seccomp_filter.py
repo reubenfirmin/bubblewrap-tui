@@ -400,3 +400,291 @@ class TestNetlinkExpansionAndSummary:
             )
         assert res.returncode == 0, res.stderr
         assert res.stdout.strip() == "OK"
+
+
+class TestNestedUsernsSeccompHardening319:
+    """#319 (M-02): Legacy netfilter/XFRM setsockopt, AF_INET* SOCK_RAW, KILL_PROCESS, new syscalls."""
+
+    def test_constants_and_pfc_cover_netfilter_setsockopt_sock_raw_and_kill_process(self):
+        from bui.core.seccomp_filter import (
+            BLOCKED_SETSOCKOPT_OPTIONS,
+            _OPTIONAL_UNKNOWN_SYSCALLS,
+        )
+
+        for name in ("open_tree_attr", "ioperm", "iopl", "vhangup"):
+            assert name in BLOCKED_SYSCALLS_BASE
+        assert "open_tree_attr" in _OPTIONAL_UNKNOWN_SYSCALLS
+
+        expected_opts = {
+            (0, 64), (0, 65), (0, 96), (0, 97), (0, 128), (0, 129), (0, 17),
+            (41, 64), (41, 65), (41, 35),
+        }
+        assert {(lvl, opt) for _name, lvl, opt in BLOCKED_SETSOCKOPT_OPTIONS} == expected_opts
+
+        if not check_seccomp():
+            pytest.skip("libseccomp not available")
+
+        flt = build_seccomp_filter()
+        assert flt is not None
+        with tempfile.TemporaryFile("w+") as tf:
+            flt.export_pfc(tf)
+            tf.seek(0)
+            pfc = tf.read()
+
+        assert "setsockopt" in pfc
+        assert "vhangup" in pfc
+        assert "$a1.lo32 & 0x0000000f == 3" in pfc
+        for _name, _lvl, opt in BLOCKED_SETSOCKOPT_OPTIONS:
+            assert f"== {opt}" in pfc
+
+    @pytest.mark.skipif(
+        not _can_run_real_bwrap() or not check_seccomp(),
+        reason="requires live unprivileged bwrap user namespaces and libseccomp",
+    )
+    @pytest.mark.parametrize("disable_userns", [True, False])
+    def test_live_bwrap_blocks_legacy_netfilter_setsockopt_and_inet_sock_raw(
+        self, tmp_path, disable_userns
+    ):
+        from bui.core.seccomp_filter import BLOCKED_SETSOCKOPT_OPTIONS
+
+        py_bin = "/usr/bin/python3" if Path("/usr/bin/python3").exists() else shutil.which("python3")
+        assert py_bin
+        bpf = generate_seccomp_filter()
+        assert bpf is not None
+        bpf_path = tmp_path / "seccomp.bpf"
+        bpf_path.write_bytes(bpf)
+
+        blocked_pairs = [(lvl, opt) for _name, lvl, opt in BLOCKED_SETSOCKOPT_OPTIONS]
+        probe = (
+            "import ctypes, errno, socket\n"
+            "# Normal TCP/UDP sockets and AF_NETLINK SOCK_RAW (getifaddrs) must work\n"
+            "s4 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n"
+            "s6 = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)\n"
+            "snl = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 0)\n"
+            "snl.close()\n"
+            "# AF_INET / AF_INET6 SOCK_RAW (including with SOCK_CLOEXEC/NONBLOCK) must return EPERM\n"
+            "for fam in (socket.AF_INET, socket.AF_INET6):\n"
+            "    for flags in (0, socket.SOCK_CLOEXEC, socket.SOCK_NONBLOCK | socket.SOCK_CLOEXEC):\n"
+            "        try:\n"
+            "            bad = socket.socket(fam, socket.SOCK_RAW | flags)\n"
+            "            bad.close()\n"
+            "            raise AssertionError(f'SOCK_RAW allowed for fam={fam} flags={flags}')\n"
+            "        except PermissionError:\n"
+            "            pass\n"
+            "        except OSError as e:\n"
+            "            assert e.errno == errno.EPERM, f'expected EPERM, got {e}'\n"
+            "# Legacy netfilter & XFRM setsockopt (including upper-32-bit spoof) must return EPERM\n"
+            "libc = ctypes.CDLL(None, use_errno=True)\n"
+            "buf = (ctypes.c_char * 16)()\n"
+            f"for lvl, opt in {blocked_pairs!r}:\n"
+            "    sock = s4 if lvl == 0 else s6\n"
+            "    for l_arg, o_arg in ((lvl, opt), (lvl | (1 << 32), opt | (1 << 32))):\n"
+            "        rc = libc.syscall(54, ctypes.c_int(sock.fileno()), ctypes.c_uint64(l_arg), ctypes.c_uint64(o_arg), buf, ctypes.c_uint64(16))\n"
+            "        err = ctypes.get_errno()\n"
+            "        assert rc == -1 and err == errno.EPERM, f'setsockopt({lvl},{opt}) rc={rc} err={err}'\n"
+            "s4.close()\n"
+            "s6.close()\n"
+            "print('OK')\n"
+        )
+
+        bwrap_cmd = [
+            "bwrap",
+            "--ro-bind", "/", "/",
+            "--dev", "/dev",
+            "--proc", "/proc",
+            "--unshare-user",
+            "--uid", "0",
+            "--gid", "0",
+        ]
+        if disable_userns:
+            bwrap_cmd.append("--disable-userns")
+        bwrap_cmd.extend(["--seccomp", str(bpf_path), "--", py_bin, "-c", probe])
+        with bpf_path.open("rb") as bpf_fp:
+            bwrap_cmd[bwrap_cmd.index(str(bpf_path))] = str(bpf_fp.fileno())
+            res = subprocess.run(
+                bwrap_cmd,
+                pass_fds=(bpf_fp.fileno(),),
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+        assert res.returncode == 0, res.stderr
+        assert res.stdout.strip() == "OK"
+
+
+class TestSeccompHardening353:
+    """#353 (F-06): SOCK_PACKET & exotic IP protocol allowlist, getsockopt netfilter,
+    strict-without-base fix, disable_userns seccomp blocking, numeric fallback, and summary."""
+
+    def test_pfc_covers_sock_packet_exotic_protos_getsockopt_and_userns(self):
+        from bui.core.seccomp_filter import (
+            BLOCKED_GETSOCKOPT_OPTIONS,
+            SOCK_PACKET,
+            build_seccomp_filter,
+        )
+
+        if not check_seccomp():
+            pytest.skip("libseccomp not available")
+
+        flt = build_seccomp_filter(block_userns=True)
+        assert flt is not None
+        with tempfile.TemporaryFile("w+") as tf:
+            flt.export_pfc(tf)
+            tf.seek(0)
+            pfc = tf.read()
+
+        assert f"$a1.lo32 & 0x0000000f == {SOCK_PACKET}" in pfc
+        assert "$a2.lo32 > 58" in pfc
+        assert "getsockopt" in pfc
+        for _label, _lvl, opt in BLOCKED_GETSOCKOPT_OPTIONS:
+            assert f"== {opt}" in pfc
+        assert "unshare" in pfc
+        assert "setns" in pfc
+        assert "clone" in pfc
+        assert "0x10000000" in pfc
+
+    def test_strict_without_base_includes_base_syscalls_and_summary_warns_netlink_route(self):
+        from bui.core.virtual_files import _get_seccomp_blocked_syscalls
+
+        cfg = SandboxConfig(command=["/bin/true"])
+        cfg.namespace.enable_seccomp = False
+        cfg.namespace.seccomp_strict = True
+        cfg.namespace.disable_userns = True
+
+        blocked = _get_seccomp_blocked_syscalls(cfg)
+        for base_sc in ("mount", "kexec_load", "init_module", "pivot_root", "chroot"):
+            assert base_sc in blocked
+        for strict_sc in ("io_uring_setup", "bpf", "ptrace"):
+            assert strict_sc in blocked
+
+        # Summary accurately warns about NETLINK_ROUTE / net/sched when disable_userns=False
+        cfg.namespace.disable_userns = False
+        summary = cfg.namespace.to_summary() or ""
+        assert "NETLINK_ROUTE" in summary
+        assert "net/sched" in summary
+
+    def test_optional_unknown_syscall_uses_numeric_fallback_or_warns(self, monkeypatch, caplog):
+        from unittest.mock import MagicMock
+
+        from bui.core import seccomp_filter
+
+        fake_mod = MagicMock()
+        fake_mod.ALLOW = 1
+        fake_mod.KILL = 2
+        fake_mod.KILL_PROCESS = 3
+        fake_mod.ERRNO.side_effect = lambda n: ("ERRNO", n)
+        fake_mod.resolve_syscall.return_value = -1
+        fake_filter = fake_mod.SyscallFilter.return_value
+
+        monkeypatch.setattr(seccomp_filter, "_get_seccomp_module", lambda: fake_mod)
+        monkeypatch.setattr(seccomp_filter.platform, "machine", lambda: "x86_64")
+
+        seccomp_filter.build_seccomp_filter(blocked=["open_tree_attr"], block_arg_filters=False)
+        fake_filter.add_rule.assert_called_with(("ERRNO", 1), 467)
+
+        # Unknown arch without numeric fallback logs a warning instead of failing silently
+        fake_filter.add_rule.reset_mock()
+        monkeypatch.setattr(seccomp_filter.platform, "machine", lambda: "sparc64")
+        with caplog.at_level("WARNING", logger="bui.core.seccomp_filter"):
+            seccomp_filter.build_seccomp_filter(blocked=["open_tree_attr"], block_arg_filters=False)
+        fake_filter.add_rule.assert_not_called()
+        assert any("open_tree_attr" in rec.message for rec in caplog.records)
+
+    @pytest.mark.skipif(
+        not _can_run_real_bwrap() or not check_seccomp(),
+        reason="requires live unprivileged bwrap user namespaces and libseccomp",
+    )
+    def test_live_bwrap_blocks_sock_packet_exotic_ip_proto_getsockopt_and_userns_353(self, tmp_path):
+        from bui.core.seccomp_filter import BLOCKED_GETSOCKOPT_OPTIONS
+        from bui.core.virtual_files import create_virtual_files
+
+        py_bin = "/usr/bin/python3" if Path("/usr/bin/python3").exists() else shutil.which("python3")
+        assert py_bin
+
+        # Build filter from real config with enable_seccomp=False, seccomp_strict=True, disable_userns=True
+        cfg = SandboxConfig(command=[py_bin, "-c", "print('ok')"])
+        cfg.namespace.enable_seccomp = False
+        cfg.namespace.seccomp_strict = True
+        cfg.namespace.disable_userns = True
+
+        vfiles = create_virtual_files(cfg)
+        try:
+            bpf_path = Path(vfiles.get_file_map()["/seccomp.bpf"])
+            blocked_getsock = [(lvl, opt) for _name, lvl, opt in BLOCKED_GETSOCKOPT_OPTIONS]
+            probe = (
+                "import ctypes, errno, os, socket\n"
+                "libc = ctypes.CDLL(None, use_errno=True)\n"
+                "# Normal TCP/UDP sockets must succeed\n"
+                "s4 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n"
+                "s6 = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)\n"
+                "# AF_INET/AF_INET6 SOCK_PACKET (10) and non-STREAM/DGRAM types must return EPERM\n"
+                "for fam in (socket.AF_INET, socket.AF_INET6):\n"
+                "    for bad_type in (3, 4, 5, 6, 10):\n"
+                "        for flags in (0, socket.SOCK_CLOEXEC):\n"
+                "            ctypes.set_errno(0)\n"
+                "            fd = libc.socket(ctypes.c_int(fam), ctypes.c_int(bad_type | flags), ctypes.c_int(0))\n"
+                "            err = ctypes.get_errno()\n"
+                "            assert fd == -1 and err == errno.EPERM, f'socket({fam},{bad_type}|{flags}) fd={fd} err={err}'\n"
+                "# Exotic IP protocols (SCTP=132, UDPLITE=136, GRE=47, spoofed upper32) must return EPERM\n"
+                "for fam in (socket.AF_INET, socket.AF_INET6):\n"
+                "    for bad_proto in (47, 50, 132, 136, (1 << 32) | 6):\n"
+                "        ctypes.set_errno(0)\n"
+                "        fd = libc.syscall(41, ctypes.c_uint64(fam), ctypes.c_uint64(socket.SOCK_STREAM), ctypes.c_uint64(bad_proto))\n"
+                "        err = ctypes.get_errno()\n"
+                "        assert fd == -1 and err == errno.EPERM, f'proto={bad_proto:#x} fd={fd} err={err}'\n"
+                "# Legacy netfilter getsockopt (including upper-32-bit spoof) must return EPERM\n"
+                "buf = (ctypes.c_char * 64)()\n"
+                "optlen = ctypes.c_uint32(64)\n"
+                f"for lvl, opt in {blocked_getsock!r}:\n"
+                "    sock = s4 if lvl == 0 else s6\n"
+                "    for l_arg, o_arg in ((lvl, opt), (lvl | (1 << 32), opt | (1 << 32))):\n"
+                "        ctypes.set_errno(0)\n"
+                "        rc = libc.syscall(55, ctypes.c_int(sock.fileno()), ctypes.c_uint64(l_arg), ctypes.c_uint64(o_arg), buf, ctypes.byref(optlen))\n"
+                "        err = ctypes.get_errno()\n"
+                "        assert rc == -1 and err == errno.EPERM, f'getsockopt({lvl},{opt}) rc={rc} err={err}'\n"
+                "# Base syscalls (mount=165, kexec_load=246) must still be blocked when enable_seccomp=False, seccomp_strict=True\n"
+                "for sc_nr in (165, 246):\n"
+                "    ctypes.set_errno(0)\n"
+                "    rc = libc.syscall(sc_nr, 0, 0, 0, 0, 0)\n"
+                "    err = ctypes.get_errno()\n"
+                "    assert rc == -1 and err == errno.EPERM, f'syscall {sc_nr} rc={rc} err={err}'\n"
+                "# disable_userns=True blocks unshare(272), setns(308), and clone(CLONE_NEWUSER) with EPERM\n"
+                "ctypes.set_errno(0)\n"
+                "assert libc.syscall(272, 0x10000000) == -1 and ctypes.get_errno() == errno.EPERM\n"
+                "ctypes.set_errno(0)\n"
+                "assert libc.syscall(308, -1, 0) == -1 and ctypes.get_errno() == errno.EPERM\n"
+                "ctypes.set_errno(0)\n"
+                "assert libc.syscall(56, 0x10000000 | 17, 0, 0, 0, 0) == -1 and ctypes.get_errno() == errno.EPERM\n"
+                "# Normal fork() still works\n"
+                "pid = os.fork()\n"
+                "if pid == 0:\n"
+                "    os._exit(0)\n"
+                "_, status = os.waitpid(pid, 0)\n"
+                "assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0\n"
+                "s4.close()\n"
+                "s6.close()\n"
+                "print('OK')\n"
+            )
+            with bpf_path.open("rb") as bpf_fp:
+                res = subprocess.run(
+                    [
+                        "bwrap",
+                        "--ro-bind", "/", "/",
+                        "--dev", "/dev",
+                        "--proc", "/proc",
+                        "--unshare-user",
+                        "--unshare-pid",
+                        "--disable-userns",
+                        "--cap-drop", "ALL",
+                        "--seccomp", str(bpf_fp.fileno()),
+                        "--",
+                        py_bin, "-c", probe,
+                    ],
+                    pass_fds=(bpf_fp.fileno(),),
+                    capture_output=True,
+                    text=True,
+                )
+            assert res.returncode == 0, res.stderr
+            assert res.stdout.strip() == "OK"
+        finally:
+            vfiles.cleanup()

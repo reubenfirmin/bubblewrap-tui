@@ -560,7 +560,7 @@ class TestExecuteDirect:
         with (
             patch("bui.core.net.pasta_exec.validate_filtering_requirements", return_value=("/sbin/iptables", "/sbin/ip6tables", False)),
             patch("bui.core.net.pasta_exec.read_dns_forwarding", return_value=None),
-            patch("bui.core.net.pasta_exec.create_wrapper_script", side_effect=HostnameResolutionError("bad.host")),
+            patch("bui.core.net.pasta_exec.create_launch_plan", side_effect=HostnameResolutionError("bad.host")),
         ):
             with pytest.raises(HostnameResolutionError, match="bad.host"):
                 execute_with_pasta(cfg_pasta, None, lambda c, _f: list(c.command))
@@ -762,6 +762,7 @@ class TestRuntimeRegistrationErrorPropagation273:
 
         cfg = SandboxConfig(command=["/bin/false"])
         cfg.network.share_net = False
+        cfg.process.tasks_max = ""
 
         # 1. Real child exit status 1 returns 1 with empty stderr
         with (
@@ -833,3 +834,45 @@ class TestRuntimeRegistrationErrorPropagation273:
         assert exc.value.code == 1
         err = capsys.readouterr().err
         assert err.count("audit reg boom") == 1
+
+
+class TestDetachedNetControlCleanupPaths:
+    """Verify detached filtered launches register .net.sock and .net.token for holder cleanup (#385)."""
+
+    def test_detached_filtered_launch_includes_net_sock_and_token_in_cleanup_paths(self, tmp_path, monkeypatch):
+        from bui.core.command_execution import execute_sandbox
+        from bui.core.model import SandboxConfig
+
+        iso_rt = tmp_path / "rt"
+        iso_rt.mkdir(mode=0o700)
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(iso_rt))
+        monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "st"))
+        d_cfg = SandboxConfig(command=["/bin/true"])
+        d_cfg.network.share_net = True
+        d_cfg.network.network_mode = "filter"
+        d_cfg.network.ip_mode = "blacklist"
+        d_cfg.network.ip_cidrs = ["10.0.0.0/8"]
+        captured_cleanup: list[str] = []
+
+        def _fake_pasta(*_a, **kw):
+            dspec = kw.get("detach_spec")
+            assert dspec is not None
+            captured_cleanup.extend(dspec.cleanup_paths)
+            return 0
+
+        with (
+            patch("bui.core.runtime.has_systemd_user_session", return_value=False),
+            patch("bui.core.net.execute_with_pasta", side_effect=_fake_pasta),
+        ):
+            rc = execute_sandbox(
+                d_cfg,
+                None,
+                lambda c, _f: ["bwrap", "--", "/bin/true"],
+                "netbox",
+                [],
+                detach=True,
+                quiet=True,
+            )
+        assert rc == 0
+        assert any(p.endswith(".net.sock") for p in captured_cleanup)
+        assert any(p.endswith(".net.token") for p in captured_cleanup)

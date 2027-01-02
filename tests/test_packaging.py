@@ -124,7 +124,10 @@ class TestPackagingMetadata:
         import hashlib
         import importlib.resources
 
-        from bui.core.desktop.media_policy import render_wireplumber_lua_script
+        from bui.core.desktop.media_policy import (
+            BUI_MEDIA_POLICY_VERSION,
+            render_wireplumber_lua_script,
+        )
         from bui.core.net.dns_proxy import DNS_PROXY_SCRIPT_PATH
         from bui.core.net import dns_proxy_script
         from bui.tui.app import APP_CSS
@@ -137,15 +140,25 @@ class TestPackagingMetadata:
             "bui-media-policy.lua"
         )
         assert lua_asset.is_file()
+        expected_lua_body = (
+            PROJECT_ROOT / "src" / "bui" / "core" / "desktop" / "assets" / "bui-media-policy.lua"
+        ).read_text(encoding="utf-8")
         rendered_lua = render_wireplumber_lua_script()
-        assert (
-            hashlib.sha256(rendered_lua.encode("utf-8")).hexdigest()
-            == "032efc050927c2d573039a4e49413433f93570809f7f98cc6167fbff5c6a8d66"
-        )
+        assert f'local POLICY_VERSION = "{BUI_MEDIA_POLICY_VERSION}"' in rendered_lua
+        assert rendered_lua.endswith(expected_lua_body)
+        assert "linking/bui-media-guard" in rendered_lua
+        assert "node/bui-block-audio-group-and-state" in rendered_lua
 
     def test_built_wheel_includes_wireplumber_lua_asset(self, tmp_path):
         """Regression (#268): built wheel ships bui-media-policy.lua and loads via importlib.resources."""
+        import hashlib
         import zipfile
+
+        from bui.core.desktop.media_policy import render_wireplumber_lua_script
+
+        expected_hash = hashlib.sha256(
+            render_wireplumber_lua_script().encode("utf-8")
+        ).hexdigest()
 
         build = subprocess.run(
             ["uv", "build", "--wheel", "--offline", "--out-dir", str(tmp_path)],
@@ -173,7 +186,7 @@ class TestPackagingMetadata:
                 "from bui.core.desktop.media_policy import render_wireplumber_lua_script; "
                 "import hashlib; "
                 "h = hashlib.sha256(render_wireplumber_lua_script().encode()).hexdigest(); "
-                "assert h == '032efc050927c2d573039a4e49413433f93570809f7f98cc6167fbff5c6a8d66', h",
+                f"assert h == {expected_hash!r}, h",
             ],
             cwd=tmp_path,
             env=env,
@@ -202,3 +215,30 @@ assert list(logging.getLogger().handlers) == root_handlers_before
         result = _run_python(code)
         assert result.returncode == 0, f"TUI import side-effect check failed:\n{result.stderr}"
         assert not (state_dir / "bui").exists()
+
+
+class TestWorkflowAndDependencyPinHardening:
+    """Verify CI workflow fedora digest pin, live-wireplumber gate, tag quoting, and dep upper bounds (#382)."""
+
+    def test_workflows_pin_fedora_digest_require_wireplumber_and_validate_tag(self):
+        repo_root = Path(__file__).resolve().parents[1]
+        test_yml = (repo_root / ".github" / "workflows" / "test.yml").read_text(encoding="utf-8")
+        rel_yml = (repo_root / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+
+        assert "fedora:44@sha256:" in test_yml
+        assert "fedora:44@sha256:" in rel_yml
+        assert "needs: [test, live-sandbox, live-wireplumber]" in rel_yml
+        assert "json.dumps(tag)" in rel_yml
+        assert "ast.parse" in rel_yml
+        for wf_name, yml in (("test.yml", test_yml), ("release.yml", rel_yml)):
+            assert "install -d -m 0700 -o ci -g ci /tmp/ci-uv-cache" in yml, wf_name
+            for line in yml.splitlines():
+                if "runuser -u ci" in line and " uv " in line:
+                    assert "UV_CACHE_DIR=/tmp/ci-uv-cache" in line, f"{wf_name}: {line}"
+
+    def test_pyproject_has_major_version_upper_bounds(self):
+        repo_root = Path(__file__).resolve().parents[1]
+        pyproject = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+        assert "textual>=7.3.0,<9.0" in pyproject
+        assert "dpkt>=1.9.8,<2.0" in pyproject
+        assert "pyseccomp>=0.1.2,<1.0" in pyproject

@@ -37,6 +37,9 @@ class RuntimeControlError(BuiError):
     """Raised when inspecting or controlling a running sandbox fails."""
 
 
+_UNSET_SENTINEL = object()
+
+
 def signal_verified_pid(
     pid: int,
     expected_starttime: int | None,
@@ -241,15 +244,9 @@ def pause_instance(
             except OSError:
                 pass
 
-    pids = get_instance_pids(instance, proc_root=proc_root, cgroup_root=cgroup_root)
-    if not pids:
-        raise RuntimeControlError(f"No live processes found for instance '{instance.instance_id}'")
-
-    # When a live net controller exists without a delegated payload cgroup,
-    # target only inner-sandbox payload processes (depth >= 3 or nested userns
-    # under pasta) so control_server.py and dns_proxy_script.py stay live (#192, #246).
-    target_pids = pids
-    if instance.net_control_socket and not has_delegated_payload:
+    def _select_sigstop_targets(cur_pids: list[int]) -> list[int]:
+        if not (instance.net_control_socket and not has_delegated_payload):
+            return cur_pids
         from bui.core.runtime.inspector import (
             classify_inner_sandbox_pids,
             is_infra_proc,
@@ -258,7 +255,7 @@ def pause_instance(
 
         host_netns = read_netns_link(proc_root / "self")
         proc_infos = [
-            info for pid in pids
+            info for pid in cur_pids
             if (info := read_process_info(pid, proc_root=proc_root)) is not None
         ]
         inner_pid_set = classify_inner_sandbox_pids(
@@ -270,41 +267,106 @@ def pause_instance(
             if not is_infra_proc(info, proc_root=proc_root, host_netns=host_netns, inner_pids=inner_pid_set)
         ]
         if inner_pids:
-            target_pids = inner_pids
-        elif non_infra_pids:
-            target_pids = non_infra_pids
-        else:
-            raise RuntimeControlError(
-                f"Cannot pause instance '{instance.instance_id}' without freezing its network "
-                "controller (no delegated payload cgroup or inner sandbox PIDs found)"
-            )
-
-    signaled: list[tuple[int, int | None]] = []
-    for pid in target_pids:
-        start = read_pid_starttime(pid, proc_root=proc_root)
-        member_check = lambda p=pid: p in get_instance_pids(
-            instance, proc_root=proc_root, cgroup_root=cgroup_root
+            return inner_pids
+        if non_infra_pids:
+            return non_infra_pids
+        raise RuntimeControlError(
+            f"Cannot pause instance '{instance.instance_id}' without freezing its network "
+            "controller (no delegated payload cgroup or inner sandbox PIDs found)"
         )
-        try:
-            if start is not None:
-                if signal_verified_pid(
-                    pid,
-                    start,
-                    signal.SIGSTOP,
-                    proc_root=proc_root,
-                    extra_check=member_check,
-                ):
-                    signaled.append((pid, start))
-            elif proc_root != Path("/proc") and member_check():
-                os.kill(pid, signal.SIGSTOP)
-                signaled.append((pid, start))
-        except (ProcessLookupError, PermissionError):
-            pass
+
+    pids = get_instance_pids(instance, proc_root=proc_root, cgroup_root=cgroup_root)
+    if not pids:
+        raise RuntimeControlError(f"No live processes found for instance '{instance.instance_id}'")
+
+    # Fixed-point SIGSTOP convergence loop: repeatedly enumerate live target PIDs and
+    # signal any newly forked or still-running children until ALL live targets are
+    # confirmed in T/t state (or fail closed with RuntimeControlError on timeout, #375).
+    deadline = time.monotonic() + max(0.05, float(timeout))
+    signaled_map: dict[int, int | None] = {}
+    converged = False
+
+    while True:
+        cur_all_pids = get_instance_pids(instance, proc_root=proc_root, cgroup_root=cgroup_root)
+        if not cur_all_pids:
+            break
+        target_pids = _select_sigstop_targets(cur_all_pids)
+        target_set = set(target_pids)
+        unstopped_seen = False
+
+        for pid in target_pids:
+            info = read_process_info(pid, proc_root=proc_root)
+            start = read_pid_starttime(pid, proc_root=proc_root)
+            already_stopped = info is not None and info.state in ("T", "t")
+            if already_stopped and signaled_map.get(pid, _UNSET_SENTINEL) == start:
+                continue
+
+            if not already_stopped:
+                unstopped_seen = True
+            member_check = lambda p=pid: p in get_instance_pids(
+                instance, proc_root=proc_root, cgroup_root=cgroup_root
+            )
+            try:
+                if start is not None:
+                    if signal_verified_pid(
+                        pid,
+                        start,
+                        signal.SIGSTOP,
+                        proc_root=proc_root,
+                        extra_check=member_check,
+                    ):
+                        signaled_map[pid] = start
+                elif proc_root != Path("/proc") and member_check():
+                    os.kill(pid, signal.SIGSTOP)
+                    signaled_map[pid] = start
+            except (ProcessLookupError, PermissionError):
+                pass
+
+        # Prune exited/recycled PIDs and check whether a fresh re-scan confirms
+        # every live target PID is stopped (zero newly forked unstopped children).
+        if signaled_map and not unstopped_seen:
+            verify_all = get_instance_pids(instance, proc_root=proc_root, cgroup_root=cgroup_root)
+            verify_targets = _select_sigstop_targets(verify_all) if verify_all else []
+            if verify_targets and set(verify_targets) <= target_set:
+                all_verify_stopped = True
+                for vpid in verify_targets:
+                    vinfo = read_process_info(vpid, proc_root=proc_root)
+                    if vinfo is not None and vinfo.state not in ("T", "t"):
+                        all_verify_stopped = False
+                        break
+                if all_verify_stopped:
+                    converged = True
+                    break
+
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.02)
+
+    signaled = list(signaled_map.items())
     if not signaled:
         raise RuntimeControlError(
             f"Failed to pause any process for instance '{instance.instance_id}'"
         )
-    _wait_for_pids_stopped(signaled, want_stopped=True, proc_root=proc_root, timeout=min(timeout, 0.5))
+
+    if not converged:
+        rem = max(0.0, deadline - time.monotonic())
+        stopped_ok = _wait_for_pids_stopped(
+            signaled, want_stopped=True, proc_root=proc_root, timeout=rem
+        )
+        final_all = get_instance_pids(instance, proc_root=proc_root, cgroup_root=cgroup_root)
+        final_targets = _select_sigstop_targets(final_all) if final_all else []
+        any_new_or_running = False
+        for fpid in final_targets:
+            finfo = read_process_info(fpid, proc_root=proc_root)
+            if finfo is not None and finfo.state not in ("T", "t"):
+                any_new_or_running = True
+                break
+        if not stopped_ok or any_new_or_running:
+            raise RuntimeControlError(
+                f"Timed out waiting for all processes of '{instance.instance_id}' to stop via SIGSTOP "
+                "(one or more processes remained running or forked during pause)"
+            )
+
     instance.paused_mode = "sigstop"
     instance.paused_pids = [{"pid": p, "starttime": s} for p, s in signaled]
     _persist_pause_state(instance, running_dir=running_dir)
@@ -442,9 +504,22 @@ def resume_instance(
             fallback_errors: list[tuple[int, int | None, str]] = []
             for pid in pids:
                 start = read_pid_starttime(pid, proc_root=proc_root)
+                member_check = lambda p=pid: p in get_instance_pids(
+                    instance, proc_root=proc_root, cgroup_root=cgroup_root
+                )
                 try:
-                    os.kill(pid, signal.SIGCONT)
-                    signaled_count += 1
+                    if start is not None:
+                        if signal_verified_pid(
+                            pid,
+                            start,
+                            signal.SIGCONT,
+                            proc_root=proc_root,
+                            extra_check=member_check,
+                        ):
+                            signaled_count += 1
+                    elif proc_root != Path("/proc") and member_check():
+                        os.kill(pid, signal.SIGCONT)
+                        signaled_count += 1
                 except ProcessLookupError:
                     continue
                 except OSError as e:
@@ -600,6 +675,31 @@ def kill_instance(
             if proc_root == Path("/proc"):
                 kill_deadline = time.monotonic() + min(0.5, max(0.1, timeout))
                 while time.monotonic() < kill_deadline:
+                    # Re-enumerate on every pass to catch & SIGKILL newly forked children (#314 / M-11).
+                    for new_pid in get_instance_pids(
+                        instance, proc_root=proc_root, cgroup_root=cgroup_root
+                    ):
+                        if new_pid not in tracked:
+                            new_st = read_pid_starttime(new_pid, proc_root=proc_root)
+                            tracked[new_pid] = new_st
+                            if new_st is not None and _is_tracked_pid_alive(
+                                new_pid, new_st, proc_root=proc_root
+                            ):
+                                member_check = lambda p=new_pid: p in get_instance_pids(
+                                    instance, proc_root=proc_root, cgroup_root=cgroup_root
+                                )
+                                try:
+                                    signal_verified_pid(
+                                        new_pid,
+                                        new_st,
+                                        signal.SIGKILL,
+                                        proc_root=proc_root,
+                                        extra_check=member_check,
+                                    )
+                                except ProcessLookupError:
+                                    pass
+                                except PermissionError:
+                                    failed_kill_pids.append(new_pid)
                     still_alive = [
                         pid for pid, st in sorted(tracked.items())
                         if _is_tracked_pid_alive(pid, st, proc_root=proc_root)
@@ -608,6 +708,17 @@ def kill_instance(
                         break
                     time.sleep(0.02)
 
+                if failed_kill_pids:
+                    raise RuntimeControlError(
+                        f"Failed to terminate instance '{instance.instance_id}'; "
+                        f"permission denied killing PIDs: {sorted(set(failed_kill_pids))}"
+                    )
+
+                for new_pid in get_instance_pids(
+                    instance, proc_root=proc_root, cgroup_root=cgroup_root
+                ):
+                    if new_pid not in tracked:
+                        tracked[new_pid] = read_pid_starttime(new_pid, proc_root=proc_root)
                 final_survivors = [
                     pid for pid, st in sorted(tracked.items())
                     if _is_tracked_pid_alive(pid, st, proc_root=proc_root)

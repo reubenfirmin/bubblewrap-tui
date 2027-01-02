@@ -11,7 +11,11 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from bui.core.compartments.model import CompartmentError
+from bui.core.compartments.model import (
+    CompartmentError,
+    validate_media_id,
+    validate_secret_key,
+)
 
 KEYRING_SERVICE_ATTR = "bui-secrets"
 _SECRET_SERVICE_DEST = "org.freedesktop.secrets"
@@ -157,6 +161,11 @@ def detect_keyring_status(*, timeout: float = 2.0) -> KeyringStatus:
     )
 
 
+def default_secrets_backend(*, timeout: float = 2.0) -> str:
+    """Return ``'keyring'`` when host Secret Service is available and unlocked, else ``'plaintext'`` (#345)."""
+    return "keyring" if detect_keyring_status(timeout=timeout).ready else "plaintext"
+
+
 def _parse_busctl_search_items(stdout: str) -> tuple[list[str], list[str]] | None:
     """Parse ``busctl`` ``SearchItems`` output (JSON or ``ao N ... ao M ...`` text)."""
     text = stdout.strip()
@@ -285,7 +294,10 @@ def _dbus_search_items(
     *,
     timeout: float = 5.0,
 ) -> tuple[list[str], list[str]]:
-    """Query Secret Service ``SearchItems`` without unlocking/decrypting; returns ``(unlocked, locked)`` (#236)."""
+    """Query Secret Service ``SearchItems`` without unlocking/decrypting; returns ``(unlocked, locked)`` (#236, #384)."""
+    media_id = validate_media_id(media_id)
+    if key is not None:
+        key = validate_secret_key(key)
     if not _has_session_bus():
         raise CompartmentError("No D-Bus session bus available to inspect Secret Service records.")
 

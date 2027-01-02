@@ -215,3 +215,81 @@ class TestProfileLoadPreservesListReferences:
 
         assert config.network.network_mode == "filter"
         assert config.network.share_net is False
+
+
+class TestCanonicalAbsoluteBindAndOverlayPaths356:
+    """#356 (F-19): Reject relative and non-canonical paths in BoundDirectory, OverlayConfig, and validate_config."""
+
+    @pytest.mark.parametrize("bad_path", [".", "..", "rel/dir", "/a/../b", "/a/./b", "//a/b", "/a//b", "/a/"])
+    def test_bound_directory_rejects_relative_and_non_canonical_paths(self, bad_path):
+        from pathlib import Path
+
+        from bui.core.model.bound_directory import BoundDirectory
+
+        with pytest.raises(ValueError):
+            BoundDirectory.from_dict({"path": bad_path, "dest": "/work", "readonly": True})
+
+        if bad_path in (".", "..", "rel/dir", "/a/../b", "//a/b"):
+            with pytest.raises(ValueError):
+                BoundDirectory(path=Path(bad_path), readonly=True)
+
+    @pytest.mark.parametrize("field_name", ["source", "dest", "write_dir", "work_dir"])
+    @pytest.mark.parametrize("bad_path", [".", "relative/dir", "/a/../b", "//a/b", "/a//b", "/a/"])
+    def test_overlay_config_from_dict_and_validate_config_reject_bad_paths(
+        self, field_name, bad_path
+    ):
+        from bui.core.model.overlay_config import OverlayConfig
+        from bui.core.profiles import ProfileValidationError, validate_config
+
+        entry = {
+            "source": "/opt/src",
+            "dest": "/work",
+            "mode": "persistent",
+            "write_dir": "/var/tmp/w",
+            "work_dir": "/var/tmp/wk",
+        }
+        entry[field_name] = bad_path
+        with pytest.raises(ValueError):
+            OverlayConfig.from_dict(entry)
+
+        ov = OverlayConfig(**entry)
+        with pytest.raises(ProfileValidationError):
+            validate_config(SandboxConfig(command=["/bin/true"], overlays=[ov]))
+
+
+class TestMinimalPolicyFailSafeDefaults:
+    """Verify minimal empty JSON policy deserializes to fail-safe security defaults (#381)."""
+
+    def test_minimal_empty_policy_has_fail_safe_defaults(self, tmp_path):
+        from bui.core.profiles import Profile
+
+        p = tmp_path / "minimal.json"
+        p.write_text("{}", encoding="utf-8")
+        cfg, _warnings = Profile(p).load(command=["/bin/true"])
+
+        assert cfg.desktop.require_wayland_security_context is True
+        assert cfg.process.bind_cwd is False
+        assert cfg.process.tasks_max == "512"
+        assert cfg.environment.secrets_delivery == "explicit"
+
+    def test_user_apply_dict_uid_none_keeps_type_validation_and_safe_serialization(self):
+        from bui.core.model.errors import ProfileValidationError
+        from bui.core.model.sections import UserConfig
+
+        user = UserConfig(unshare_user=True, username="alice", uid=1000, gid=1000)
+        user.apply_dict({"uid": None, "gid": None})
+        assert user.uid is None
+        assert user.gid is None
+
+        # Subsequent invalid string must STILL be rejected using the declared default type (#381)
+        with pytest.raises(ProfileValidationError, match="user.uid"):
+            user.apply_dict({"uid": "not-an-int"})
+        with pytest.raises(ProfileValidationError, match="user.gid"):
+            user.apply_dict({"gid": "bad"})
+
+        # user_to_args must NOT emit "--uid None" / "--gid None", and user_to_summary must not crash
+        args = user.to_args()
+        assert args == ["--unshare-user"]
+        assert "None" not in args
+        summary = user.to_summary()
+        assert summary is not None and "None" not in summary

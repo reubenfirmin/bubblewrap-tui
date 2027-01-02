@@ -48,7 +48,11 @@ from bui.core.net.dns_proxy_script import (
     _parse_response_answers,
     matches_pattern,
 )
-from bui.core.net.filtering import create_wrapper_script, validate_filtering_requirements
+from bui.core.net.filtering import (
+    build_pasta_bootstrap_cmd,
+    create_launch_plan,
+    validate_filtering_requirements,
+)
 from bui.core.net.iptables import generate_iptables_rules
 from bui.core.net.pasta_args import generate_pasta_args
 from helpers.dns import encode_qname as _encode_qname
@@ -187,7 +191,8 @@ class TestGetDnsProxyInitCommands:
         expected = (
             f"{shlex.quote(sys.executable)} -I {shlex.quote(str(DNS_PROXY_SCRIPT_PATH))} "
             "--config '/tmp/dir with space/dns_config.json' "
-            "--ready-file '/tmp/dir with space/dns_config.json.ready' &"
+            "--ready-file '/tmp/dir with space/dns_config.json.ready' "
+            "--daemon </dev/null >/dev/null &"
         )
         assert expected in commands
         assert "> '/tmp/my pid.pid'" in commands
@@ -347,8 +352,8 @@ class TestDnsProxyHardening:
         with patch.object(dns_proxy_script.subprocess, "run", side_effect=lambda cmd, **kw: calls.append(cmd)):
             proxy.allow_resolved_ips(ipv4s, ipv6s)
 
-        assert ["/sbin/iptables", "-A", "BUI_DNS_ALLOW", "-d", "140.82.121.4/32", "-j", "ACCEPT"] in calls
-        assert ["/sbin/ip6tables", "-A", "BUI_DNS_ALLOW", "-d", "2606:50c0:8000::153/128", "-j", "ACCEPT"] in calls
+        assert ["/sbin/iptables", "-w", "5", "-A", "BUI_DNS_ALLOW", "-d", "140.82.121.4/32", "-j", "ACCEPT"] in calls
+        assert ["/sbin/ip6tables", "-w", "5", "-A", "BUI_DNS_ALLOW", "-d", "2606:50c0:8000::153/128", "-j", "ACCEPT"] in calls
         assert not any("127.0.0.1" in arg for cmd in calls for arg in cmd)
 
     def test_validate_response_checks_txid_qr_and_question(self):
@@ -501,8 +506,8 @@ class TestDnsProxyHardening:
                 now=1000.0,
             )
 
-        assert ["/sbin/iptables", "-A", "BUI_DNS_ALLOW", "-d", "140.82.121.4/32", "-j", "ACCEPT"] in calls
-        assert ["/sbin/ip6tables", "-A", "BUI_DNS_ALLOW", "-d", "2606:50c0:8000::153/128", "-j", "ACCEPT"] in calls
+        assert ["/sbin/iptables", "-w", "5", "-A", "BUI_DNS_ALLOW", "-d", "140.82.121.4/32", "-j", "ACCEPT"] in calls
+        assert ["/sbin/ip6tables", "-w", "5", "-A", "BUI_DNS_ALLOW", "-d", "2606:50c0:8000::153/128", "-j", "ACCEPT"] in calls
         for forbidden in ("169.254.169.254", "192.168.1.1", "127.0.0.1", "fc00::1"):
             assert not any(forbidden in arg for cmd in calls for arg in cmd)
 
@@ -510,15 +515,16 @@ class TestDnsProxyHardening:
         calls.clear()
         with patch.object(dns_proxy_script.subprocess, "run", side_effect=fake_run):
             proxy.allow_resolved_ips(["140.82.121.5"], [], v4_ttls={"140.82.121.5": 60}, now=1025.0)
-        assert ["/sbin/iptables", "-D", "BUI_DNS_ALLOW", "-d", "140.82.121.4/32", "-j", "ACCEPT"] in calls
+        assert ["/sbin/iptables", "-w", "5", "-D", "BUI_DNS_ALLOW", "-d", "140.82.121.4/32", "-j", "ACCEPT"] in calls
 
-        # Failed iptables invocation (returncode != 0) must NOT cache the IP
+        # Failed iptables invocation (returncode != 0) must return False and NOT cache the IP (#193, #417)
         with patch.object(
             dns_proxy_script.subprocess,
             "run",
             return_value=SimpleNamespace(returncode=1),
         ):
-            proxy.allow_resolved_ips(["140.82.121.9"], [], now=1030.0)
+            ok_fail = proxy.allow_resolved_ips(["140.82.121.9"], [], now=1030.0)
+        assert ok_fail is False
         assert "140.82.121.9" not in proxy._allowed_v4
 
     def test_failed_flush_skips_ack_and_retries_and_stale_answer_rejected(self, tmp_path):
@@ -941,8 +947,28 @@ class TestDnsProxyHardening:
         assert "example.com" in log_file.read_text(encoding="utf-8")
 
     def test_tcp_worker_bounds_state_lock_wait_and_cache_eviction(self, tmp_path):
-        """Regression (#201): held state lock and slow eviction helper both respect TCP deadline."""
+        """Regression (#201, #327): held state lock and slow eviction helper both respect TCP deadline.
+
+        Synchronization & scheduling margin (#327):
+        - Part 1 holds ``_state_lock`` on a helper thread until *after*
+          ``handle_tcp_client()`` returns (with a 2.0 s watchdog release so an
+          unbounded wait would fail deterministically instead of hanging CI).
+          The worker must return with ``lock_released_early is False`` and well
+          below the 2.0 s watchdog (permitted scheduling margin: 0.50 s for a
+          0.05 s deadline under ``--cov-branch`` instrumentation).
+        - Part 2 uses a single-process slow ``-D`` eviction helper that sleeps
+          2.0 s before writing a completion marker. With ``total_timeout=0.05``,
+          the worker must kill the helper before it finishes (marker absent),
+          leave the new IP uncached, and finish within the 0.50 s scheduling
+          margin (4x shorter than the 2.0 s helper sleep so a missed deadline
+          fails both on the marker check and elapsed time).
+        - Part 3 (negative control) verifies that when ``total_timeout`` covers
+          a short eviction helper (0.04 s vs 0.50 s budget), the helper runs to
+          completion and writes its marker, confirming the marker check detects
+          an unaborted helper.
+        """
         import stat
+        import sys
         import threading
         import time
         from bui.core.net.dns_proxy_script import MAX_DYNAMIC_ALLOW_IPS
@@ -955,18 +981,24 @@ class TestDnsProxyHardening:
 
         q = build_dns_query("example.com")
 
-        # 1. State lock held for 150ms -> worker exits near 50ms budget with no response
+        # 1. Held state lock (controlled Event synchronization + 2.0s watchdog)
         proxy_lock = DnsProxy(upstream_dns="127.0.0.1", mode="whitelist", hosts=["example.com"])
-        proxy_lock._state_lock.acquire()
-        released = threading.Event()
+        lock_acquired = threading.Event()
+        release_lock = threading.Event()
+        watchdog_fired = threading.Event()
 
-        def _release_later():
-            time.sleep(0.15)
-            proxy_lock._state_lock.release()
-            released.set()
+        def _hold_state_lock() -> None:
+            proxy_lock._state_lock.acquire()
+            lock_acquired.set()
+            try:
+                if not release_lock.wait(timeout=2.0):
+                    watchdog_fired.set()
+            finally:
+                proxy_lock._state_lock.release()
 
-        t = threading.Thread(target=_release_later, daemon=True)
+        t = threading.Thread(target=_hold_state_lock, daemon=True)
         t.start()
+        assert lock_acquired.wait(timeout=1.0)
         c_left, c_right = socket.socketpair()
         try:
             c_right.sendall(struct.pack("!H", len(q)) + q)
@@ -974,22 +1006,28 @@ class TestDnsProxyHardening:
             start = time.monotonic()
             proxy_lock.handle_tcp_client(c_left, total_timeout=0.05)
             elapsed = time.monotonic() - start
+            lock_held_at_return = not watchdog_fired.is_set() and proxy_lock._state_lock.locked()
             c_right.settimeout(0.1)
             assert c_right.recv(4096) == b""
-            assert elapsed < 0.10, f"held state lock stalled worker for {elapsed:.3f}s"
+            assert lock_held_at_return, "worker waited until watchdog released _state_lock (missed deadline)"
+            # 0.05s deadline + 0.45s documented scheduling margin under branch coverage
+            assert elapsed < 0.50, f"held state lock stalled worker for {elapsed:.3f}s"
         finally:
+            release_lock.set()
             c_right.close()
-            released.wait(timeout=1.0)
             t.join(timeout=1.0)
 
-        # 2. Full cache (1024 entries) + slow 150ms -D helper -> exits near 50ms, new grant NOT cached
+        # 2. Full cache (1024 entries) + slow 2.0s -D helper -> aborted on 50ms deadline, new grant NOT cached
+        evict_marker = tmp_path / "evict-completed.marker"
         evict_ipt = tmp_path / "slow-evict-ipt"
         evict_ipt.write_text(
-            "#!/bin/sh\n"
-            "for a in \"$@\"; do\n"
-            "  if [ \"$a\" = \"-D\" ]; then sleep 0.15; fi\n"
-            "done\n"
-            "exit 0\n",
+            f"#!{sys.executable}\n"
+            "import pathlib, sys, time\n"
+            "if '-C' in sys.argv:\n"
+            "    sys.exit(1)\n"
+            "if '-D' in sys.argv:\n"
+            "    time.sleep(2.0)\n"
+            f"    pathlib.Path({str(evict_marker)!r}).write_text('done')\n",
             encoding="utf-8",
         )
         evict_ipt.chmod(evict_ipt.stat().st_mode | stat.S_IXUSR)
@@ -1015,10 +1053,52 @@ class TestDnsProxyHardening:
             elapsed = time.monotonic() - start
             c_right2.settimeout(0.1)
             assert c_right2.recv(4096) == b""
-            assert elapsed < 0.12, f"slow eviction stalled worker for {elapsed:.3f}s"
+            assert not evict_marker.exists(), "slow eviction helper ran to completion (missed deadline)"
+            # 0.05s deadline + 0.45s documented scheduling margin under branch coverage (4x < 2.0s helper)
+            assert elapsed < 0.50, f"slow eviction stalled worker for {elapsed:.3f}s"
             assert "93.184.216.34" not in proxy_evict._allowed_v4
         finally:
             c_right2.close()
+
+        # 3. Negative control: when deadline permits completion (0.50s > 0.02s helper), marker IS written & IP cached
+        fast_marker = tmp_path / "fast-evict-completed.marker"
+        fast_ipt = tmp_path / "fast-evict-ipt"
+        fast_ipt.write_text(
+            f"#!{sys.executable}\n"
+            "import pathlib, sys, time\n"
+            "if '-C' in sys.argv:\n"
+            "    sys.exit(1)\n"
+            "if '-D' in sys.argv:\n"
+            "    time.sleep(0.02)\n"
+            f"    pathlib.Path({str(fast_marker)!r}).write_text('done')\n",
+            encoding="utf-8",
+        )
+        fast_ipt.chmod(fast_ipt.stat().st_mode | stat.S_IXUSR)
+
+        proxy_fast = DnsProxy(
+            upstream_dns="127.0.0.1",
+            mode="whitelist",
+            hosts=["example.com"],
+            iptables_path=str(fast_ipt),
+        )
+        now_fast = time.monotonic()
+        for idx in range(MAX_DYNAMIC_ALLOW_IPS):
+            ip = f"198.51.{(idx >> 8) & 0xff}.{idx & 0xff}"
+            proxy_fast._allowed_v4[ip] = now_fast + 300.0
+        proxy_fast.forward_tcp = lambda data, deadline=None: _make_synthetic_a_resp(data, "93.184.216.35")  # type: ignore[method-assign]
+
+        c_left3, c_right3 = socket.socketpair()
+        try:
+            c_right3.sendall(struct.pack("!H", len(q)) + q)
+            assert proxy_fast._tcp_inflight_sem.acquire(blocking=False)
+            proxy_fast.handle_tcp_client(c_left3, total_timeout=0.50)
+            c_right3.settimeout(0.2)
+            resp_frame = c_right3.recv(4096)
+            assert len(resp_frame) > 2
+            assert fast_marker.exists()
+            assert "93.184.216.35" in proxy_fast._allowed_v4
+        finally:
+            c_right3.close()
 
     def test_dns_proxy_init_waits_for_delayed_readiness_and_fails_on_crash_or_timeout(self, tmp_path):
         """Regression (#207): init waits past 100ms for ready-file; fails on early exit or timeout."""
@@ -1036,6 +1116,7 @@ class TestDnsProxyHardening:
             "p = argparse.ArgumentParser()\n"
             "p.add_argument('--config')\n"
             "p.add_argument('--ready-file')\n"
+            "p.add_argument('--daemon', action='store_true')\n"
             "a = p.parse_args()\n"
             "time.sleep(0.25)\n"
             "pathlib.Path(a.ready_file).write_text('udp+tcp\\n')\n"
@@ -1321,7 +1402,7 @@ class TestDnsTunnelingBlockedInWhitelistModes:
             hostname_filter=HostnameFilter(mode=FilterMode.WHITELIST, hosts=[]),
         )
         bwrap_cmd = ["bwrap", "--unshare-user", "--cap-drop", "ALL", "--", "/bin/true"]
-        wrapper = create_wrapper_script(
+        plan_path = create_launch_plan(
             nf,
             bwrap_cmd,
             "/sbin/iptables",
@@ -1331,8 +1412,9 @@ class TestDnsTunnelingBlockedInWhitelistModes:
             dns_forwarding=dns_fwd,
             control_socket_path=None,
         )
-        script = wrapper.read_text(encoding="utf-8")
-        assert "dns_proxy_script.py" in script
+        plan = json.loads(plan_path.read_text(encoding="utf-8"))
+        assert plan["dns_proxy"] is not None
+        assert plan["dns_proxy"]["script_path"].endswith("dns_proxy_script.py")
         cfg = json.loads((tmp_path / "dns_config.json").read_text(encoding="utf-8"))
         assert cfg["mode"] == "whitelist"
         assert cfg["hosts"] == []
@@ -1706,10 +1788,10 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
         print("DIRECT_ALIAS_BLOCKED", flush=True)
 """
         untrusted_config.command = ["python3", "-c", probe_script]
-        work_dir = tmp_path / f"{case}_{with_control}"
-        work_dir.mkdir()
-        ctrl_sock = (tmp_path / f"ctrl_{case}_{with_control}.sock") if with_control else None
-        wrapper = create_wrapper_script(
+        work_dir = tmp_path / "w"
+        work_dir.mkdir(mode=0o700)
+        ctrl_sock = (tmp_path / "c.sock") if with_control else None
+        plan_path = create_launch_plan(
             nf,
             untrusted_config.build_command(),
             iptables,
@@ -1719,7 +1801,7 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
             dns_forwarding=dns,
             control_socket_path=ctrl_sock,
         )
-        inner = generate_pasta_args(nf, dns_forwarding=dns) + ["--", "/bin/sh", str(wrapper)]
+        inner = generate_pasta_args(nf, dns_forwarding=dns) + ["--", *build_pasta_bootstrap_cmd(plan_path)]
         fixture = Path(__file__).parent / "helpers" / "dns_server.py"
         outer = [
             "pasta", "--config-net", "--quiet",
@@ -1739,6 +1821,114 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
         else:
             assert "UDP_DROPPED" in result.stdout
             assert "TCP_DROPPED" in result.stdout
+
+    @pytest.mark.skipif(
+        os.environ.get("BUI_TEST_NETWORK") != "1",
+        reason="Set BUI_TEST_NETWORK=1 to exercise real rootless DNS/pasta networking",
+    )
+    @pytest.mark.parametrize(
+        "case",
+        ["default_route_blacklist_off", "default_route_blacklist_host_bl", "ip_whitelist_host_blacklist"],
+    )
+    def test_live_pasta_blocks_dns_tunneling_for_default_route_and_ip_wl_host_bl_357(
+        self, untrusted_config, tmp_path, case
+    ):
+        """#357: Default-route IP blacklists (0.0.0.0/0, ::/0) and ip=whitelist+host=blacklist block DNS exfil."""
+        host_resolv = tmp_path / "host-resolv.conf"
+        host_resolv.write_text("nameserver 127.0.0.53\n", encoding="utf-8")
+        dns = read_dns_forwarding(host_resolv)
+
+        untrusted_config.overlays = []
+        if case == "default_route_blacklist_off":
+            untrusted_config.network.ip_mode = "blacklist"
+            untrusted_config.network.ip_cidrs = ["0.0.0.0/0", "::/0"]
+            untrusted_config.network.hostname_mode = "off"
+            untrusted_config.network.hostname_hosts = []
+        elif case == "default_route_blacklist_host_bl":
+            untrusted_config.network.ip_mode = "blacklist"
+            untrusted_config.network.ip_cidrs = ["0.0.0.0/0", "::/0"]
+            untrusted_config.network.hostname_mode = "blacklist"
+            untrusted_config.network.hostname_hosts = ["blocked.example"]
+        else:
+            untrusted_config.network.ip_mode = "whitelist"
+            untrusted_config.network.ip_cidrs = ["198.51.100.1/32"]
+            untrusted_config.network.hostname_mode = "blacklist"
+            untrusted_config.network.hostname_hosts = ["blocked.example"]
+
+        nf = untrusted_config.network_filter
+        iptables, ip6tables, multicall = validate_filtering_requirements(nf)
+        probe_script = r"""
+import socket, struct
+from pathlib import Path
+
+resolver = next(
+    line.split()[1]
+    for line in Path("/etc/resolv.conf").read_text().splitlines()
+    if line.startswith("nameserver ")
+)
+query = struct.pack("!6H", 0x66BB, 0x0100, 1, 0, 0, 0) + b"\x05exfil\x07example\x03com\x00" + struct.pack("!HH", 1, 1)
+
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+    s.settimeout(0.8)
+    s.sendto(query, (resolver, 53))
+    resp, _ = s.recvfrom(4096)
+    rcode = resp[3] & 0x0F
+    ancount = struct.unpack("!H", resp[6:8])[0]
+    assert rcode == 3 and ancount == 0, f"UDP DNS leaked! rcode={rcode} ancount={ancount}"
+print("UDP_NXDOMAIN", flush=True)
+
+with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+    s.settimeout(0.8)
+    assert s.connect_ex((resolver, 53)) == 0
+    s.sendall(struct.pack("!H", len(query)) + query)
+    hdr = s.recv(2)
+    assert len(hdr) == 2
+    rlen = struct.unpack("!H", hdr)[0]
+    resp = s.recv(rlen)
+    rcode = resp[3] & 0x0F
+    ancount = struct.unpack("!H", resp[6:8])[0]
+    assert rcode == 3 and ancount == 0, f"TCP DNS leaked! rcode={rcode} ancount={ancount}"
+print("TCP_NXDOMAIN", flush=True)
+
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+    s.settimeout(0.5)
+    try:
+        s.sendto(query, ("169.254.53.53", 53))
+        resp, _ = s.recvfrom(4096)
+        raise AssertionError(f"Direct pasta DNS alias leaked: {resp!r}")
+    except (TimeoutError, OSError):
+        print("DIRECT_ALIAS_BLOCKED", flush=True)
+"""
+        untrusted_config.command = ["python3", "-c", probe_script]
+        work_dir = tmp_path / "w"
+        work_dir.mkdir(mode=0o700)
+        ctrl_sock = tmp_path / "c.sock"
+        plan_path = create_launch_plan(
+            nf,
+            untrusted_config.build_command(),
+            iptables,
+            ip6tables,
+            multicall,
+            work_dir,
+            dns_forwarding=dns,
+            control_socket_path=ctrl_sock,
+        )
+        inner = generate_pasta_args(nf, dns_forwarding=dns) + ["--", *build_pasta_bootstrap_cmd(plan_path)]
+        fixture = Path(__file__).parent / "helpers" / "dns_server.py"
+        outer = [
+            "pasta", "--config-net", "--quiet",
+            "-a", "192.0.2.2", "-n", "24", "-g", "192.0.2.1",
+            "-a", "fd00:1::2", "-g", "fd00:1::1",
+            "-t", "none", "-u", "none", "-T", "none", "-U", "none",
+            "--", "/bin/sh", "-c", 'exec "$@"', "bui-dns-test",
+            str(Path(sys.executable).resolve()), str(fixture), "127.0.0.53",
+        ]
+        drop_root = ["unshare", "--user", "--map-user", "1000", "--map-group", "1000", "--"]
+        result = subprocess.run(outer + drop_root + inner, text=True, capture_output=True, timeout=45)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "UDP_NXDOMAIN" in result.stdout
+        assert "TCP_NXDOMAIN" in result.stdout
+        assert "DIRECT_ALIAS_BLOCKED" in result.stdout
 
 
 class TestDnsNegativeResponseValidation:
@@ -1833,3 +2023,1691 @@ class TestReloadCoordinatorAckFailureRetry:
         assert proxy._pending_flush_retry is False
         assert proxy._pending_ack_generation is None
         assert ack_file.read_text(encoding="utf-8") == "9"
+
+
+class TestDnsWireParserCnameRaceAndValidation311:
+    """Regressions (#311 / H-05, M-03, M-06, L-02): DNS wire parser, CNAME revocation, domain patterns, IPv4-mapped IPv6."""
+
+    def test_embedded_dot_label_smuggling_and_invalid_label_bytes_rejected(self):
+        # Craft raw wire query with 3 labels: ["attacker.tenant", "shared-zone", "example"]
+        raw_labels = [b"attacker.tenant", b"shared-zone", b"example"]
+        qname_wire = b"".join(bytes([len(lbl)]) + lbl for lbl in raw_labels) + b"\x00"
+        header = struct.pack("!HHHHHH", 0x1234, 0x0100, 1, 0, 0, 0)
+        pkt = header + qname_wire + struct.pack("!HH", 1, 1)
+
+        assert parse_qname(pkt, 12)[2] is False
+        assert parse_query(pkt) == ("", False)
+
+        proxy = DnsProxy(
+            upstream_dns="127.0.0.1",
+            mode="whitelist",
+            hosts=["tenant.shared-zone.example"],
+        )
+        # Proxy must reject with FORMERR (RCODE=1) and never forward upstream
+        with patch.object(proxy, "forward", side_effect=AssertionError("must not forward")):
+            resp = proxy._process_query(pkt)
+        assert resp and (struct.unpack("!H", resp[2:4])[0] & 0x000F) == 1
+
+        # Other disallowed punctuation in raw wire labels is also rejected
+        for bad_lbl in (b"foo/bar", b"foo\\bar", b"foo*bar", b"foo:bar", b"foo bar"):
+            bad_pkt = header + bytes([len(bad_lbl)]) + bad_lbl + b"\x03com\x00" + struct.pack("!HH", 1, 1)
+            assert parse_qname(bad_pkt, 12)[2] is False
+
+        # Valid RFC 1035 / SRV labels with underscores and hyphens remain accepted
+        good_pkt = build_dns_query("_dmarc.sub-1.example.com")
+        assert parse_query(good_pkt) == ("_dmarc.sub-1.example.com", True)
+
+    def test_header_and_forward_compression_pointers_and_nonzero_query_counts_rejected(self):
+        # 1. Pointer into 12-byte DNS header (offset 4) rejected in parse_qname
+        hdr_ptr_pkt = struct.pack("!HHHHHH", 0x1234, 0x8180, 1, 0, 0, 0) + b"\x03foo\x00\x00\x01\x00\x01" + b"\xc0\x04"
+        assert parse_qname(hdr_ptr_pkt, len(hdr_ptr_pkt) - 2)[2] is False
+
+        # 2. Forward pointer (pointing ahead of current offset) rejected in parse_qname
+        fwd_pkt = struct.pack("!HHHHHH", 0x1234, 0x8180, 1, 0, 0, 0) + b"\xc0\x10\x00\x00\x03foo\x00"
+        assert parse_qname(fwd_pkt, 12)[2] is False
+
+        # 3. Valid backward pointer in response (pointing to offset 12) STILL works
+        resp_pkt = (
+            struct.pack("!HHHHHH", 0x1234, 0x8180, 1, 1, 0, 0)
+            + b"\x07example\x03com\x00"
+            + struct.pack("!HH", 1, 1)
+            + b"\xc0\x0c"  # points back to offset 12 ("example.com")
+        )
+        name, _, ok = parse_qname(resp_pkt, len(resp_pkt) - 2)
+        assert ok is True and name == "example.com"
+
+        # 4. Compression pointer inside an incoming query is rejected
+        query_with_ptr = struct.pack("!HHHHHH", 0x1234, 0x0100, 1, 0, 0, 0) + b"\xc0\x0c" + struct.pack("!HH", 1, 1)
+        assert parse_query(query_with_ptr) == ("", False)
+
+        # 5. Non-zero ancount or nscount on incoming query rejected; EDNS0 arcount=1 allowed
+        q_body = b"\x07example\x03com\x00" + struct.pack("!HH", 1, 1)
+        q_ancount = struct.pack("!HHHHHH", 0x1234, 0x0100, 1, 1, 0, 0) + q_body
+        q_nscount = struct.pack("!HHHHHH", 0x1234, 0x0100, 1, 0, 1, 0) + q_body
+        edns_opt = b"\x00" + struct.pack("!HHIH", 41, 4096, 0, 0)
+        q_edns = struct.pack("!HHHHHH", 0x1234, 0x0100, 1, 0, 0, 1) + q_body + edns_opt
+        q_edns_truncated = struct.pack("!HHHHHH", 0x1234, 0x0100, 1, 0, 0, 1) + q_body
+        assert parse_query(q_ancount) == ("", False)
+        assert parse_query(q_nscount) == ("", False)
+        assert parse_query(q_edns_truncated) == ("", False)
+        assert parse_query(q_edns) == ("example.com", True)
+
+    def test_live_cname_revocation_race_blocks_newly_denied_cname_target(self, tmp_path):
+        """M-03: In-flight query for a.example -> CNAME b.example must NOT insert b.example's IP
+        if b.example is denied while the upstream lookup is in flight."""
+        rules_file = tmp_path / "dns_rules.json"
+        rules_file.write_text(
+            json.dumps({
+                "generation": 1,
+                "mode": "whitelist",
+                "ip_mode": "off",
+                "hosts": ["a.example"],
+                "deny_hosts": [],
+                "blocked_cidrs": [],
+                "allowed_cidrs": [],
+            }),
+            encoding="utf-8",
+        )
+        proxy = DnsProxy(
+            upstream_dns="127.0.0.1",
+            mode="whitelist",
+            hosts=["a.example"],
+            rules_file=str(rules_file),
+            iptables_path="/sbin/iptables",
+        )
+        proxy.reload_rules()
+        inserted: list[str] = []
+
+        def fake_run_ipt(is_v6: bool, args: list[str], timeout: float | None = None) -> bool:
+            if args[0] == "-A":
+                inserted.append(args[3])
+            return True
+
+        proxy._run_ipt = fake_run_ipt  # type: ignore[method-assign]
+        proxy._grants._run_ipt = fake_run_ipt
+        proxy._rule_exists = lambda *_a, **_kw: False  # type: ignore[method-assign]
+        proxy._grants._rule_exists = lambda *_a, **_kw: False
+        proxy.flush_dynamic_allowlist = lambda: True  # type: ignore[method-assign]
+
+        def _enc(name: str) -> bytes:
+            return b"".join(bytes([len(p)]) + p.encode("ascii") for p in name.split(".")) + b"\x00"
+
+        q = build_dns_query("a.example")
+        # Build response: a.example CNAME b.example, b.example A 93.184.216.34
+        cname_rdata = _enc("b.example")
+        cname_rr = _enc("a.example") + struct.pack("!HHIH", 5, 1, 60, len(cname_rdata)) + cname_rdata
+        a_rr = _enc("b.example") + struct.pack("!HHIH", 1, 1, 60, 4) + socket.inet_aton("93.184.216.34")
+        resp = (
+            q[0:2]
+            + struct.pack("!HHHHH", 0x8180, 1, 2, 0, 0)
+            + q[12:]
+            + cname_rr
+            + a_rr
+        )
+
+        # Simulate concurrent reload denying b.example WHILE upstream forward() is in flight!
+        def _forward_with_concurrent_revoke(_query: bytes) -> bytes:
+            rules_file.write_text(
+                json.dumps({
+                    "generation": 2,
+                    "mode": "whitelist",
+                    "ip_mode": "off",
+                    "hosts": ["a.example"],
+                    "deny_hosts": ["b.example"],
+                    "blocked_cidrs": [],
+                    "allowed_cidrs": [],
+                }),
+                encoding="utf-8",
+            )
+            proxy.reload_rules()
+            return resp
+
+        with patch.object(proxy, "forward", side_effect=_forward_with_concurrent_revoke):
+            out = proxy._process_query(q)
+        # Must fail closed (NXDOMAIN) and NEVER insert 93.184.216.34 into BUI_DNS_ALLOW!
+        assert (struct.unpack("!H", out[2:4])[0] & 0x000F) == 3
+        assert inserted == []
+
+        # Also test direct allow_resolved_ips() generation mismatch with authorized_names
+        assert proxy.allow_resolved_ips(
+            ["93.184.216.34"],
+            [],
+            expected_generation=1,
+            qname="a.example",
+            authorized_names=frozenset({"a.example", "b.example"}),
+        ) is False
+        assert inserted == []
+
+    @pytest.mark.parametrize("bad_pattern", [".evil.com", "..evil.com", "foo..bar.com", "*", "*.", "a.*.com", "*evil.com", "evil.com.."])
+    def test_leading_dot_and_malformed_domain_patterns_rejected(self, bad_pattern):
+        """M-06: leading-dot and malformed wildcard patterns rejected in control_server, dns_proxy, and validate_config."""
+        from bui.core.model import SandboxConfig
+        from bui.core.net.control_server import _validate_host
+        from bui.core.profiles import ProfileValidationError, validate_config
+
+        assert dns_proxy_script._normalize_domain_pattern(bad_pattern) == ""
+        with pytest.raises(ValueError):
+            _validate_host(bad_pattern)
+
+        cfg = SandboxConfig(command=["/bin/true"])
+        cfg.network.hostname_hosts = [bad_pattern]
+        with pytest.raises(ProfileValidationError):
+            validate_config(cfg)
+
+        cfg2 = SandboxConfig(command=["/bin/true"])
+        cfg2.network.hostname_deny_hosts = [bad_pattern]
+        with pytest.raises(ProfileValidationError):
+            validate_config(cfg2)
+
+    def test_ipv4_mapped_ipv6_blocked_as_non_public_and_checked_against_v4_blocklist(self):
+        """L-02: ::ffff:<public-v4> is non-public and checked against IPv4 blocklists."""
+        import ipaddress
+
+        mapped_pub = ipaddress.ip_address("::ffff:93.184.216.34")
+        assert dns_proxy_script._is_non_public_ip(mapped_pub) is True
+
+        # Blocked by default (non-public)
+        proxy = DnsProxy(
+            upstream_dns="127.0.0.1",
+            mode="whitelist",
+            hosts=["example.com"],
+            blocked_cidrs=["93.184.216.0/24"],
+        )
+        assert proxy._is_ip_blacklisted(mapped_pub) is True
+
+        # Even if an IPv6 whitelist tries to allow ::ffff:0:0/96, IPv4 blocklist STILL blocks it!
+        proxy2 = DnsProxy(
+            upstream_dns="127.0.0.1",
+            mode="whitelist",
+            hosts=["example.com"],
+            blocked_cidrs=["93.184.216.0/24"],
+            allowed_cidrs=["::ffff:0:0/96"],
+        )
+        assert proxy2._is_ip_blacklisted(mapped_pub) is True
+
+
+class TestBatch5DnsHardening357_368_370:
+    """#357, #368, #370: DNS suppression, strict query parsing/QTYPEs, exact match, lock-free reload, and BUI_DNS_DENY."""
+
+    def test_default_route_and_ip_whitelist_suppress_recursive_dns_357(self, tmp_path):
+        rules_file = tmp_path / "rules.json"
+        proxy = DnsProxy(
+            upstream_dns="127.0.0.1",
+            mode="blacklist",
+            hosts=["bad.example"],
+            ip_mode="whitelist",
+            rules_file=str(rules_file),
+        )
+        assert proxy.should_block("allowed-looking.example") is True
+
+        proxy2 = DnsProxy(
+            upstream_dns="127.0.0.1",
+            mode="off",
+            ip_mode="blacklist",
+            blocked_cidrs=["0.0.0.0/0"],
+            rules_file=str(rules_file),
+        )
+        assert proxy2.should_block("any.example") is True
+
+        # Live reload switching to split default route (0.0.0.0/1 + 128.0.0.0/1) still suppresses
+        rules_file.write_text(
+            json.dumps({
+                "generation": 2,
+                "mode": "blacklist",
+                "ip_mode": "blacklist",
+                "hosts": ["bad.example"],
+                "deny_hosts": [],
+                "blocked_cidrs": ["0.0.0.0/1", "128.0.0.0/1"],
+                "allowed_cidrs": [],
+            }),
+            encoding="utf-8",
+        )
+        proxy2.reload_rules()
+        assert proxy2.should_block("any.example") is True
+
+    def test_query_arcount_and_edns0_validation_368(self):
+        from bui.core.net.dns_proxy_script import parse_query_question
+
+        base_q = build_dns_query("example.com", qtype=1)
+        qname, qtype, qclass, valid = parse_query_question(base_q)
+        assert (qname, qtype, qclass, valid) == ("example.com", 1, 1, True)
+
+        # arcount=0 with trailing garbage -> rejected
+        assert parse_query_question(base_q + b"\x00\x01")[3] is False
+
+        # arcount=1 with valid EDNS0 OPT RR (root \x00, type 41, udp payload 4096, ext_rcode 0, rdlen 0)
+        opt_rr = b"\x00" + struct.pack("!HHIH", 41, 4096, 0, 0)
+        q_edns = base_q[:10] + struct.pack("!H", 1) + base_q[12:] + opt_rr
+        assert parse_query_question(q_edns) == ("example.com", 1, 1, True)
+
+        # arcount=1 with trailing bytes after OPT RR -> rejected
+        assert parse_query_question(q_edns + b"\xff")[3] is False
+
+        # arcount=1 with non-OPT RR (type=16 TXT) -> rejected
+        non_opt_rr = b"\x00" + struct.pack("!HHIH", 16, 1, 0, 0)
+        q_non_opt = base_q[:10] + struct.pack("!H", 1) + base_q[12:] + non_opt_rr
+        assert parse_query_question(q_non_opt)[3] is False
+
+        # arcount=1 with non-root owner name on OPT -> rejected
+        bad_owner_opt = b"\x01a\x00" + struct.pack("!HHIH", 41, 4096, 0, 0)
+        q_bad_owner = base_q[:10] + struct.pack("!H", 1) + base_q[12:] + bad_owner_opt
+        assert parse_query_question(q_bad_owner)[3] is False
+
+        # arcount=2 -> rejected
+        q_ar2 = base_q[:10] + struct.pack("!H", 2) + base_q[12:] + opt_rr + opt_rr
+        assert parse_query_question(q_ar2)[3] is False
+
+    def test_whitelist_restricts_qtypes_and_qclass_with_opt_in_368(self):
+        proxy = DnsProxy(upstream_dns="127.0.0.1", mode="whitelist", hosts=["example.com"])
+        called = 0
+
+        def _fake_forward(data: bytes) -> bytes:
+            nonlocal called
+            called += 1
+            return data[:2] + struct.pack("!HHHHH", 0x8180, 1, 0, 0, 0) + data[12:]
+
+        proxy.forward = _fake_forward  # type: ignore[method-assign]
+
+        # Disallowed QTYPEs (TXT=16, NULL=10, ANY=255) and QCLASS=CH (3) refused with RCODE=5 without forwarding
+        for qt, qc in ((16, 1), (10, 1), (255, 1), (1, 3)):
+            q = (
+                struct.pack("!6H", 0x1234, 0x0100, 1, 0, 0, 0)
+                + _encode_qname("example.com")
+                + struct.pack("!HH", qt, qc)
+            )
+            out = proxy._process_query(q)
+            assert (struct.unpack("!H", out[2:4])[0] & 0x000F) == 5
+        assert called == 0
+
+        # Standard address/service QTYPEs allowed (A=1, AAAA=28, SRV=33, SVCB=64, HTTPS=65)
+        for qt in (1, 28, 33, 64, 65):
+            q = build_dns_query("example.com", qtype=qt)
+            out = proxy._process_query(q)
+            assert (struct.unpack("!H", out[2:4])[0] & 0x000F) == 0
+        assert called == 5
+
+        # Explicit opt-in via allowed_qtypes permits TXT=16
+        proxy_opt = DnsProxy(
+            upstream_dns="127.0.0.1",
+            mode="whitelist",
+            hosts=["example.com"],
+            allowed_qtypes=[1, 28, 16],
+        )
+        proxy_opt.forward = _fake_forward  # type: ignore[method-assign]
+        out_txt = proxy_opt._process_query(build_dns_query("example.com", qtype=16))
+        assert (struct.unpack("!H", out_txt[2:4])[0] & 0x000F) == 0
+
+    def test_exact_match_domain_pattern_368(self):
+        from bui.core.net.control_server import _validate_host
+
+        assert _normalize_domain_pattern("=Example.COM.") == "=example.com"
+        assert _validate_host("=example.com") == "=example.com"
+        assert matches_pattern("example.com", "=example.com") is True
+        assert matches_pattern("sub.example.com", "=example.com") is False
+
+        proxy = DnsProxy(upstream_dns="127.0.0.1", mode="whitelist", hosts=["=example.com"])
+        assert proxy.should_block("example.com") is False
+        assert proxy.should_block("sub.example.com") is True
+
+        proxy_bl = DnsProxy(upstream_dns="127.0.0.1", mode="blacklist", hosts=["=example.com"])
+        assert proxy_bl.should_block("example.com") is True
+        assert proxy_bl.should_block("sub.example.com") is False
+
+    def test_empty_answer_invalidated_on_mid_query_reload_368(self, tmp_path):
+        rules_file = tmp_path / "rules.json"
+        rules_file.write_text(
+            json.dumps({"generation": 1, "mode": "blacklist", "hosts": [], "deny_hosts": []}),
+            encoding="utf-8",
+        )
+        proxy = DnsProxy(
+            upstream_dns="127.0.0.1",
+            mode="blacklist",
+            hosts=[],
+            rules_file=str(rules_file),
+        )
+        q = build_dns_query("victim.example", qtype=28)
+        empty_noerror = q[:2] + struct.pack("!HHHHH", 0x8180, 1, 0, 0, 0) + q[12:]
+
+        def _forward_with_reload(_query: bytes) -> bytes:
+            rules_file.write_text(
+                json.dumps({"generation": 2, "mode": "blacklist", "hosts": ["victim.example"], "deny_hosts": []}),
+                encoding="utf-8",
+            )
+            proxy.reload_rules()
+            return empty_noerror
+
+        with patch.object(proxy, "forward", side_effect=_forward_with_reload):
+            out = proxy._process_query(q)
+        assert (struct.unpack("!H", out[2:4])[0] & 0x000F) == 3
+
+    def test_slow_iptables_does_not_block_concurrent_reload_ack_and_rolls_back_368(self, tmp_path):
+        import threading
+        import time
+
+        rules_file = tmp_path / "rules.json"
+        rules_file.write_text(
+            json.dumps({
+                "generation": 1,
+                "mode": "whitelist",
+                "ip_mode": "off",
+                "hosts": ["a.example"],
+                "deny_hosts": [],
+                "blocked_cidrs": [],
+                "allowed_cidrs": [],
+            }),
+            encoding="utf-8",
+        )
+        proxy = DnsProxy(
+            upstream_dns="127.0.0.1",
+            mode="whitelist",
+            hosts=["a.example"],
+            rules_file=str(rules_file),
+            iptables_path="/sbin/iptables",
+        )
+        proxy.reload_rules()
+
+        ipt_entered = threading.Event()
+        release_ipt = threading.Event()
+        ipt_calls: list[list[str]] = []
+
+        def _slow_run_ipt(is_v6: bool, args: list[str], timeout: float | None = None) -> bool:
+            ipt_calls.append(list(args))
+            if args[:2] == ["-A", "BUI_DNS_ALLOW"]:
+                ipt_entered.set()
+                release_ipt.wait(timeout=3.0)
+            return True
+
+        proxy._run_ipt = _slow_run_ipt  # type: ignore[method-assign]
+        proxy._grants._run_ipt = _slow_run_ipt
+        proxy._rule_exists = lambda *_a, **_kw: False  # type: ignore[method-assign]
+        proxy._grants._rule_exists = lambda *_a, **_kw: False
+        proxy._deny_rule_exists = lambda *_a, **_kw: False  # type: ignore[method-assign]
+
+        allow_result: list[bool] = []
+
+        def _run_allow() -> None:
+            allow_result.append(
+                proxy.allow_resolved_ips(
+                    ["93.184.216.34"],
+                    [],
+                    expected_generation=1,
+                    qname="a.example",
+                    authorized_names=frozenset({"a.example"}),
+                )
+            )
+
+        t = threading.Thread(target=_run_allow, daemon=True)
+        t.start()
+        assert ipt_entered.wait(timeout=2.0), "iptables -A BUI_DNS_ALLOW was never called"
+
+        # While allow_resolved_ips is blocked inside iptables -A, reload_rules MUST complete fast (<0.5s)!
+        rules_file.write_text(
+            json.dumps({
+                "generation": 2,
+                "mode": "whitelist",
+                "ip_mode": "off",
+                "hosts": [],
+                "deny_hosts": ["a.example"],
+                "blocked_cidrs": [],
+                "allowed_cidrs": [],
+            }),
+            encoding="utf-8",
+        )
+        t0 = time.monotonic()
+        proxy.reload_rules()
+        elapsed = time.monotonic() - t0
+        assert elapsed < 0.8, f"reload_rules blocked on slow iptables ({elapsed:.2f}s)"
+        ack_path = Path(f"{rules_file}.ack")
+        assert ack_path.is_file() and ack_path.read_text(encoding="utf-8").strip() == "2"
+
+        # Now let the stale iptables -A finish; post-insert check MUST fail-closed and revoke it!
+        release_ipt.set()
+        t.join(timeout=3.0)
+        assert allow_result == [False]
+        assert any(c[:2] == ["-D", "BUI_DNS_ALLOW"] and "93.184.216.34/32" in c for c in ipt_calls)
+
+    def test_dns_deny_chain_synced_before_ack_on_block_and_cleared_on_allow_370(self, tmp_path):
+        rules_file = tmp_path / "rules.json"
+        ack_path = Path(f"{rules_file}.ack")
+        rules_file.write_text(
+            json.dumps({"generation": 1, "mode": "blacklist", "hosts": [], "deny_hosts": []}),
+            encoding="utf-8",
+        )
+        proxy = DnsProxy(
+            upstream_dns="127.0.0.1",
+            mode="blacklist",
+            hosts=[],
+            rules_file=str(rules_file),
+            iptables_path="/sbin/iptables",
+            ip6tables_path="/sbin/ip6tables",
+        )
+        events: list[str] = []
+
+        def _fake_ipt(is_v6: bool, args: list[str], timeout: float | None = None) -> bool:
+            if args[:2] in (["-A", "BUI_DNS_DENY"], ["-D", "BUI_DNS_DENY"]):
+                # Verify ack has NOT yet been updated to generation 2 while adding deny rules
+                ack_val = ack_path.read_text(encoding="utf-8").strip() if ack_path.exists() else ""
+                events.append(f"{'v6' if is_v6 else 'v4'}:{args[0]}:{args[3]}:ack={ack_val}")
+            return True
+
+        proxy._run_ipt = _fake_ipt  # type: ignore[method-assign]
+        proxy._deny_rule_exists = lambda *_a, **_kw: False  # type: ignore[method-assign]
+
+        # 1. Resolve evil.example -> 93.184.216.34 & 2001:db8::9 while allowed
+        q = _make_query("evil.example")
+        aaaa_rr = _encode_qname("evil.example") + struct.pack("!HHIH", 28, 1, 60, 16) + socket.inet_pton(socket.AF_INET6, "2001:db8::9")
+        resp = _make_response("evil.example", [_make_a_rr("evil.example", "93.184.216.34"), aaaa_rr])
+        with patch.object(proxy, "forward", return_value=resp):
+            out = proxy._process_query(q)
+        assert (out[3] & 0x0F) == 0
+
+        # 2. Live block-host via reload_rules() -> MUST insert BUI_DNS_DENY DROP rules BEFORE writing ack=2
+        rules_file.write_text(
+            json.dumps({"generation": 2, "mode": "blacklist", "hosts": ["evil.example"], "deny_hosts": []}),
+            encoding="utf-8",
+        )
+        proxy.reload_rules()
+        assert ack_path.read_text(encoding="utf-8").strip() == "2"
+        assert any(e.startswith("v4:-A:93.184.216.34/32:ack=") and not e.endswith("ack=2") for e in events)
+        assert any(e.startswith("v6:-A:2001:db8::9/128:ack=") and not e.endswith("ack=2") for e in events)
+
+        # 3. Live allow-host removes evil.example -> removes BUI_DNS_DENY DROP rules
+        events.clear()
+        rules_file.write_text(
+            json.dumps({"generation": 3, "mode": "blacklist", "hosts": [], "deny_hosts": []}),
+            encoding="utf-8",
+        )
+        assert proxy.reload_rules() is True
+        assert any(e.startswith("v4:-D:93.184.216.34/32:") for e in events)
+        assert any(e.startswith("v6:-D:2001:db8::9/128:") for e in events)
+
+    @pytest.mark.parametrize("fail_v6", [False, True], ids=["ipv4", "ipv6"])
+    def test_dns_deny_chain_sync_failure_withholds_ack_and_recovers_on_retry_370(
+        self, tmp_path, fail_v6: bool
+    ):
+        """#370: Failed BUI_DNS_DENY insert/remove propagates failure, withholds ack, and retries cleanly."""
+        rules_file = tmp_path / f"rules-{int(fail_v6)}.json"
+        ack_path = Path(f"{rules_file}.ack")
+        rules_file.write_text(
+            json.dumps({"generation": 1, "mode": "blacklist", "hosts": [], "deny_hosts": []}),
+            encoding="utf-8",
+        )
+        proxy = DnsProxy(
+            upstream_dns="127.0.0.1",
+            mode="blacklist",
+            hosts=[],
+            rules_file=str(rules_file),
+            iptables_path="/sbin/iptables",
+            ip6tables_path="/sbin/ip6tables",
+        )
+        installed_deny: dict[bool, set[str]] = {False: set(), True: set()}
+        fail_op: dict[str, tuple[bool, str] | None] = {"target": None}
+
+        def _fake_ipt(is_v6: bool, args: list[str], timeout: float | None = None) -> bool:
+            if args[:2] == ["-F", "BUI_DNS_ALLOW"]:
+                return True
+            if args[:2] == ["-A", "BUI_DNS_DENY"]:
+                if fail_op["target"] == (is_v6, "-A"):
+                    return False
+                installed_deny[is_v6].add(args[3])
+                return True
+            if args[:2] == ["-D", "BUI_DNS_DENY"]:
+                if fail_op["target"] == (is_v6, "-D"):
+                    return False
+                installed_deny[is_v6].discard(args[3])
+                return True
+            return True
+
+        def _fake_deny_exists(is_v6: bool, cidr: str, timeout: float | None = None) -> bool | None:
+            return cidr in installed_deny[is_v6]
+
+        proxy._run_ipt = _fake_ipt  # type: ignore[method-assign]
+        proxy._deny_rule_exists = _fake_deny_exists  # type: ignore[method-assign]
+
+        # Seed resolved history for both IPv4 & IPv6
+        q = _make_query("evil.example")
+        aaaa_rr = (
+            _encode_qname("evil.example")
+            + struct.pack("!HHIH", 28, 1, 60, 16)
+            + socket.inet_pton(socket.AF_INET6, "2001:db8::9")
+        )
+        resp = _make_response("evil.example", [_make_a_rr("evil.example", "93.184.216.34"), aaaa_rr])
+        with patch.object(proxy, "forward", return_value=resp):
+            out = proxy._process_query(q)
+        assert (out[3] & 0x0F) == 0
+
+        # 1. Initial baseline ack=1 succeeds
+        assert proxy.reload_rules() is True
+        assert ack_path.read_text(encoding="utf-8").strip() == "1"
+
+        # 2. Block evil.example while target family's BUI_DNS_DENY -A fails (allow-chain flush succeeds!)
+        fail_op["target"] = (fail_v6, "-A")
+        rules_file.write_text(
+            json.dumps({"generation": 2, "mode": "blacklist", "hosts": ["evil.example"], "deny_hosts": []}),
+            encoding="utf-8",
+        )
+        assert proxy.reload_rules() is False
+        assert proxy._pending_flush_retry is True
+        assert proxy._pending_ack_generation == 2
+        assert ack_path.read_text(encoding="utf-8").strip() == "1"
+        assert (proxy._denied_v6 if fail_v6 else proxy._denied_v4) == set()
+
+        # 3. Firewall recovers -> retry completes BUI_DNS_DENY insertion and publishes ack=2
+        fail_op["target"] = None
+        proxy.prune_expired()
+        assert proxy._pending_flush_retry is False
+        assert proxy._pending_ack_generation is None
+        assert ack_path.read_text(encoding="utf-8").strip() == "2"
+        assert "93.184.216.34/32" in installed_deny[False]
+        assert "2001:db8::9/128" in installed_deny[True]
+
+        # 4. Unblock evil.example while target family's BUI_DNS_DENY -D fails -> withholds ack=3
+        fail_op["target"] = (fail_v6, "-D")
+        rules_file.write_text(
+            json.dumps({"generation": 3, "mode": "blacklist", "hosts": [], "deny_hosts": []}),
+            encoding="utf-8",
+        )
+        assert proxy.reload_rules() is False
+        assert proxy._pending_flush_retry is True
+        assert proxy._pending_ack_generation == 3
+        assert ack_path.read_text(encoding="utf-8").strip() == "2"
+        assert ("2001:db8::9" if fail_v6 else "93.184.216.34") in (
+            proxy._denied_v6 if fail_v6 else proxy._denied_v4
+        )
+
+        # 5. Firewall recovers -> retry removes stale deny rule and publishes ack=3
+        fail_op["target"] = None
+        proxy.prune_expired()
+        assert proxy._pending_flush_retry is False
+        assert proxy._pending_ack_generation is None
+        assert ack_path.read_text(encoding="utf-8").strip() == "3"
+        assert installed_deny[False] == set()
+        assert installed_deny[True] == set()
+
+    def test_dns_deny_indeterminate_check_avoids_duplicates_and_delete_drains_dups_370(self):
+        """#370: Indeterminate -C (None) retries without appending duplicates; -D drains duplicates."""
+        proxy = DnsProxy(
+            upstream_dns="127.0.0.1",
+            mode="blacklist",
+            hosts=["evil.example"],
+            iptables_path="/sbin/iptables",
+            ip6tables_path="",
+        )
+        proxy._resolved_history["evil.example"] = ({"93.184.216.34"}, set())
+
+        # Multiset representing kernel BUI_DNS_DENY rules
+        chain_rules: list[str] = ["93.184.216.34/32"]
+        append_calls = 0
+
+        def _fake_ipt(is_v6: bool, args: list[str], timeout: float | None = None) -> bool:
+            nonlocal append_calls
+            if is_v6:
+                return True
+            if args[:2] == ["-A", "BUI_DNS_DENY"]:
+                append_calls += 1
+                chain_rules.append(args[3])
+                return True
+            if args[:2] == ["-D", "BUI_DNS_DENY"]:
+                if args[3] in chain_rules:
+                    chain_rules.remove(args[3])
+                    return True
+                return False
+            return True
+
+        check_mode = {"indeterminate": True}
+
+        def _fake_exists(is_v6: bool, cidr: str, timeout: float | None = None) -> bool | None:
+            if check_mode["indeterminate"]:
+                return None
+            return cidr in chain_rules
+
+        proxy._run_ipt = _fake_ipt  # type: ignore[method-assign]
+        proxy._deny_rule_exists = _fake_exists  # type: ignore[method-assign]
+
+        # 1. Indeterminate -C (None) MUST fail retryably without appending a duplicate -A
+        assert proxy._sync_dns_deny_chain() is False
+        assert append_calls == 0
+        assert chain_rules == ["93.184.216.34/32"]
+
+        # 2. Once -C succeeds, sync recognizes existing rule without appending
+        check_mode["indeterminate"] = False
+        assert proxy._sync_dns_deny_chain() is True
+        assert append_calls == 0
+        assert "93.184.216.34" in proxy._denied_v4
+
+        # 3. If kernel somehow holds duplicate DROP rules, unblock drains ALL copies
+        chain_rules.append("93.184.216.34/32")
+        assert len(chain_rules) == 2
+        proxy.hosts = []
+        assert proxy._sync_dns_deny_chain() is True
+        assert chain_rules == []
+        assert proxy._denied_v4 == set()
+
+    @pytest.mark.parametrize("hook_point", ["record", "after_allow"])
+    def test_recheck_blocked_request_flush_retry_bumps_epoch_and_blocks_stale_ack_370(
+        self, tmp_path, hook_point: str
+    ):
+        """#370: Concurrent not-committed / recheck_blocked failure calls locked request_flush_retry(),
+        preventing an in-flight reload_rules() from clearing pending_flush_retry or writing stale .ack."""
+        import threading
+
+        rules_file = tmp_path / f"rules-race-{hook_point}.json"
+        ack_path = Path(f"{rules_file}.ack")
+        rules_file.write_text(
+            json.dumps({"generation": 1, "mode": "blacklist", "hosts": [], "deny_hosts": []}),
+            encoding="utf-8",
+        )
+        proxy = DnsProxy(
+            upstream_dns="127.0.0.1",
+            mode="blacklist",
+            hosts=[],
+            rules_file=str(rules_file),
+            iptables_path="/sbin/iptables",
+            ip6tables_path="",
+        )
+        installed: set[str] = set()
+        deny_fail = {"flag": False}
+        flush_entered = threading.Event()
+        release_flush = threading.Event()
+
+        def _fake_ipt(is_v6: bool, args: list[str], timeout: float | None = None) -> bool:
+            if is_v6:
+                return True
+            if args[:2] == ["-F", "BUI_DNS_ALLOW"]:
+                # Pause mid-reload right after reload_rules synced empty deny chain
+                if proxy._generation == 2:
+                    flush_entered.set()
+                    release_flush.wait(timeout=5.0)
+                return True
+            if args[:2] == ["-A", "BUI_DNS_DENY"]:
+                if deny_fail["flag"]:
+                    return False
+                installed.add(args[3])
+                return True
+            if args[:2] == ["-D", "BUI_DNS_DENY"]:
+                installed.discard(args[3])
+                return True
+            return True
+
+        proxy._run_ipt = _fake_ipt  # type: ignore[method-assign]
+        proxy._deny_rule_exists = lambda _v6, cidr, timeout=2.0: cidr in installed  # type: ignore[method-assign]
+
+        assert proxy.reload_rules() is True
+        assert ack_path.read_text(encoding="utf-8").strip() == "1"
+
+        rules_file.write_text(
+            json.dumps({"generation": 2, "mode": "blacklist", "hosts": ["evil.example"], "deny_hosts": []}),
+            encoding="utf-8",
+        )
+        reload_result: list[bool] = []
+        reload_thread = threading.Thread(target=lambda: reload_result.append(proxy.reload_rules()))
+        orig_record = proxy._record_resolution_locked
+        orig_allow = proxy.allow_resolved_ips
+
+        def _racy_record(names, v4s, v6s):
+            proxy._state_lock.release()
+            try:
+                reload_thread.start()
+                assert flush_entered.wait(timeout=5.0)
+                deny_fail["flag"] = True
+            finally:
+                proxy._state_lock.acquire()
+            orig_record(names, v4s, v6s)
+
+        def _racy_allow(*a, **kw):
+            ok = orig_allow(*a, **kw)
+            # Trigger reload AFTER allow_resolved_ips returns True -> hits recheck_blocked (L1884).
+            # Temporarily fail -A during reload's sync too so recheck_blocked's retry is what owns it.
+            deny_fail["flag"] = True
+            reload_thread.start()
+            assert flush_entered.wait(timeout=5.0)
+            return ok
+
+        resp = _make_response("evil.example", [_make_a_rr("evil.example", "93.184.216.34")])
+        if hook_point == "record":
+            cm = patch.object(proxy, "_record_resolution_locked", side_effect=_racy_record)
+        else:
+            cm = patch.object(proxy, "allow_resolved_ips", side_effect=_racy_allow)
+        with patch.object(proxy, "forward", return_value=resp), cm:
+            out = proxy._process_query(_make_query("evil.example"))
+        # Query blocked on recheck -> failed _sync_dns_deny_chain -> called request_flush_retry()
+        assert (out[3] & 0x0F) == 3  # NXDOMAIN
+        assert proxy._pending_flush_retry is True
+
+        # Now let the in-flight reload_rules() finish _run_attempt() — it MUST see the bumped epoch,
+        # NOT clear pending_flush_retry, and NOT publish stale ack=2!
+        release_flush.set()
+        reload_thread.join(timeout=5.0)
+        assert reload_result == [False]
+        assert proxy._pending_flush_retry is True
+        assert proxy._pending_ack_generation == 2
+        assert ack_path.read_text(encoding="utf-8").strip() == "1"
+
+        # Once iptables recovers, retry installs the deny rule and publishes ack=2
+        deny_fail["flag"] = False
+        proxy.prune_expired()
+        assert proxy._pending_flush_retry is False
+        assert proxy._pending_ack_generation is None
+        assert ack_path.read_text(encoding="utf-8").strip() == "2"
+        assert "93.184.216.34/32" in installed
+
+    def test_concurrent_allow_ips_deduplicates_rules_rolls_back_on_fail_and_protects_reuse_417(self):
+        """#417: Concurrent allow_ips installs strictly 1 rule during TTL and 0 after expiry;
+        failed -A with deadline=None rolls back partial grants and returns committed_ok=False;
+        drain_pending_removals never deletes a rule actively being reused by allow_ips."""
+        import threading
+        import time
+        from bui.core.net.dns_proxy_script import GrantTable
+
+        clock_now = [1000.0]
+        chain_rules: list[str] = []  # Multiset preserving duplicate -A appends
+        chain_lock = threading.Lock()
+        first_append_entered = threading.Event()
+        release_first_append = threading.Event()
+        fail_cidr: list[str | None] = [None]
+
+        def _fake_run_ipt(is_v6: bool, args: list[str], timeout: float | None) -> bool:
+            if args[:2] == ["-A", "BUI_DNS_ALLOW"]:
+                cidr = args[3]
+                if cidr == fail_cidr[0]:
+                    return False
+                if cidr == "93.184.216.34/32" and not first_append_entered.is_set():
+                    first_append_entered.set()
+                    release_first_append.wait(timeout=2.0)
+                with chain_lock:
+                    chain_rules.append(cidr)
+                return True
+            if args[:2] == ["-D", "BUI_DNS_ALLOW"]:
+                cidr = args[3]
+                with chain_lock:
+                    if cidr in chain_rules:
+                        chain_rules.remove(cidr)
+                        return True
+                return False
+            return True
+
+        def _fake_exists(is_v6: bool, cidr: str, timeout: float | None) -> bool | None:
+            with chain_lock:
+                return cidr in chain_rules
+
+        table = GrantTable(
+            has_family=lambda _is_v6: True,
+            run_ipt=_fake_run_ipt,
+            rule_exists=_fake_exists,
+            is_ip_blacklisted=lambda _ip: False,
+            clock=lambda: clock_now[0],
+        )
+
+        # 1. Two concurrent threads insert the exact same IP -> strictly 1 rule during TTL, 0 after expiry
+        results: list[tuple[bool, bool]] = []
+        t1 = threading.Thread(
+            target=lambda: results.append(table.allow_ips(["93.184.216.34"], [], v4_ttls={"93.184.216.34": 30}))
+        )
+        t2 = threading.Thread(
+            target=lambda: results.append(table.allow_ips(["93.184.216.34"], [], v4_ttls={"93.184.216.34": 30}))
+        )
+        t1.start()
+        assert first_append_entered.wait(timeout=2.0)
+        t2.start()
+        time.sleep(0.05)  # Let t2 enter per-IP slot wait
+        release_first_append.set()
+        t1.join(timeout=2.0)
+        t2.join(timeout=2.0)
+        assert results == [(True, False), (True, False)]
+        assert chain_rules == ["93.184.216.34/32"]
+
+        clock_now[0] = 1040.0
+        table.prune_expired()
+        assert chain_rules == []
+        assert not table.allowed_v4
+
+        # 2. Failed -A with deadline=None rolls back partial grant and returns committed_ok=False
+        fail_cidr[0] = "93.184.216.2/32"
+        ok_partial, need_drain = table.allow_ips(["93.184.216.1", "93.184.216.2"], [])
+        assert ok_partial is False
+        assert need_drain is True
+        assert "93.184.216.1" not in table.allowed_v4
+        assert (False, "93.184.216.1") in table.pending_removals
+        assert (False, "93.184.216.2") in table.pending_removals
+        fail_cidr[0] = None
+        table.drain_pending_removals()
+        assert chain_rules == []
+
+        # 3. was_pending reuse cannot be deleted concurrently by drain_pending_removals()
+        chain_rules.append("93.184.216.5/32")
+        table.grant_seq += 1
+        table.pending_removals[(False, "93.184.216.5")] = table.grant_seq
+        reuse_entered = threading.Event()
+        release_reuse = threading.Event()
+        orig_exists = table._rule_exists
+
+        def _racy_exists(is_v6: bool, cidr: str, timeout: float | None) -> bool | None:
+            if cidr == "93.184.216.5/32":
+                reuse_entered.set()
+                release_reuse.wait(timeout=2.0)
+            return orig_exists(is_v6, cidr, timeout)
+
+        table._rule_exists = _racy_exists  # type: ignore[method-assign]
+        reuse_res: list[tuple[bool, bool]] = []
+        t_reuse = threading.Thread(target=lambda: reuse_res.append(table.allow_ips(["93.184.216.5"], [])))
+        t_reuse.start()
+        assert reuse_entered.wait(timeout=2.0)
+        # Concurrent drain MUST skip the in-flight IP instead of deleting the reused rule!
+        table.drain_pending_removals()
+        assert "93.184.216.5/32" in chain_rules
+        release_reuse.set()
+        t_reuse.join(timeout=2.0)
+        assert reuse_res == [(True, False)]
+        assert "93.184.216.5" in table.allowed_v4
+        assert chain_rules == ["93.184.216.5/32"]
+
+    def test_tcp_worker_50ms_deadline_holds_across_grant_lock_revoke_and_deny_sync_418(self):
+        """#418: handle_tcp_client(total_timeout=0.05) stays strictly within budget when:
+        (1) GrantTable.lock is held or prune_expired runs slow iptables,
+        (2) post-insert revoke_ips faces slow -D, and
+        (3) recheck_blocked / not-committed faces slow BUI_DNS_DENY -A."""
+        import threading
+        import time
+
+        def _run_tcp_query(proxy: DnsProxy, qname: str, *, total_timeout: float = 0.05) -> tuple[float, bytes]:
+            c_sock, s_sock = socket.socketpair()
+            try:
+                q = _make_query(qname)
+                c_sock.sendall(struct.pack("!H", len(q)) + q)
+                assert proxy._tcp_inflight_sem.acquire(blocking=False)
+                t0 = time.monotonic()
+                proxy.handle_tcp_client(s_sock, total_timeout=total_timeout)
+                elapsed = time.monotonic() - t0
+                # Confirm semaphore was released cleanly
+                assert proxy._tcp_inflight_sem.acquire(blocking=False)
+                proxy._tcp_inflight_sem.release()
+                c_sock.settimeout(0.2)
+                try:
+                    reply = c_sock.recv(4096)
+                except OSError:
+                    reply = b""
+                return elapsed, reply
+            finally:
+                c_sock.close()
+
+        # 1. Held GrantTable.lock (300ms) + slow prune_expired delete_rule (300ms) do NOT stall 50ms TCP worker
+        p1 = DnsProxy(
+            upstream_dns="127.0.0.1",
+            mode="whitelist",
+            hosts=["ok.example"],
+            iptables_path="/sbin/iptables",
+            ip6tables_path="",
+        )
+        p1._run_ipt = lambda *_a, **_kw: True  # type: ignore[method-assign]
+        p1._rule_exists = lambda *_a, **_kw: False  # type: ignore[method-assign]
+        resp1 = _make_response("ok.example", [_make_a_rr("ok.example", "93.184.216.10")])
+
+        # 1a. GrantTable.lock held for 300ms right after iptables -A succeeds -> worker must NOT block!
+        lock_held = threading.Event()
+        release_lock = threading.Event()
+
+        def _hold_lock() -> None:
+            with p1._grants.lock:
+                lock_held.set()
+                release_lock.wait(timeout=1.0)
+
+        holder = threading.Thread(target=_hold_lock, daemon=True)
+        orig_run1 = p1._grants._run_ipt
+
+        def _run_then_contend(is_v6, args, timeout):
+            ok = orig_run1(is_v6, args, timeout)
+            if args[:2] == ["-A", "BUI_DNS_ALLOW"] and not lock_held.is_set():
+                holder.start()
+                lock_held.wait(timeout=1.0)
+            return ok
+
+        p1._grants._run_ipt = _run_then_contend  # type: ignore[method-assign]
+        try:
+            with patch.object(p1, "forward_tcp", return_value=resp1):
+                elapsed1, _ = _run_tcp_query(p1, "ok.example", total_timeout=0.05)
+            assert elapsed1 < 0.18, f"TCP worker stalled on GrantTable.lock ({elapsed1:.3f}s)"
+        finally:
+            release_lock.set()
+            if holder.is_alive():
+                holder.join(timeout=1.0)
+
+        # 1b. prune_expired running slow 300ms delete_rule MUST NOT hold GrantTable.lock
+        p1._grants._run_ipt = lambda _v6, args, timeout=None: (time.sleep(0.30) if args[:2] == ["-D", "BUI_DNS_ALLOW"] else None, True)[1]  # type: ignore[method-assign]
+        p1._grants.allowed_v4["93.184.216.99"] = 1.0
+        prune_t = threading.Thread(target=p1.prune_expired, daemon=True)
+        prune_t.start()
+        time.sleep(0.03)
+        t_acq = time.monotonic()
+        assert p1._grants.lock.acquire(timeout=0.10), "prune_expired held GrantTable.lock across iptables -D!"
+        p1._grants.lock.release()
+        assert (time.monotonic() - t_acq) < 0.10
+        prune_t.join(timeout=1.0)
+
+        # 2. Slow revoke_ips (-D taking 350ms) on post-insert reload MUST NOT stall 50ms TCP worker
+        p2 = DnsProxy(
+            upstream_dns="127.0.0.1",
+            mode="whitelist",
+            hosts=["ok.example"],
+            iptables_path="/sbin/iptables",
+            ip6tables_path="",
+        )
+        revoked_evt = threading.Event()
+
+        def _fake_ipt2(is_v6: bool, args: list[str], timeout: float | None = None) -> bool:
+            if args[:2] == ["-A", "BUI_DNS_ALLOW"]:
+                # Mid-insert reload removes ok.example from whitelist -> forces post-insert revoke
+                with p2._state_lock:
+                    p2.hosts = []
+                    p2._generation += 1
+                return True
+            if args[:2] == ["-D", "BUI_DNS_ALLOW"]:
+                time.sleep(0.35)
+                revoked_evt.set()
+                return True
+            return True
+
+        p2._run_ipt = _fake_ipt2  # type: ignore[method-assign]
+        p2._rule_exists = lambda *_a, **_kw: False  # type: ignore[method-assign]
+        p2._deny_rule_exists = lambda *_a, **_kw: False  # type: ignore[method-assign]
+        resp2 = _make_response("ok.example", [_make_a_rr("ok.example", "93.184.216.20")])
+        with patch.object(p2, "forward_tcp", return_value=resp2):
+            elapsed2, _ = _run_tcp_query(p2, "ok.example", total_timeout=0.05)
+        assert elapsed2 < 0.18, f"TCP worker stalled on synchronous revoke_ips ({elapsed2:.3f}s)"
+        assert revoked_evt.wait(timeout=2.0), "Background async revoke never drained the revoked rule"
+
+        # 3. Slow BUI_DNS_DENY -A (350ms) on recheck_blocked MUST NOT stall 50ms TCP worker
+        p3 = DnsProxy(
+            upstream_dns="127.0.0.1",
+            mode="blacklist",
+            hosts=[],
+            iptables_path="/sbin/iptables",
+            ip6tables_path="",
+        )
+        deny_installed_evt = threading.Event()
+
+        def _fake_ipt3(is_v6: bool, args: list[str], timeout: float | None = None) -> bool:
+            if args[:2] == ["-A", "BUI_DNS_DENY"]:
+                time.sleep(0.35)
+                deny_installed_evt.set()
+                return True
+            return True
+
+        p3._run_ipt = _fake_ipt3  # type: ignore[method-assign]
+        p3._deny_rule_exists = lambda *_a, **_kw: False  # type: ignore[method-assign]
+        orig_allow3 = p3.allow_resolved_ips
+
+        def _reload_after_allow(*a, **kw):
+            ok = orig_allow3(*a, **kw)
+            with p3._state_lock:
+                p3.hosts = ["evil.example"]
+                p3._generation += 1
+            return ok
+
+        resp3 = _make_response("evil.example", [_make_a_rr("evil.example", "93.184.216.30")])
+        with (
+            patch.object(p3, "forward_tcp", return_value=resp3),
+            patch.object(p3, "allow_resolved_ips", side_effect=_reload_after_allow),
+        ):
+            elapsed3, _ = _run_tcp_query(p3, "evil.example", total_timeout=0.05)
+        assert elapsed3 < 0.18, f"TCP worker stalled on synchronous _sync_dns_deny_chain ({elapsed3:.3f}s)"
+        assert deny_installed_evt.wait(timeout=2.0), "Background async deny sync never installed BUI_DNS_DENY rule"
+
+    def test_deadline_query_reload_race_publishes_ack_promptly_and_serializes_deny_sync_370(
+        self, tmp_path
+    ):
+        """#370/#418: (1) deadline-bounded _process_query racing with reload_rules publishes .ack
+        promptly via async retry_pending_flush() without waiting for expiry_interval;
+        (2) serialized + generation-checked _sync_dns_deny_chain prevents stale async block->unblock
+        snapshots from re-adding a DROP rule or stranding the newer ack."""
+        import threading
+        import time
+
+        from helpers.dns import wait_for
+
+        rules_file = tmp_path / "rules-async-370.json"
+        ack_path = Path(f"{rules_file}.ack")
+        rules_file.write_text(
+            json.dumps({"generation": 1, "mode": "blacklist", "hosts": [], "deny_hosts": []}),
+            encoding="utf-8",
+        )
+        proxy = DnsProxy(
+            upstream_dns="127.0.0.1",
+            mode="blacklist",
+            hosts=[],
+            rules_file=str(rules_file),
+            iptables_path="/sbin/iptables",
+            ip6tables_path="",
+            expiry_interval=60.0,
+        )
+        chain_lock = threading.Lock()
+        deny_rules: list[str] = []
+        flush_entered = threading.Event()
+        release_flush = threading.Event()
+
+        def _fake_ipt(is_v6: bool, args: list[str], timeout: float | None = None) -> bool:
+            if is_v6:
+                return True
+            if args[:2] == ["-F", "BUI_DNS_ALLOW"]:
+                if proxy._generation == 2 and not flush_entered.is_set():
+                    flush_entered.set()
+                    release_flush.wait(timeout=5.0)
+                return True
+            with chain_lock:
+                if args[:2] == ["-A", "BUI_DNS_DENY"]:
+                    deny_rules.append(args[3])
+                    return True
+                if args[:2] == ["-D", "BUI_DNS_DENY"]:
+                    if args[3] in deny_rules:
+                        deny_rules.remove(args[3])
+                        return True
+                    return False
+            return True
+
+        def _fake_deny_exists(is_v6: bool, cidr: str, timeout: float | None = None) -> bool:
+            with chain_lock:
+                return cidr in deny_rules
+
+        proxy._run_ipt = _fake_ipt  # type: ignore[method-assign]
+        proxy._deny_rule_exists = _fake_deny_exists  # type: ignore[method-assign]
+        assert proxy.reload_rules() is True
+        assert ack_path.read_text(encoding="utf-8").strip() == "1"
+
+        # 1. Production deadline-bounded query racing with gen=2 block-host reload
+        rules_file.write_text(
+            json.dumps({"generation": 2, "mode": "blacklist", "hosts": ["evil.example"], "deny_hosts": []}),
+            encoding="utf-8",
+        )
+        reload_res: list[bool] = []
+        reload_t = threading.Thread(target=lambda: reload_res.append(proxy.reload_rules()))
+        orig_record = proxy._record_resolution_locked
+
+        def _racy_record(names, v4s, v6s):
+            proxy._state_lock.release()
+            try:
+                reload_t.start()
+                assert flush_entered.wait(timeout=5.0)
+            finally:
+                proxy._state_lock.acquire()
+            orig_record(names, v4s, v6s)
+
+        resp = _make_response("evil.example", [_make_a_rr("evil.example", "93.184.216.34")])
+        t0 = time.monotonic()
+        with (
+            patch.object(proxy, "forward", return_value=resp),
+            patch.object(proxy, "_record_resolution_locked", side_effect=_racy_record),
+        ):
+            out = proxy._process_query(_make_query("evil.example"), deadline=t0 + 5.0)
+        assert (out[3] & 0x0F) == 3  # NXDOMAIN
+        release_flush.set()
+        reload_t.join(timeout=5.0)
+
+        # Without calling prune_expired() or waiting for expiry_interval=60s, async worker
+        # MUST finish retry_pending_flush(), install the DROP rule, and publish ack=2 promptly!
+        assert wait_for(
+            lambda: ack_path.read_text(encoding="utf-8").strip() == "2",
+            timeout=1.5,
+        ), "async worker did not publish rules.json.ack=2 promptly"
+        assert (time.monotonic() - t0) < 1.5
+        assert "93.184.216.34/32" in deny_rules
+        assert proxy._pending_flush_retry is False
+        assert proxy._pending_ack_generation is None
+
+        # 2. Fast block (gen=2) -> unblock (gen=3) race: stale async _sync_dns_deny_chain(gen=2)
+        # MUST NOT leave a stale DROP rule or clobber gen=3's ack.
+        deny_rules.clear()
+        proxy._denied_v4.clear()
+        gen2_add_entered = threading.Event()
+        release_gen2_add = threading.Event()
+
+        def _racy_ipt_unblock(is_v6: bool, args: list[str], timeout: float | None = None) -> bool:
+            if is_v6:
+                return True
+            if args[:2] == ["-A", "BUI_DNS_DENY"] and args[3] == "93.184.216.34/32":
+                gen2_add_entered.set()
+                release_gen2_add.wait(timeout=5.0)
+                with chain_lock:
+                    deny_rules.append(args[3])
+                return True
+            if args[:2] == ["-D", "BUI_DNS_DENY"]:
+                with chain_lock:
+                    if args[3] in deny_rules:
+                        deny_rules.remove(args[3])
+                        return True
+                return False
+            return True
+
+        proxy._run_ipt = _racy_ipt_unblock  # type: ignore[method-assign]
+        stale_sync_res: list[bool] = []
+        stale_t = threading.Thread(target=lambda: stale_sync_res.append(proxy._sync_dns_deny_chain()))
+        stale_t.start()
+        assert gen2_add_entered.wait(timeout=2.0)
+
+        # While stale gen=2 sync is mid-`-A`, fast unblock reload moves to gen=3
+        rules_file.write_text(
+            json.dumps({"generation": 3, "mode": "blacklist", "hosts": [], "deny_hosts": []}),
+            encoding="utf-8",
+        )
+        unblock_res: list[bool] = []
+        unblock_t = threading.Thread(target=lambda: unblock_res.append(proxy.reload_rules()))
+        unblock_t.start()
+        assert wait_for(lambda: proxy._generation == 3, timeout=2.0), "reload_rules did not advance to gen 3"
+
+        release_gen2_add.set()
+        stale_t.join(timeout=5.0)
+        unblock_t.join(timeout=5.0)
+        assert stale_sync_res == [False]
+        assert unblock_res == [True]
+        assert deny_rules == []
+        assert proxy._denied_v4 == set()
+        assert ack_path.read_text(encoding="utf-8").strip() == "3"
+
+    def test_allow_ips_slot_rollback_duplicate_drain_lru_eviction_and_ttl_refresh_417(self):
+        """#417: (1) timeout/failure records pending removal before releasing slot_ev and
+        waking waiters reconcile _deferred_rollbacks -> 0 duplicate rules; (2) delete_rule()
+        drains duplicate kernel rules via bounded -D/-C; (3) LRU eviction is slot-guarded;
+        (4) expired_to_delete re-checks refreshed TTL before deleting."""
+        import threading
+        from bui.core.net.dns_proxy_script import GrantTable
+
+        chain_lock = threading.Lock()
+        chain_rules: list[str] = []
+        clock_now = [1000.0]
+
+        def _fake_ipt(is_v6: bool, args: list[str], timeout: float | None = None) -> bool:
+            with chain_lock:
+                if args[:2] == ["-A", "BUI_DNS_ALLOW"]:
+                    chain_rules.append(args[3])
+                    return True
+                if args[:2] == ["-D", "BUI_DNS_ALLOW"]:
+                    if args[3] in chain_rules:
+                        chain_rules.remove(args[3])
+                        return True
+                    return False
+                if args[:2] == ["-F", "BUI_DNS_ALLOW"]:
+                    chain_rules.clear()
+                    return True
+            return True
+
+        def _fake_exists(is_v6: bool, cidr: str, timeout: float | None = None) -> bool | None:
+            with chain_lock:
+                return cidr in chain_rules
+
+        table = GrantTable(
+            has_family=lambda is_v6: not is_v6,
+            run_ipt=_fake_ipt,
+            rule_exists=_fake_exists,
+            is_ip_blacklisted=lambda _ip: False,
+            clock=lambda: clock_now[0],
+            max_entries=2,
+        )
+
+        # 1. Timeout after -A queues rollback via _deferred_rollbacks BEFORE releasing slot_ev;
+        # waking Thread B reconciles _deferred_rollbacks, sees was_pending=True, and reuses rule #1.
+        a_in_add = threading.Event()
+        release_a_add = threading.Event()
+        orig_ipt = table._run_ipt
+
+        def _racy_timeout_ipt(is_v6: bool, args: list[str], timeout: float | None = None) -> bool:
+            ok = orig_ipt(is_v6, args, timeout)
+            if args[:2] == ["-A", "BUI_DNS_ALLOW"] and args[3] == "93.184.216.40/32" and not a_in_add.is_set():
+                a_in_add.set()
+                release_a_add.wait(timeout=2.0)
+                # Expire Thread A's deadline (1001.0) right as -A completes so lock acquire fails
+                # and Thread A must defer rollback via _deferred_rollbacks before releasing slot_ev.
+                clock_now[0] = 1002.0
+            return ok
+
+        table._run_ipt = _racy_timeout_ipt  # type: ignore[method-assign]
+        res_a: list[tuple[bool, bool]] = []
+        res_b: list[tuple[bool, bool]] = []
+        ta = threading.Thread(
+            target=lambda: res_a.append(
+                table.allow_ips(["93.184.216.40"], [], now=1000.0, deadline=1001.0)
+            )
+        )
+        tb = threading.Thread(
+            target=lambda: res_b.append(
+                table.allow_ips(["93.184.216.40"], [], now=1002.0, deadline=1010.0)
+            )
+        )
+        ta.start()
+        assert a_in_add.wait(timeout=2.0)
+        tb.start()
+        # Wait until Thread B is queued behind Thread A's slot_ev
+        slot_key = (False, "93.184.216.40")
+        assert slot_key in table._inflight_ops
+        release_a_add.set()
+        ta.join(timeout=2.0)
+        tb.join(timeout=2.0)
+        assert res_a == [(False, True)]
+        assert res_b == [(True, False)]
+        assert chain_rules == ["93.184.216.40/32"]
+        # Pending drain MUST NOT clobber Thread B's newer grant!
+        table.drain_pending_removals()
+        assert chain_rules == ["93.184.216.40/32"]
+        assert "93.184.216.40" in table.allowed_v4
+        # After TTL expiry, 0 rules remain!
+        clock_now[0] = 1400.0
+        table.prune_expired()
+        assert chain_rules == []
+        assert not table.allowed_v4
+
+        # 1b. Failed -A (rule may still have been inserted before timeout/error) records
+        # pending_removals under self.lock BEFORE releasing slot_ev so waking Thread B reuses rule #1.
+        b_in_add = threading.Event()
+        release_b_add = threading.Event()
+
+        def _racy_fail_ipt(is_v6: bool, args: list[str], timeout: float | None = None) -> bool:
+            if args[:2] == ["-A", "BUI_DNS_ALLOW"] and args[3] == "93.184.216.43/32" and not b_in_add.is_set():
+                # Rule is actually added in kernel, then iptables returns failure/timeout
+                orig_ipt(is_v6, args, timeout)
+                b_in_add.set()
+                release_b_add.wait(timeout=2.0)
+                return False
+            return orig_ipt(is_v6, args, timeout)
+
+        table._run_ipt = _racy_fail_ipt  # type: ignore[method-assign]
+        res_fa: list[tuple[bool, bool]] = []
+        res_fb: list[tuple[bool, bool]] = []
+        tfa = threading.Thread(
+            target=lambda: res_fa.append(table.allow_ips(["93.184.216.43"], [], now=1400.0))
+        )
+        tfb = threading.Thread(
+            target=lambda: res_fb.append(table.allow_ips(["93.184.216.43"], [], now=1400.0))
+        )
+        tfa.start()
+        assert b_in_add.wait(timeout=2.0)
+        tfb.start()
+        release_b_add.set()
+        tfa.join(timeout=2.0)
+        tfb.join(timeout=2.0)
+        assert res_fa == [(False, True)]
+        assert res_fb == [(True, False)]
+        assert chain_rules == ["93.184.216.43/32"]
+        table.drain_pending_removals()
+        assert chain_rules == ["93.184.216.43/32"]
+        clock_now[0] = 1800.0
+        table.prune_expired()
+        assert chain_rules == []
+
+        # 2. delete_rule() drains duplicate rules via bounded -D/-C loop and fails closed on None
+        table._run_ipt = orig_ipt  # type: ignore[method-assign]
+        chain_rules.extend(["93.184.216.41/32", "93.184.216.41/32"])
+        assert table.delete_rule(False, "93.184.216.41") is True
+        assert chain_rules == []
+        chain_rules.append("93.184.216.42/32")
+        table._rule_exists = lambda *_a, **_kw: None  # type: ignore[method-assign]
+        assert table.delete_rule(False, "93.184.216.42") is False
+        table._rule_exists = _fake_exists  # type: ignore[method-assign]
+        chain_rules.clear()
+
+        # 3. Guarded LRU eviction race: evicting old_ip holds old_ip's slot_ev so concurrent
+        # allow_ips([old_ip]) cannot append a duplicate while -D is in flight.
+        clock_now[0] = 2000.0
+        table._max_entries = 1
+        assert table.allow_ips(["93.184.216.50"], [], now=2000.0) == (True, False)
+        evict_entered = threading.Event()
+        release_evict = threading.Event()
+
+        def _racy_evict_ipt(is_v6: bool, args: list[str], timeout: float | None = None) -> bool:
+            if args[:2] == ["-D", "BUI_DNS_ALLOW"] and args[3] == "93.184.216.50/32" and not evict_entered.is_set():
+                evict_entered.set()
+                release_evict.wait(timeout=2.0)
+            return orig_ipt(is_v6, args, timeout)
+
+        table._run_ipt = _racy_evict_ipt  # type: ignore[method-assign]
+        evict_res: list[tuple[bool, bool]] = []
+        readd_res: list[tuple[bool, bool]] = []
+        t_ev = threading.Thread(target=lambda: evict_res.append(table.allow_ips(["93.184.216.51"], [], now=2000.0)))
+        t_ev.start()
+        assert evict_entered.wait(timeout=2.0)
+        t_re = threading.Thread(target=lambda: readd_res.append(table.allow_ips(["93.184.216.50"], [], now=2000.0)))
+        t_re.start()
+        # While eviction holds slot_ev, 93.184.216.50 MUST still appear at most once in chain_rules
+        with chain_lock:
+            assert chain_rules.count("93.184.216.50/32") == 1
+        release_evict.set()
+        t_ev.join(timeout=2.0)
+        t_re.join(timeout=2.0)
+        assert evict_res == [(True, False)]
+        assert readd_res == [(True, False)]
+        assert chain_rules.count("93.184.216.50/32") == 1
+        clock_now[0] = 2400.0
+        table.prune_expired()
+        assert chain_rules == []
+
+        # 4. expired_to_delete in allow_ips() re-checks refreshed TTL before deleting kernel rule
+        table._run_ipt = orig_ipt  # type: ignore[method-assign]
+        table._max_entries = 10
+        clock_now[0] = 3000.0
+        assert table.allow_ips(["93.184.216.60"], [], v4_ttls={"93.184.216.60": 10}, now=3000.0) == (True, False)
+        # Advance clock past expiry (3010.0)
+        clock_now[0] = 3020.0
+        scan_done = {"n": 0}
+        orig_del = table.delete_rule
+
+        def _fail_if_deleted(is_v6: bool, ip: str, *, timeout: float | None = None) -> bool:
+            if ip == "93.184.216.60":
+                raise AssertionError("allow_ips deleted a concurrently refreshed live IP rule!")
+            return orig_del(is_v6, ip, timeout=timeout)
+
+        # First put old_ip expired in cache, then intercept first lock release after collecting expired_to_delete
+        class _RefreshHookLock:
+            def __init__(self, real_lock: threading.Lock) -> None:
+                self._real = real_lock
+
+            def acquire(self, *a, **kw):
+                return self._real.acquire(*a, **kw)
+
+            def release(self):
+                scan_done["n"] += 1
+                if scan_done["n"] == 1:
+                    # Simulate concurrent refresh right after initial scan released lock
+                    table.allowed_v4["93.184.216.60"] = 3200.0
+                return self._real.release()
+
+            def __enter__(self):
+                self._real.acquire()
+                return self
+
+            def __exit__(self, *a):
+                self._real.release()
+
+        real_lock = table.lock
+        table.lock = _RefreshHookLock(real_lock)  # type: ignore[assignment]
+        table.delete_rule = _fail_if_deleted  # type: ignore[method-assign]
+        try:
+            assert table.allow_ips(["93.184.216.61"], [], now=3020.0) == (True, False)
+        finally:
+            table.lock = real_lock
+            table.delete_rule = orig_del  # type: ignore[method-assign]
+        assert "93.184.216.60/32" in chain_rules
+        assert table.allowed_v4["93.184.216.60"] == 3200.0
+
+    def test_async_revoke_drain_needed_and_stale_inflight_pruning_418(self):
+        """#418: (1) revoke_ips_async() arriving while drain worker is active sets _drain_needed
+        so IP2 is drained immediately without waiting for prune_expired();
+        (2) stale set-Event entries in _inflight_ops are pruned by prune_expired() and flush()."""
+        import threading
+        from bui.core.net.dns_proxy_script import GrantTable
+        from helpers.dns import wait_for
+
+        chain_lock = threading.Lock()
+        chain_rules: list[str] = ["93.184.216.71/32", "93.184.216.72/32"]
+        ip1_entered = threading.Event()
+        release_ip1 = threading.Event()
+
+        def _fake_ipt(is_v6: bool, args: list[str], timeout: float | None = None) -> bool:
+            if args[:2] == ["-D", "BUI_DNS_ALLOW"]:
+                if args[3] == "93.184.216.71/32" and not ip1_entered.is_set():
+                    ip1_entered.set()
+                    release_ip1.wait(timeout=3.0)
+                with chain_lock:
+                    if args[3] in chain_rules:
+                        chain_rules.remove(args[3])
+                        return True
+                return False
+            if args[:2] == ["-F", "BUI_DNS_ALLOW"]:
+                with chain_lock:
+                    chain_rules.clear()
+                return True
+            return True
+
+        def _fake_exists(is_v6: bool, cidr: str, timeout: float | None = None) -> bool:
+            with chain_lock:
+                return cidr in chain_rules
+
+        table = GrantTable(
+            has_family=lambda is_v6: not is_v6,
+            run_ipt=_fake_ipt,
+            rule_exists=_fake_exists,
+            is_ip_blacklisted=lambda _ip: False,
+        )
+        table.allowed_v4["93.184.216.71"] = 9999999999.0
+        table.allowed_v4["93.184.216.72"] = 9999999999.0
+
+        # Trigger async drain for IP1, wait until worker is mid-delete on IP1
+        table.revoke_ips_async(["93.184.216.71"], [])
+        assert ip1_entered.wait(timeout=2.0)
+
+        # While worker is active past its snapshot, revoke IP2 asynchronously
+        table.revoke_ips_async(["93.184.216.72"], [])
+        release_ip1.set()
+
+        # Worker MUST loop on _drain_needed and drain IP2 immediately without prune_expired()!
+        assert wait_for(
+            lambda: "93.184.216.72/32" not in chain_rules and not table.pending_removals,
+            timeout=1.5,
+        ), "drain worker did not re-run via _drain_needed for concurrent revoke_ips_async"
+        assert chain_rules == []
+
+        # 2. Stale set-Event entries in _inflight_ops are pruned by prune_expired() and flush(),
+        # while active (unset) Event entries are preserved.
+        stale_ev1 = threading.Event()
+        stale_ev1.set()
+        active_ev = threading.Event()
+        table._inflight_ops[(False, "93.184.216.80")] = stale_ev1
+        table._inflight_ops[(False, "93.184.216.81")] = active_ev
+        table.prune_expired()
+        assert (False, "93.184.216.80") not in table._inflight_ops
+        assert table._inflight_ops.get((False, "93.184.216.81")) is active_ev
+
+        stale_ev2 = threading.Event()
+        stale_ev2.set()
+        table._inflight_ops[(False, "93.184.216.82")] = stale_ev2
+        assert table.flush() is True
+        assert (False, "93.184.216.82") not in table._inflight_ops
+        assert table._inflight_ops.get((False, "93.184.216.81")) is active_ev
+
+    def test_flush_preserves_inflight_timeout_rollback_and_revoke_skips_regranted_ip_417(self):
+        """#417 (pass 3): (1) flush() must not pop pending_removals for IPs that were in-flight
+        at flush start when a post-flush -A times out; (2) revoke_ips() must skip deleting an IP
+        concurrently re-granted with a newer grant_seq."""
+        import threading
+        from bui.core.net.dns_proxy_script import GrantTable
+
+        chain_lock = threading.Lock()
+        chain_rules: list[str] = []
+        clock_now = [1000.0]
+
+        def _base_ipt(is_v6: bool, args: list[str], timeout: float | None = None) -> bool:
+            with chain_lock:
+                if args[:2] == ["-A", "BUI_DNS_ALLOW"]:
+                    chain_rules.append(args[3])
+                    return True
+                if args[:2] == ["-D", "BUI_DNS_ALLOW"]:
+                    if args[3] in chain_rules:
+                        chain_rules.remove(args[3])
+                        return True
+                    return False
+                if args[:2] == ["-F", "BUI_DNS_ALLOW"]:
+                    if not is_v6:
+                        chain_rules.clear()
+                    return True
+            return True
+
+        def _fake_exists(is_v6: bool, cidr: str, timeout: float | None = None) -> bool:
+            with chain_lock:
+                return cidr in chain_rules
+
+        # 1. Exact allow_ips() timeout + concurrent flush() interleaving
+        a_before_add = threading.Event()
+        release_a_add = threading.Event()
+        flush_v4_done = threading.Event()
+        release_flush_v6 = threading.Event()
+
+        def _racy_flush_ipt(is_v6: bool, args: list[str], timeout: float | None = None) -> bool:
+            if not is_v6 and args[:2] == ["-A", "BUI_DNS_ALLOW"] and args[3] == "93.184.216.91/32":
+                a_before_add.set()
+                release_a_add.wait(timeout=3.0)
+                ok = _base_ipt(is_v6, args, timeout)
+                # Expire Thread A's deadline so post--A lock acquisition fails & defers rollback
+                clock_now[0] = 1005.0
+                return ok
+            if args[:2] == ["-F", "BUI_DNS_ALLOW"]:
+                ok = _base_ipt(is_v6, args, timeout)
+                if not is_v6:
+                    flush_v4_done.set()
+                else:
+                    release_flush_v6.wait(timeout=3.0)
+                return ok
+            return _base_ipt(is_v6, args, timeout)
+
+        table = GrantTable(
+            has_family=lambda _is_v6: True,
+            run_ipt=_racy_flush_ipt,
+            rule_exists=_fake_exists,
+            is_ip_blacklisted=lambda _ip: False,
+            clock=lambda: clock_now[0],
+        )
+
+        res_a: list[tuple[bool, bool]] = []
+        res_f: list[bool] = []
+        ta = threading.Thread(
+            target=lambda: res_a.append(
+                table.allow_ips(["93.184.216.91"], [], now=1000.0, deadline=1001.0)
+            )
+        )
+        ta.start()
+        assert a_before_add.wait(timeout=2.0)
+
+        tf = threading.Thread(target=lambda: res_f.append(table.flush()))
+        tf.start()
+        assert flush_v4_done.wait(timeout=2.0)
+
+        # Now Thread A inserts IPv4 rule AFTER IPv4 -F, times out, queues deferred rollback
+        release_a_add.set()
+        ta.join(timeout=3.0)
+        assert res_a == [(False, True)]
+        assert chain_rules == ["93.184.216.91/32"]
+
+        # Reconcile deferred rollback into pending_removals BEFORE flush() acquires final lock
+        with table.lock:
+            table._apply_deferred_queues_locked()
+        assert (False, "93.184.216.91") in table.pending_removals
+
+        # Let flush() finish — it MUST keep pending_removals[(False, ip)] intact!
+        release_flush_v6.set()
+        tf.join(timeout=3.0)
+        assert res_f == [True]
+        assert (False, "93.184.216.91") in table.pending_removals
+
+        # Draining pending_removals removes the post-flush orphaned rule cleanly
+        table.drain_pending_removals()
+        assert chain_rules == []
+        assert not table.pending_removals
+
+        # 2. revoke_ips() skips deleting an IP concurrently re-granted with newer grant_seq
+        table._run_ipt = _base_ipt  # type: ignore[method-assign]
+        clock_now[0] = 2000.0
+        assert table.allow_ips(["93.184.216.92"], [], now=2000.0) == (True, False)
+        assert chain_rules == ["93.184.216.92/32"]
+
+        orig_has_family = table._has_family
+        regranted = {"done": False}
+
+        def _regrant_between_revoke_phases(is_v6: bool) -> bool:
+            # Fires right between revoke_ips()'s initial lock release and its per-IP slot claim
+            if not is_v6 and not regranted["done"]:
+                regranted["done"] = True
+                assert table.allow_ips(["93.184.216.92"], [], now=2000.0) == (True, False)
+            return orig_has_family(is_v6)
+
+        table._has_family = _regrant_between_revoke_phases  # type: ignore[method-assign]
+        try:
+            table.revoke_ips(["93.184.216.92"], [])
+        finally:
+            table._has_family = orig_has_family  # type: ignore[method-assign]
+
+        assert regranted["done"] is True
+        assert "93.184.216.92" in table.allowed_v4
+        assert chain_rules == ["93.184.216.92/32"]
+        assert (False, "93.184.216.92") not in table.pending_removals
+
+    def test_expired_cache_entry_after_indeterminate_prune_reprobes_kernel_rule_417(self):
+        """#417 (pass 4): If prune_expired() runs -D then gets indeterminate -C (None), the
+        expired cache entry must NOT be blindly revived on a deadline-bounded allow_ips();
+        allow_ips() must probe -C and re-add if missing, reuse if still present (0 duplicates),
+        and fail closed if -C is still None."""
+        from bui.core.net.dns_proxy_script import GrantTable
+
+        chain_rules: list[str] = []
+        clock_now = [1000.0]
+        exists_override: list[bool | None | str] = ["auto"]
+        fail_delete = [False]
+
+        def _fake_ipt(is_v6: bool, args: list[str], timeout: float | None = None) -> bool:
+            if args[:2] == ["-A", "BUI_DNS_ALLOW"]:
+                chain_rules.append(args[3])
+                return True
+            if args[:2] == ["-D", "BUI_DNS_ALLOW"]:
+                if fail_delete[0]:
+                    return False
+                if args[3] in chain_rules:
+                    chain_rules.remove(args[3])
+                    return True
+                return False
+            return True
+
+        def _fake_exists(is_v6: bool, cidr: str, timeout: float | None = None) -> bool | None:
+            if exists_override[0] != "auto":
+                return exists_override[0]  # type: ignore[return-value]
+            return cidr in chain_rules
+
+        table = GrantTable(
+            has_family=lambda is_v6: not is_v6,
+            run_ipt=_fake_ipt,
+            rule_exists=_fake_exists,
+            is_ip_blacklisted=lambda _ip: False,
+            clock=lambda: clock_now[0],
+        )
+
+        # Case 1: -D deletes rule, -C returns None -> expired entry stays in cache ->
+        # next production allow_ips(..., deadline=...) MUST re-probe (-C -> False) and re-add via -A!
+        assert table.allow_ips(["93.184.216.95"], [], v4_ttls={"93.184.216.95": 30}, now=1000.0) == (True, False)
+        assert chain_rules == ["93.184.216.95/32"]
+
+        clock_now[0] = 1040.0
+        exists_override[0] = None
+        table.prune_expired()
+        assert chain_rules == []
+        assert "93.184.216.95" in table.allowed_v4  # retained because -C was indeterminate
+
+        exists_override[0] = "auto"
+        assert table.allow_ips(
+            ["93.184.216.95"], [], v4_ttls={"93.184.216.95": 60}, now=1040.0, deadline=1045.0
+        ) == (True, False)
+        assert chain_rules == ["93.184.216.95/32"]
+        assert table.allowed_v4["93.184.216.95"] == 1100.0
+
+        # Case 2: -D failed (rule STILL in kernel), -C returns None -> expired entry stays in cache ->
+        # next allow_ips(..., deadline=...) probes (-C -> True) and reuses WITHOUT duplicating!
+        clock_now[0] = 1120.0
+        fail_delete[0] = True
+        exists_override[0] = None
+        table.prune_expired()
+        assert chain_rules == ["93.184.216.95/32"]
+        assert "93.184.216.95" in table.allowed_v4
+
+        fail_delete[0] = False
+        exists_override[0] = "auto"
+        assert table.allow_ips(
+            ["93.184.216.95"], [], v4_ttls={"93.184.216.95": 60}, now=1120.0, deadline=1125.0
+        ) == (True, False)
+        assert chain_rules == ["93.184.216.95/32"]  # 0 duplicates!
+
+        # Case 3: If follow-up -C is still None, fail closed without reviving cache entry
+        clock_now[0] = 1200.0
+        exists_override[0] = None
+        table.prune_expired()
+        assert chain_rules == []
+        assert table.allow_ips(
+            ["93.184.216.95"], [], v4_ttls={"93.184.216.95": 60}, now=1200.0, deadline=1205.0
+        ) == (False, True)
+        assert "93.184.216.95" not in table.allowed_v4
+        assert (False, "93.184.216.95") in table.pending_removals
+
+        exists_override[0] = "auto"
+        table.drain_pending_removals()
+        assert chain_rules == []
+        assert not table.pending_removals

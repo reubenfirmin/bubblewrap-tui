@@ -11,13 +11,12 @@ All virtual files are written to a temp directory and bound read-only.
 from __future__ import annotations
 
 import os
-import shutil
-import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from bui.core.fileutils import write_file_atomic
+from bui.core.primitives.fs_tree import safe_rmtree
 
 if TYPE_CHECKING:
     from bui.core.model.sandbox_config import SandboxConfig
@@ -44,9 +43,11 @@ class VirtualFileManager:
     files: list[VirtualFile] = field(default_factory=list)
 
     def _ensure_tmp_dir(self) -> str:
-        """Allocate the backing ``bui-vfiles-*`` directory on first write."""
+        """Allocate the backing private ``bui-vfiles-*`` directory on first write (#372)."""
         if self.tmp_dir is None:
-            self.tmp_dir = tempfile.mkdtemp(prefix="bui-vfiles-")
+            from bui.core.net.secrets_handoff import create_private_helper_dir
+
+            self.tmp_dir = str(create_private_helper_dir("bui-vfiles-"))
         return self.tmp_dir
 
     def add_file(self, content: str, dest_path: str, description: str) -> str:
@@ -98,9 +99,22 @@ class VirtualFileManager:
         filename = Path(dest_path).name
         file_path = Path(self._ensure_tmp_dir()) / filename
         try:
-            fd = os.open(str(file_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o444)
+            flags = (
+                os.O_WRONLY
+                | os.O_CREAT
+                | os.O_EXCL
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_CLOEXEC", 0)
+            )
+            fd = os.open(str(file_path), flags, 0o444)
             try:
-                os.write(fd, content)
+                view = memoryview(content)
+                total = 0
+                while total < len(content):
+                    written = os.write(fd, view[total:])
+                    if written <= 0:
+                        raise OSError("Short write: os.write returned 0 bytes")
+                    total += written
             finally:
                 os.close(fd)
         except OSError:
@@ -131,11 +145,14 @@ class VirtualFileManager:
         return args
 
     def cleanup(self) -> None:
-        """Remove the temporary virtual-files directory if it was allocated."""
+        """Remove the temporary virtual-files directory safely if it was allocated (#372)."""
         if self.tmp_dir is not None:
             tmp = self.tmp_dir
             self.tmp_dir = None
-            shutil.rmtree(tmp, ignore_errors=True)
+            try:
+                safe_rmtree(Path(tmp), expected_uid=os.getuid())
+            except OSError:
+                pass
 
 
 def create_virtual_files(config: "SandboxConfig") -> VirtualFileManager:
@@ -174,13 +191,15 @@ def _describe_user_file(dest_path: str) -> str:
 
 
 def _get_seccomp_blocked_syscalls(config: "SandboxConfig") -> list[str]:
-    """Build the ordered list of syscalls to block for the current seccomp settings."""
+    """Build the ordered list of syscalls to block for the current seccomp settings (#353)."""
     from bui.core.seccomp_filter import BLOCKED_SYSCALLS_BASE, BLOCKED_SYSCALLS_STRICT
 
     base_enabled = bool(config.namespace.enable_seccomp)
     strict_enabled = bool(config.namespace.seccomp_strict)
     blocked: list[str] = []
-    if base_enabled:
+    # Strict mode is a superset of base seccomp so enable_seccomp=False + seccomp_strict=True
+    # never leaves mount/kexec_load/module syscalls unblocked (#353).
+    if base_enabled or strict_enabled:
         disable_userns = bool(config.namespace.disable_userns)
         for sc in BLOCKED_SYSCALLS_BASE:
             # Allow chroot only when nested user namespaces are explicitly enabled
@@ -223,9 +242,10 @@ def describe_virtual_files(config: "SandboxConfig") -> list[str]:
         return summary
 
     blocked = _get_seccomp_blocked_syscalls(config)
+    block_userns = bool(config.namespace.disable_userns)
     try:
         # Validate and build rules purely in memory — never touch the filesystem (#267).
-        seccomp_filter = build_seccomp_filter(blocked=blocked)
+        seccomp_filter = build_seccomp_filter(blocked=blocked, block_userns=block_userns)
     except SeccompError as e:
         summary.append(f"/seccomp.bpf: UNAVAILABLE — {e}")
         return summary
@@ -272,7 +292,8 @@ def _add_seccomp_filter(manager: VirtualFileManager, config: "SandboxConfig") ->
         )
 
     blocked = _get_seccomp_blocked_syscalls(config)
-    bpf_data = generate_seccomp_filter(blocked=blocked)
+    block_userns = bool(config.namespace.disable_userns)
+    bpf_data = generate_seccomp_filter(blocked=blocked, block_userns=block_userns)
     if not bpf_data:
         manager.cleanup()
         raise SeccompError("Failed to generate seccomp BPF filter.")

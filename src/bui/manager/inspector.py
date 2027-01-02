@@ -19,9 +19,11 @@ from textual.widgets import Button, Footer, Header, Input, Select, Static, Tabbe
 
 from bui.core.compartments import Compartment, CompartmentError, load_compartment
 from bui.core.desktop import COLOR_HEX
+from bui.core.fileutils import sanitize_terminal_text
 from bui.core.runtime import (
     InstanceSnapshot,
     ProcessInfo,
+    RuntimeControlError,
     format_bytes,
     format_cpu_percent,
     format_cpu_usec,
@@ -116,6 +118,7 @@ class CompartmentInspectorScreen(Screen):
         self._compartment: Compartment | None = None
         self._snapshots: list[InstanceSnapshot] = []
         self._restart_required: bool = False
+        self._restart_failed_message: str | None = None
         self.active_tab = initial_tab
 
     @property
@@ -231,14 +234,19 @@ class CompartmentInspectorScreen(Screen):
     def action_next_tab(self) -> None:
         self._cycle_tab(1)
 
-    def _set_status(self, message: str) -> None:
+    def _set_status(
+        self,
+        message: str,
+        *,
+        trusted_log_uri: str | None = None,
+    ) -> None:
         bar = self.query_one("#inspector-status", Static)
         if not message.strip():
             bar.update("")
             bar.remove_class("status-error")
             bar.add_class("hidden")
             return
-        bar.update(format_status_text(message))
+        bar.update(format_status_text(message, trusted_log_uri=trusted_log_uri))
         if message.startswith(("Error", "Blocked")):
             bar.add_class("status-error")
         else:
@@ -250,17 +258,41 @@ class CompartmentInspectorScreen(Screen):
         banner_text = self.query_one("#restart-banner-text", Static)
         restart_btn = self.query_one("#btn-restart-compartment", Button)
 
+        if self._restart_failed_message:
+            banner.remove_class("hidden")
+            banner_text.update(Text(sanitize_terminal_text(self._restart_failed_message)))
+            restartable = [s for s in self._snapshots if s.instance.detached and s.instance.command]
+            if restartable:
+                restart_btn.label = "Restart Now"
+                restart_btn.refresh(layout=True)
+                restart_btn.remove_class("hidden")
+            else:
+                restart_btn.add_class("hidden")
+            return
+
         if not (self._restart_required and self._snapshots):
             banner.add_class("hidden")
             return
 
         restartable = [s for s in self._snapshots if s.instance.detached and s.instance.command]
+        overridden = [s for s in restartable if s.instance.has_custom_overrides]
         attached = [s for s in self._snapshots if not s.instance.detached]
 
         banner.remove_class("hidden")
         if restartable:
             restart_btn.remove_class("hidden")
-            if attached:
+            if overridden:
+                reasons = sorted({sanitize_terminal_text(r) for s in overridden for r in s.instance.custom_override_reasons})
+                reason_str = f" ({', '.join(reasons)})" if reasons else ""
+                restart_btn.label = "Restart Now"
+                restart_btn.refresh(layout=True)
+                banner_text.update(
+                    Text(
+                        f"⚠ Changes saved — running detached app(s) use non-reproducible CLI overrides{reason_str}; "
+                        "relaunch manually to preserve them."
+                    )
+                )
+            elif attached:
                 restart_btn.label = "Restart Detached"
                 restart_btn.refresh(layout=True)
                 banner_text.update(
@@ -282,7 +314,7 @@ class CompartmentInspectorScreen(Screen):
         self._snapshots = self.manager_app._sampler.sample_compartment_snapshots(
             self.ctx, self.compartment_name
         )
-        if not self._snapshots:
+        if not self._snapshots and not self._restart_failed_message:
             self._restart_required = False
 
     @property
@@ -323,9 +355,9 @@ class CompartmentInspectorScreen(Screen):
                 else ""
             )
             header = Text(no_wrap=True, overflow="ellipsis")
-            header.append(f"● {comp.name}", style=f"bold {hex_col}")
+            header.append(f"● {sanitize_terminal_text(comp.name)}", style=f"bold {hex_col}")
             header.append(
-                f" | {comp.policy} | {status_text} | {total_procs}p | "
+                f" | {sanitize_terminal_text(comp.policy)} | {status_text} | {total_procs}p | "
                 f"{format_bytes(total_mem)} | {cpu_compact}{net_compact}"
             )
             sep = " | "
@@ -342,9 +374,9 @@ class CompartmentInspectorScreen(Screen):
                 else ""
             )
             header = Text()
-            header.append(f"● {comp.name}", style=f"bold {hex_col}")
+            header.append(f"● {sanitize_terminal_text(comp.name)}", style=f"bold {hex_col}")
             header.append(
-                f"   |   Policy: {comp.policy}   |   Status: {status_text}   |   "
+                f"   |   Policy: {sanitize_terminal_text(comp.policy)}   |   Status: {status_text}   |   "
                 f"Procs: {total_procs}   |   Mem: {format_bytes(total_mem)}   |   CPU: {cpu_str}"
                 f"{net_str}"
             )
@@ -361,6 +393,24 @@ class CompartmentInspectorScreen(Screen):
         if media_mode in ("raw", "mixed") and media_badge is not None:
             header.append(f"{sep}Media: ")
             header.append_text(media_badge)
+        unenforced: dict[str, str] = {}
+        for snap in self._snapshots:
+            r_limits = getattr(snap.instance, "resource_limits", None)
+            if r_limits and not bool(getattr(snap.instance, "limits_enforced", True)):
+                for k, v in r_limits.items():
+                    unenforced.setdefault(k, v)
+        if unenforced:
+            header.append(f"{sep}")
+            if is_compact:
+                header.append("⚠ Limits unenforced", style="bold #F59E0B")
+            else:
+                lim_desc = sanitize_terminal_text(
+                    ", ".join(f"{k}={v}" for k, v in unenforced.items())
+                )
+                header.append(
+                    f"⚠ Limits UNENFORCED (no systemd: {lim_desc})",
+                    style="bold #F59E0B",
+                )
         self.query_one("#inspector-header", Static).update(header)
 
     def _render_media(self, snapshot: MediaSnapshot) -> None:
@@ -436,7 +486,7 @@ class CompartmentInspectorScreen(Screen):
         if compartment_name is not None and compartment_name != self.compartment_name:
             return
         self._snapshots = snaps
-        if not self._snapshots:
+        if not self._snapshots and not self._restart_failed_message:
             self._restart_required = False
         self._render_header()
         self._render_media(media)
@@ -489,6 +539,7 @@ class CompartmentInspectorScreen(Screen):
     @on(RestartRequired)
     def _on_tab_restart_required(self, _event: RestartRequired) -> None:
         if self._snapshots:
+            self._restart_failed_message = None
             self._restart_required = True
             self._update_restart_banner()
 
@@ -543,24 +594,197 @@ class CompartmentInspectorScreen(Screen):
     def action_net_toggle_cut(self) -> None:
         self.query_one("#network-tab-widget", NetworkTab).toggle_cut()
 
+    def _build_restart_preview_message(
+        self,
+        restartable: list[InstanceSnapshot],
+    ) -> str:
+        """Build pre-restart effective permissions summary for confirmation (#324)."""
+        from bui.core.launch import preview_compartment_permissions
+
+        attached_count = sum(1 for s in self._snapshots if not s.instance.detached)
+        unavailable: list[str] = []
+        if attached_count:
+            unavailable.append(
+                f"{attached_count} interactive shell(s) will NOT be restarted remotely"
+            )
+
+        blocks: list[str] = [
+            f"Restart {len(restartable)} detached instance(s) of '{self.compartment_name}' "
+            "with the following effective permissions:"
+        ]
+        for idx, snap in enumerate(restartable, start=1):
+            inst = snap.instance
+            cmd_str = " ".join(inst.command)
+            blocks.append(f"\n[{idx}] Command: {cmd_str}")
+            try:
+                preview = preview_compartment_permissions(
+                    self.compartment_name,
+                    command=list(inst.command),
+                    base_dir=self.manager_app.base_dir,
+                    profiles_dir=self.manager_app.profiles_dir,
+                    bind_cwd=False,
+                    no_secrets=bool(inst.no_secrets),
+                    secret_names=list(inst.secret_names) or None,
+                    unavailable_restart_settings=unavailable if idx == len(restartable) else (),
+                )
+                blocks.extend(f"  {line}" for line in preview.format_lines(compact=False))
+            except Exception as e:
+                blocks.append(f"  Effective permissions unavailable: {e}")
+                if unavailable and idx == len(restartable):
+                    blocks.append(f"  Unavailable on restart: {', '.join(unavailable)}")
+        return "\n".join(blocks)
+
     @on(Button.Pressed, "#btn-restart-compartment")
     def _on_restart_compartment(self) -> None:
+        from bui.manager.modals import ConfirmActionModal
+
         restartable = [s for s in self._snapshots if s.instance.detached and s.instance.command]
         if not restartable:
             self._update_restart_banner()
             self._set_status("Interactive shells cannot be restarted remotely — reopen your shell.")
             return
-        cmds_to_relaunch = [list(s.instance.command) for s in restartable]
-        for snap in restartable:
-            kill_instance(
-                snap.instance,
-                running_dir=self.manager_app.running_dir,
-                proc_root=self.manager_app.proc_root,
-                cgroup_root=self.manager_app.cgroup_root,
+
+        overridden = [s for s in restartable if s.instance.has_custom_overrides]
+        if overridden:
+            reasons = sorted({r for s in overridden for r in s.instance.custom_override_reasons})
+            reason_str = f" ({', '.join(reasons)})" if reasons else ""
+            self._set_status(
+                f"Blocked: cannot auto-restart detached instance(s) launched with custom CLI overrides{reason_str} "
+                "— stop and relaunch manually."
             )
-        has_attached = any(not s.instance.detached for s in self._snapshots)
+            return
+
+        preview_msg = self._build_restart_preview_message(restartable)
+
+        def _on_confirm(confirmed: bool) -> None:
+            if confirmed:
+                self._execute_restart(restartable)
+
+        self.app.push_screen(
+            ConfirmActionModal(
+                f"Restart '{self.compartment_name}'?",
+                preview_msg,
+                confirm_label="Restart Now",
+                confirm_variant="primary",
+            ),
+            _on_confirm,
+        )
+
+    def _execute_restart(self, restartable: list[InstanceSnapshot]) -> None:
+        # Re-check live snapshots right before killing so already-exited instances are not
+        # respawned and newly started custom-override instances cannot bypass refusal (#341).
+        # Fail closed if the live check itself fails rather than relying on stale snapshots.
+        target_ids = list(dict.fromkeys(s.instance.instance_id for s in restartable))
+        try:
+            current_snaps = self.manager_app._sampler.sample_compartment_snapshots(
+                self.ctx, self.compartment_name
+            )
+        except Exception as e:
+            self._restart_required = True
+            self._restart_failed_message = (
+                f"⚠ Restart aborted — failed to verify running instances ({e})."
+            )
+            self._update_restart_banner()
+            self._set_status(
+                f"Error: failed to verify running instances before restart ({e}) — restart aborted."
+            )
+            return
+
+        live_by_id = {s.instance.instance_id: s for s in current_snaps}
+        if current_snaps:
+            current_overridden = [
+                s
+                for s in current_snaps
+                if s.instance.detached and s.instance.command and s.instance.has_custom_overrides
+            ]
+            if current_overridden:
+                reasons = sorted(
+                    {sanitize_terminal_text(r) for s in current_overridden for r in s.instance.custom_override_reasons}
+                )
+                reason_str = f" ({', '.join(reasons)})" if reasons else ""
+                self.refresh_all(reload_form=False)
+                self._set_status(
+                    f"Blocked: cannot auto-restart detached instance(s) launched with custom CLI overrides{reason_str} "
+                    "— stop and relaunch manually."
+                )
+                return
+            to_restart = [live_by_id[iid] for iid in target_ids if iid in live_by_id]
+        else:
+            to_restart = [s for s in restartable if s.instance.instance_id in live_by_id] if live_by_id else []
+
+        if not to_restart:
+            self.refresh_all(reload_form=False)
+            self._set_status("No matching detached instances remain running to restart.")
+            return
+
+        relaunch_specs: list[tuple[list[str], bool, list[str]]] = [
+            (
+                list(s.instance.command),
+                bool(s.instance.no_secrets),
+                list(s.instance.secret_names),
+            )
+            for s in to_restart
+        ]
+        for snap in to_restart:
+            try:
+                kill_instance(
+                    snap.instance,
+                    running_dir=self.manager_app.running_dir,
+                    proc_root=self.manager_app.proc_root,
+                    cgroup_root=self.manager_app.cgroup_root,
+                )
+            except RuntimeControlError as e:
+                self.refresh_all(reload_form=False)
+                self._set_status(
+                    f"Error: failed to stop instance {snap.instance.instance_id} before restart ({e}) — relaunch aborted."
+                )
+                return
+
+        has_attached = any(not s.instance.detached for s in current_snaps)
+        succeeded = 0
+        failures: list[str] = []
+        last_log_uri: str | None = None
+        for cmd, no_secrets, secret_names in relaunch_specs:
+            spawn_kwargs: dict[str, Any] = {"detach": True}
+            if no_secrets:
+                spawn_kwargs["no_secrets"] = True
+            if secret_names:
+                spawn_kwargs["secret_names"] = secret_names
+            res = self.manager_app._spawn_launcher(self.compartment_name, cmd, **spawn_kwargs)
+            if isinstance(res, tuple) and len(res) >= 2:
+                ok = bool(res[0])
+                msg = str(res[1])
+                log_uri = res[2] if len(res) >= 3 else None
+                if log_uri:
+                    last_log_uri = log_uri
+                if ok:
+                    succeeded += 1
+                else:
+                    failures.append(msg)
+            else:
+                succeeded += 1
+
+        if failures:
+            detail = "; ".join(failures)
+            self._restart_required = True
+            self._restart_failed_message = (
+                f"⚠ Restart partially failed ({succeeded}/{len(relaunch_specs)} relaunched) — check status bar."
+                if succeeded
+                else f"⚠ Restart failed — {detail}"
+            )
+            self.refresh_all(reload_form=False)
+            prefix = (
+                f"Restart partially failed ({succeeded}/{len(relaunch_specs)} relaunched): "
+                if succeeded
+                else "Error: restart failed — "
+            )
+            self._set_status(f"{prefix}{detail}", trusted_log_uri=last_log_uri)
+            return
+
+        self._restart_failed_message = None
         self._restart_required = has_attached
-        for cmd in cmds_to_relaunch:
-            self.manager_app._spawn_launcher(self.compartment_name, cmd, detach=True)
         self.refresh_all(reload_form=False)
-        self._set_status(f"Restarted {len(cmds_to_relaunch)} detached instance(s) of '{self.compartment_name}'")
+        self._set_status(
+            f"Restarted {succeeded} detached instance(s) of '{self.compartment_name}'",
+            trusted_log_uri=last_log_uri,
+        )

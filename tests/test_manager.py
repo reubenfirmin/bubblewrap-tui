@@ -554,7 +554,8 @@ def test_install_manager_desktop_entry_validates(tmp_path):
     assert path.name == "bui.desktop"
     content = path.read_text()
     assert "Name=bui Compartment Manager" in content
-    assert "Exec=bui\n" in content
+    exec_line = next(line for line in content.splitlines() if line.startswith("Exec="))
+    assert exec_line == "Exec=bui" or exec_line.endswith("/bui")
     assert "Terminal=true" in content
 
     validator = shutil.which("desktop-file-validate")
@@ -1451,3 +1452,241 @@ async def test_unreadable_registry_directory_shows_unknown_recovers_and_retains_
             assert "Refresh failed" in str(app.query_one("#status-bar", Static).render())
     finally:
         running_dir.chmod(0o700)
+
+
+@pytest.mark.asyncio
+async def test_divergent_simultaneous_instances_split_rows_and_aggregate_network_mode_364(
+    tmp_path,
+):
+    """#364 (M-01): Divergent simultaneous runs render as separate table rows and never mask 'full'."""
+    from bui.core.runtime import InstanceSnapshot, RunningInstance
+    from bui.manager.models import CompartmentRowData
+
+    comp_root = tmp_path / "compartments"
+    running_dir = tmp_path / "running"
+    proc_root = tmp_path / "proc"
+    comp = create_compartment("work", policy="ai-cli", color="blue", base_dir=comp_root)
+
+    # 1. Defense-in-depth aggregation on CompartmentRowData across all ordering permutations
+    def _snap(iid: str, mode: str) -> InstanceSnapshot:
+        return InstanceSnapshot(
+            instance=RunningInstance(
+                instance_id=iid, compartment="work", command=["sleep"], root_pid=7000, network_mode=mode
+            ),
+            status="running",
+            processes=[],
+            process_tree=[],
+            memory_bytes=0,
+        )
+
+    for pair, expected in (
+        ([_snap("a", "offline"), _snap("b", "full")], "mixed (full:1, offline:1)"),
+        ([_snap("a", "full"), _snap("b", "offline")], "mixed (full:1, offline:1)"),
+        ([_snap("a", "filter"), _snap("b", "full")], "mixed (full:1, filter:1)"),
+        ([_snap("a", "full"), _snap("b", "filter")], "mixed (full:1, filter:1)"),
+    ):
+        row_data = CompartmentRowData(compartment=comp, snapshots=pair)
+        assert row_data.network_mode == expected
+        assert row_data.has_full_network is True
+
+    # 2. Dashboard splits simultaneous divergent runs into distinct rows sharing the compartment
+    _make_running_scope(
+        tmp_path,
+        running_dir=running_dir,
+        proc_root=proc_root,
+        instance_id="w-filter",
+        compartment="work",
+        pid=9401,
+        command=["claude"],
+    )
+    _make_running_scope(
+        tmp_path,
+        running_dir=running_dir,
+        proc_root=proc_root,
+        instance_id="w-full",
+        compartment="work",
+        pid=9402,
+        command=["curl"],
+    )
+    # Mark second instance with explicit policy override "direct" and network_mode "full"
+    meta_file = running_dir / "w-full.json"
+    import json
+
+    raw = json.loads(meta_file.read_text(encoding="utf-8"))
+    raw["policy"] = "direct"
+    raw["network_mode"] = "full"
+    meta_file.write_text(json.dumps(raw), encoding="utf-8")
+
+    app = CompartmentManagerApp(
+        base_dir=comp_root,
+        running_dir=running_dir,
+        proc_root=proc_root,
+        cgroup_root=tmp_path,
+        profiles_dir=tmp_path / "profiles",
+        refresh_interval=0,
+    )
+    async with app.run_test(size=(140, 32)) as pilot:
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        assert len(app._row_order) == 2
+        primary_key, secondary_key = app._row_order
+        assert primary_key == "work"
+        assert secondary_key.startswith("work::")
+
+        table = app.query_one("#compartments-table", DataTable)
+        assert table.row_count == 2
+        row0 = table.get_row(primary_key)
+        row1 = table.get_row(secondary_key)
+        assert "ai-cli" in str(row0[2])
+        assert "filter" in str(row0[9])
+        assert "direct" in str(row1[2])
+        assert "full" in str(row1[9])
+        assert "shared" in str(row1[7])
+
+        # Summary bar counts 1 unique compartment (no double-counting) and 2 processes
+        summary_str = str(app.query_one("#summary-bar", Static).render())
+        assert "Compartments: 1" in summary_str
+        assert "Running: 1" in summary_str
+        assert "Processes: 2" in summary_str
+
+        # Stopping the secondary row kills ONLY the secondary row's instance
+        table.move_cursor(row=1)
+        await pilot.pause()
+        killed_ids: list[str] = []
+        with patch(
+            "bui.manager.app.kill_instance",
+            side_effect=lambda inst, **_kw: killed_ids.append(inst.instance_id),
+        ):
+            await pilot.press("k")
+            await pilot.pause()
+            await pilot.click("#confirm-ok-btn")
+            await pilot.pause()
+        assert killed_ids == ["w-full"]
+
+
+@pytest.mark.asyncio
+async def test_new_compartment_modal_defaults_to_untrusted_matching_cli_366(tmp_path):
+    """#366 (D-01): Manager NewCompartmentModal defaults Base Policy to 'untrusted', matching CLI."""
+    from textual.widgets import Select
+    from bui.manager.modals import NewCompartmentModal
+
+    comp_root = tmp_path / "compartments"
+    profiles_dir = tmp_path / "policies"
+    app = CompartmentManagerApp(
+        base_dir=comp_root,
+        running_dir=tmp_path / "running",
+        proc_root=tmp_path / "proc",
+        profiles_dir=profiles_dir,
+        refresh_interval=0,
+    )
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        await pilot.press("n")
+        await pilot.pause()
+        assert isinstance(app.screen, NewCompartmentModal)
+        policy_select = app.screen.query_one("#new-comp-policy", Select)
+        assert policy_select.value == "untrusted"
+
+        app.screen.query_one("#new-comp-name", Input).value = "fresh-box"
+        await pilot.click("#new-comp-create-btn")
+        await pilot.pause()
+        created = load_compartment("fresh-box", base_dir=comp_root)
+        assert created.policy == "untrusted"
+
+
+@pytest.mark.asyncio
+async def test_manager_dashboard_surfaces_degraded_net_controller_365(tmp_path):
+    """#365: Running controllable instance with unreachable controller surfaces DEGRADED in NET column."""
+    comp_root = tmp_path / "compartments"
+    running_dir = tmp_path / "running"
+    proc_root = tmp_path / "proc"
+    create_compartment("degraded-box", policy="ai-cli", color="blue", base_dir=comp_root)
+    _make_running_scope(
+        tmp_path,
+        running_dir=running_dir,
+        proc_root=proc_root,
+        instance_id="deg1",
+        compartment="degraded-box",
+        pid=9501,
+        command=["sleep", "60"],
+    )
+    import json
+
+    meta_file = running_dir / "deg1.json"
+    raw = json.loads(meta_file.read_text(encoding="utf-8"))
+    raw["net_control_socket"] = str(tmp_path / "dead.sock")
+    raw["network_mode"] = "filter"
+    meta_file.write_text(json.dumps(raw), encoding="utf-8")
+
+    app = CompartmentManagerApp(
+        base_dir=comp_root,
+        running_dir=running_dir,
+        proc_root=proc_root,
+        cgroup_root=tmp_path,
+        profiles_dir=tmp_path / "profiles",
+        refresh_interval=0,
+    )
+    with patch(
+        "bui.manager.services.connect_instance_net_control",
+        side_effect=NetControlError("connection refused"),
+    ):
+        async with app.run_test(size=(140, 32)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            table = app.query_one("#compartments-table", DataTable)
+            row = table.get_row("degraded-box")
+            assert "DEGRADED" in str(row[9])
+
+
+@pytest.mark.asyncio
+async def test_manager_and_inspector_surface_unenforced_cgroup_limits_375(tmp_path):
+    """#375: Running instance with resource_limits and limits_enforced=False displays prominent warnings."""
+    import json
+    from bui.manager.inspector import CompartmentInspectorScreen
+
+    comp_root = tmp_path / "compartments"
+    running_dir = tmp_path / "running"
+    proc_root = tmp_path / "proc"
+    create_compartment("unlim-box", policy="untrusted", color="blue", base_dir=comp_root)
+    _make_running_scope(
+        tmp_path,
+        running_dir=running_dir,
+        proc_root=proc_root,
+        instance_id="ul1",
+        compartment="unlim-box",
+        pid=9601,
+        command=["sleep", "60"],
+    )
+    meta_file = running_dir / "ul1.json"
+    raw = json.loads(meta_file.read_text(encoding="utf-8"))
+    raw["resource_limits"] = {"TasksMax": "512", "MemoryMax": "1G"}
+    raw["limits_enforced"] = False
+    meta_file.write_text(json.dumps(raw), encoding="utf-8")
+
+    app = CompartmentManagerApp(
+        base_dir=comp_root,
+        running_dir=running_dir,
+        proc_root=proc_root,
+        cgroup_root=tmp_path,
+        profiles_dir=tmp_path / "profiles",
+        refresh_interval=0,
+    )
+    async with app.run_test(size=(150, 32)) as pilot:
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        table = app.query_one("#compartments-table", DataTable)
+        row = table.get_row("unlim-box")
+        assert "⚠" in str(row[5])
+        summary_str = str(app.query_one("#summary-bar", Static).render())
+        assert "Limits unenforced" in summary_str
+
+        # Open Inspector and confirm header shows unenforced limits warning
+        screen = CompartmentInspectorScreen("unlim-box")
+        app.push_screen(screen)
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        hdr = str(screen.query_one("#inspector-header", Static).render())
+        assert "Limits UNENFORCED" in hdr
+        assert "TasksMax=512" in hdr

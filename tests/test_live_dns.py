@@ -12,7 +12,11 @@ from pathlib import Path
 import pytest
 
 from bui.core.net.dns_forward import read_dns_forwarding
-from bui.core.net.filtering import create_wrapper_script, validate_filtering_requirements
+from bui.core.net.filtering import (
+    build_pasta_bootstrap_cmd,
+    create_launch_plan,
+    validate_filtering_requirements,
+)
 from bui.core.net.pasta_args import generate_pasta_args
 
 
@@ -94,14 +98,16 @@ def test_untrusted_with_host_dns_and_https(untrusted_config, tmp_path):
     # This test does not need a persistent home or installation state.
     untrusted_config.overlays = []
     untrusted_config.command = ["python3", "-c", DNS_CHECK]
-    wrapper = create_wrapper_script(
+    work_dir = tmp_path / "work"
+    work_dir.mkdir(mode=0o700)
+    plan_path = create_launch_plan(
         nf, untrusted_config.build_command(), iptables, ip6tables, multicall,
-        tmp_path, dns_forwarding=dns,
+        work_dir, dns_forwarding=dns,
     )
     log = tmp_path / "pasta.log"
     args = generate_pasta_args(nf, dns_forwarding=dns)
     args.remove("--quiet")
-    command = args + ["--debug", "--log-file", str(log), "--log-size", "1048576", "--", "/bin/sh", str(wrapper)]
+    command = args + ["--debug", "--log-file", str(log), "--log-size", "1048576", "--", *build_pasta_bootstrap_cmd(plan_path)]
     result = subprocess.run(command, text=True, capture_output=True, timeout=45)
     assert result.returncode == 0, result.stdout + result.stderr + log.read_text()
     assert "DNS OK SOCK_DGRAM" in result.stdout
@@ -134,11 +140,13 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
 print('HOSTNAME BLOCKED', flush=True)
 '''
     untrusted_config.command = ["python3", "-c", check]
-    wrapper = create_wrapper_script(
+    work_dir = tmp_path / "work"
+    work_dir.mkdir(mode=0o700)
+    plan_path = create_launch_plan(
         nf, untrusted_config.build_command(), iptables, ip6tables, multicall,
-        tmp_path, dns_forwarding=dns,
+        work_dir, dns_forwarding=dns,
     )
-    inner = generate_pasta_args(nf, dns_forwarding=dns) + ["--", "/bin/sh", str(wrapper)]
+    inner = generate_pasta_args(nf, dns_forwarding=dns) + ["--", *build_pasta_bootstrap_cmd(plan_path)]
     # Both DNS listeners and all firewall changes live in disposable rootless
     # namespaces. Explicit routes make the test independent of host IPv6 and
     # WAN connectivity. No ports are published to the real host.

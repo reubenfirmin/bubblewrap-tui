@@ -166,11 +166,14 @@ class TestLifecycleControls:
             assert child_pid_file.exists()
             child_pid = int(child_pid_file.read_text().strip())
 
+            from bui.core.runtime.registry import read_pid_starttime
+
             inst = RunningInstance(
                 instance_id="liveproc",
                 compartment="test-tree",
                 command=["/bin/sh"],
                 root_pid=proc.pid,
+                root_pid_starttime=read_pid_starttime(proc.pid),
             )
             register_running_instance(inst, running_dir=rdir)
 

@@ -21,7 +21,7 @@ from bui.core.paths import get_xdg_config_home, get_xdg_data_home
 
 MEDIA_CLASSES: tuple[str, ...] = ("speaker", "camera", "mic")
 BUI_MEDIA_METADATA_NAME = "bui-media"
-BUI_MEDIA_POLICY_VERSION = "2"
+BUI_MEDIA_POLICY_VERSION = "4"
 BUI_MEDIA_VERSION_KEY = "bui.media.policy.version"
 WIREPLUMBER_CONF_NAME = "50-bui-media.conf"
 WIREPLUMBER_SCRIPT_REL = Path("client") / "bui-media-access.lua"

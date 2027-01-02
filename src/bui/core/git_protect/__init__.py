@@ -26,6 +26,8 @@ from bui.core.git_protect.config_parser import (
     GitProtectionError,
     _MAX_INCLUDE_DEPTH,
     _MAX_SUBMODULE_DIRS,
+    is_bare_git_dir,
+    is_bare_git_dir_fd,
 )
 from bui.core.git_protect.protector import (
     _MAX_SCAN_DIRS,
@@ -42,6 +44,8 @@ __all__ = [
     "GitProtectionError",
     "GitProtectionSnapshot",
     "apply_git_protection",
+    "is_bare_git_dir",
+    "is_bare_git_dir_fd",
     "load_git_snapshot_file",
     "quarantine_new_git_entries",
     "write_git_snapshot_file",

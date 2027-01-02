@@ -35,18 +35,24 @@ def vfs_to_args(section: VfsConfig) -> list[str]:
     if section.mount_proc:
         args.extend(["--proc", "/proc"])
 
-    if section.mount_tmp:
-        if section.tmpfs_size:
-            from bui.core.validators import parse_tmpfs_size_bytes
+    size_arg: str | None = None
+    if section.tmpfs_size:
+        from bui.core.validators import parse_tmpfs_size_bytes
 
-            size_bytes = parse_tmpfs_size_bytes(section.tmpfs_size)
-            size_arg = str(size_bytes) if size_bytes is not None else section.tmpfs_size
+        size_bytes = parse_tmpfs_size_bytes(section.tmpfs_size)
+        size_arg = str(size_bytes) if size_bytes is not None else section.tmpfs_size
+
+    if section.mount_tmp:
+        if size_arg is not None:
             args.extend(["--size", size_arg, "--tmpfs", "/tmp"])
         else:
             args.extend(["--tmpfs", "/tmp"])
 
     if section.mount_shm:
-        args.extend(["--tmpfs", "/dev/shm"])
+        if size_arg is not None:
+            args.extend(["--size", size_arg, "--tmpfs", "/dev/shm"])
+        else:
+            args.extend(["--tmpfs", "/dev/shm"])
 
     return args
 
@@ -57,7 +63,10 @@ def vfs_to_summary(section: VfsConfig) -> str | None:
     if section.dev_mode == "minimal":
         lines.append("/dev: Basic device nodes (null, zero, random, tty) — no real hardware access")
     elif section.dev_mode == "full":
-        lines.append("/dev: Full host device access including GPU, USB, and other hardware")
+        lines.append(
+            "/dev: Host /dev bind-mounted with --bind (MS_NODEV; exposes host /dev "
+            "layout and non-device files without allowing device-node opens)"
+        )
 
     if section.mount_proc:
         lines.append("/proc: New process filesystem — with PID isolation, only sandbox processes visible")
@@ -69,7 +78,12 @@ def vfs_to_summary(section: VfsConfig) -> str | None:
             lines.append("/tmp: Temporary filesystem — files discarded on exit")
 
     if section.mount_shm:
-        lines.append("/dev/shm: Private shared memory — isolated from host IPC")
+        if section.tmpfs_size:
+            lines.append(
+                f"/dev/shm: Private shared memory ({section.tmpfs_size} max) — isolated from host IPC"
+            )
+        else:
+            lines.append("/dev/shm: Private shared memory — isolated from host IPC")
 
     return "\n".join(lines) if lines else None
 
@@ -100,7 +114,7 @@ def network_to_args(section: NetworkConfig, network_filter: NetworkFilter | None
         and network_filter is not None
         and (network_filter.is_filter_mode() or network_filter.is_audit_mode())
     )
-    if section.bind_resolv_conf:
+    if section.share_net and section.bind_resolv_conf:
         for dns_path in find_dns_paths():
             if generated_resolver and dns_path != "/etc/nsswitch.conf":
                 continue
@@ -166,6 +180,19 @@ def network_to_summary(section: NetworkConfig, network_filter: NetworkFilter | N
 # Desktop Integration Serializers
 # =============================================================================
 
+# Desktop/display/bus/audio env vars explicitly stripped via --unsetenv whenever
+# disabled or filtered out (defends even when clear_env=False, #379).
+_DESKTOP_ISOLATED_ENV_VARS: tuple[str, ...] = (
+    "DISPLAY",
+    "XAUTHORITY",
+    "WAYLAND_DISPLAY",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "AT_SPI_BUS_ADDRESS",
+    "PIPEWIRE_REMOTE",
+    "PULSE_SERVER",
+)
+
+
 def desktop_to_args(
     section: DesktopConfig,
     dbus_proxy_socket: str | None = None,
@@ -180,6 +207,7 @@ def desktop_to_args(
 ) -> list[str]:
     """Serialize desktop integration mounts and env vars (D-Bus, Wayland/X11, GPU, audio, fonts)."""
     from bui.core.detection import (
+        DisplayServerInfo,
         detect_audio_server,
         detect_dbus_session,
         detect_display_server,
@@ -191,8 +219,10 @@ def desktop_to_args(
     args: list[str] = []
     bound_paths: set[str] = set()
     set_env_vars: set[str] = set()
+    allowed_env_vars: set[str] = set()
 
     if section.allow_dbus:
+        allowed_env_vars.add("DBUS_SESSION_BUS_ADDRESS")
         if section.dbus_raw:
             dbus_paths = detect_dbus_session()
             if not dbus_paths:
@@ -232,14 +262,17 @@ def desktop_to_args(
         from pathlib import Path
 
         display_info = detect_display_server()
-        if section.prefer_wayland is not False or (
-            display_info.type == "both"
-            and section.require_wayland_security_context
-            and not section.allow_x11
-        ):
+        if not section.allow_x11:
+            if display_info.type == "both":
+                display_info = filter_display_for_wayland(display_info)
+            elif display_info.type == "x11":
+                # Unconditionally refuse X11 paths/env vars when allow_x11=False (#358).
+                display_info = DisplayServerInfo()
+        elif section.prefer_wayland is not False:
             display_info = filter_display_for_wayland(display_info)
         host_wayland = os.environ.get("WAYLAND_DISPLAY")
         if wayland_security_socket and wayland_sandbox_path:
+            allowed_env_vars.add("WAYLAND_DISPLAY")
             if emit_mediated_sockets:
                 args.extend(["--bind", wayland_security_socket, wayland_sandbox_path])
             bound_paths.add(wayland_sandbox_path)
@@ -257,12 +290,13 @@ def desktop_to_args(
                     if hw_path.is_absolute():
                         candidates = [hw_path, Path(f"{hw_path}.lock")]
                     else:
-                        rt_raw = os.environ.get("XDG_RUNTIME_DIR", "")
-                        candidates = (
-                            [Path(rt_raw) / hw_path, Path(rt_raw) / f"{hw_path}.lock"]
-                            if rt_raw
-                            else []
-                        )
+                        from bui.core.detection import RuntimeDirError, get_runtime_dir
+
+                        try:
+                            rt_base = get_runtime_dir()
+                            candidates = [rt_base / hw_path, rt_base / f"{hw_path}.lock"]
+                        except RuntimeDirError:
+                            candidates = []
                     for cand in candidates:
                         raw_wayland_paths.add(cand)
                         try:
@@ -314,6 +348,7 @@ def desktop_to_args(
                     args.extend([flag, display_path, display_path])
                     bound_paths.add(display_path)
         for env_var in display_info.env_vars:
+            allowed_env_vars.add(env_var)
             if env_var in os.environ and env_var not in set_env_vars:
                 args.extend(["--setenv", env_var, os.environ[env_var]])
                 set_env_vars.add(env_var)
@@ -353,17 +388,20 @@ def desktop_to_args(
         if "PIPEWIRE_REMOTE" not in set_env_vars:
             args.extend(["--setenv", "PIPEWIRE_REMOTE", pw_dest.name])
             set_env_vars.add("PIPEWIRE_REMOTE")
+            allowed_env_vars.add("PIPEWIRE_REMOTE")
         for alsa_path in find_alsa_paths():
             if alsa_path not in bound_paths:
                 args.extend(["--ro-bind", alsa_path, alsa_path])
                 bound_paths.add(alsa_path)
     elif section.allow_audio and section.allow_pipewire_raw:
+        allowed_env_vars.add("PIPEWIRE_REMOTE")
         audio_info = detect_audio_server(include_pipewire_raw=True)
         for audio_path in audio_info.paths:
             if audio_path not in bound_paths:
                 args.extend(["--bind", audio_path, audio_path])
                 bound_paths.add(audio_path)
         for env_var, env_val in audio_info.env_vars.items():
+            allowed_env_vars.add(env_var)
             if env_var not in set_env_vars:
                 args.extend(["--setenv", env_var, env_val])
                 set_env_vars.add(env_var)
@@ -374,12 +412,19 @@ def desktop_to_args(
                 args.extend(["--ro-bind", font_path, font_path])
                 bound_paths.add(font_path)
 
+    # Strip any disabled/filtered desktop, display, bus, or audio env vars even when clear_env=False (#379).
+    allowed_env_vars.update(set_env_vars)
+    for env_var in _DESKTOP_ISOLATED_ENV_VARS:
+        if env_var not in allowed_env_vars:
+            args.extend(["--unsetenv", env_var])
+
     return args
 
 
 def desktop_to_summary(section: DesktopConfig) -> str | None:
     """Summarize desktop integration settings."""
     from bui.core.detection import (
+        DisplayServerInfo,
         detect_audio_server,
         detect_display_server,
         filter_display_for_wayland,
@@ -389,11 +434,13 @@ def desktop_to_summary(section: DesktopConfig) -> str | None:
 
     if section.allow_display:
         display_info = detect_display_server()
-        if section.prefer_wayland is not False or (
-            display_info.type == "both"
-            and section.require_wayland_security_context
-            and not section.allow_x11
-        ):
+        if not section.allow_x11 and display_info.type == "x11":
+            lines.append(
+                "Display: X11 — BLOCKED (allow_x11=false; fails closed at launch because "
+                "X11 provides no isolation)"
+            )
+            display_info = DisplayServerInfo()
+        elif not section.allow_x11 or section.prefer_wayland is not False:
             display_info = filter_display_for_wayland(display_info)
         display_type = display_info.type
         if display_type == "x11":
@@ -462,10 +509,14 @@ def desktop_to_summary(section: DesktopConfig) -> str | None:
             if section.dbus_see:
                 extras.append(f"+see: {', '.join(section.dbus_see)}")
             suffix = f" ({'; '.join(extras)})" if extras else ""
+            fc_note = (
+                "; FileChooser OPTED IN (returns user-selected host paths without Flatpak identity)"
+                if section.allow_file_chooser
+                else ""
+            )
             lines.append(
                 "D-Bus: Filtered via xdg-dbus-proxy "
-                "(read-only DBus.Properties Get/GetAll, notifications, tray; "
-                f"FileChooser returns user-selected host paths without Flatpak identity){suffix}"
+                f"(read-only DBus.Properties Get/GetAll, notifications, tray{fc_note}){suffix}"
             )
 
     return "\n".join(lines) if lines else None
@@ -480,8 +531,10 @@ def user_to_args(section: UserConfig) -> list[str]:
     args: list[str] = []
     if section.unshare_user:
         args.append("--unshare-user")
-        args.extend(["--uid", str(section.uid)])
-        args.extend(["--gid", str(section.gid)])
+        if section.uid is not None:
+            args.extend(["--uid", str(section.uid)])
+        if section.gid is not None:
+            args.extend(["--gid", str(section.gid)])
     return args
 
 
@@ -489,9 +542,11 @@ def user_to_summary(section: UserConfig) -> str | None:
     """Summarize user namespace identity."""
     if not section.unshare_user:
         return None
-    if section.username and section.uid > 0:
-        return f"Identity: {section.username} (UID {section.uid}, GID {section.gid}) with generated /etc/passwd"
-    return f"Identity: Runs as UID {section.uid}, GID {section.gid} inside sandbox"
+    uid_label = str(section.uid) if section.uid is not None else "default"
+    gid_label = str(section.gid) if section.gid is not None else "default"
+    if section.username and section.uid is not None and section.uid > 0:
+        return f"Identity: {section.username} (UID {uid_label}, GID {gid_label}) with generated /etc/passwd"
+    return f"Identity: Runs as UID {uid_label}, GID {gid_label} inside sandbox"
 
 
 # =============================================================================
@@ -538,12 +593,13 @@ def isolation_to_summary(section: IsolationConfig) -> str | None:
         if has_seccomp:
             lines.append(
                 "Nested sandboxing: ALLOWED — required for Chromium/Electron renderer sandbox "
-                "(privileged AF_NETLINK protocols including NETLINK_NETFILTER/XFRM/GENERIC blocked by seccomp)"
+                "(privileged AF_NETLINK protocols including NETLINK_NETFILTER/XFRM/GENERIC blocked by seccomp; "
+                "WARNING: NETLINK_ROUTE / net/sched kernel surface remains exposed inside nested user namespaces)"
             )
         else:
             lines.append(
                 "Nested sandboxing: ALLOWED — required for Chromium/Electron renderer sandbox "
-                "(WARNING: seccomp disabled; AF_NETLINK protocols are NOT filtered)"
+                "(WARNING: seccomp disabled; AF_NETLINK protocols and NETLINK_ROUTE / net/sched are NOT filtered)"
             )
     if section.enable_seccomp:
         lines.append(f"Syscall filtering: {enable_seccomp.summary}")
@@ -623,6 +679,8 @@ def environment_to_args(section: EnvironmentConfig) -> list[str]:
     if section.clear_env:
         args.append("--clearenv")
         for var in section.keep_env_vars:
+            if var in section.custom_env_vars:
+                continue
             if var in os.environ:
                 args.extend(["--setenv", var, os.environ[var]])
     else:

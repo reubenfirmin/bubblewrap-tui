@@ -36,7 +36,11 @@ import sys
 from unittest.mock import patch
 from bui.core.model import SandboxConfig
 from bui.core.net.dns_proxy import DNS_PROXY_SCRIPT_PATH, get_dns_proxy_init_commands
-from bui.core.net.filtering import _build_control_server_setup
+from bui.core.net.filtering import (
+    _build_control_server_plan,
+    build_pasta_bootstrap_cmd,
+    resolve_pasta_python_executable,
+)
 from bui.core.net.port_forwarder import ensure_port_forwarder
 from bui.core.runtime.detach_holder import spawn_detach_holder
 from bui.core.runtime.registry import RunningInstance
@@ -398,22 +402,25 @@ def test_starter_requires_ipv6_backend(monkeypatch, untrusted_config):
 
 
 def test_default_bus_grants_are_scoped():
-    from bui.core.desktop.dbus_proxy import build_dbus_proxy_args
+    from bui.core.desktop.dbus_proxy import (
+        DEFAULT_DBUS_BROADCAST,
+        DEFAULT_DBUS_CALL,
+        build_dbus_proxy_args,
+    )
 
     args = build_dbus_proxy_args("unix:path=/fixture", "/proxy", proxy_bin="proxy")
     assert "--filter" in args
-    assert {arg for arg in args if arg.startswith("--talk=")} == {
-        "--talk=org.freedesktop.Notifications",
-        "--talk=org.kde.StatusNotifierWatcher",
-        "--talk=org.freedesktop.StatusNotifierWatcher",
-    }
+    assert {arg for arg in args if arg.startswith("--talk=")} == set()
     assert {arg for arg in args if arg.startswith("--call=")} == {
-        "--call=org.freedesktop.portal.Desktop=org.freedesktop.portal.Settings.*",
-        "--call=org.freedesktop.portal.Desktop=org.freedesktop.portal.FileChooser.*",
-        "--call=org.freedesktop.portal.Desktop=org.freedesktop.portal.Request.*",
-        "--call=org.freedesktop.portal.Desktop=org.freedesktop.DBus.Properties.Get",
-        "--call=org.freedesktop.portal.Desktop=org.freedesktop.DBus.Properties.GetAll",
+        f"--call={rule}" for rule in DEFAULT_DBUS_CALL
     }
+    assert {arg for arg in args if arg.startswith("--broadcast=")} == {
+        f"--broadcast={rule}" for rule in DEFAULT_DBUS_BROADCAST
+    }
+    # Every default --call= and --broadcast= rule MUST pin an explicit object path (@/) (#305)
+    for arg in args:
+        if arg.startswith(("--call=", "--broadcast=")):
+            assert "@/" in arg, f"Unpinned D-Bus rule: {arg}"
     assert not any("DBus.Properties.Set" in arg or "DBus.Properties.*" in arg for arg in args)
     assert not any(arg.startswith(("--own=", "--see=")) for arg in args)
 
@@ -754,17 +761,22 @@ def test_compartment_name_colliding_with_other_instance_id(tmp_path):
     )
 
     rdir = tmp_path / "running"
+    from bui.core.runtime.registry import read_pid_starttime
+
+    my_st = read_pid_starttime(os.getpid())
     other = RunningInstance(
         instance_id="deadbeef",
         compartment="unrelated",
         command=["sleep", "10"],
         root_pid=os.getpid(),
+        root_pid_starttime=my_st,
     )
     own = RunningInstance(
         instance_id="abcd1234",
         compartment="deadbeef",
         command=["sleep", "10"],
         root_pid=os.getpid(),
+        root_pid_starttime=my_st,
     )
     register_running_instance(other, running_dir=rdir)
     register_running_instance(own, running_dir=rdir)
@@ -936,7 +948,7 @@ def test_detach_holder_rejects_unverified_or_stale_terminate_pid():
 async def test_manager_stop_destroy_reset_error_and_running_dir(tmp_path, monkeypatch):
     """#191: Manager catches RuntimeControlError, refuses destroy on kill failure, passes running_dir."""
     from bui.core.runtime.lifecycle import RuntimeControlError
-    from bui.core.runtime.registry import RunningInstance, register_running_instance
+    from bui.core.runtime.registry import RunningInstance, read_pid_starttime, register_running_instance
     from bui.manager.app import CompartmentManagerApp
     from bui.manager.inspector import CompartmentInspectorScreen
 
@@ -948,6 +960,7 @@ async def test_manager_stop_destroy_reset_error_and_running_dir(tmp_path, monkey
         compartment="demo",
         command=["sleep", "10"],
         root_pid=os.getpid(),
+        root_pid_starttime=read_pid_starttime(os.getpid()),
     )
     register_running_instance(inst, running_dir=rdir)
 
@@ -1167,9 +1180,14 @@ def test_detached_git_snapshot_failure_and_incomplete_scan_logged(tmp_path, monk
     cfg.git_protection_snapshot = snap
     log_path = tmp_path / "launch.log"
 
-    # 1. Snapshot write failure warns on stderr AND launch log details
-    with patch("bui.core.git_protect.write_git_snapshot_file", side_effect=OSError("disk full")):
-        meta = _build_detach_metadata(
+    # 1. Snapshot write failure fails closed with SandboxExecutionError (#385)
+    from bui.core.command_execution import SandboxExecutionError
+
+    with (
+        patch("bui.core.git_protect.write_git_snapshot_file", side_effect=OSError("disk full")),
+        pytest.raises(SandboxExecutionError, match="disk full"),
+    ):
+        _build_detach_metadata(
             cfg,
             _DesktopSessions(),
             None,
@@ -1179,10 +1197,6 @@ def test_detached_git_snapshot_failure_and_incomplete_scan_logged(tmp_path, monk
             scope_unit=None,
             log_path=log_path,
         )
-    assert meta.git_snapshot_path is None
-    assert meta.git_snapshot_error == "disk full"
-    assert any("quarantine snapshot" in line for line in meta.log_details)
-    assert "quarantine snapshot" in capsys.readouterr().err
 
     # 2. Missing snapshot file logs warning in detach_holder
     _run_git_quarantine(str(tmp_path / "does-not-exist.snap"), str(log_path))
@@ -1214,7 +1228,7 @@ def test_detached_git_snapshot_failure_and_incomplete_scan_logged(tmp_path, monk
     _run_git_quarantine(str(snap_file), str(log_path2))
     assert "quarantine incomplete" in log_path2.read_text(encoding="utf-8")
 
-    # 5. Full execute_sandbox(detach=True) dispatch in offline and filter modes does NOT raise TypeError
+    # 5. Full execute_sandbox(detach=True) in offline and filter modes fails closed on snapshot write failure (#385)
     from bui.core.command_execution import execute_sandbox
 
     iso_rt = tmp_path / "iso-rt"
@@ -1230,14 +1244,6 @@ def test_detached_git_snapshot_failure_and_incomplete_scan_logged(tmp_path, monk
         d_cfg.network.network_mode = mode_name
         d_cfg.network.ip_mode = "blacklist" if mode_name == "filter" else "off"
         d_cfg.network.ip_cidrs = ["10.0.0.0/8"] if mode_name == "filter" else []
-        captured_details: list[str] = []
-
-        def _fake_exec(*_a, **kw):
-            dspec = kw.get("detach_spec")
-            assert dspec is not None
-            captured_details.extend(dspec.log_details)
-            assert "git_snapshot_error" not in kw
-            return 0
 
         target_fn = (
             "bui.core.command_execution._execute_direct"
@@ -1249,9 +1255,10 @@ def test_detached_git_snapshot_failure_and_incomplete_scan_logged(tmp_path, monk
             patch("bui.core.runtime.has_systemd_user_session", return_value=False),
             patch("bui.core.runtime.register_running_instance"),
             patch("bui.core.runtime.unregister_running_instance"),
-            patch(target_fn, side_effect=_fake_exec),
+            patch(target_fn) as mock_exec,
+            pytest.raises(SandboxExecutionError, match="disk full"),
         ):
-            rc = execute_sandbox(
+            execute_sandbox(
                 d_cfg,
                 None,
                 lambda c, fm: ["/bin/true"],
@@ -1262,9 +1269,7 @@ def test_detached_git_snapshot_failure_and_incomplete_scan_logged(tmp_path, monk
                 quiet=True,
                 log_path=dispatch_log,
             )
-        assert rc == 0
-        assert any("quarantine snapshot" in line for line in captured_details)
-        assert "quarantine snapshot" in capsys.readouterr().err
+        mock_exec.assert_not_called()
 
 
 def test_registry_fallback_path_and_unreadable_dir_strict(tmp_path, monkeypatch):
@@ -1290,11 +1295,14 @@ def test_registry_fallback_path_and_unreadable_dir_strict(tmp_path, monkeypatch)
     fallback_dir = get_running_dir()
     assert fallback_dir == state_home / "bui" / "runtime" / "running"
 
+    from bui.core.runtime.registry import read_pid_starttime
+
     inst = RunningInstance(
         instance_id="fbinst01",
         compartment="demo",
         command=["sleep", "10"],
         root_pid=os.getpid(),
+        root_pid_starttime=read_pid_starttime(os.getpid()),
     )
     register_running_instance(inst)
     found = list_running_instances(prune_stale=False, strict=True)
@@ -1376,19 +1384,24 @@ class TestPrivilegedHelpersIsolatedMode:
     """#217: Verify all four privileged helper launchers pass -I and ignore CWD shadows."""
 
     def test_all_four_helpers_include_isolated_flag(self, tmp_path):
-        # 1. dns_proxy_script.py
+        # 1. pasta_bootstrap.py & dns_proxy_script.py
+        pasta_py = resolve_pasta_python_executable()
+        boot_cmd = build_pasta_bootstrap_cmd(tmp_path / "launch.json")
+        assert boot_cmd[:2] == [pasta_py, "-I"]
+        assert boot_cmd[2].endswith("pasta_bootstrap.py")
         dns_cmd = get_dns_proxy_init_commands(str(tmp_path / "dns.json"))
         assert f"{shlex.quote(sys.executable)} -I {shlex.quote(str(DNS_PROXY_SCRIPT_PATH))}" in dns_cmd
 
-        # 2. control_server.py
+        # 2. control_server.py (launched via pasta_bootstrap.start_control_server)
         from bui.core.net.filtering import _DnsProxyFiles
+        from bui.core.net.pasta_bootstrap import start_control_server
 
         cfg = SandboxConfig(command=["/bin/true"])
         cfg.network.share_net = True
         cfg.network.network_mode = "filter"
         cfg.network.ip_mode = "blacklist"
         cfg.network.ip_cidrs = ["10.0.0.0/8"]
-        ctrl_cmd = _build_control_server_setup(
+        ctrl_plan = _build_control_server_plan(
             cfg.network_filter,
             tmp_path,
             control_socket_path=tmp_path / "net.sock",
@@ -1398,8 +1411,27 @@ class TestPrivilegedHelpersIsolatedMode:
             dns_files=_DnsProxyFiles(),
             dns_forwarding=None,
         )
-        assert f"{shlex.quote(sys.executable)} -I " in ctrl_cmd
-        assert "control_server.py" in ctrl_cmd
+        assert ctrl_plan is not None
+        captured_ctrl: list[list[str]] = []
+
+        class _FakeCtrlProc:
+            def poll(self):
+                return None
+
+        def _fake_ctrl_popen(cmd, **_kw):
+            captured_ctrl.append(list(cmd))
+            if ctrl_plan.get("ready_path"):
+                Path(ctrl_plan["ready_path"]).write_text("ready\n", encoding="utf-8")
+            return _FakeCtrlProc()
+
+        start_control_server(
+            ctrl_plan,
+            [],
+            watch_pid=os.getpid(),
+            popen_fn=_fake_ctrl_popen,
+        )
+        assert captured_ctrl and captured_ctrl[0][:2] == [pasta_py, "-I"]
+        assert captured_ctrl[0][2].endswith("control_server.py")
 
         # 3. port_forwarder.py
         inst = RunningInstance(
@@ -1481,3 +1513,95 @@ class TestPrivilegedHelpersIsolatedMode:
         )
         assert res.returncode == 0, res.stderr
         assert not marker.exists()
+
+
+@pytest.mark.skipif(not _can_run_live_bwrap(), reason="Requires live bubblewrap with user namespaces")
+def test_live_bwrap_display_isolation_blocks_host_abstract_x11_socket_358(tmp_path, monkeypatch):
+    """Live (#358 / F-21): With allow_display=True and allow_x11=False, both filesystem X11
+    sockets and host abstract Unix sockets (@/tmp/.X11-unix/X*) are unreachable from the sandbox."""
+    import shutil
+    import socket
+    import subprocess
+    import uuid
+
+    from bui.core.bwrap import BubblewrapSerializer
+    from bui.core.detection import DisplayServerInfo
+    from bui.core.profiles import ProfileValidationError, validate_config
+
+    py_bin = "/usr/bin/python3" if Path("/usr/bin/python3").exists() else shutil.which("python3")
+    assert py_bin
+
+    # Bind a real host abstract Unix socket simulating XWayland (@/tmp/.X11-unix/X<tag>)
+    abstract_name = f"/tmp/.X11-unix/X99-bui-{uuid.uuid4().hex[:8]}"
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        srv.bind("\x00" + abstract_name)
+        srv.listen(1)
+
+        both_info = DisplayServerInfo(
+            type="both",
+            paths=["/run/user/1000/wayland-0", "/tmp/.X11-unix/X0", "/home/u/.Xauthority"],
+            env_vars=["WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "DISPLAY", "XAUTHORITY"],
+        )
+        monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+        monkeypatch.setenv("XDG_RUNTIME_DIR", "/run/user/1000")
+        monkeypatch.setenv("DISPLAY", ":0")
+        monkeypatch.setenv("XAUTHORITY", "/home/u/.Xauthority")
+
+        probe = (
+            "import os, socket\n"
+            "from pathlib import Path\n"
+            "assert 'DISPLAY' not in os.environ\n"
+            "assert 'XAUTHORITY' not in os.environ\n"
+            "assert not Path('/tmp/.X11-unix/X0').exists()\n"
+            "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+            "try:\n"
+            f"    s.connect('\\x00' + {abstract_name!r})\n"
+            "    raise SystemExit('Connected to host abstract X11 socket!')\n"
+            "except OSError:\n"
+            "    pass\n"
+            "finally:\n"
+            "    s.close()\n"
+            "print('OK')\n"
+        )
+        sys_binds = [
+            BoundDirectory(path=Path(p), readonly=True)
+            for p in ("/usr", "/bin", "/lib", "/lib64", "/sbin")
+            if Path(p).exists()
+        ]
+        cfg = SandboxConfig(
+            command=[py_bin, "-c", probe],
+            bound_dirs=sys_binds,
+            overlays=[OverlayConfig(source="", dest="/home/sandbox", mode="tmpfs")],
+        )
+        cfg.desktop.allow_display = True
+        cfg.desktop.prefer_wayland = False
+        cfg.desktop.allow_x11 = False
+        cfg.desktop.allow_dbus = False
+        cfg.desktop.allow_audio = False
+
+        # Direct --share-net MUST be refused under allow_x11=False
+        cfg.network.share_net = True
+        cfg.network.network_mode = "off"
+        with pytest.raises(ProfileValidationError, match="Direct host networking"):
+            validate_config(cfg)
+
+        # Isolated netns (offline / pasta) succeeds and cannot reach host abstract X11 socket
+        cfg.network.share_net = False
+        validate_config(cfg)
+
+        # Strip fake /run/user/1000/wayland-0 host bind (may not exist in headless CI) while
+        # testing real X11 stripping + netns isolation in live bwrap
+        fake_wl = tmp_path / "wayland-0"
+        fake_wl.write_text("", encoding="utf-8")
+        both_info.paths[0] = str(fake_wl)
+        with patch("bui.core.detection.detect_display_server", return_value=both_info):
+            cmd = BubblewrapSerializer(cfg).serialize()
+
+        assert "/tmp/.X11-unix/X0" not in cmd
+        assert "--unshare-net" in cmd
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+        assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
+        assert res.stdout.strip() == "OK"
+    finally:
+        srv.close()

@@ -18,6 +18,14 @@ dbus_raw = UIField(
     # bwrap_args handled by group's custom to_args
 )
 
+allow_file_chooser = UIField(
+    bool, False, "opt-file-chooser",
+    "Portal FileChooser (opt-in)",
+    "Allow org.freedesktop.portal.FileChooser & Request.* (exposes user-selected host paths without Document Portal)",
+    name="allow_file_chooser",
+    # enforced in command_execution.py / dbus_proxy.py (#379)
+)
+
 allow_display = UIField(
     bool, False, "opt-display",
     "Display server", "X11/Wayland display access",
@@ -33,7 +41,7 @@ prefer_wayland = UIField(
 )
 
 require_wayland_security_context = UIField(
-    bool, False, "opt-require-wayland-sec",
+    bool, True, "opt-require-wayland-sec",
     "Require Wayland security-context",
     "Fail closed instead of falling back to raw host Wayland or unisolated X11 when wp_security_context_v1 is unavailable",
     name="require_wayland_security_context",

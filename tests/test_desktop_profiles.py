@@ -80,7 +80,8 @@ class TestGranularDesktopAndHardwareToggles:
         triples = list(zip(args, args[1:], args[2:]))
         assert ("--bind", str(runtime_dir / "pipewire-0"), str(runtime_dir / "pipewire-0")) not in triples
         assert ("--bind", str(runtime_dir / "pulse" / "native"), str(runtime_dir / "pulse" / "native")) not in triples
-        assert "PULSE_SERVER" not in args
+        assert not any(a == "--setenv" and b == "PULSE_SERVER" for a, b in zip(args, args[1:]))
+        assert ("--unsetenv", "PULSE_SERVER") in list(zip(args, args[1:]))
         assert "Muted" in BubblewrapSummarizer(cfg).summarize()
 
         # Explicit opt-in: allow_pipewire_raw=True exposes pipewire-0 ONLY (still never pulse/native)
@@ -107,11 +108,12 @@ class TestGranularDesktopAndHardwareToggles:
             env_vars=["WAYLAND_DISPLAY", "XDG_RUNTIME_DIR"],
         )
 
-        # 1. Default (require_wayland_security_context=False): warns and proceeds
+        # 1. Explicit opt-out (require_wayland_security_context=False): warns and proceeds
         from bui.core.command_execution import SandboxExecutionError
 
         cfg = SandboxConfig(command=["/bin/true"])
         cfg.desktop.allow_display = True
+        cfg.desktop.require_wayland_security_context = False
         with patch("bui.core.desktop.wayland_security.WaylandSecurityContextSession.start", return_value=None), \
              patch("bui.core.detection.detect_display_server", return_value=fake_wl), \
              patch("bui.core.command_execution._execute_direct", return_value=0):
@@ -143,6 +145,16 @@ class TestGranularDesktopAndHardwareToggles:
                 execute_sandbox(cfg_strict, None, lambda c, fm: ["bwrap", "--", "true"], None, [])
             mock_x11_strict.assert_not_called()
 
+        # With allow_x11=False (default), X11-only host fails closed unconditionally (#358)
+        with patch("bui.core.desktop.wayland_security.WaylandSecurityContextSession.start", return_value=None), \
+             patch("bui.core.detection.detect_display_server", return_value=fake_x11), \
+             patch("bui.core.command_execution._execute_direct") as mock_x11_blocked:
+            with pytest.raises(SandboxExecutionError, match="allow_x11=false"):
+                execute_sandbox(cfg, None, lambda c, fm: ["bwrap", "--", "true"], None, [])
+            mock_x11_blocked.assert_not_called()
+
+        # With explicit allow_x11=True (and require_wayland_security_context=False), X11 runs and warns
+        cfg.desktop.allow_x11 = True
         with patch("bui.core.desktop.wayland_security.WaylandSecurityContextSession.start", return_value=None), \
              patch("bui.core.detection.detect_display_server", return_value=fake_x11), \
              patch("bui.core.command_execution._execute_direct", return_value=0):
@@ -189,14 +201,24 @@ class TestGranularDesktopAndHardwareToggles:
             zip(args, args[1:], args[2:])
         )
         assert "/tmp/.X11-unix" not in args
-        assert "DISPLAY" not in args
+        assert not any(a == "--setenv" and b == "DISPLAY" for a, b in zip(args, args[1:]))
+        assert ("--unsetenv", "DISPLAY") in list(zip(args, args[1:]))
         triples = list(zip(args, args[1:], args[2:]))
         assert ("--setenv", "WAYLAND_DISPLAY", "wayland-0") in triples
         assert "Wayland" in summary
         assert "keylog" not in summary
 
-        # Disabling prefer_wayland exposes both and warns about X11/XWayland
+        # Disabling prefer_wayland STILL strips X11 while allow_x11=False (#358)
         cfg.desktop.prefer_wayland = False
+        cfg.desktop.allow_x11 = False
+        with patch("bui.core.detection.detect_display_server", return_value=both_info):
+            args_still_wl = BubblewrapSerializer(cfg).serialize()
+        assert "/tmp/.X11-unix" not in args_still_wl
+        assert not any(a == "--setenv" and b == "DISPLAY" for a, b in zip(args_still_wl, args_still_wl[1:]))
+        assert ("--unsetenv", "DISPLAY") in list(zip(args_still_wl, args_still_wl[1:]))
+
+        # Explicitly opting in with allow_x11=True + prefer_wayland=False exposes both and warns
+        cfg.desktop.allow_x11 = True
         with patch("bui.core.detection.detect_display_server", return_value=both_info):
             args_both = BubblewrapSerializer(cfg).serialize()
             summary_both = BubblewrapSummarizer(cfg).summarize()
@@ -283,8 +305,10 @@ class TestGranularDesktopAndHardwareToggles:
         assert "/tmp/sec-wl" in args
         assert "/tmp/.X11-unix" not in args
         assert "/home/u/.Xauthority" not in args
-        assert "DISPLAY" not in args
-        assert "XAUTHORITY" not in args
+        assert not any(a == "--setenv" and b == "DISPLAY" for a, b in zip(args, args[1:]))
+        assert not any(a == "--setenv" and b == "XAUTHORITY" for a, b in zip(args, args[1:]))
+        assert ("--unsetenv", "DISPLAY") in list(zip(args, args[1:]))
+        assert ("--unsetenv", "XAUTHORITY") in list(zip(args, args[1:]))
 
         # With explicit allow_x11=True, X11 is permitted while raw Wayland socket remains excluded
         cfg.desktop.allow_x11 = True
@@ -323,12 +347,12 @@ class TestGranularDesktopAndHardwareToggles:
         cfg.desktop.allow_x11 = False
         bindings = RuntimeBindings()
         sessions = _start_desktop_sessions(cfg, None, "abcd1234", bindings, quiet=True)
-        assert seen_app_ids == ["ephemeral:abcd1234"]
+        assert seen_app_ids == ["bui.ephemeral.abcd1234"]
         assert sessions.display_mode == "wayland-sec"
 
         cfg.desktop.allow_x11 = True
         sessions_x11 = _start_desktop_sessions(cfg, "devbox", "efgh5678", RuntimeBindings(), quiet=True)
-        assert seen_app_ids[-1] == "devbox"
+        assert seen_app_ids[-1] == "bui.devbox"
         assert sessions_x11.display_mode == "wayland-sec+x11"
 
 
@@ -584,3 +608,163 @@ class TestXauthorityReadOnlyByPath:
         triples = list(zip(args, args[1:], args[2:]))
         assert ("--ro-bind", str(xauth_file), str(xauth_file)) in triples
         assert ("--bind", str(xauth_file), str(xauth_file)) not in triples
+
+
+class TestDisplayIsolationAndShareNetRefusal358:
+    """#358 (F-21): Unconditional allow_x11=False and Direct --share-net refusal under display isolation."""
+
+    def test_allow_x11_false_strips_x11_regardless_of_prefer_wayland_or_sec_ctx(self, monkeypatch):
+        from bui.core.command_execution import SandboxExecutionError, _start_desktop_sessions
+        from bui.core.model.serializers import desktop_to_args, desktop_to_summary
+
+        both_info = DisplayServerInfo(
+            type="both",
+            paths=["/run/user/1000/wayland-0", "/tmp/.X11-unix/X0", "/home/u/.Xauthority"],
+            env_vars=["WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "DISPLAY", "XAUTHORITY"],
+        )
+        x11_only = DisplayServerInfo(
+            type="x11",
+            paths=["/tmp/.X11-unix/X0", "/home/u/.Xauthority"],
+            env_vars=["DISPLAY", "XAUTHORITY"],
+        )
+        monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+        monkeypatch.setenv("XDG_RUNTIME_DIR", "/run/user/1000")
+        monkeypatch.setenv("DISPLAY", ":0")
+        monkeypatch.setenv("XAUTHORITY", "/home/u/.Xauthority")
+
+        cfg = SandboxConfig(command=["app"])
+        cfg.desktop.allow_display = True
+        cfg.desktop.prefer_wayland = False
+        cfg.desktop.require_wayland_security_context = False
+        cfg.desktop.allow_x11 = False
+
+        # On "both" session: X11 paths and env vars are completely stripped (and explicitly unsetenv'd, #379)
+        with patch("bui.core.detection.detect_display_server", return_value=both_info):
+            args = desktop_to_args(cfg.desktop)
+        assert "/run/user/1000/wayland-0" in args
+        assert "/tmp/.X11-unix/X0" not in args
+        assert "/home/u/.Xauthority" not in args
+        assert not any(a == "--setenv" and b == "DISPLAY" for a, b in zip(args, args[1:]))
+        assert not any(a == "--setenv" and b == "XAUTHORITY" for a, b in zip(args, args[1:]))
+        assert ("--unsetenv", "DISPLAY") in list(zip(args, args[1:]))
+        assert ("--unsetenv", "XAUTHORITY") in list(zip(args, args[1:]))
+
+        # On X11-only host: serializer emits zero X11 binds (only --unsetenv guards), summary notes BLOCKED, launch fails closed
+        with patch("bui.core.detection.detect_display_server", return_value=x11_only):
+            x11_args = desktop_to_args(cfg.desktop)
+            assert "--bind" not in x11_args and "--ro-bind" not in x11_args and "--setenv" not in x11_args
+            assert ("--unsetenv", "DISPLAY") in list(zip(x11_args, x11_args[1:]))
+            assert "BLOCKED" in (desktop_to_summary(cfg.desktop) or "")
+        with (
+            patch("bui.core.detection.detect_display_server", return_value=x11_only),
+            patch("bui.core.desktop.wayland_security.WaylandSecurityContextSession.start", return_value=None),
+        ):
+            with pytest.raises(SandboxExecutionError, match="allow_x11=false"):
+                _start_desktop_sessions(cfg, None, "x11block", RuntimeBindings(), quiet=True)
+
+    @pytest.mark.parametrize(
+        "req_sec,allow_x11,should_fail",
+        [
+            (True, False, True),
+            (True, True, True),
+            (False, False, True),
+            (False, True, False),
+        ],
+    )
+    def test_direct_share_net_refused_under_display_isolation(
+        self, req_sec, allow_x11, should_fail
+    ):
+        from bui.core.command_execution import SandboxExecutionError, _start_desktop_sessions
+        from bui.core.profiles import ProfileValidationError, validate_config
+
+        cfg = SandboxConfig(command=["app"])
+        cfg.desktop.allow_display = True
+        cfg.desktop.require_wayland_security_context = req_sec
+        cfg.desktop.allow_x11 = allow_x11
+        cfg.network.share_net = True
+        cfg.network.network_mode = "off"  # Direct --share-net
+
+        if should_fail:
+            with pytest.raises(ProfileValidationError, match="Direct host networking"):
+                validate_config(cfg)
+            with pytest.raises(SandboxExecutionError, match="Direct host networking"):
+                _start_desktop_sessions(cfg, None, "net358", RuntimeBindings(), quiet=True)
+        else:
+            validate_config(cfg)
+
+        # Switching to Filter mode (pasta) or Offline mode is always allowed under display isolation
+        cfg.network.network_mode = "filter"
+        validate_config(cfg)
+        cfg.network.network_mode = "off"
+        cfg.network.share_net = False
+        validate_config(cfg)
+
+
+class TestDesktopUnsetenvAndImmutableWaylandAppId:
+    """Verify --unsetenv for disabled display/media vars and immutable bui.<media_id> Wayland app_id (#379, #385)."""
+
+    def test_unsetenv_emitted_for_disabled_desktop_vars_under_clear_env_false(self):
+        from bui.core.bwrap import BubblewrapSerializer
+        from bui.core.model import SandboxConfig
+
+        cfg = SandboxConfig(command=["/bin/true"])
+        cfg.environment.clear_env = False
+        cfg.desktop.allow_display = False
+        cfg.desktop.allow_dbus = False
+        cfg.desktop.allow_audio = False
+
+        args = BubblewrapSerializer(cfg).serialize()
+        pairs = list(zip(args, args[1:]))
+        for var in (
+            "DISPLAY",
+            "XAUTHORITY",
+            "WAYLAND_DISPLAY",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "AT_SPI_BUS_ADDRESS",
+            "PIPEWIRE_REMOTE",
+            "PULSE_SERVER",
+        ):
+            assert ("--unsetenv", var) in pairs
+
+    def test_wayland_uses_immutable_bui_media_id_app_id(self):
+        from bui.core.command_execution import RuntimeBindings, _start_desktop_sessions
+        from bui.core.detection import DisplayServerInfo
+        from bui.core.model import SandboxConfig
+
+        seen_app_ids: list[str] = []
+
+        class _FakeWl:
+            socket_path = "/tmp/wl-sec"
+            sandbox_socket_path = "/run/user/1000/wayland-0"
+            sandbox_display_name = "wayland-0"
+
+            @staticmethod
+            def start(*, app_id, instance_id):
+                seen_app_ids.append(app_id)
+                return _FakeWl()
+
+            def stop(self):
+                pass
+
+        cfg = SandboxConfig(command=["/bin/true"])
+        cfg.desktop.allow_display = True
+        cfg.desktop.allow_x11 = False
+        cfg.network.share_net = False
+        wl_info = DisplayServerInfo(
+            type="wayland",
+            paths=["/run/user/1000/wayland-0"],
+            env_vars=["WAYLAND_DISPLAY"],
+        )
+        with (
+            patch("bui.core.detection.detect_display_server", return_value=wl_info),
+            patch("bui.core.desktop.wayland_security.WaylandSecurityContextSession", _FakeWl),
+        ):
+            _start_desktop_sessions(
+                cfg,
+                "renamed-box",
+                "inst1234",
+                RuntimeBindings(),
+                quiet=True,
+                media_app_id="deadbeef12345678",
+            )
+        assert seen_app_ids == ["bui.deadbeef12345678"]

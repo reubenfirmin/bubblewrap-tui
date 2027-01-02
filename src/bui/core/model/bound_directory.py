@@ -24,23 +24,19 @@ class BoundDirectory:
         self.validate()
 
     def validate(self) -> None:
-        """Strictly validate field types and reject incompatible flag combinations (#203)."""
+        """Strictly validate field types, canonical absolute paths, and flag combinations (#203, #356)."""
+        from bui.core.primitives.path_policy import validate_canonical_absolute_posix_path
+
         if not isinstance(self.path, Path):
             raise ValueError(f"BoundDirectory.path must be a Path, got {type(self.path).__name__}")
-        path_str = str(self.path)
-        if not path_str.strip() or "\x00" in path_str:
-            raise ValueError(f"BoundDirectory.path must be a non-empty path without NUL bytes: {path_str!r}")
+        validate_canonical_absolute_posix_path(str(self.path), field_label="BoundDirectory.path")
 
         if self.dest is not None:
             if not isinstance(self.dest, Path):
                 raise ValueError(
                     f"BoundDirectory.dest must be a Path or None, got {type(self.dest).__name__}"
                 )
-            dest_str = str(self.dest)
-            if not dest_str.strip() or "\x00" in dest_str:
-                raise ValueError(
-                    f"BoundDirectory.dest must be a non-empty path without NUL bytes: {dest_str!r}"
-                )
+            validate_canonical_absolute_posix_path(str(self.dest), field_label="BoundDirectory.dest")
 
         for flag_name in ("readonly", "device", "layer_after_overlays", "empty_tmpfs"):
             val = getattr(self, flag_name)
@@ -60,39 +56,26 @@ class BoundDirectory:
 
     @classmethod
     def from_dict(cls, entry: Any) -> BoundDirectory:
-        """Strictly deserialize a ``BoundDirectory`` from a JSON dict without coercing flags."""
+        """Strictly deserialize a ``BoundDirectory`` from a JSON dict without coercing flags (#356)."""
+        from bui.core.primitives.path_policy import validate_canonical_absolute_posix_path
+
         if not isinstance(entry, dict) or "path" not in entry:
             raise ValueError(f"Invalid bound_dirs entry: {entry!r}")
 
-        raw_path = entry["path"]
-        if not isinstance(raw_path, str) or not raw_path.strip() or "\x00" in raw_path:
-            raise ValueError(f"bound_dirs entry 'path' must be a non-empty string without NUL: {raw_path!r}")
+        raw_path = validate_canonical_absolute_posix_path(
+            entry["path"],
+            field_label="path",
+        )
 
         raw_dest = entry.get("dest")
         dest: Path | None = None
         if raw_dest is not None:
-            import os
-
-            if not isinstance(raw_dest, str) or not raw_dest.strip() or "\x00" in raw_dest:
-                raise ValueError(
-                    f"bound_dirs entry 'dest' must be a non-empty string without NUL: {raw_dest!r}"
+            dest = Path(
+                validate_canonical_absolute_posix_path(
+                    raw_dest,
+                    field_label="dest",
                 )
-            if (
-                not raw_dest.startswith("/")
-                or any(part in (".", "..") for part in raw_dest.split("/"))
-            ):
-                raise ValueError(
-                    f"bound_dirs entry 'dest' must be an absolute path without '.' or '..' components: {raw_dest!r}"
-                )
-            canon_dest = os.path.normpath(raw_dest)
-            if canon_dest.startswith("//"):
-                canon_dest = "/" + canon_dest.lstrip("/")
-            if raw_dest != canon_dest:
-                raise ValueError(
-                    f"bound_dirs entry has non-canonical dest {raw_dest!r} "
-                    f"(use normalized path {canon_dest!r} without repeated or trailing slashes)"
-                )
-            dest = Path(raw_dest)
+            )
 
         defaults: dict[str, bool] = {
             "readonly": True,

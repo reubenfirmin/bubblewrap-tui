@@ -55,13 +55,14 @@ from bui.core.runtime import (
     resume_instance,
 )
 from bui.manager.media_ui import read_media_snapshot
-from bui.manager.models import CompartmentRowData
+from bui.manager.models import CompartmentRowData, _NETWORK_MODE_RISK
 
 if TYPE_CHECKING:
     from bui.manager.tabs.network_models import PortRow
 
 __all__ = [
     "DashboardSampler",
+    "InstanceActionOutcome",
     "ManagerContext",
     "ServiceResult",
     "apply_dns_rule",
@@ -114,6 +115,16 @@ class ManagerContext:
 
 
 @dataclass(frozen=True)
+class InstanceActionOutcome:
+    """Per-instance outcome for live compartment control operations (#311 / A13)."""
+
+    instance_id: str
+    status: str  # "pending" | "confirmed" | "failed" | "unmanaged"
+    detail: str = ""
+    dns_mode: str | None = None
+
+
+@dataclass(frozen=True)
 class ServiceResult:
     """Outcome of a headless Manager action."""
 
@@ -123,6 +134,7 @@ class ServiceResult:
     updated_compartment: Compartment | None = None
     live_changed: bool = False
     persisted: bool | None = None
+    instance_outcomes: tuple[InstanceActionOutcome, ...] = ()
 
 
 class DashboardSampler:
@@ -247,11 +259,60 @@ class DashboardSampler:
                 if not c.disposable
             }
 
-        # Perform all socket I/O before committing rate trackers or disk cache so a
-        # delayed poll cannot corrupt shared rate state after a newer poll finishes (#281).
-        net_states: dict[str, tuple[bool, int, int, int, bool, bool]] = {}
+        # Group simultaneous instances by effective runtime configuration so divergent
+        # launches of the same compartment appear as separate rows in the table (#364).
+        def _variant_sig(comp: Compartment, snap: InstanceSnapshot) -> tuple[str, str, str, str]:
+            inst = snap.instance
+            eff_policy = (getattr(inst, "policy", "") or comp.policy).strip() or comp.policy
+            eff_net = (getattr(inst, "network_mode", "filter") or "filter").strip().lower()
+            eff_disp = (getattr(inst, "display_mode", "none") or "none").strip().lower()
+            eff_media = (getattr(inst, "media_mode", "none") or "none").strip().lower()
+            return (eff_policy, eff_net, eff_disp, eff_media)
+
+        def _format_variant_label(
+            comp: Compartment,
+            sig: tuple[str, str, str, str],
+            all_sigs: list[tuple[str, str, str, str]],
+        ) -> str:
+            eff_policy, eff_net, eff_disp, eff_media = sig
+            parts: list[str] = []
+            if len({s[0] for s in all_sigs}) > 1 or eff_policy != comp.policy:
+                parts.append(eff_policy)
+            if len({s[1] for s in all_sigs}) > 1:
+                parts.append(eff_net)
+            if len({s[2] for s in all_sigs}) > 1:
+                parts.append(f"disp:{eff_disp}")
+            if len({s[3] for s in all_sigs}) > 1:
+                parts.append(f"media:{eff_media}")
+            return ", ".join(parts) if parts else eff_net
+
+        grouped_variants: dict[str, list[tuple[tuple[str, str, str, str], list[InstanceSnapshot]]]] = {}
         for c in compartments:
             snaps = by_comp.get(c.name, [])
+            if not snaps:
+                grouped_variants[c.name] = []
+                continue
+            by_sig: dict[tuple[str, str, str, str], list[InstanceSnapshot]] = {}
+            for snap in snaps:
+                by_sig.setdefault(_variant_sig(c, snap), []).append(snap)
+
+            # Put the default-policy matching variant first, then highest-risk network modes.
+            ordered_items = sorted(
+                by_sig.items(),
+                key=lambda kv: (
+                    0 if kv[0][0] == c.policy else 1,
+                    -_NETWORK_MODE_RISK.get(kv[0][1], 0) if len(by_sig) > 1 and kv[0][0] != c.policy else 0,
+                    kv[0][1] == "full",
+                    kv[0],
+                ),
+            )
+            grouped_variants[c.name] = ordered_items
+
+        # Perform all socket I/O before committing rate trackers or disk cache so a
+        # delayed poll cannot corrupt shared rate state after a newer poll finishes (#281).
+        def _probe_net_state(
+            snaps: list[InstanceSnapshot],
+        ) -> tuple[bool, int, int, int, bool, bool, int, str]:
             online_snaps = [
                 s for s in snaps if getattr(s.instance, "network_mode", "filter") != "offline"
             ]
@@ -259,6 +320,8 @@ class DashboardSampler:
             net_partial_count = 0
             net_policy_unresolved = False
             has_net_ctrl = False
+            net_ctrl_err_count = 0
+            net_ctrl_last_err = ""
 
             for snap in online_snaps:
                 if snap.instance.net_control_socket:
@@ -273,18 +336,49 @@ class DashboardSampler:
                             net_partial_count += 1
                         if st.get("policy_unresolved"):
                             net_policy_unresolved = True
-                    except NetControlError:
-                        pass
+                    except NetControlError as exc:
+                        # Paused cgroups are frozen so controller timeouts are expected;
+                        # surface unreachable/stale errors for non-paused running instances (#365).
+                        if snap.status != "paused":
+                            net_ctrl_err_count += 1
+                            if not net_ctrl_last_err:
+                                net_ctrl_last_err = str(exc) or type(exc).__name__
             net_total = len(online_snaps)
             net_cut = net_total > 0 and net_cut_count == net_total
-            net_states[c.name] = (
+            return (
                 net_cut,
                 net_cut_count,
                 net_partial_count,
                 net_total,
                 net_policy_unresolved,
                 has_net_ctrl,
+                net_ctrl_err_count,
+                net_ctrl_last_err,
             )
+
+        net_states: dict[str, tuple[bool, int, int, int, bool, bool, int, str]] = {}
+        row_specs: list[tuple[str, Compartment, list[InstanceSnapshot], str, bool]] = []
+        for c in compartments:
+            variants = grouped_variants[c.name]
+            if not variants:
+                row_specs.append((c.name, c, [], "", False))
+                net_states[c.name] = (False, 0, 0, 0, False, False, 0, "")
+            elif len(variants) == 1:
+                _sig, v_snaps = variants[0]
+                row_specs.append((c.name, c, v_snaps, "", False))
+                net_states[c.name] = _probe_net_state(v_snaps)
+            else:
+                all_sigs = [sig for sig, _ in variants]
+                for idx, (sig, v_snaps) in enumerate(variants):
+                    label = _format_variant_label(c, sig, all_sigs)
+                    if idx == 0:
+                        rkey = c.name
+                        secondary = False
+                    else:
+                        rkey = f"{c.name}::{':'.join(sig)}"
+                        secondary = True
+                    row_specs.append((rkey, c, v_snaps, label, secondary))
+                    net_states[rkey] = _probe_net_state(v_snaps)
 
         with self._lock:
             if generation is not None and generation < self._generation:
@@ -296,8 +390,8 @@ class DashboardSampler:
             disk_cache = dict(self._disk_cache)
 
         rows: dict[str, CompartmentRowData] = {}
-        for c in compartments:
-            snaps = by_comp.get(c.name, [])
+        row_order: list[str] = []
+        for rkey, c, v_snaps, v_label, is_secondary in row_specs:
             (
                 net_cut,
                 net_cut_count,
@@ -305,10 +399,12 @@ class DashboardSampler:
                 net_total,
                 net_policy_unresolved,
                 has_net_ctrl,
-            ) = net_states[c.name]
-            rows[c.name] = CompartmentRowData(
+                net_ctrl_err_count,
+                net_ctrl_last_err,
+            ) = net_states[rkey]
+            rows[rkey] = CompartmentRowData(
                 compartment=c,
-                snapshots=snaps,
+                snapshots=v_snaps,
                 live_state="confirmed",
                 net_cut=net_cut,
                 net_cut_count=net_cut_count,
@@ -316,7 +412,13 @@ class DashboardSampler:
                 net_total_count=net_total,
                 net_policy_unresolved=net_policy_unresolved,
                 has_net_control=has_net_ctrl,
-                disk_bytes=None if c.disposable else disk_cache.get(c.name),
+                net_control_error_count=net_ctrl_err_count,
+                net_control_error=net_ctrl_last_err,
+                disk_bytes=(
+                    None
+                    if (c.disposable or is_secondary)
+                    else disk_cache.get(c.name)
+                ),
                 media_ready=media_status.ready,
                 media_unknown=media_error is not None,
                 media_perms=(
@@ -329,8 +431,12 @@ class DashboardSampler:
                     if media_state is not None
                     else MediaPermissions()
                 ),
+                row_key=rkey,
+                variant_label=v_label,
+                is_secondary_variant=is_secondary,
             )
-        return rows, [c.name for c in compartments]
+            row_order.append(rkey)
+        return rows, row_order
 
 
 def toggle_network_cut(
@@ -457,28 +563,68 @@ def apply_dns_rule(
     seen_dns_states: set[tuple[str, tuple[str, ...], tuple[str, ...]]] = set()
     applied = 0
     errors: list[str] = []
+    outcomes: list[InstanceActionOutcome] = []
+    verb = "Allowed" if action == "allow" else "Blocked"
+    controllable_ids = {s.instance.instance_id for s in controllable}
+
+    for snap in online_snaps:
+        if snap.instance.instance_id not in controllable_ids:
+            outcomes.append(
+                InstanceActionOutcome(
+                    instance_id=snap.instance.instance_id,
+                    status="unmanaged",
+                    detail="no live network controller",
+                )
+            )
+
     for snap in controllable:
+        inst_id = snap.instance.instance_id
         try:
             client = connect(snap.instance)
             last_status = client.allow_host(hostname) if action == "allow" else client.block_host(hostname)
             dns_info = last_status.get("dns", {}) if isinstance(last_status, dict) else {}
+            dns_mode = str(dns_info.get("mode", "off"))
             seen_dns_states.add((
-                str(dns_info.get("mode", "off")),
+                dns_mode,
                 tuple(sorted(str(h) for h in dns_info.get("hosts", []))),
                 tuple(sorted(str(h) for h in dns_info.get("deny_hosts", []))),
             ))
             applied += 1
+            outcomes.append(
+                InstanceActionOutcome(
+                    instance_id=inst_id,
+                    status="confirmed",
+                    detail=f"{verb.lower()} '{hostname}'",
+                    dns_mode=dns_mode,
+                )
+            )
         except NetControlError as e:
-            errors.append(str(e))
+            err_text = str(e)
+            errors.append(err_text)
+            outcomes.append(
+                InstanceActionOutcome(
+                    instance_id=inst_id,
+                    status="failed",
+                    detail=err_text,
+                )
+            )
 
+    outcomes_tuple = tuple(outcomes)
     total = len(online_snaps) or len(controllable)
     full_success = last_status is not None and applied == total and not errors and unmanaged == 0
     if last_status is None:
+        failed_parts = [
+            f"{o.instance_id}: {o.detail}" if o.detail else o.instance_id
+            for o in outcomes_tuple
+            if o.status == "failed"
+        ]
+        err_summary = "; ".join(failed_parts) if failed_parts else (errors[0] if errors else "Network control failed")
         return ServiceResult(
             ok=False,
-            status_message=f"Error: {errors[0] if errors else 'Network control failed'}",
+            status_message=f"Error: {err_summary}",
             live_changed=False,
             persisted=False if persist else None,
+            instance_outcomes=outcomes_tuple,
         )
 
     persisted: bool | None = False if persist else None
@@ -499,13 +645,13 @@ def apply_dns_rule(
                     updated_compartment=compartment,
                     live_changed=True,
                     persisted=False,
+                    instance_outcomes=outcomes_tuple,
                 )
         elif dns_disagree:
             persist_note = "; NOT persisted (running instances have differing DNS rules)"
         else:
             persist_note = "; NOT persisted (partial update)"
 
-    verb = "Allowed" if action == "allow" else "Blocked"
     if full_success and not dns_disagree:
         suffix = " (persisted)" if persisted else " (live)"
         return ServiceResult(
@@ -514,6 +660,7 @@ def apply_dns_rule(
             updated_compartment=updated_comp,
             live_changed=True,
             persisted=persisted,
+            instance_outcomes=outcomes_tuple,
         )
     if full_success and dns_disagree:
         return ServiceResult(
@@ -522,21 +669,32 @@ def apply_dns_rule(
             updated_compartment=updated_comp,
             live_changed=True,
             persisted=persisted,
+            instance_outcomes=outcomes_tuple,
         )
-    details: list[str] = []
-    if unmanaged:
-        details.append(f"{unmanaged} unmanaged")
-    if errors:
-        details.append(f"{len(errors)} failed")
+    outcome_parts: list[str] = []
+    confirmed_ids = [o.instance_id for o in outcomes_tuple if o.status == "confirmed"]
+    failed_items = [
+        f"{o.instance_id} ({o.detail})" if o.detail else o.instance_id
+        for o in outcomes_tuple
+        if o.status == "failed"
+    ]
+    unmanaged_ids = [o.instance_id for o in outcomes_tuple if o.status == "unmanaged"]
+    if confirmed_ids:
+        outcome_parts.append(f"confirmed: {', '.join(confirmed_ids)}")
+    if failed_items:
+        outcome_parts.append(f"failed: {', '.join(failed_items)}")
+    if unmanaged_ids:
+        outcome_parts.append(f"unmanaged: {', '.join(unmanaged_ids)}")
     return ServiceResult(
-        ok=True,
+        ok=False,
         status_message=(
             f"Partial: {verb.lower()} '{hostname}' on {applied}/{total} running instance(s) "
-            f"({', '.join(details)}{persist_note})"
+            f"({'; '.join(outcome_parts)}{persist_note})"
         ),
         updated_compartment=updated_comp,
         live_changed=True,
         persisted=persisted,
+        instance_outcomes=outcomes_tuple,
     )
 
 

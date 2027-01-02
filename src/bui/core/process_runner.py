@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import io
 import os
 import pty
@@ -35,8 +36,19 @@ def prepare_seccomp_fd(cmd: list[str], file_map: dict[str, str] | None) -> tuple
     if not file_map or "/seccomp.bpf" not in file_map:
         return cmd, None
 
-    fd = os.open(file_map["/seccomp.bpf"], os.O_RDONLY)
-    os.set_inheritable(fd, True)
+    seccomp_path = file_map["/seccomp.bpf"]
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(seccomp_path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Refusing non-regular seccomp BPF file: {seccomp_path}")
+        if st.st_uid != os.getuid():
+            raise PermissionError(f"Refusing seccomp BPF file owned by another user: {seccomp_path}")
+        os.set_inheritable(fd, True)
+    except BaseException:
+        os.close(fd)
+        raise
     new_cmd = [cmd[0], "--seccomp", str(fd)] + cmd[1:]
     return new_cmd, fd
 
@@ -57,40 +69,85 @@ def prepare_secrets_fd(
         SANDBOX_SECRETS_PATH,
         create_secrets_memfd,
     )
+    from bui.core.primitives.bwrap_argv import BwrapOption, ParsedBwrapArgv, parse_bwrap_argv
 
-    sep = cmd.index("--") if "--" in cmd else len(cmd)
-    for i in range(sep - 2):
-        if cmd[i] == "--ro-bind" and cmd[i + 2] == SANDBOX_SECRETS_PATH:
-            host_path = cmd[i + 1]
+    if not cmd or (not cmd[0].startswith("-") and "bwrap" not in Path(cmd[0]).name):
+        return cmd, None
+
+    parsed = parse_bwrap_argv(cmd)
+    # Match only the trailing internal secrets --ro-bind so an earlier bind can never hijack FD rewrite (#343).
+    secrets_opt_idx: int | None = None
+    for idx in range(len(parsed.options) - 1, -1, -1):
+        opt = parsed.options[idx]
+        if opt.flag == "--ro-bind" and len(opt.args) == 2 and opt.args[1] == SANDBOX_SECRETS_PATH:
+            secrets_opt_idx = idx
+            break
+    if secrets_opt_idx is None:
+        return cmd, None
+
+    rewritten_opts: list[BwrapOption] = []
+    fd: int | None = None
+    for idx, opt in enumerate(parsed.options):
+        if idx == secrets_opt_idx:
+            host_path = opt.args[0]
             if host_path == SANDBOX_SECRETS_MEMFD_SENTINEL or secrets_payload is not None:
                 if secrets_payload is None:
                     raise ValueError("Missing in-memory secrets payload for memfd sentinel")
                 fd = create_secrets_memfd(secrets_payload)
             else:
-                fd = os.open(host_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-                os.set_inheritable(fd, True)
-            new_cmd = [
-                *cmd[:i],
-                "--perms",
-                "0600",
-                "--file",
-                str(fd),
-                SANDBOX_SECRETS_PATH,
-                *cmd[i + 3 :],
-            ]
-            return new_cmd, fd
-    return cmd, None
+                fd = os.open(
+                    host_path,
+                    os.O_RDONLY
+                    | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_NONBLOCK", 0)
+                    | getattr(os, "O_CLOEXEC", 0),
+                )
+                try:
+                    st = os.fstat(fd)
+                    if not stat.S_ISREG(st.st_mode):
+                        raise ValueError(f"Refusing non-regular secrets file: {host_path}")
+                    if st.st_uid != os.getuid():
+                        raise PermissionError(
+                            f"Refusing secrets file owned by another user: {host_path}"
+                        )
+                    if (st.st_mode & 0o077) != 0:
+                        raise PermissionError(
+                            f"Refusing secrets file with insecure permissions "
+                            f"{oct(stat.S_IMODE(st.st_mode))}: {host_path}"
+                        )
+                    os.set_inheritable(fd, True)
+                except BaseException:
+                    os.close(fd)
+                    raise
+            rewritten_opts.append(BwrapOption("--perms", ("0600",)))
+            rewritten_opts.append(BwrapOption("--file", (str(fd), SANDBOX_SECRETS_PATH)))
+        else:
+            rewritten_opts.append(opt)
+
+    if fd is None:
+        return cmd, None
+
+    new_cmd = ParsedBwrapArgv(
+        binary=parsed.binary,
+        options=tuple(rewritten_opts),
+        tail=parsed.tail,
+    ).to_argv()
+    return new_cmd, fd
 
 
 _WRAPPER_BINARIES = frozenset({"systemd-run", "pasta", "bwrap", "bui-launch", "bui"})
 
 
 def redact_command_for_log(cmd: Sequence[str]) -> list[str]:
-    """Return a copy of ``cmd`` with ``--setenv`` / ``--bind-env`` values redacted.
+    """Return a copy of ``cmd`` with ``--setenv`` / ``--bind-env`` values redacted (#197, #385).
 
-    Continues scanning across wrapper boundaries (e.g. ``systemd-run ... -- bwrap ...``
-    and ``pasta ... -- bwrap ...``) so scoped/filtered commands never leak env values (#197).
+    Uses arity-aware :func:`parse_bwrap_argv` on ``bwrap`` segments so option
+    values that happen to look like ``--setenv`` never desynchronize scanning
+    or leak following secrets, while continuing across wrapper boundaries
+    (``systemd-run``, ``pasta``, ``bui-launch``, ``bui``).
     """
+    from bui.core.primitives.bwrap_argv import BwrapOption, ParsedBwrapArgv, parse_bwrap_argv
+
     tokens = list(cmd)
     out: list[str] = []
     in_wrappers = True
@@ -99,6 +156,28 @@ def redact_command_for_log(cmd: Sequence[str]) -> list[str]:
     while i < n:
         tok = tokens[i]
         if in_wrappers:
+            if Path(tok).name == "bwrap":
+                try:
+                    parsed = parse_bwrap_argv(tokens[i:])
+                except ValueError:
+                    pass
+                else:
+                    redacted_opts: list[BwrapOption] = []
+                    for opt in parsed.options:
+                        if opt.flag == "--setenv" and len(opt.args) == 2:
+                            redacted_opts.append(
+                                BwrapOption("--setenv", (opt.args[0], "<redacted>"))
+                            )
+                        else:
+                            redacted_opts.append(opt)
+                    out.extend(
+                        ParsedBwrapArgv(
+                            binary=parsed.binary,
+                            options=tuple(redacted_opts),
+                            tail=parsed.tail,
+                        ).to_argv()
+                    )
+                    return out
             if tok == "--":
                 out.append(tok)
                 i += 1
@@ -109,6 +188,12 @@ def redact_command_for_log(cmd: Sequence[str]) -> list[str]:
             if tok == "--setenv" and i + 2 < n:
                 out.extend(["--setenv", tokens[i + 1], "<redacted>"])
                 i += 3
+                continue
+            if tok.startswith("--setenv="):
+                spec = tok[len("--setenv=") :]
+                key = spec.split("=", 1)[0] if "=" in spec else spec
+                out.append(f"--setenv={key}=<redacted>")
+                i += 1
                 continue
             if tok == "--bind-env" and i + 1 < n:
                 spec = tokens[i + 1]
@@ -177,16 +262,123 @@ def _signal_tracked_descendants(tracked: list[tuple[int, int]], sig: int) -> Non
             pass
 
 
+class TerminalStreamSanitizer:
+    """Chunk-safe O(1)-memory streaming filter stripping ANSI/OSC/CSI/C0/C1 escapes (#381).
+
+    Safely handles escape sequences split across arbitrary read boundaries
+    without unbounded buffering or regex backtracking, preserving printable
+    UTF-8 text, newlines, and tabs while stripping bare CR overwrites and
+    terminal control sequences (including OSC 52 clipboard writes).
+    """
+
+    _NORMAL = 0
+    _ESC = 1
+    _CSI = 2
+    _OSC = 3
+    _OSC_ESC = 4
+    _ST_SEQ = 5
+    _ST_SEQ_ESC = 6
+
+    def __init__(self) -> None:
+        self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        self._state = self._NORMAL
+        self._pending_cr = False
+
+    def feed(self, data: bytes, *, final: bool = False) -> bytes:
+        text = self._decoder.decode(data, final=final)
+        if not text and not (final and self._pending_cr):
+            return b""
+        out: list[str] = []
+        state = self._state
+        pending_cr = self._pending_cr
+
+        for ch in text:
+            code = ord(ch)
+            if state == self._NORMAL:
+                if pending_cr:
+                    pending_cr = False
+                    if ch == "\n":
+                        out.append("\n")
+                        continue
+                if ch == "\x1b":
+                    state = self._ESC
+                elif ch == "\x9b":
+                    state = self._CSI
+                elif ch == "\x9d":
+                    state = self._OSC
+                elif ch in ("\x90", "\x98", "\x9e", "\x9f"):
+                    state = self._ST_SEQ
+                elif ch == "\r":
+                    pending_cr = True
+                elif ch in ("\n", "\t"):
+                    out.append(ch)
+                elif code < 0x20 or 0x7F <= code <= 0x9F:
+                    continue
+                else:
+                    out.append(ch)
+            elif state == self._ESC:
+                if ch == "[":
+                    state = self._CSI
+                elif ch == "]":
+                    state = self._OSC
+                elif ch in ("P", "X", "^", "_"):
+                    state = self._ST_SEQ
+                elif 0x20 <= code <= 0x2F:
+                    continue
+                else:
+                    state = self._NORMAL
+            elif state == self._CSI:
+                if 0x20 <= code <= 0x3F:
+                    continue
+                state = self._NORMAL
+            elif state == self._OSC:
+                if ch in ("\x07", "\x9c"):
+                    state = self._NORMAL
+                elif ch == "\x1b":
+                    state = self._OSC_ESC
+            elif state == self._OSC_ESC:
+                if ch in ("\\", "\x07"):
+                    state = self._NORMAL
+                elif ch != "\x1b":
+                    state = self._OSC
+            elif state == self._ST_SEQ:
+                if ch == "\x9c":
+                    state = self._NORMAL
+                elif ch == "\x1b":
+                    state = self._ST_SEQ_ESC
+            elif state == self._ST_SEQ_ESC:
+                if ch == "\\":
+                    state = self._NORMAL
+                elif ch != "\x1b":
+                    state = self._ST_SEQ
+
+        self._state = state
+        self._pending_cr = False if final else pending_cr
+        return "".join(out).encode("utf-8") if out else b""
+
+
+def _write_stream_bytes(stream: io.TextIOBase | Any, data: bytes) -> None:
+    """Write raw bytes to a host output stream (stdout or stderr)."""
+    if not data:
+        return
+    try:
+        os.write(stream.fileno(), data)
+    except (io.UnsupportedOperation, AttributeError, OSError):
+        buf = getattr(stream, "buffer", None)
+        if buf is not None:
+            buf.write(data)
+            buf.flush()
+        else:
+            stream.write(data.decode("utf-8", errors="replace"))
+            stream.flush()
+
+
 def _write_stdout_bytes(data: bytes) -> None:
     """Write raw PTY output bytes to stdout."""
-    try:
-        os.write(sys.stdout.fileno(), data)
-    except (io.UnsupportedOperation, OSError):
-        sys.stdout.buffer.write(data)
-        sys.stdout.buffer.flush()
+    _write_stream_bytes(sys.stdout, data)
 
 
-def _drain_pty(master_fd: int) -> None:
+def _drain_pty(master_fd: int, *, sanitizer: TerminalStreamSanitizer | None = None) -> None:
     """Flush any remaining buffered child output from a PTY master FD after child exit."""
     while True:
         try:
@@ -202,7 +394,13 @@ def _drain_pty(master_fd: int) -> None:
             break
         if not data:
             break
+        if sanitizer is not None:
+            data = sanitizer.feed(data)
         _write_stdout_bytes(data)
+    if sanitizer is not None:
+        tail = sanitizer.feed(b"", final=True)
+        if tail:
+            _write_stdout_bytes(tail)
 
 
 def _close_stray_child_fds(keep_fds: set[int]) -> None:
@@ -241,8 +439,12 @@ def _run_with_pty(
     *,
     extra_pass_fds: tuple[int, ...] = (),
     on_spawn: Callable[[int], None] | None = None,
+    ignore_sigint: bool = False,
+    preexec_fn: Callable[[], None] | None = None,
+    sanitize_output: bool = False,
 ) -> int:
     """Run command in a PTY with descendant cleanup and SIGWINCH forwarding."""
+    sanitizer = TerminalStreamSanitizer() if sanitize_output else None
     keep_fds: set[int] = {0, 1, 2}
     if seccomp_fd is not None:
         keep_fds.add(seccomp_fd)
@@ -250,10 +452,32 @@ def _run_with_pty(
         if extra_fd is not None:
             keep_fds.add(extra_fd)
 
-    pid, fd = pty.fork()
+    try:
+        pid, fd = pty.fork()
+    except BaseException:
+        for inherited_fd in ((seccomp_fd,) if seccomp_fd is not None else ()) + extra_pass_fds:
+            if inherited_fd is not None:
+                try:
+                    os.close(inherited_fd)
+                except OSError:
+                    pass
+        raise
 
     if pid == 0:
         _close_stray_child_fds(keep_fds)
+        if ignore_sigint:
+            # Keep pasta itself alive on foreground PTY Ctrl-C while pasta_bootstrap.py
+            # restores SIG_DFL immediately before exec'ing bwrap (#307, #344).
+            try:
+                signal.signal(signal.SIGINT, signal.SIG_IGN)
+            except (OSError, ValueError):
+                pass
+        if preexec_fn is not None:
+            try:
+                preexec_fn()
+            except Exception as e:
+                os.write(2, f"Error: preexec_fn failed before executing {cmd[0]}: {e}\n".encode())
+                os._exit(126)
         try:
             os.execvp(cmd[0], cmd)
         except OSError as e:
@@ -264,11 +488,11 @@ def _run_with_pty(
         try:
             result = os.waitpid(pid, os.WNOHANG)
             if result[0] != 0:
-                _drain_pty(fd)
+                _drain_pty(fd, sanitizer=sanitizer)
                 status = result[1]
                 return os.WEXITSTATUS(status) if os.WIFEXITED(status) else 1
         except ChildProcessError:
-            _drain_pty(fd)
+            _drain_pty(fd, sanitizer=sanitizer)
             return 0
 
         tracked = _snapshot_descendants(pid)
@@ -283,11 +507,11 @@ def _run_with_pty(
             try:
                 result = os.waitpid(pid, os.WNOHANG)
                 if result[0] != 0:
-                    _drain_pty(fd)
+                    _drain_pty(fd, sanitizer=sanitizer)
                     status = result[1]
                     return os.WEXITSTATUS(status) if os.WIFEXITED(status) else 1
             except ChildProcessError:
-                _drain_pty(fd)
+                _drain_pty(fd, sanitizer=sanitizer)
                 return 0
 
         # Refresh to catch children forked during the grace period while preserving original starttimes (#259)
@@ -304,10 +528,10 @@ def _run_with_pty(
 
         try:
             _, status = os.waitpid(pid, 0)
-            _drain_pty(fd)
+            _drain_pty(fd, sanitizer=sanitizer)
             return os.WEXITSTATUS(status) if os.WIFEXITED(status) else 1
         except ChildProcessError:
-            _drain_pty(fd)
+            _drain_pty(fd, sanitizer=sanitizer)
             return 0
 
     for inherited_fd in ((seccomp_fd,) if seccomp_fd is not None else ()) + extra_pass_fds:
@@ -352,7 +576,7 @@ def _run_with_pty(
         while True:
             result = os.waitpid(pid, os.WNOHANG)
             if result[0] != 0:
-                _drain_pty(fd)
+                _drain_pty(fd, sanitizer=sanitizer)
                 status = result[1]
                 return os.WEXITSTATUS(status) if os.WIFEXITED(status) else 1
 
@@ -376,6 +600,8 @@ def _run_with_pty(
                 try:
                     data = os.read(fd, 1024)
                     if data:
+                        if sanitizer is not None:
+                            data = sanitizer.feed(data)
                         _write_stdout_bytes(data)
                     else:
                         break
@@ -399,18 +625,74 @@ def _run_with_pty(
     return cleanup_child()
 
 
+def _stream_sanitized_pipes(proc: subprocess.Popen[bytes]) -> None:
+    """Relay ``proc.stdout`` and ``proc.stderr`` through :class:`TerminalStreamSanitizer` (#381)."""
+    streams: dict[int, tuple[Any, Any, TerminalStreamSanitizer]] = {}
+    if proc.stdout is not None:
+        streams[proc.stdout.fileno()] = (proc.stdout, sys.stdout, TerminalStreamSanitizer())
+    if proc.stderr is not None:
+        streams[proc.stderr.fileno()] = (proc.stderr, sys.stderr, TerminalStreamSanitizer())
+    try:
+        while streams:
+            try:
+                ready, _, _ = select.select(list(streams.keys()), [], [], 0.2)
+            except InterruptedError:
+                continue
+            except (select.error, ValueError, OSError):
+                break
+            for fd in ready:
+                pipe_obj, dest_stream, san = streams[fd]
+                try:
+                    chunk = os.read(fd, 4096)
+                except InterruptedError:
+                    continue
+                except OSError:
+                    chunk = b""
+                if not chunk:
+                    tail = san.feed(b"", final=True)
+                    if tail:
+                        _write_stream_bytes(dest_stream, tail)
+                    del streams[fd]
+                    try:
+                        pipe_obj.close()
+                    except OSError:
+                        pass
+                    continue
+                cleaned = san.feed(chunk)
+                if cleaned:
+                    _write_stream_bytes(dest_stream, cleaned)
+    finally:
+        for pipe_obj, dest_stream, san in list(streams.values()):
+            tail = san.feed(b"", final=True)
+            if tail:
+                _write_stream_bytes(dest_stream, tail)
+            try:
+                pipe_obj.close()
+            except OSError:
+                pass
+
+
 def _run_without_pty(
     cmd: list[str],
     seccomp_fd: int | None = None,
     extra_pass_fds: tuple[int, ...] = (),
     on_spawn: Callable[[int], None] | None = None,
+    *,
+    preexec_fn: Callable[[], None] | None = None,
+    sanitize_output: bool = False,
 ) -> int:
-    """Run command directly without allocating a PTY."""
+    """Run command directly without allocating a PTY (with optional sanitized-output relay, #381)."""
     pass_fds = tuple(
         fd for fd in ((seccomp_fd,) if seccomp_fd is not None else ()) + extra_pass_fds if fd is not None
     )
+    popen_kw: dict[str, object] = {"pass_fds": pass_fds}
+    if preexec_fn is not None:
+        popen_kw["preexec_fn"] = preexec_fn
+    if sanitize_output:
+        popen_kw["stdout"] = subprocess.PIPE
+        popen_kw["stderr"] = subprocess.PIPE
     try:
-        proc = subprocess.Popen(cmd, pass_fds=pass_fds)
+        proc = subprocess.Popen(cmd, **popen_kw)
     except FileNotFoundError as e:
         print(f"Error: Command not found: {e}", file=sys.stderr)
         return 127
@@ -451,9 +733,21 @@ def _run_without_pty(
             on_spawn(proc.pid)
         except BaseException:
             _reap_proc()
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+            if proc.stderr is not None:
+                try:
+                    proc.stderr.close()
+                except OSError:
+                    pass
             raise
 
     try:
+        if sanitize_output:
+            _stream_sanitized_pipes(proc)
         return proc.wait()
     except KeyboardInterrupt:
         _reap_proc()
@@ -696,6 +990,9 @@ def _run_detached(
         if preexec_fn is not None:
             popen_kwargs["preexec_fn"] = preexec_fn
         proc = subprocess.Popen(cmd, **popen_kwargs)
+        from bui.core.primitives.proc import read_pid_starttime as _read_pid_st
+
+        child_starttime = _read_pid_st(proc.pid)
         # Close parent's write end immediately so detach_holder sees EOF as soon as child exits
         if log_pipe_w is not None:
             try:
@@ -703,6 +1000,14 @@ def _run_detached(
             except OSError:
                 pass
             log_pipe_w = None
+        # Close child pass-through FDs (seccomp, secrets, --info-fd write end) immediately
+        # after Popen so on_spawn()/read_info_fd() does not block waiting for parent EOF (#314 / M-19).
+        for fd in proc_pass_fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        proc_pass_fds = ()
 
         # Register instance BEFORE spawning detach_holder or handing off cleanup
         # ownership so a registration failure aborts and reaps the child cleanly (#191).
@@ -725,24 +1030,27 @@ def _run_detached(
         # bounded log relay pipe, temp cleanup paths, and post-exit .git
         # quarantine snapshot to a dedicated zero-CPU pidfd holder process.
         if hold_fds or cleanup_paths or terminate_pids or git_snapshot_path or log_pipe_r is not None:
-            holder = spawn_detach_holder(
-                proc.pid,
-                hold_fds=hold_fds,
-                cleanup_paths=cleanup_paths,
-                terminate_pids=terminate_pids,
-                log_path=log_path,
-                min_exit_log_seconds=crash_check_seconds + 0.1,
-                git_snapshot_path=git_snapshot_path,
-                log_pipe_fd=log_pipe_r,
-                max_log_bytes=MAX_LAUNCH_LOG_BYTES,
-            )
+            holder_kwargs: dict[str, Any] = {
+                "hold_fds": hold_fds,
+                "cleanup_paths": cleanup_paths,
+                "terminate_pids": terminate_pids,
+                "log_path": log_path,
+                "min_exit_log_seconds": crash_check_seconds + 0.1,
+                "git_snapshot_path": git_snapshot_path,
+                "log_pipe_fd": log_pipe_r,
+                "max_log_bytes": MAX_LAUNCH_LOG_BYTES,
+            }
+            if child_starttime is not None:
+                holder_kwargs["pid_starttime"] = child_starttime
+            holder = spawn_detach_holder(proc.pid, **holder_kwargs)
             if holder is not None:
                 holder_confirmed = True
                 if on_cleanup_handoff is not None:
                     on_cleanup_handoff()
-            elif hold_fds or require_detach_holder:
-                # Required desktop/media lifecycle resources cannot stay alive without
-                # a detach holder; fail closed, reap the child, and clean up (#262).
+            else:
+                # Required desktop/media/cleanup/quarantine/log-pipe resources cannot stay alive
+                # or be safely torn down while the child is still running without a detach holder;
+                # closing log_pipe_r in finally would also trigger SIGPIPE on the running child (#262, #314, #338).
                 _reap_detached_proc(proc)
                 _cleanup_failed_handoff()
                 _terminate_helpers()
@@ -753,26 +1061,11 @@ def _run_detached(
                         pass
                 err = (
                     "Error: could not start the detached lifecycle holder for required "
-                    "desktop/media session resources; terminated detached sandbox child."
+                    "sandbox cleanup/session/logging resources; terminated detached sandbox child."
                 )
                 _append_log_line(log_path, f"[bui] {err}")
                 print(err, file=sys.stderr)
                 return 1
-            else:
-                _cleanup_failed_handoff()
-                _terminate_helpers()
-                if git_snapshot_path:
-                    try:
-                        Path(git_snapshot_path).unlink(missing_ok=True)
-                    except OSError:
-                        pass
-                    warn = (
-                        "Warning: could not start the detached lifecycle holder; newly created "
-                        ".git entries will NOT be quarantined when this sandbox exits (#188). "
-                        "Inspect writable mounts for unexpected .git directories before running git there."
-                    )
-                    _append_log_line(log_path, f"[bui] {warn}")
-                    print(warn, file=sys.stderr)
         else:
             holder_confirmed = True
     except FileNotFoundError as e:
